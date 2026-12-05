@@ -355,7 +355,8 @@ Feature: NATS ingestion
       | 3            | 1             |
 
   # Nervix creates no stream: an ingestor whose stream an operator has not provisioned reports the
-  # stream by name and keeps reporting it while it retries.
+  # stream by name as misconfigured, and keeps reporting it while it retries at its retry policy's
+  # MAX.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose stream does not exist reports the stream by name
     Given NATS is running
@@ -386,7 +387,11 @@ Feature: NATS ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS stream 'absent_{{test_id}}' does not exist
+      misconfigured: NATS stream 'absent_{{test_id}}' does not exist
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 1s
       """
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
@@ -396,7 +401,7 @@ Feature: NATS ingestion
       | 3            |
 
   # Nervix creates no consumer either: an ingestor whose consumer an operator has not provisioned on
-  # an existing stream reports the consumer and its stream by name.
+  # an existing stream reports the consumer by name as misconfigured.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose consumer does not exist reports the consumer by name
     Given NATS is running
@@ -428,7 +433,7 @@ Feature: NATS ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS consumer 'missing_{{test_id}}' of stream 'unconsumed_{{test_id}}' does not exist
+      misconfigured: NATS consumer 'missing_{{test_id}}' does not exist
       """
     And NATS JetStream stream "unconsumed_{{test_id}}" holds no consumer "missing_{{test_id}}"
 

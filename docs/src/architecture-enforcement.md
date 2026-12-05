@@ -123,7 +123,8 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 
 The host-service contracts name services from the finite list in the rule catalog
 (`report/src/rules.rs`): `cancellation`, `dns`, `domain_offsets`, `executor`, `general_errors`,
-`metrics`, `pool`, `readiness`, `signaling`, `staging`, `status` and `tls_policy`. A new service
+`metrics`, `pool`, `readiness`, `session_retirement`, `signaling`, `staging`, `status` and
+`tls_policy`. A new service
 joins that list in the change that adds the accessor handing it over. `host_services` lists at
 least one service, each once. The narrowest contracted owner of a call decides: a function's
 contract replaces its module's, a module's replaces its parent's, and a type's contract covers
@@ -435,6 +436,11 @@ nothing, so these are outside the count:
 
 Fixtures pin each limit, so a new analyzer version that changes one fails a test. Inactive
 configuration branches stay visible.
+
+The fake analyzer used to check refusal messages executes a checked-in script. Each test supplies
+its version, report and diagnostics as separate data files. A different test's subprocess can
+briefly inherit a writable handle to one of those files. The version probe and analysis command
+still run because the script itself is never written during the tests.
 
 Missing analysis never reads as zero debt. The count fails, naming the cause, when the pinned
 binary is missing or reports another version; when the analyzer exits with an error or writes a

@@ -2056,17 +2056,20 @@ The harness keeps these boundaries explicit.
   diagnostics and node stop, including when occupation or an assertion fails; explicit release
   removes that node from the retained set. These are harness bounds for class-isolation evidence,
   not additional product deadlines.
-- **Worker class saturation.** `<class> execution is saturated on every node`, and its form for
-  one node, hold every worker of one CPU class (`control`, `credentials`, `data`, `extension`,
-  `bulk`), so the next job of that class waits for a worker.
-  Filling one node's class has a 60-second harness bound: it waits only for the jobs already
-  running there to leave their workers. `a <class> job waits for a place on node …` (or
-  `on some node`) reads the public waiting gauge, `nervix_execution_jobs_waiting`. A node's own maintenance can already wait
-  in a full CPU class, so
-  `another <class> job waits for a place on node …` waits for one more job than the node's last
-  waiting step saw. A release names its class and keeps the node's holds of other classes.
-  Scenario cleanup releases every class still held on every node before diagnostics and node stop,
-  including after a failed step, so held workers never outlast the scenario into a node's shutdown.
+- **Worker class and CPU semaphore saturation.** `<place> execution is saturated on every node`,
+  and its form for one node, hold every worker of one CPU class (`control`, `data`, `bulk`) or
+  every permit of one CPU semaphore (`data-path`, `password`), so the next job of that place waits
+  for a worker or a permit.
+  Filling one node's place has a 60-second harness bound: it waits only for the jobs already
+  running there to leave their workers or give back their permits.
+  `a <place> job waits for a place on node …` (or `on some node`) reads the public waiting gauge,
+  `nervix_execution_jobs_waiting` for a class and `nervix_execution_permit_jobs_waiting` for a
+  semaphore. A node's own maintenance can already wait in a full CPU class, so
+  `another <place> job waits for a place on node …` waits for one more job than the node's last
+  waiting step saw. A release names its class or semaphore and keeps the node's other holds.
+  Scenario cleanup releases every class and semaphore still held on every node before diagnostics
+  and node stop, including after a failed step, so held workers and permits never outlast the
+  scenario into a node's shutdown.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product

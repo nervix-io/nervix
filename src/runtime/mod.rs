@@ -743,7 +743,7 @@ use test_fixtures::{
     window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -1083,7 +1083,10 @@ pub(crate) use inferencer::{OnnxSessionOptions, onnx_environment};
 pub(crate) use ingest_metadata::IngestFilterMapMetadata;
 use ingest_task_handles::IngestTaskHandles;
 pub(crate) use ingestor_quiesce::IngestorQuiesceCounters;
-pub(crate) use ingestors::IngestorStartError;
+pub(crate) use ingestors::{
+    IngestorStartError,
+    mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
+};
 use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
 pub use nervix_models::{

@@ -49,7 +49,7 @@ separately from [execution and concurrency evidence](./execution-primitives.md#v
 | --- | --- | --- |
 | Vocabulary | Expression Models in `nervix-models` | `Expression`, `RouteConstruction`, `Assignment`, `Invocation`, and `JsonPath`. A builtin name is a validated `BuiltinFunctionName` identifier, not a closed set, and a UDF name is a `UdfName`. |
 | Language | `nervix-plexus` | Parsing a call as a generic `name(args)` or `udf::name(args)` into those Models. The grammar has no function-name table; completion emits a typed builtin or UDF expectation at a call position. |
-| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, or admitted through the node's bounded executor onto its data or extension workers. |
+| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, on the node's data workers, or behind its data-path semaphore, admitted through the bounded executor. |
 | Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program on the node's bulk workers, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
 | Decisions | Registry validation and resource planning | Compiling every expression it can check with the same compiler the runtime uses when a statement is applied, then selecting scheduled UDF programs and lowering generator and emitter routes, source filters, HTTP fields, ordering groups and emitter mappings against their declared scopes. |
 | Data plane | Runtime plan binding and hosts | Binding runtime programs against installed schemas once per typed node revision, projecting carrier batches into VM input, supplying the execution context and injectors, turning row errors into structured message errors, and owning branch-local window accumulators. |
@@ -804,37 +804,40 @@ The VM's entry point alone decides where a program runs:
 
 | Condition | Where it runs |
 | --- | --- |
-| At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Extension` | Inline, on the caller's task |
+| At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Unbounded` | Inline, on the caller's task |
 | More than the configured inline row limit, and no such function | On the node's data workers, admitted through the bounded executor |
-| Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Extension` | On the node's extension workers, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
+| Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Unbounded` | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
 
 The node resolves worker, queue and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the class nor the charge. An admitted execution is charged to the relay memory class for
+neither the class or semaphore nor the charge. An admitted execution is charged to the relay memory class for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
-runs operator-supplied native code the node cannot bound, so its executions take the extension
-class: one that never returns holds an extension worker and leaves the data workers, which relay
-bodies are encoded and decoded on, their whole capacity.
+runs operator-supplied native code the node cannot bound, so its executions run behind the
+data-path semaphore: one that never returns holds one data-path permit and leaves the data workers,
+which relay bodies are encoded and decoded on, their whole capacity.
 
-Programs for accepted data wait when every worker of their class is busy. This includes processor
+Programs for accepted data wait when every worker of their class is busy, or every data-path permit
+is held. This includes processor
 keys, filters, routes and window programs; ingestor, emitter, reingestor and generator programs;
 inference inputs; WASM output routes; and error-record assignments. Busy workers produce no
-runtime error, error-policy outcome or retry. The branch keeps its input and state, takes no more
+runtime error, error-policy outcome or retry, and neither do held permits. The branch keeps its input and state, takes no more
 input while waiting, and passes backpressure towards its source. The owner ends the wait on
 teardown under its existing lifecycle deadline. Logical timers due meanwhile are applied in order
 afterwards.
 
-Request programs, including statement constants and session subscription predicates, retain
-immediate typed `RuntimeError::ExecutionNotAdmitted` refusal when they need a worker and its queue
-is full. A waiting accepted job takes a freed place ahead of a later request. An admitted job's
+Request programs, including statement constants and session subscription predicates, wait for a
+worker or a permit the same way, within their own limit (a statement's deadline, a request's
+lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
+work or its charge is larger than its whole memory class. Workers and permits go to the jobs that
+asked first, so a waiting accepted job takes a freed place ahead of a later request. An admitted job's
 panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
 keep the planned step's existing handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
 compiled program. Set `--vm-inline-row-limit 0` to admit every nonempty batch to Data workers;
-Extension calls keep their Extension class. Cache capacities affect reuse and admission affects
+programs that call a UDF keep running behind the data-path semaphore. Cache capacities affect reuse and admission affects
 where work runs; neither changes row errors or expression results. See
 [Engine And Connector Host Capabilities](node-settings.md#engine-and-connector-host-capabilities).
 
@@ -1185,7 +1188,7 @@ Processor and materialized relay tasks retain the installed domain clock that su
 snapshot. Filtered subscriptions retain its lifecycle owner so a subscription opened before
 `START DOMAIN` follows the subsequently installed generation. Each subscription generation also
 retains the node's executor and supplies it directly to predicate evaluation, preserving bounded
-admission for extension calls. Batch evaluation reads these publications directly; it does not
+admission for UDF calls. Batch evaluation reads these publications directly; it does not
 discover its clock through the runtime registry.
 
 ### Deterministic And Volatile Functions
@@ -1220,11 +1223,11 @@ The injectors:
 - **UDFs.** `nervix-roto`'s `UdfExecutor` answers UDF calls:
   - It receives one call per batch or selection, and masks rows whose required arguments are null
     or already failed.
-  - Every execution that calls a UDF runs on the node's extension workers, and a panic there is a
-    batch error.
+  - Every execution that calls a UDF runs behind the node's data-path semaphore, and a panic there
+    is a batch error.
   - It reports per-row errors as side errors, and fails the batch for a trap, a wrong type or row
     count, an unexplained null, or a call that returns after its 5-second watchdog.
-  - The watchdog is checked only after the call returns. It cannot reclaim a worker from native
+  - The watchdog is checked only after the call returns. It cannot reclaim a permit from native
     code that never returns, as [User-Defined Functions](./udfs.md) explains.
 
 WASM processors are not VM functions. `nervix-wasm` does not depend on the VM. A WASM processor's

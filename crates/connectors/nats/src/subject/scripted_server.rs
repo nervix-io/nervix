@@ -124,6 +124,41 @@ impl ScriptedServer {
         }
     }
 
+    /// Accepts the client's next connection, greets it and refuses its login as a server refuses a
+    /// client without the identity it requires: with `-ERR 'Authorization Violation'`, after which
+    /// it ends the connection. The server keeps its port.
+    pub(crate) async fn refuse_login(&self) {
+        let (stream, _) = self
+            .listener
+            .accept()
+            .await
+            .expect("the client connects to the scripted server");
+        let (read, write) = stream.into_split();
+        let mut connection = ScriptedConnection {
+            read: BufReader::new(read),
+            write,
+            inbox: None,
+        };
+        let info = serde_json::json!({
+            "server_id": "scripted",
+            "max_payload": 1024,
+            "proto": 1,
+            "headers": true,
+            "auth_required": true,
+        });
+        connection.send(format!("INFO {info}\r\n").as_bytes()).await;
+        // The client sends CONNECT and then PING, which a server that refuses the login answers
+        // with its refusal instead of a PONG.
+        loop {
+            let line = connection.read_line().await;
+            if line.trim_end().eq_ignore_ascii_case("PING") {
+                break;
+            }
+        }
+        connection.send(b"-ERR 'Authorization Violation'\r\n").await;
+        connection.end().await;
+    }
+
     /// Accepts the client's next connection, greets it with a `max_payload` of `max_payload` bytes
     /// and answers its CONNECT, keeping the server's port.
     pub(crate) async fn greet(&self, max_payload: usize) -> ScriptedConnection {
@@ -328,17 +363,44 @@ impl ScriptedConnection {
         description: &str,
     ) {
         let header = format!("NATS/1.0 {code} {description}\r\n\r\n");
-        let mut message = format!(
-            "HMSG {} {} {} {}\r\n",
-            subscription.subject,
-            subscription.sid,
-            header.len(),
-            header.len()
-        )
-        .into_bytes();
+        self.send_status(&subscription.subject, &subscription.sid, &header)
+            .await;
+    }
+
+    /// Answers `publish` with a status message with `code` and no payload, on the inbox the
+    /// client receives its replies through, as a server answers a request nothing responds to
+    /// with `503`.
+    pub(crate) async fn reply_status(&mut self, publish: &Publish, code: u16) {
+        let subject = publish
+            .reply
+            .as_deref()
+            .expect("the publish asked for a reply")
+            .to_owned();
+        let sid = self
+            .inbox
+            .as_ref()
+            .expect("a client subscribes to its inbox before it asks for a reply")
+            .sid
+            .clone();
+        let header = format!("NATS/1.0 {code}\r\n\r\n");
+        self.send_status(&subject, &sid, &header).await;
+    }
+
+    /// Sends `header`, a status line and the blank line that ends it, with no payload to
+    /// `subject` on the subscription `sid`.
+    async fn send_status(&mut self, subject: &str, sid: &str, header: &str) {
+        let mut message =
+            format!("HMSG {subject} {sid} {} {}\r\n", header.len(), header.len()).into_bytes();
         message.extend_from_slice(header.as_bytes());
         message.extend_from_slice(b"\r\n");
         self.send(&message).await;
+    }
+
+    /// Sends the server's notice `notice`, as a server states that it refused a publish or a
+    /// subscription of a client that is logged in: an `-ERR` that answers nothing in particular,
+    /// after which the connection stays open.
+    pub(crate) async fn refuse(&mut self, notice: &str) {
+        self.send(format!("-ERR '{notice}'\r\n").as_bytes()).await;
     }
 
     /// Replies `reply` to `publish` on the inbox the client receives its replies through.

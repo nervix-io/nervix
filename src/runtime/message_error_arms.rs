@@ -49,6 +49,10 @@ pub(super) enum MessageErrorOutcome {
     Refused,
     /// The arm that would have handled the error failed, so the row is refused with that failure.
     ArmFailed,
+    /// A drop of the node handling the row ended the handling where it waited, for a condition's
+    /// program or for an error relay to take a record, so what the row still held was released as
+    /// done and no further record was sent.
+    Dropped,
 }
 
 /// One failure with every fact an arm reads of it.
@@ -72,12 +76,89 @@ impl FailedMessage<'_> {
     }
 }
 
+/// What a drop of the node handling a row does to the waits of the arm that handles it: nothing,
+/// for a node no drop ends while its arms wait, or its drop's token ends them.
+///
+/// Each handling is built for one of the two. A node no drop ends awaits each wait's work as it is.
+/// Where a token can end a wait, the work waits on the heap: a handling keeps room for whichever of
+/// its waits it reaches, so work kept beside the token's wait would enlarge the handling of every
+/// node, and work handed to `run_until_cancelled` by value would be kept twice, as that call's
+/// argument and inside the future it awaits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "an arm of each failed row reads the token that ends its waits, without \
+                  synchronization or lifecycle work"
+    )
+)]
+trait ArmDrop: Copy {
+    /// The token whose cancellation ends the arm's waits, or `None` where no drop ends them.
+    fn token(&self) -> Option<&CancellationToken>;
+}
+
+/// The arms of a node no drop ends while they wait.
+#[derive(Clone, Copy)]
+struct NoDrop;
+
+impl ArmDrop for NoDrop {
+    fn token(&self) -> Option<&CancellationToken> {
+        None
+    }
+}
+
+/// The arms of a node a drop can destroy while one of them waits, which the drop's token ends.
+impl ArmDrop for &CancellationToken {
+    fn token(&self) -> Option<&CancellationToken> {
+        Some(*self)
+    }
+}
+
+/// Releases `shares`, what a dropped node still held of a failed row, as done.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the caller supplies iteration over the acknowledgement sets a dropped node \
+                  still holds of one failed row"
+    )
+)]
+fn release_dropped_row<'a>(shares: impl IntoIterator<Item = &'a AckSet>) -> MessageErrorOutcome {
+    for share in shares {
+        share.ack_success();
+    }
+    MessageErrorOutcome::Dropped
+}
+
 impl Runtime {
     /// Offers the error of one row to the arms of its route, from top to bottom, and resolves the
     /// row as the first that covers the error's class and whose condition holds decides.
-    pub(in crate::runtime) async fn handle_structured_message_error(
+    pub(in crate::runtime) fn handle_structured_message_error(
         &self,
         handling: MessageErrorHandling<'_>,
+    ) -> impl std::future::Future<Output = MessageErrorOutcome> {
+        self.handle_failed_row(handling, NoDrop)
+    }
+
+    /// Offers the error of one row to the arms of its route as
+    /// [`Runtime::handle_structured_message_error`] does, for a node a drop can destroy while one
+    /// of its arms waits. Once `dropped` is cancelled, an arm that waits for its condition's
+    /// program or for its error relay to take a record ends there: what the row still holds is
+    /// released as done, no further record is sent, and the row answers
+    /// [`MessageErrorOutcome::Dropped`].
+    pub(in crate::runtime) fn handle_structured_message_error_until_dropped(
+        &self,
+        handling: MessageErrorHandling<'_>,
+        dropped: &CancellationToken,
+    ) -> impl std::future::Future<Output = MessageErrorOutcome> {
+        self.handle_failed_row(handling, dropped)
+    }
+
+    /// Offers the error of one row to the arms of its route, whose waits end as `node_drop`
+    /// decides.
+    async fn handle_failed_row<D: ArmDrop>(
+        &self,
+        handling: MessageErrorHandling<'_>,
+        node_drop: D,
     ) -> MessageErrorOutcome {
         let MessageErrorHandling {
             routing,
@@ -108,6 +189,7 @@ impl Runtime {
                 materialized_state: &materialized_state,
                 ingest_metadata: ingest_metadata.as_ref(),
             },
+            node_drop,
         )
         .await
     }
@@ -135,17 +217,19 @@ impl Runtime {
             },
             error,
             remains,
+            NoDrop,
         )
         .await
     }
 
-    async fn handle_raised_message_error(
+    async fn handle_raised_message_error<D: ArmDrop>(
         &self,
         source: MessageErrorSourceContext<'_>,
         arms: Option<ErrorArmsSite>,
         input: MessageErrorProgramInput<'_>,
         error: RaisedMessageError,
         remains: MessageErrorRemains<'_>,
+        node_drop: D,
     ) -> MessageErrorOutcome {
         let MessageErrorSourceContext {
             routing,
@@ -175,13 +259,14 @@ impl Runtime {
             remains,
             execution_now,
         };
-        self.offer_to_arms(failed, offered).await
+        self.offer_to_arms(failed, offered, node_drop).await
     }
 
-    async fn offer_to_arms(
+    async fn offer_to_arms<D: ArmDrop>(
         &self,
         failed: FailedMessage<'_>,
         arms: &[BoundErrorArm],
+        node_drop: D,
     ) -> MessageErrorOutcome {
         // The scopes are gathered for the first program that reads them, so an arm that only logs,
         // drops or rethrows reads none.
@@ -193,10 +278,19 @@ impl Runtime {
             }
             if let Some(condition) = &arm.condition {
                 let scope = scope.get_or_insert_with(|| failed.scope());
-                match scope
-                    .holds(self.error_program_run(&failed), condition)
-                    .await
-                {
+                let holds = scope.holds(self.error_program_run(&failed), condition);
+                let held = match node_drop.token() {
+                    None => holds.await,
+                    Some(dropped) => {
+                        // The condition resolves nothing of the row, so a drop that ends its wait
+                        // finds the row whole. The program waits on the heap, as `ArmDrop` says.
+                        let Some(held) = dropped.run_until_cancelled(Box::pin(holds)).await else {
+                            return release_dropped_row([failed.input.acks]);
+                        };
+                        held
+                    }
+                };
+                match held {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(source) => {
@@ -215,7 +309,7 @@ impl Runtime {
                     }
                 }
             }
-            return self.run_arm(&failed, arm, &mut scope).await;
+            return self.run_arm(&failed, arm, &mut scope, node_drop).await;
         }
         self.report_message_error(failed.domain, &failed.error);
         failed.refuse(failed.input.acks)
@@ -223,11 +317,12 @@ impl Runtime {
 
     /// Runs the actions of the arm that handles the row's error, in order, and resolves the row as
     /// the arm ends.
-    async fn run_arm<'row>(
+    async fn run_arm<'row, D: ArmDrop>(
         &self,
         failed: &'row FailedMessage<'_>,
         arm: &BoundErrorArm,
         scope: &mut Option<MessageErrorProgramScope<'row>>,
+        node_drop: D,
     ) -> MessageErrorOutcome {
         // Each record the arm sends resolves a share of the row once its relay accepted it, and an
         // arm that also rethrows keeps one more to refuse the row with. An arm that sends nothing
@@ -253,10 +348,21 @@ impl Runtime {
                         .pop_front()
                         .verified("the row was split into one share per record the arm sends");
                     let scope = scope.get_or_insert_with(|| failed.scope());
-                    if let Err(failure) = self
-                        .send_error_record(failed, scope, route, share.clone())
-                        .await
-                    {
+                    let sending = self.send_error_record(failed, scope, route, share.clone());
+                    let sent = match node_drop.token() {
+                        None => sending.await,
+                        Some(dropped) => {
+                            // A send resolves its share only as its relay takes the record, so a
+                            // drop that ends its wait leaves the share, and every share after it,
+                            // still the row's. The send waits on the heap, as `ArmDrop` says.
+                            let Some(sent) = dropped.run_until_cancelled(Box::pin(sending)).await
+                            else {
+                                return release_dropped_row(std::iter::once(&share).chain(&shares));
+                            };
+                            sent
+                        }
+                    };
+                    if let Err(failure) = sent {
                         shares.push_front(share);
                         let refused = shares.make_contiguous();
                         return self.fail_arm(

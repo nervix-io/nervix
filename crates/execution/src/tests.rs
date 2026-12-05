@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuClass, ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets, MemoryClass,
-    OperationLimits, WorkerCounts,
+    CpuClass, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor,
+    MemoryBudgets, MemoryClass, OperationLimits, WorkerCounts,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -23,10 +23,12 @@ fn small_config() -> ExecutionConfig {
     ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one(),
-            credentials_cpu: one(),
             data_cpu: one(),
-            extension_cpu: one(),
             bulk_cpu: one(),
+        },
+        permits: CpuPermitCounts {
+            data_path: one(),
+            password: one(),
         },
         connector_blocking_permits: Some(one()),
         budgets: MemoryBudgets::default(),
@@ -208,39 +210,45 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
 fn connector_permits_and_blocking_threads_are_resolved_together() {
     use nervix_models::{NodeCapabilities, SettingClass as _, SettingDefinition};
 
-    let low_cpu = crate::WorkerSettings::resolve(
-        &crate::ExecutionOverrides::default(),
-        std::num::NonZeroU64::new(8),
-    )
-    .expect("eight CPUs fit")
-    .counts();
-    let high_cpu = crate::WorkerSettings::resolve(
-        &crate::ExecutionOverrides::default(),
-        std::num::NonZeroU64::new(300),
-    )
-    .expect("three hundred CPUs fit")
-    .counts();
-    for (workers, explicit, threads, permits) in [
+    let resolve = |cpus| {
+        let cpus = std::num::NonZeroU64::new(cpus);
+        let overrides = crate::ExecutionOverrides::default();
+        let workers = crate::WorkerSettings::resolve(&overrides, cpus)
+            .expect("the CPU count fits")
+            .counts();
+        let permits = crate::PermitSettings::resolve(&overrides, cpus)
+            .expect("the CPU count fits")
+            .counts();
+        (workers, permits)
+    };
+    let low_cpu = resolve(8);
+    let high_cpu = resolve(300);
+    // Three hundred CPUs give three hundred class workers, three hundred data-path permits, one
+    // password permit and the consensus lane: 602 protected threads, beside two ordinary I/O slots.
+    for ((workers, semaphores), explicit, threads, permits) in [
         (low_cpu, None, 512, 256),
         (low_cpu, NonZeroUsize::new(400), 800, 400),
         (low_cpu, Some(one()), 512, 1),
-        (high_cpu, None, 606, 303),
+        (high_cpu, None, 1208, 604),
     ] {
-        let capacity = crate::BlockingCapacity::resolve(workers, explicit)
+        let capacity = crate::BlockingCapacity::resolve(workers, semaphores, explicit)
             .expect("the node derives one coherent blocking profile");
         assert_eq!(capacity.threads().get(), threads);
         assert_eq!(capacity.connector_permits().value().get(), permits);
         assert!(capacity.shared_threads().get() - permits >= 2);
         assert_eq!(
             capacity.protected_threads().get(),
-            workers.cpu_total().expect("these CPU counts fit") + 1,
+            workers.cpu_total().expect("these CPU counts fit")
+                + semaphores.total().expect("these permit counts fit")
+                + 1,
         );
     }
+    let (low_cpu, low_permits) = low_cpu;
     assert_eq!(
         <crate::ConnectorBlockingPermits as SettingDefinition>::Class::NAME,
         NodeCapabilities::NAME,
     );
-    let error = crate::BlockingCapacity::resolve(low_cpu, Some(NonZeroUsize::MAX))
+    let error = crate::BlockingCapacity::resolve(low_cpu, low_permits, Some(NonZeroUsize::MAX))
         .expect_err("a connector permit count must fit the primitive");
     assert_eq!(
         error.current_context(),
@@ -1418,13 +1426,7 @@ async fn a_cpu_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_it_f
 #[nervix_primitives::test]
 async fn a_snapshot_reads_each_cpu_class_by_its_name() {
     let executor = small_executor();
-    for class in [
-        CpuClass::Control,
-        CpuClass::Credentials,
-        CpuClass::Data,
-        CpuClass::Extension,
-        CpuClass::Bulk,
-    ] {
+    for class in [CpuClass::Control, CpuClass::Data, CpuClass::Bulk] {
         nervix_primitives::task::consume_budget().await;
         let charge = executor.charge_nothing(MemoryClass::Bulk);
         executor
@@ -1432,6 +1434,28 @@ async fn a_snapshot_reads_each_cpu_class_by_its_name() {
             .await
             .expect("the class has room");
         assert_eq!(executor.snapshot().cpu_class(class).admitted, 1);
+    }
+}
+
+/// Every job a CPU semaphore admits appears in the snapshot for its own semaphore, and gives its
+/// permit back by the time its caller hears the outcome.
+#[nervix_primitives::test]
+async fn a_snapshot_reads_each_cpu_semaphore_by_its_name() {
+    let executor = small_executor();
+    for semaphore in [CpuSemaphore::DataPath, CpuSemaphore::Password] {
+        nervix_primitives::task::consume_budget().await;
+        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let observed = executor.clone();
+        let running_inside = executor
+            .run_behind(semaphore, charge, move |_, _| {
+                observed.snapshot().semaphore(semaphore).running
+            })
+            .await
+            .expect("the semaphore has a free permit");
+        assert_eq!(running_inside, 1, "the job holds its permit while it runs");
+        let state = executor.snapshot().semaphore(semaphore);
+        assert_eq!((state.admitted, state.completed), (1, 1));
+        assert_eq!((state.running, state.waiting), (0, 0));
     }
 }
 
@@ -1523,6 +1547,7 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
             Default::default(),
             None,
             config.workers,
+            config.permits,
             config.connector_blocking_permits,
             None,
         )
@@ -1606,6 +1631,7 @@ fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
         crate::RuntimeThreadOverrides::default(),
         None,
         config.workers,
+        config.permits,
         config.connector_blocking_permits,
         None,
     )

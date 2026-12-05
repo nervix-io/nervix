@@ -468,7 +468,7 @@ fn each_refusal_names_the_column_it_concerns() {
 }
 
 #[test]
-fn an_open_or_commit_refusal_carries_its_own_description_for_the_emitter() {
+fn a_schema_refusal_keeps_its_cause_and_description_when_the_emitter_writes() {
     let table = table(vec![NestedField::required(
         1,
         "id",
@@ -480,20 +480,12 @@ fn an_open_or_commit_refusal_carries_its_own_description_for_the_emitter() {
 
     let refused = IcebergTableProjection::plan(&staged, &table)
         .expect_err("a nullable mapping into a required column is refused");
-    let open = IcebergColumnError::start_failure(refused);
-    assert_eq!(
-        open.current_context(),
-        &EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
-    assert_eq!(description(&open).as_deref(), Some(expected));
-    assert!(open.contains::<IcebergColumnError>());
-
-    let refused = IcebergTableProjection::plan(&staged, &table)
-        .expect_err("a nullable mapping into a required column is refused");
-    let commit = IcebergColumnError::commit_failure(refused);
+    let commit = IcebergColumnError::write_failure(refused);
     assert_eq!(
         commit.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: crate::table::ICEBERG
+        }
     );
     assert_eq!(description(&commit).as_deref(), Some(expected));
     assert!(commit.contains::<IcebergColumnError>());

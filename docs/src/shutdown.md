@@ -438,10 +438,10 @@ whose acknowledgement is still unresolved as of unknown outcome with cause `inte
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
 earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
 as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload whose unfolding was still waiting
-for the extension workers stays in the buffer, so the stop ends that wait at once and discards it
+for a data-path permit stays in the buffer, so the stop ends that wait at once and discards it
 with the rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a
-WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for the extension
-workers is work its ingestor admitted, so the save waits for it like work already admitted into the
+WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit
+is work its ingestor admitted, so the save waits for it like work already admitted into the
 graph. A payload the stop of its ingestor still finds waiting is not delivered and its positions
 stay unconfirmed: a transport that keeps positions presents it again, and one that keeps none loses
 it with the rest of its ingestor's in-flight input.
@@ -1772,7 +1772,7 @@ The steps are, in order:
 | `stopping the background tasks` | The node's background tasks, failure detection excepted, each for at most the task grace period |
 | `ending the service tasks` | The service work the node still tracks |
 | `finishing the installation of the committed state` | The installation of the committed state still under way |
-| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers` or `ending the checkpoint announcements` |
+| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers`, `ending the checkpoint announcements` or `finishing blocking cleanups` |
 | `stopping failure detection` | The application-health probes and the view of live peers they publish |
 | `stopping consensus` | Consensus |
 | `leaving cluster membership` | The terminating advertisement to propagate, and then gossip |

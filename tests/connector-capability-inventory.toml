@@ -750,7 +750,7 @@ scenarios = [
 capability = "SUBJECT"
 entity = "NATS STREAM EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a subject its named stream does not capture" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter holds what it publishes while its stream does not capture its subject and delivers it once the stream does" },
 ]
 
 [[capability]]
@@ -2530,6 +2530,13 @@ scenarios = [
 
 [[capability]]
 capability = "error.external_code"
+entity = "ICEBERG TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/iceberg_emission.feature", scenario = "Iceberg emitter distinguishes refused catalog access from a catalog outage" },
+]
+
+[[capability]]
+capability = "error.external_code"
 entity = "KAFKA TOPIC EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/kafka_emission.feature", scenario = "A record the Kafka broker refuses reaches the error arms with the broker's error name and the rest are written" },
@@ -2560,7 +2567,8 @@ scenarios = [
 capability = "error.external_code"
 entity = "NATS STREAM EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a subject another stream captures with the server's JetStream error code" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a message larger than its stream takes with the server's JetStream error code" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter holds what another stream captures and gives it up with the server's JetStream error code" },
 ]
 
 [[capability]]
@@ -2633,4 +2641,5 @@ capability = "error.external_code"
 entity = "SQS QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "An SQS emitter whose queue is deleted gives up its row with the queue service's error code" },
+  { feature = "tests/features/runtime/sqs_emission.feature", scenario = "The queue service's refusal of one message rejects its row identically under SEND SINGLE and SEND BATCH" },
 ]

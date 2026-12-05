@@ -3835,6 +3835,46 @@ scenario = "An MQTT input moves away from an unavailable endpoint without retain
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "stress-scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Shared MQTT session retirement after the entity swap can no longer be undone, and the replacement's own retirement before its first subscription while the endpoint is unavailable. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/mqtt_sessions.feature"
@@ -4256,7 +4296,7 @@ selections = ["deloxide-stress"]
 
 
 [[workload]]
-coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
+coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity, constructs native TLS and removes the identity at node teardown on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "scenario.mongodb-client-identity"
@@ -4266,7 +4306,7 @@ scenario = "MongoDB emitter inserts over mutual TLS with a mounted client identi
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: blocking dispatch and exact queued-work ownership during MongoDB identity preparation and native TLS construction on one and three nodes. Driver-internal locks, certificate I/O and network waits remain outside the diagnostic claim."
+coverage = "Under scheduling stress: blocking dispatch and exact queued-work ownership during MongoDB identity preparation, native TLS construction and identity removal at node teardown on one and three nodes. Driver-internal locks, certificate I/O and network waits remain outside the diagnostic claim."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "stress.mongodb-client-identity"
@@ -4296,7 +4336,7 @@ scenario = "A MongoDB emitter reports a wait for the shared pool's only connecti
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 
 [[owner]]
-gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. A caller racing the first native callback is not forced by these public scenarios. The runtime and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
+gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. MongoDB identity removal uses this same handoff after the client ends. A caller racing the first native callback is not forced by these public scenarios. The runtime, cleanup tracker and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
 path = "crates/execution/src/blocking.rs"
 workloads = [
   "scenario.diagnostic-server-processes",
@@ -4309,6 +4349,18 @@ workloads = [
   "stress.mongodb-pool-wait",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
+]
+
+[[owner]]
+gap = "The tracked hand-off lock is taken once by a job's blocking thread and once by a caller that withdraws the job, whichever comes first. A caller withdrawing its job as a permit frees for it, or as a blocking thread starts it, is not forced by these public scenarios; the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back covers that race. The semaphores, the outcome channel and the dispatch onto blocking threads are async primitives these workloads make no lock-order claim about."
+path = "crates/execution/src/cpu_semaphore.rs"
+workloads = [
+  "scenario.password-credentials",
+  "stress.password-credentials",
+  "scenario.udf-column-builder",
+  "stress.udf-column-builder",
+  "scenario.inferencer-branch-batches",
+  "stress.inferencer-branch-batches",
 ]
 
 [[owner]]
@@ -6787,21 +6839,21 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports refusal on both ingestor and emitter while their host retries and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: missing NATS identities exercise refusal, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
+coverage = "Under scheduling stress: missing NATS identities exercise the misconfigured refusal of all four NATS entities, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "stress.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "stress-scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide-stress"]
@@ -7248,7 +7300,7 @@ scenario = "Records a promoted inference replica emits are acknowledged to their
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "scenario.password-credentials"
@@ -7258,7 +7310,7 @@ scenario = "A committed password policy creates credentials that survive restart
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "Under scheduling stress: One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "stress.password-credentials"

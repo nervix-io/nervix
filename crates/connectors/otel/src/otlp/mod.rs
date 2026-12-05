@@ -63,13 +63,9 @@ use nervix_models::{
 use nervix_primitives::{sync::StdArc, time::Instant};
 use opentelemetry_proto::tonic::{
     collector::{
-        logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse},
-        metrics::v1::{
-            ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
-        },
-        trace::v1::{
-            ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
-        },
+        logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
+        metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse},
+        trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse},
     },
     common::v1::{AnyValue, ArrayValue, InstrumentationScope, KeyValue, any_value},
     logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
@@ -103,6 +99,7 @@ use tracing::{debug, warn};
 
 const OTEL: &str = "otel";
 
+const MEASURED_REQUEST: &str = "OTEL export request";
 const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 
 /// The OpenTelemetry emitter, which exports each mapped row as one OTLP record.
@@ -453,11 +450,16 @@ impl OtelRecordError {
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
         let context = error.current_context();
+        let connector = ConnectorKind::Otel.keyword();
+        let mut path = [connector, ".", context.key.as_str()].concat();
+        // Field paths lowercase the connector's name and keep the mapped key as written.
+        let (namespace, _) = path.split_at_mut(connector.len());
+        namespace.make_ascii_lowercase();
         RejectedEmitterMember::invalid(
             position,
             occurred_at,
             context.reason.clone(),
-            [FieldPath::new(format!("otel.{}", context.key))],
+            [FieldPath::new(path)],
         )
     }
 }
@@ -1081,14 +1083,7 @@ impl OtlpEncoder {
             }
             OtlpSignal::Metric(metric) => {
                 let metric = mapped
-                    .metric(
-                        metric,
-                        carrier.selected_rows,
-                        carrier.batch_index,
-                        carrier.occurred_at,
-                        &mut positions,
-                        &mut preparation.rejected,
-                    )
+                    .metric(metric, carrier, &mut positions, &mut preparation.rejected)
                     .await;
                 OtelExportRequest::Metrics(ExportMetricsServiceRequest {
                     resource_metrics: vec![ResourceMetrics {
@@ -1147,7 +1142,7 @@ impl OtlpEncoder {
                     preparation.rejected.push(oversize.rejected(
                         positions[member],
                         carrier.occurred_at,
-                        "OTEL export request",
+                        MEASURED_REQUEST,
                     ));
                 }
             }
@@ -1317,8 +1312,7 @@ impl OtelTransport {
 }
 
 macro_rules! declare_otel_export_services {
-    ($($Service:ident => $http_path:literal, $grpc_path:literal, $Response:ident,
-        $PartialSuccess:ident, $rejected:ident;)+) => {
+    ($($Service:ident => $http_path:literal, $grpc_path:literal, $Response:ident, $rejected:ident;)+) => {
         /// The OTLP export service one signal's requests are sent to, which fixes where a request
         /// goes over either transport and which response the receiver answers it with.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1346,32 +1340,28 @@ macro_rules! declare_otel_export_services {
                 self,
                 body: impl Buf,
             ) -> Result<Option<OtelPartialSuccess>, otel_prost::DecodeError> {
-                match self {
-                    $(Self::$Service => Ok($Response::decode(body)?
-                        .partial_success
-                        .map(Into::into)),)+
-                }
+                let partial_success = match self {
+                    $(Self::$Service => {
+                        let response = $Response::decode(body)?;
+                        response.partial_success.map(|value| OtelPartialSuccess {
+                            rejected: value.$rejected,
+                            error_message: value.error_message,
+                        })
+                    },)+
+                };
+                Ok(partial_success)
             }
         }
-
-        $(impl From<$PartialSuccess> for OtelPartialSuccess {
-            fn from(value: $PartialSuccess) -> Self {
-                Self {
-                    rejected: value.$rejected,
-                    error_message: value.error_message,
-                }
-            }
-        })+
     };
 }
 
 declare_otel_export_services! {
     Logs => "logs", "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
-        ExportLogsServiceResponse, ExportLogsPartialSuccess, rejected_log_records;
+        ExportLogsServiceResponse, rejected_log_records;
     Traces => "traces", "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
-        ExportTraceServiceResponse, ExportTracePartialSuccess, rejected_spans;
+        ExportTraceServiceResponse, rejected_spans;
     Metrics => "metrics", "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
-        ExportMetricsServiceResponse, ExportMetricsPartialSuccess, rejected_data_points;
+        ExportMetricsServiceResponse, rejected_data_points;
 }
 
 impl From<&OtlpSignal> for OtelExportService {
@@ -1656,72 +1646,52 @@ impl OtelMappedBatch<'_> {
 
     async fn metric(
         &self,
-        model: &OtelMetric,
-        selected_rows: &[usize],
-        batch_index: usize,
-        occurred_at: Timestamp,
+        metric: &OtelMetric,
+        carrier: &MappedEmitterCarrier<'_>,
         positions: &mut Vec<EmitterRecordPosition>,
         rejected: &mut Vec<RejectedEmitterMember<EmitterRecordPosition>>,
     ) -> Metric {
-        let position = |row: usize| EmitterRecordPosition {
-            batch_index,
-            row_index: row,
-        };
-        let data = match &model.kind {
-            OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => {
-                let require_start_time = matches!(
-                    model.kind,
-                    OtelMetricKind::Sum {
-                        temporality: OtelAggregationTemporality::Delta,
-                        ..
-                    }
-                );
-                let mut points = Vec::with_capacity(selected_rows.len());
-                for row in selected_rows {
-                    nervix_primitives::task::consume_budget().await;
-                    match self.number_point(*row, require_start_time) {
-                        Ok(point) => {
-                            points.push(point);
-                            positions.push(position(*row));
-                        }
-                        Err(error) => rejected.push(OtelRecordError::rejected(
-                            error,
-                            position(*row),
-                            occurred_at,
-                        )),
-                    }
-                }
-                match &model.kind {
-                    OtelMetricKind::Gauge => metric::Data::Gauge(Gauge {
-                        data_points: points,
-                    }),
-                    OtelMetricKind::Sum {
-                        monotonic,
-                        temporality,
-                    } => metric::Data::Sum(Sum {
-                        data_points: points,
-                        aggregation_temporality: aggregation_temporality(*temporality),
-                        is_monotonic: *monotonic,
-                    }),
-                    OtelMetricKind::Histogram { .. } => {
-                        unreachable!("the enclosing match arm accepted only a gauge or a sum")
-                    }
-                }
+        let data = match &metric.kind {
+            OtelMetricKind::Gauge => {
+                let points = self
+                    .number_points(carrier, false, positions, rejected)
+                    .await;
+                metric::Data::Gauge(Gauge {
+                    data_points: points,
+                })
+            }
+            OtelMetricKind::Sum {
+                monotonic,
+                temporality,
+            } => {
+                let require_start_time = *temporality == OtelAggregationTemporality::Delta;
+                let points = self
+                    .number_points(carrier, require_start_time, positions, rejected)
+                    .await;
+                metric::Data::Sum(Sum {
+                    data_points: points,
+                    aggregation_temporality: aggregation_temporality(*temporality),
+                    is_monotonic: *monotonic,
+                })
             }
             OtelMetricKind::Histogram { temporality } => {
                 let require_start_time = *temporality == OtelAggregationTemporality::Delta;
-                let mut points = Vec::with_capacity(selected_rows.len());
-                for row in selected_rows {
+                let mut points = Vec::with_capacity(carrier.selected_rows.len());
+                for row in carrier.selected_rows {
                     nervix_primitives::task::consume_budget().await;
+                    let position = EmitterRecordPosition {
+                        batch_index: carrier.batch_index,
+                        row_index: *row,
+                    };
                     match self.histogram_point(*row, require_start_time) {
                         Ok(point) => {
                             points.push(point);
-                            positions.push(position(*row));
+                            positions.push(position);
                         }
                         Err(error) => rejected.push(OtelRecordError::rejected(
                             error,
-                            position(*row),
-                            occurred_at,
+                            position,
+                            carrier.occurred_at,
                         )),
                     }
                 }
@@ -1732,12 +1702,41 @@ impl OtelMappedBatch<'_> {
             }
         };
         Metric {
-            name: model.name.clone(),
-            description: model.description.clone().unwrap_or_default(),
-            unit: model.unit.clone(),
+            name: metric.name.clone(),
+            description: metric.description.clone().unwrap_or_default(),
+            unit: metric.unit.clone(),
             metadata: Vec::new(),
             data: Some(data),
         }
+    }
+
+    async fn number_points(
+        &self,
+        carrier: &MappedEmitterCarrier<'_>,
+        require_start_time: bool,
+        positions: &mut Vec<EmitterRecordPosition>,
+        rejected: &mut Vec<RejectedEmitterMember<EmitterRecordPosition>>,
+    ) -> Vec<NumberDataPoint> {
+        let mut points = Vec::with_capacity(carrier.selected_rows.len());
+        for row in carrier.selected_rows {
+            nervix_primitives::task::consume_budget().await;
+            let position = EmitterRecordPosition {
+                batch_index: carrier.batch_index,
+                row_index: *row,
+            };
+            match self.number_point(*row, require_start_time) {
+                Ok(point) => {
+                    points.push(point);
+                    positions.push(position);
+                }
+                Err(error) => rejected.push(OtelRecordError::rejected(
+                    error,
+                    position,
+                    carrier.occurred_at,
+                )),
+            }
+        }
+        points
     }
 
     fn number_point(

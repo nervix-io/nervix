@@ -170,7 +170,7 @@ impl Runtime {
                 dns,
                 ingestors: Arc::new(DashMap::default()),
                 ingestor_quiescence: Arc::new(DashMap::default()),
-                mqtt_session_retirements: DashMap::default(),
+                mqtt_session_retirements: Default::default(),
                 memory_pressure: MemoryPressurePause::default(),
                 ingestor_statuses: DashMap::default(),
                 ingestor_readiness: DashMap::default(),
@@ -1269,6 +1269,8 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.publish_stop_step(RuntimeStopStep::BlockingCleanups);
+        self.inner.executor.wait_for_blocking_cleanups().await;
         self.publish_stop_step(RuntimeStopStep::Stopped);
     }
 

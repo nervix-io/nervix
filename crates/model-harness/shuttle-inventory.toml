@@ -28,6 +28,13 @@ name = "nervix-relay-channel"
 
 [[package]]
 checks = [
+  "cpu_semaphore::shuttle_checks::shuttle_a_job_that_finds_every_permit_held_waits_until_one_frees",
+  "cpu_semaphore::shuttle_checks::shuttle_a_running_job_observes_cancellation_and_keeps_its_charge_and_permit_until_exit",
+  "cpu_semaphore::shuttle_checks::shuttle_a_waiting_job_takes_the_freed_permit_ahead_of_a_later_job",
+  "cpu_semaphore::shuttle_checks::shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back",
+  "cpu_semaphore::shuttle_checks::shuttle_a_withdrawn_waiting_job_gives_its_place_and_charge_to_the_job_after_it",
+  "cpu_semaphore::shuttle_checks::shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit",
+  "cpu_semaphore::shuttle_checks::shuttle_every_held_permit_of_one_semaphore_leaves_the_other_running",
   "tests::shuttle_checks::shuttle_a_dropped_waiting_job_gives_its_turn_to_the_job_after_it",
   "tests::shuttle_checks::shuttle_a_dropped_waiting_job_releases_its_reservation_and_exact_entry",
   "tests::shuttle_checks::shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing",
@@ -121,6 +128,8 @@ name = "nervix-connector-kafka"
 [[package]]
 checks = [
   "topic::ingestor::driver::shuttle_tests::shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order",
+  "topic::ingestor::driver::shuttle_tests::shuttle_a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer",
+  "topic::ingestor::driver::shuttle_tests::shuttle_a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered",
   "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_stays_writable_during_qos_zero_overflow",
   "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested",
   "topic::ingestor::driver::shuttle_tests::shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written",
@@ -261,11 +270,11 @@ checks = [
   "runtime::force_flush::shuttle_tests::shuttle_published_generation_wakes_a_waiting_participant",
   "runtime::force_flush::shuttle_tests::shuttle_stale_completions_never_clear_a_newer_generation",
   "runtime::force_flush::shuttle_tests::shuttle_two_participant_generation_waits_for_every_obligation",
-  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_extension_room",
-  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_new_quiesce_ends_a_delivery_waiting_for_extension_room",
+  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_a_data_path_permit",
+  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_new_quiesce_ends_a_delivery_waiting_for_a_data_path_permit",
   "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_payload_racing_the_stop_of_a_paused_buffering_ingestor_is_retained_for_the_cut_or_dispatched",
-  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_shutdown_ends_a_delivery_waiting_for_extension_room",
-  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_stop_ends_a_live_payload_waiting_for_extension_room",
+  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_shutdown_ends_a_delivery_waiting_for_a_data_path_permit",
+  "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_a_stop_ends_a_live_payload_waiting_for_a_data_path_permit",
   "runtime::ingestor_quiesce::tests::shuttle_checks::shuttle_an_open_control_answers_intake_without_waiting_on_retained_payloads",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_decides_on_what_a_composed_unit_of_a_buffering_entity_read",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_read",
@@ -310,6 +319,7 @@ checks = [
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end",
+  "runtime::reingestor::tests::drop_shuttle::shuttle_a_drop_racing_a_batch_waiting_for_a_data_worker_accounts_for_each_message_once",
   "runtime::relay_boundary::branch_presence_shuttle_tests::shuttle_a_replaced_owner_never_publishes_over_its_successor",
   "runtime::relay_boundary::branch_presence_shuttle_tests::shuttle_an_observer_sees_every_owner_step_whole_and_never_an_older_one",
   "runtime::relay_boundary::branch_presence_shuttle_tests::shuttle_capacity_and_expiry_publish_whole_memberships",

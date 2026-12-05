@@ -21,10 +21,10 @@ fn exposition(queued: &str, worked: &str, completed: u64, scheduler_delay: &str)
         "# HELP nervix_execution_job_queue_seconds_total Time admitted jobs spent waiting."
             .to_string(),
         "# TYPE nervix_execution_job_queue_seconds_total counter".to_string(),
-        "nervix_execution_job_queue_seconds_total{class=\"credentials_cpu\"} 9.5".to_string(),
+        "nervix_execution_job_queue_seconds_total{class=\"data_cpu\"} 9.5".to_string(),
         format!("nervix_execution_job_queue_seconds_total{{class=\"control_cpu\"}} {queued}"),
         format!("nervix_execution_job_work_seconds_total{{class=\"control_cpu\"}} {worked}"),
-        "nervix_execution_jobs_completed_total{class=\"credentials_cpu\"} 77".to_string(),
+        "nervix_execution_jobs_completed_total{class=\"data_cpu\"} 77".to_string(),
         format!("nervix_execution_jobs_completed_total{{class=\"control_cpu\"}} {completed}"),
         "nervix_node_scheduler_delay_peak_seconds 4.25".to_string(),
         "nervix_node_scheduler_delay_seconds_total{worker=\"0\"} 9.75".to_string(),

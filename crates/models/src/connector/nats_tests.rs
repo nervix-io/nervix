@@ -17,8 +17,9 @@ use rstest::rstest;
 use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, EmitterEntityKind,
-    EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityKind,
+    ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, EmitterEntityKind,
+    EmitterPublishingModeKind, ExternalResponseCode, IngestDeliveryKind, IngestQuiesceKind,
+    IngestorEntityKind,
 };
 
 #[test]
@@ -131,6 +132,154 @@ fn subject_and_stream_emission_declare_their_publication_contracts() {
     );
     assert_eq!(stream.options[0].keywords, "SUBJECT");
     assert_eq!(stream.envelope, &[EnvelopeClauseKind::MessageId]);
+}
+
+/// The outcome `kind`'s ingestor declares for `answer`, absent where it declares none.
+fn ingestor_outcome(
+    kind: NatsIngestorEntity,
+    answer: ExternalResponseCode<'_>,
+) -> Option<ConnectorOutcome> {
+    ExternalOutcomeDeclaration::outcome_of(
+        IngestorEntityKind::Nats(kind).external_outcomes(),
+        answer,
+    )
+}
+
+/// The outcome `kind`'s emitter declares for `answer`, absent where it declares none.
+fn emitter_outcome(
+    kind: NatsEmitterEntity,
+    answer: ExternalResponseCode<'_>,
+) -> Option<ConnectorOutcome> {
+    ExternalOutcomeDeclaration::outcome_of(
+        EmitterEntityKind::Nats(kind).external_outcomes(),
+        answer,
+    )
+}
+
+#[test]
+fn every_entity_declares_a_refused_login_a_misconfiguration() {
+    let login = ExternalResponseCode::Code(NATS_AUTHORIZATION_VIOLATION);
+    for ingestor in NatsIngestorEntity::ALL {
+        assert_eq!(
+            ingestor_outcome(*ingestor, login),
+            Some(ConnectorOutcome::Misconfiguration),
+            "{ingestor:?}"
+        );
+    }
+    for emitter in NatsEmitterEntity::ALL {
+        assert_eq!(
+            emitter_outcome(*emitter, login),
+            Some(ConnectorOutcome::Misconfiguration),
+            "{emitter:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_subject_is_a_misconfiguration_of_each_entity_that_uses_it() {
+    let publish = "Permissions Violation for Publish to \"orders.created\"";
+    let subscription =
+        "Permissions Violation for Subscription to \"orders.>\" using queue \"workers\"";
+    let refused_publish = ExternalResponseCode::Text(publish);
+    let refused_subscription = ExternalResponseCode::Text(subscription);
+
+    // A SUBJECT ingestor only subscribes, and a SUBJECT emitter only publishes.
+    assert_eq!(
+        ingestor_outcome(NatsIngestorEntity::Subject, refused_subscription),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        ingestor_outcome(NatsIngestorEntity::Subject, refused_publish),
+        None
+    );
+    assert_eq!(
+        emitter_outcome(NatsEmitterEntity::Subject, refused_publish),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        emitter_outcome(NatsEmitterEntity::Subject, refused_subscription),
+        None
+    );
+    // Both STREAM entities publish JetStream requests and subscribe to the inbox answers arrive
+    // on.
+    for answer in [refused_publish, refused_subscription] {
+        assert_eq!(
+            ingestor_outcome(NatsIngestorEntity::Stream, answer),
+            Some(ConnectorOutcome::Misconfiguration)
+        );
+        assert_eq!(
+            emitter_outcome(NatsEmitterEntity::Stream, answer),
+            Some(ConnectorOutcome::Misconfiguration)
+        );
+    }
+}
+
+#[test]
+fn a_missing_stream_or_consumer_is_a_misconfiguration_and_other_codes_are_undeclared() {
+    let stream_not_found = ExternalResponseCode::Number(10059);
+    let consumer_not_found = ExternalResponseCode::Number(10014);
+    assert_eq!(
+        ingestor_outcome(NatsIngestorEntity::Stream, stream_not_found),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        ingestor_outcome(NatsIngestorEntity::Stream, consumer_not_found),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        emitter_outcome(NatsEmitterEntity::Stream, stream_not_found),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    // JetStream's "stream store failed" names nothing of the setup, so no entity declares it.
+    let store_failed = ExternalResponseCode::Number(10077);
+    assert_eq!(
+        ingestor_outcome(NatsIngestorEntity::Stream, store_failed),
+        None
+    );
+    assert_eq!(
+        emitter_outcome(NatsEmitterEntity::Stream, store_failed),
+        None
+    );
+}
+
+#[test]
+fn a_stream_emitter_holds_messages_no_stream_of_its_takes_and_rejects_oversized_ones() {
+    let stream = NatsEmitterEntity::Stream;
+    assert_eq!(
+        emitter_outcome(stream, ExternalResponseCode::Code(NATS_NO_RESPONDERS)),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        emitter_outcome(stream, ExternalResponseCode::Number(10060)),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        emitter_outcome(stream, ExternalResponseCode::Number(10054)),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    let over_max_payload = ExternalResponseCode::Code(NATS_MAX_PAYLOAD_EXCEEDED);
+    for emitter in NatsEmitterEntity::ALL {
+        assert_eq!(
+            emitter_outcome(*emitter, over_max_payload),
+            Some(ConnectorOutcome::RecordRejection),
+            "{emitter:?}"
+        );
+    }
+}
+
+#[test]
+fn the_stream_emitter_declares_its_outcomes_beside_its_code_and_the_subject_emitter_apart() {
+    let subject = EmitterEntityKind::Nats(NatsEmitterEntity::Subject);
+    assert_eq!(subject.capabilities().external_code, None);
+    assert!(!subject.external_outcomes().is_empty());
+
+    let stream = EmitterEntityKind::Nats(NatsEmitterEntity::Stream);
+    let code = stream
+        .capabilities()
+        .external_code
+        .assured("a JetStream server answers a refused publish with its error code");
+    assert_eq!(code, NATS_STREAM_EMITTER_CODES);
+    assert_eq!(stream.external_outcomes(), code.outcomes);
 }
 
 #[test]

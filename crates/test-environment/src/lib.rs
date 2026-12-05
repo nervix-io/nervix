@@ -80,6 +80,7 @@ const TESTCONTAINERS_ROLE_LABEL: &str = "com.nervix.testcontainers.role";
 const TESTCONTAINERS_REUSABLE_LABEL: &str = "com.nervix.testcontainers.reusable";
 const KAFKA_PLAINTEXT_PORT: ContainerPort = ContainerPort::Tcp(9092);
 const KAFKA_TLS_PORT: ContainerPort = ContainerPort::Tcp(9094);
+const KAFKA_SASL_PORT: ContainerPort = ContainerPort::Tcp(9096);
 const KAFKA_START_SCRIPT: &str = "/opt/kafka/nervix_testcontainers_start.sh";
 const KAFKA_KEYSTORE_PASSWORD: &str = "nervix-test-kafka";
 const OTEL_COLLECTOR_CONFIG: &[u8] =
@@ -95,6 +96,7 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/nats/nats-token.conf"),
     include_bytes!("../../../docker/nats/nats-nkey.conf"),
     include_bytes!("../../../docker/nats/nats-jwt.conf"),
+    include_bytes!("../../../docker/nats/nats-permissions.conf"),
     OTEL_COLLECTOR_CONFIG,
     include_bytes!("../../../docker/prometheus/prometheus.yml"),
     include_bytes!("../../../docker/prometheus/web.yml"),
@@ -165,6 +167,7 @@ pub fn workspace_root() -> PathBuf {
 
 pub const KAFKA_ADDR: &str = "kafka_addr";
 pub const KAFKA_TLS_ADDR: &str = "kafka_tls_addr";
+pub const KAFKA_SASL_ADDR: &str = "kafka_sasl_addr";
 pub const KAFKA_DOCKER_ADDR: &str = "kafka_docker_addr";
 pub const KAFKA_DOCKER_NETWORK: &str = "kafka_docker_network";
 pub const PULSAR_ADDR: &str = "pulsar_addr";
@@ -228,6 +231,8 @@ pub const NATS_TLS_ADDR: &str = "nats_tls_addr";
 pub const NATS_TOKEN_ADDR: &str = "nats_token_addr";
 pub const NATS_NKEY_ADDR: &str = "nats_nkey_addr";
 pub const NATS_CREDENTIALS_ADDR: &str = "nats_credentials_addr";
+/// The JetStream server that refuses its public test users some subjects and lookups.
+pub const NATS_PERMISSIONS_ADDR: &str = "nats_permissions_addr";
 pub const SQS_ENDPOINT: &str = "sqs_endpoint";
 pub const SQS_TLS_ENDPOINT: &str = "sqs_tls_endpoint";
 pub const CLICKHOUSE_ADDR: &str = "clickhouse_addr";
@@ -541,10 +546,16 @@ impl DependencyEnvironment {
             .get_host_port_ipv4(KAFKA_TLS_PORT)
             .await
             .map_err(testcontainers_error("Kafka TLS port"))?;
+        let sasl_port = container
+            .get_host_port_ipv4(KAFKA_SASL_PORT)
+            .await
+            .map_err(testcontainers_error("Kafka SASL port"))?;
         self.endpoints
             .insert(KAFKA_ADDR, format!("127.0.0.1:{plaintext_port}"));
         self.endpoints
             .insert(KAFKA_TLS_ADDR, format!("localhost:{tls_port}"));
+        self.endpoints
+            .insert(KAFKA_SASL_ADDR, format!("127.0.0.1:{sasl_port}"));
         self.endpoints
             .insert(KAFKA_DOCKER_ADDR, format!("{container_name}:9093"));
         self.endpoints.insert(KAFKA_DOCKER_NETWORK, network);
@@ -1136,7 +1147,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
-    /// Independent servers enforce each public NATS authentication method.
+    /// Independent servers enforce each public NATS authentication method, and one of them the
+    /// permissions its users have: it refuses them some subjects and lookups with a notice of its
+    /// own, as `docker/nats/nats-permissions.conf` declares.
     pub async fn start_nats_auth(&mut self) -> io::Result<()> {
         if !self.mark_starting("nats-auth").await? {
             return Ok(());
@@ -1165,6 +1178,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                 role: "nats-credentials",
                 endpoint: NATS_CREDENTIALS_ADDR,
                 config: include_bytes!("../../../docker/nats/nats-jwt.conf"),
+            },
+            AuthenticationServer {
+                role: "nats-permissions",
+                endpoint: NATS_PERMISSIONS_ADDR,
+                config: include_bytes!("../../../docker/nats/nats-permissions.conf"),
             },
         ] {
             nervix_primitives::task::consume_budget().await;
@@ -2731,12 +2749,18 @@ impl KafkaImage {
             ("KAFKA_PROCESS_ROLES", "broker,controller"),
             (
                 "KAFKA_LISTENERS",
-                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,SSL://0.0.0.0:9094,CONTROLLER://0.\
-                 0.0.0:9095",
+                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,SSL://0.0.0.0:9094,\
+                 CONTROLLER://0.0.0.0:9095,AUTH://0.0.0.0:9096",
             ),
             (
                 "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,SSL:SSL,CONTROLLER:PLAINTEXT",
+                "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,SSL:SSL,CONTROLLER:PLAINTEXT,\
+                 AUTH:SASL_PLAINTEXT",
+            ),
+            ("KAFKA_SASL_ENABLED_MECHANISMS", "PLAIN"),
+            (
+                "KAFKA_LISTENER_NAME_AUTH_PLAIN_SASL_JAAS_CONFIG",
+                r#"org.apache.kafka.common.security.plain.PlainLoginModule required user_scenario="kafka-fixture-password";"#,
             ),
             ("KAFKA_INTER_BROKER_LISTENER_NAME", "BROKER"),
             ("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER"),
@@ -2761,9 +2785,10 @@ impl KafkaImage {
         }
     }
 
-    fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16) -> String {
+    fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16, sasl_port: u16) -> String {
         format!(
-            "PLAINTEXT://127.0.0.1:{plaintext_port},BROKER://{}:9093,SSL://localhost:{tls_port}",
+            "PLAINTEXT://127.0.0.1:{plaintext_port},BROKER://{}:9093,SSL://localhost:{tls_port},\
+             AUTH://127.0.0.1:{sasl_port}",
             self.docker_host
         )
     }
@@ -2803,7 +2828,7 @@ impl Image for KafkaImage {
     }
 
     fn expose_ports(&self) -> &[ContainerPort] {
-        &[KAFKA_PLAINTEXT_PORT, KAFKA_TLS_PORT]
+        &[KAFKA_PLAINTEXT_PORT, KAFKA_TLS_PORT, KAFKA_SASL_PORT]
     }
 
     fn exec_after_start(
@@ -2812,7 +2837,8 @@ impl Image for KafkaImage {
     ) -> Result<Vec<ExecCommand>, TestcontainersError> {
         let plaintext_port = state.host_port_ipv4(KAFKA_PLAINTEXT_PORT)?;
         let tls_port = state.host_port_ipv4(KAFKA_TLS_PORT)?;
-        let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port);
+        let sasl_port = state.host_port_ipv4(KAFKA_SASL_PORT)?;
+        let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port, sasl_port);
         let script = format!(
             "#!/usr/bin/env bash\nset -eu\nexport \
              KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\n{}",
@@ -2938,8 +2964,9 @@ mod tests {
         let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once);
 
         assert_eq!(
-            image.advertised_listeners(32_001, 32_002),
-            "PLAINTEXT://127.0.0.1:32001,BROKER://nervix-kafka-run:9093,SSL://localhost:32002"
+            image.advertised_listeners(32_001, 32_002, 32_003),
+            "PLAINTEXT://127.0.0.1:32001,BROKER://nervix-kafka-run:9093,SSL://localhost:32002,\
+             AUTH://127.0.0.1:32003"
         );
     }
 
