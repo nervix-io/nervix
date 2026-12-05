@@ -4317,6 +4317,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/clickhouse/src/table/__fuzz__/table__tests__bolero_every_declared_answer_reaches_its_outcome_through_a_failed_insert/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-exception-outcomes"
+invariant = "Every answer the ClickHouse emitter's exception table declares, written as ClickHouse writes it after a message quoting any other declared answer, reaches exactly that answer's declared outcome through the emitter's handling of a failed insert: only a refused row is a record rejection, carrying the exception as its external code, only a refused setup fails the write as a misconfiguration, the write keeps the exception as its external code, and any other exception name is transient with no code."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-connector-clickhouse"
+random_iterations = 256
+source = "crates/connectors/clickhouse/src/table/mod.rs"
+test = "table::tests::bolero_every_declared_answer_reaches_its_outcome_through_a_failed_insert"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_clickhouse_table_emitter_plan/corpus"
 domain_version = 1
 features = []
