@@ -79,9 +79,7 @@ window_terminal_moved_off() {
     [[ -n "${owner}" && "${owner}" != "$3" ]]
 }
 
-# Writes the readings of burst INDEX of SOURCE to FILE. Sequences continue across bursts, so the
-# n-th reading of a branch has sequence n. The first window of every acknowledged branch sums to
-# zero; every other reading is positive.
+# Writes the readings of burst INDEX of SOURCE to FILE, from fixtures/generate-window-terminal.jq.
 window_terminal_burst_fixture() {
     local source="$1"
     local index="$2"
@@ -92,14 +90,8 @@ window_terminal_burst_fixture() {
         first=$((first + window_terminal_bursts[burst]))
     done
     jq -nc --arg run_id "${run_id}" --arg source "${source}" --argjson first "${first}" \
-        --argjson count "${window_terminal_bursts[index]}" --argjson branches '["a","b"]' '
-        range($first; $first + $count) as $sequence
-        | $branches[] as $branch
-        | {event_id: "\($run_id)-terminal-\($source)-\($branch)-\($sequence)",
-           branch_name: "\($source)-\($branch)", sequence: $sequence,
-           value: (if $source == "ack" and $sequence < 3 then [-5, 5, 0][$sequence]
-                   else $sequence + 1 end)}
-    ' >"${file}"
+        --argjson count "${window_terminal_bursts[index]}" \
+        -f "${script_dir}/fixtures/generate-window-terminal.jq" >"${file}"
 }
 
 # Produces burst INDEX of both sources.
@@ -233,15 +225,8 @@ window_terminal_verify() {
             "${case_dir}/accepted-${source}.ndjson" \
             || window_terminal_fail observation "the accepted-input ledger of the ${source} source could not be read"
     done
-    jq -sc '
-        group_by(.branch_name)[]
-        | sort_by(.sequence)
-        | . as $readings
-        | range(0; ($readings | length) / 3 | floor) as $window
-        | $readings[($window * 3):($window * 3 + 3)]
-        | {event_id: .[2].event_id, branch_name: .[2].branch_name, sequence: .[2].sequence,
-           content: .[0].event_id, samples: 3, total: (map(.value) | add)}
-    ' "${case_dir}/accepted-ack.ndjson" "${case_dir}/accepted-no_ack.ndjson" \
+    jq -sc -f "${script_dir}/window-terminal-expected.jq" \
+        "${case_dir}/accepted-ack.ndjson" "${case_dir}/accepted-no_ack.ndjson" \
         >"${case_dir}/expected-totals.ndjson"
     local end
     end="$(topic_end_offset "${window_terminal_output_topic}")" \
@@ -265,24 +250,9 @@ window_terminal_verify() {
         --output "${case_dir}/negative-outcomes.json" || status=$?
     ((status <= 1)) || window_terminal_fail observation 'could not compare the negative-outcome counters'
     jq -n --slurpfile totals "${case_dir}/totals.json" \
-        --slurpfile expected <(jq -s '.' "${case_dir}/expected-totals.ndjson") \
-        --slurpfile observed <(jq -s '.' "${case_dir}/totals.ndjson") \
-        --slurpfile outcomes "${case_dir}/negative-outcomes.json" '
-        ($expected[0] | map({key: .event_id, value: {samples, total}}) | from_entries) as $want
-        | [ $observed[0][] | select($want[.event_id] != null and $want[.event_id] != {samples, total}) ]
-            as $changed
-        | [
-            if $totals[0].verdict != "pass" then {name: "window-results"} else empty end,
-            if ($changed | length) > 0 then {name: "window-aggregates", results: ($changed | length)}
-                else empty end,
-            if $outcomes[0].negative_acknowledgements > 0 then {name: "negative-acknowledgements"}
-                else empty end,
-            if $outcomes[0].emitter_failures > 0 then {name: "emitter-failures"} else empty end
-          ] as $symptoms
-        | {scenario: "window-terminal", verdict_file: "window-terminal/verdict.json",
-           verdict: (if ($symptoms | length) == 0 then "pass" else "fail" end),
-           symptoms: $symptoms}
-    ' >"${case_dir}/verdict.json" || window_terminal_fail observation 'could not judge the window-terminal evidence'
+        --slurpfile outcomes "${case_dir}/negative-outcomes.json" \
+        -f "${script_dir}/verify-window-terminal.jq" \
+        >"${case_dir}/verdict.json" || window_terminal_fail observation 'could not judge the window-terminal evidence'
     cp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
     local symptom
     while IFS= read -r symptom; do

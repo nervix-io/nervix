@@ -127,7 +127,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
-    [window-terminal]='window-results window-aggregates negative-acknowledgements emitter-failures'
+    [window-terminal]='window-results negative-acknowledgements emitter-failures'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.

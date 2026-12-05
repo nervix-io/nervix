@@ -5721,6 +5721,11 @@ test-chaos-graceful-stop:
 test-chaos-key-failures:
     exec bash scripts/chaos/tests/key-failures-self-test.sh
 
+# Run the window-terminal option checks, its burst generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-window-terminal:
+    exec bash scripts/chaos/tests/window-terminal-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash
