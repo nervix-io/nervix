@@ -2439,12 +2439,12 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
-    http_receiver(world, &name).release_held_responses(response);
+    http_receiver(world, &name).set_held_response(Some(response));
 }
 
 #[given(expr = "HTTP receiver {string} holds scripted responses again")]
 fn given_http_receiver_holds_responses_again(world: &mut ScenarioWorld, name: String) {
-    http_receiver(world, &name).hold_responses_again();
+    http_receiver(world, &name).set_held_response(None);
 }
 
 #[then(expr = "HTTP receiver {string} eventually receives at least {int} request(s)")]
