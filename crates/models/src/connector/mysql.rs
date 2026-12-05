@@ -156,8 +156,12 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "pool checkout, including connection and authentication; timeout_ms also \
-                   applies when shorter",
+            wait: "room in the client pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "opening or testing a connection after a pool place is granted, including \
+                   authentication; timeout_ms also applies when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::PoolAcquireTimeout,
                 omitted: OmittedDeadline::Derived(
@@ -166,7 +170,8 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "initial validation and each insert; also bounds each pool checkout when shorter",
+            wait: "initial validation and each insert; also bounds opening or testing a \
+                   connection when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Unbounded,

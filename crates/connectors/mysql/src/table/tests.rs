@@ -693,6 +693,7 @@ fn refused_pool() -> MySqlPool {
     let policy = MySqlPoolPolicy::read(&[]).expect("the declared defaults are valid");
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
+        places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
         checkout: policy.checkout(None),
     };
@@ -796,6 +797,7 @@ async fn a_refused_driver_checkout_is_reported_as_the_keepers_checkout() {
         .expect("the address is a valid MySQL URL");
     let pool = ConfiguredPool {
         driver: DriverPool::new(opts),
+        places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
         checkout: MySqlPoolPolicy::read(&[])
             .expect("the declared defaults are valid")

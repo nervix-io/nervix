@@ -59,6 +59,7 @@
     nervix::host_services(
         dns,
         metrics,
+        pool,
         tls_policy,
         reason = "the ClickHouse table emitter dials through its node's resolver under the node's \
                   outward TLS policy and records the insert bodies it prepares"
@@ -80,11 +81,11 @@ use nervix_columnar_json::{
     NestedNulls,
 };
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecordPosition, EmitterStartResult, EmitterWriteError,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, PerRecordOutcome,
-    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, RustlsClientConfigProvider,
-    client_config_value, optional_client_config_value,
+    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    EmitterWriteError, MappedEmitterMember, MappedEmitterRows, MeasuredRequest, PerRecordOutcome,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    RustlsClientConfigProvider, client_config_value, optional_client_config_value,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
@@ -112,6 +113,7 @@ pub struct ClickHouseTableEmitterConfig {
 /// The ClickHouse emitter, which encodes each mapped row as one `JSONEachRow` line.
 pub struct ClickHouseTableEmitter {
     host: EmitterHost,
+    places: Option<PooledClientLease<ClientPlaces>>,
     client: ClickHouseClient,
     request_timeout: Duration,
     table: ClickHouseTableName,
@@ -379,6 +381,7 @@ impl ClickHouseTableEmitter {
             request_timeout,
             table,
             limits: RowRequestLimits::from(batch),
+            places: host.client_places(),
             host,
         })
     }
@@ -480,6 +483,18 @@ impl ClickHouseTableEmitter {
                     .with_bytes_encoding(BytesEncoding::Octets)
             })
             .collect()
+    }
+
+    /// Uses one place for each actual insert, including an insert that isolates one refused row.
+    async fn insert_in_client_place(
+        &self,
+        body: Bytes,
+    ) -> error_stack::Result<(), ClickHouseWriteError> {
+        let _place = match &self.places {
+            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
+            None => None,
+        };
+        Self::insert(&self.client, &self.table, body, self.request_timeout).await
     }
 
     /// One insert whose `JSONEachRow` body is `body`, newline-terminated lines of the rows it
@@ -597,13 +612,9 @@ impl RowEmitter for ClickHouseTableEmitter {
                     continue;
                 }
             };
-            let inserted = Self::insert(
-                &self.client,
-                &self.table,
-                lines.body(written.clone()),
-                self.request_timeout,
-            )
-            .await;
+            let inserted = self
+                .insert_in_client_place(lines.body(written.clone()))
+                .await;
             match inserted {
                 Ok(()) => {
                     for index in written {
@@ -620,13 +631,7 @@ impl RowEmitter for ClickHouseTableEmitter {
                         let alone = index
                             .checked_add(1)
                             .assured("a row of the write is followed by at most its end");
-                        let inserted = Self::insert(
-                            &self.client,
-                            &self.table,
-                            lines.body(index..alone),
-                            self.request_timeout,
-                        )
-                        .await;
+                        let inserted = self.insert_in_client_place(lines.body(index..alone)).await;
                         match inserted {
                             Ok(()) => outcome.deliver(rows.position(member)),
                             Err(error) if error.current_context().is_record_error() => {
