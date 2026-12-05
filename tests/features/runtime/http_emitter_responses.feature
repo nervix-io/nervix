@@ -1,6 +1,6 @@
 Feature: HTTP REQUEST emitter response classification
   One HTTP request is sent for each eligible relay record. The emitter answers a definitive
-  refusal through the message error route and continues with later records.
+  refusal through the error arms and continues with later records.
 
   @http_emitter_responses
   Scenario Outline: HTTP terminal response <status> rejects only its record
@@ -26,15 +26,14 @@ Feature: HTTP REQUEST emitter response classification
         event_id STRING, code STRING, operation STRING, message STRING,
         external_code STRING OPTIONAL
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -45,7 +44,7 @@ Feature: HTTP REQUEST emitter response classification
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               code = error.class,
               operation = error.operation,
@@ -61,7 +60,7 @@ Feature: HTTP REQUEST emitter response classification
       """
     Then within "20s" the relay subscription receives payloads containing all fragments
       """
-      "event_id":"1" | "code":"refused" | "operation":"publish" | "message":"HTTP endpoint answered with status <status>" | "external_code":"<status>"
+      "event_id":"1" | "code":"<class>" | "operation":"publish" | "message":"HTTP endpoint answered with status <status>" | "external_code":"<status>"
       """
     And HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
@@ -75,21 +74,23 @@ Feature: HTTP REQUEST emitter response classification
     And HTTP receiver "api" has captured exactly 2 requests
 
     Examples:
-      | cluster_size | status |
-      | 1            | 101    |
-      | 3            | 101    |
-      | 1            | 301    |
-      | 3            | 301    |
-      | 1            | 304    |
-      | 3            | 304    |
-      | 1            | 400    |
-      | 3            | 400    |
-      | 1            | 404    |
-      | 3            | 404    |
-      | 1            | 409    |
-      | 3            | 409    |
-      | 1            | 413    |
-      | 3            | 413    |
+      | cluster_size | status | class             |
+      | 1            | 101    | refused           |
+      | 3            | 101    | refused           |
+      | 1            | 301    | refused           |
+      | 3            | 301    | refused           |
+      | 1            | 304    | refused           |
+      | 3            | 304    | refused           |
+      | 1            | 400    | refused           |
+      | 3            | 400    | refused           |
+      | 1            | 404    | refused           |
+      | 3            | 404    | refused           |
+      | 1            | 409    | refused           |
+      | 3            | 409    | refused           |
+      | 1            | 413    | destination_limit |
+      | 3            | 413    | destination_limit |
+      | 1            | 422    | refused           |
+      | 3            | 422    | refused           |
 
   @http_emitter_responses
   Scenario Outline: HTTP retryable response <status> retains the current request and reports it while it is pending
@@ -111,14 +112,13 @@ Feature: HTTP REQUEST emitter response classification
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
@@ -130,7 +130,6 @@ Feature: HTTP REQUEST emitter response classification
           WITHOUT BODY
         INVOKE write_header('X-Event', input.event_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -142,7 +141,20 @@ Feature: HTTP REQUEST emitter response classification
     # The retry is held unresolved, so the answer that left record 1 pending stays reported.
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """
-      transient error: HTTP endpoint answered with <failure> <status>
+      <error_field>: HTTP endpoint answered with <failure> <status>
+      """
+    And the last command output owner is saved as placeholder "http_emitter_owner"
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      reconnect backoff: <retry_backoff>
+      """
+    And node "{{http_emitter_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually equals 1
+      """
+      emitter="published"
+      connector="HTTP"
+      entity="REQUEST"
+      operation="publish"
+      outcome="<attempt_outcome>"
       """
     When HTTP receiver "api" releases its held responses with "respond 204"
     Then HTTP receiver "api" eventually receives at least 3 requests
@@ -153,7 +165,7 @@ Feature: HTTP REQUEST emitter response classification
       Accept: */*
       """
     And HTTP receiver "api" request 2 repeats request 1
-    And HTTP receiver "api" request 2 arrived at least "200ms" after request 1
+    And HTTP receiver "api" request 2 arrived at least "<retry_gap>" after request 1
     And HTTP receiver "api" request 3 is
       """
       POST /events/2
@@ -162,27 +174,31 @@ Feature: HTTP REQUEST emitter response classification
     And HTTP receiver "api" request 1 has no header "Accept-Encoding"
     And HTTP receiver "api" request 1 has no header "Content-Type"
     And HTTP receiver "api" has captured exactly 3 requests
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      misconfigured: -
+      """
 
     Examples:
-      | cluster_size | status | failure                                |
-      | 1            | 401    | authentication or authorization status |
-      | 3            | 401    | authentication or authorization status |
-      | 1            | 403    | authentication or authorization status |
-      | 3            | 403    | authentication or authorization status |
-      | 1            | 407    | authentication or authorization status |
-      | 3            | 407    | authentication or authorization status |
-      | 1            | 408    | retryable status                       |
-      | 3            | 408    | retryable status                       |
-      | 1            | 425    | retryable status                       |
-      | 3            | 425    | retryable status                       |
-      | 1            | 429    | retryable status                       |
-      | 3            | 429    | retryable status                       |
-      | 1            | 500    | retryable status                       |
-      | 3            | 500    | retryable status                       |
-      | 1            | 503    | retryable status                       |
-      | 3            | 503    | retryable status                       |
-      | 1            | 599    | retryable status                       |
-      | 3            | 599    | retryable status                       |
+      | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
+      | 1            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 3            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 1            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 3            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 1            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 3            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
 
   @http_emitter_responses
   Scenario Outline: Valid HTTP response headers <case> deliver without reading a body
@@ -203,14 +219,13 @@ Feature: HTTP REQUEST emitter response classification
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -220,8 +235,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -273,14 +287,13 @@ Feature: HTTP REQUEST emitter response classification
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -290,8 +303,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -340,14 +352,13 @@ Feature: HTTP REQUEST emitter response classification
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
@@ -357,8 +368,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"

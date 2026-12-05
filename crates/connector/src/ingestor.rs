@@ -27,6 +27,7 @@ use std::{
     any::Any,
     fmt::Debug,
     future::Future,
+    net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     time::Duration,
 };
@@ -35,7 +36,7 @@ use async_trait::async_trait;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
-use nervix_models::{PositionClass, Timestamp};
+use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
     time::Instant,
@@ -44,8 +45,8 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    DomainOffsets, HostServiceError, IngestMessageHeaders, IngestMetadataRow, ParsedRetryPolicy,
-    RetainedIngestHeaders, RetainedIngestMetadata,
+    DomainOffsets, EntityVerification, HostServiceError, IngestMessageHeaders, IngestMetadataRow,
+    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata, SessionRetirement,
 };
 
 /// The acknowledgement behavior an ingestor transport supports for the selected plan.
@@ -268,12 +269,24 @@ pub enum IngestorResume {
 }
 
 /// Why a connector could not complete an ingestor operation.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the ingestor reports a typed transport failure or the rejection of one decoded \
+                  message"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum IngestorError {
     #[error("failed to open {connector} ingestor")]
     Open { connector: &'static str },
     #[error("failed to read from {connector} ingestor")]
     Read { connector: &'static str },
+    /// A message a poll read that the connector could not decode into a payload, such as a sample
+    /// whose value is not a number.
+    #[error("{connector} ingestor could not decode one message it read")]
+    Decode { connector: &'static str },
     #[error("failed to acknowledge {connector} ingestor positions")]
     Acknowledge { connector: &'static str },
     #[error("failed to reject {connector} ingestor positions")]
@@ -282,8 +295,31 @@ pub enum IngestorError {
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} ingestor")]
     Resume { connector: &'static str },
+    /// A read found no transport to read from, so the host takes it up again before the next one.
+    #[error("the {connector} ingestor lost its transport and has to take it up again")]
+    ResumeRequired { connector: &'static str },
     #[error("failed to close {connector} ingestor")]
     Close { connector: &'static str },
+    /// The external setup prevents this operation. The report retains the typed cause.
+    #[error("the external setup for the {connector} ingestor prevents this operation")]
+    Misconfigured { connector: &'static str },
+}
+
+impl IngestorError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::Decode { .. } => ConnectorOutcome::RecordRejection,
+            Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Open { .. }
+            | Self::Read { .. }
+            | Self::Acknowledge { .. }
+            | Self::Reject { .. }
+            | Self::Suspend { .. }
+            | Self::Resume { .. }
+            | Self::ResumeRequired { .. }
+            | Self::Close { .. } => ConnectorOutcome::Transient,
+        }
+    }
 }
 
 pub type IngestorResult<T> = Result<T, Report<IngestorError>>;
@@ -311,12 +347,13 @@ pub trait IngestorConnector: Send + Sized + 'static {
             reason = "the host installs one driver before admitting ingestor work"
         )
     )]
-    /// Opens the instance `instance_index` of `plan`, reaching its node only through `host`.
-    async fn open(
-        plan: &Self::Plan,
+    /// Opens the instance `instance_index` from its prepared plan and reaches its node through
+    /// `host`. The connector can move the parts it keeps into the instance.
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self>;
+    ) -> impl Future<Output = IngestorResult<Self>> + Send;
 
     fn needs_resume(&mut self) -> bool {
         false
@@ -329,6 +366,12 @@ pub trait IngestorConnector: Send + Sized + 'static {
     /// Acquires or repairs the transport, with the same `host` the instance was opened with.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         Ok(IngestorResume::Ready)
+    }
+
+    /// Checks an operator-provisioned entity after resume with a bounded, read-only request.
+    /// Return `None` when the ingestor performs no separate verification.
+    fn verify_entity<'a>(&'a mut self, _host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        None
     }
 
     #[cfg_attr(
@@ -353,8 +396,8 @@ pub enum IngestorSettlement {
 }
 
 /// Services a transport session while the host holds the ingestor's loop: while its read
-/// allowance is spent, and while a payload it took waits for a place on the node's extension
-/// workers.
+/// allowance is spent, and while a payload it took waits for a permit of the node's data-path
+/// semaphore.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -366,8 +409,8 @@ pub enum IngestorSettlement {
 pub trait IngestorReadHold: Send {
     /// Drives only session control, without taking a record. The host stops polling this future
     /// when its hold ends: at `until` for a read allowance that returns then, or, for a payload
-    /// waiting for the extension workers, which has no deadline (`None`), once the payload has its
-    /// place. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
+    /// waiting for a data-path permit, which has no deadline (`None`), once the payload has its
+    /// permit. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
     /// failure. Dropping the future must leave an explicit stop, suspend or next read usable.
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
@@ -390,7 +433,7 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     const SETTLEMENT: IngestorSettlement = IngestorSettlement::Batch;
 
     /// Session control the host may need to drive while it holds the loop, during an allowance
-    /// hold or while a payload waits for the extension workers. A transport that stays usable
+    /// hold or while a payload waits for a data-path permit. A transport that stays usable
     /// without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
@@ -440,13 +483,16 @@ pub struct IngestorPollMessage {
 
 /// The result of one host-scheduled ingestor poll.
 ///
-/// `failures` contains individual records a connector could not materialize while allowing the
-/// other messages from the same external response to continue through intake.
+/// `undecodable` holds, for each message of the external response the connector could not decode
+/// into a payload, the typed cause it refused the message with, under an
+/// [`IngestorError::Decode`] context, while the other messages of the same response continue
+/// through intake. Polling again would read the same message the same way, so the host consumes
+/// each as a decode rejection under the ingestor's `ON GENERAL ERROR`, never as a failed poll.
 /// `dropped_header_values` counts header values the connector skipped because they were not
 /// valid UTF-8, without discarding their message or treating the header as a record failure.
 pub struct IngestorPoll {
     pub messages: Vec<IngestorPollMessage>,
-    pub failures: Vec<Report<IngestorError>>,
+    pub undecodable: Vec<Report<IngestorError>>,
     pub dropped_header_values: usize,
     pub observed_at: Timestamp,
 }
@@ -540,12 +586,18 @@ pub enum IngestorSettlementOperation {
 pub enum IngestorSettlementOutcome {
     Succeeded,
     Failed,
+    Misconfigured,
 }
 
 impl<T> From<&IngestorResult<T>> for IngestorSettlementOutcome {
     fn from(settled: &IngestorResult<T>) -> Self {
         match settled {
             Ok(_) => Self::Succeeded,
+            Err(error)
+                if error.current_context().outcome() == ConnectorOutcome::Misconfiguration =>
+            {
+                Self::Misconfigured
+            }
             Err(_) => Self::Failed,
         }
     }
@@ -561,6 +613,8 @@ pub enum IngestorResumeOutcome {
     Waiting,
     /// The resume failed.
     Failed,
+    /// The external setup must change before the connector can resume.
+    Misconfigured,
 }
 
 impl From<&IngestorResult<IngestorResume>> for IngestorResumeOutcome {
@@ -568,6 +622,11 @@ impl From<&IngestorResult<IngestorResume>> for IngestorResumeOutcome {
         match resumed {
             Ok(IngestorResume::Ready) => Self::Ready,
             Ok(IngestorResume::Waiting { .. }) => Self::Waiting,
+            Err(error)
+                if error.current_context().outcome() == ConnectorOutcome::Misconfiguration =>
+            {
+                Self::Misconfigured
+            }
             Err(_) => Self::Failed,
         }
     }
@@ -672,7 +731,7 @@ pub trait IngestorLoopServices: Send + 'static {
     async fn wait_until_active(&mut self) -> bool;
     fn mark_ready(&self);
     fn mark_unready(&self);
-    fn record_transient_error(&self, reason: String, retry_after: Duration);
+    fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration);
     fn clear_transient_error(&self);
     fn report_error(&self, message: String);
     /// Observes how one acknowledgement wait ended, before the loop confirms or rejects its
@@ -806,8 +865,8 @@ impl IngestorLoopHost {
         self.services.mark_unready();
     }
 
-    pub fn record_transient_error(&self, reason: String, retry_after: Duration) {
-        self.services.record_transient_error(reason, retry_after);
+    pub fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration) {
+        self.services.record_transport_failure(error, retry_after);
     }
 
     pub fn clear_transient_error(&self) {
@@ -901,9 +960,27 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn read_ahead_overflow(&self) -> IngestorReadAheadOverflow;
     /// The domain-owned offsets of this ingestor, for an entity that keeps its positions there.
     fn domain_offsets(&self) -> Option<DomainOffsets>;
+    /// The retirement this instance owes the broker session it resumes, if it owes one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes its instance's owed retirement once when it opens"
+        )
+    )]
+    fn session_retirement(&self) -> Option<SessionRetirement>;
     /// The signaling protocol the host compiled for this ingestor, for an entity that names one,
     /// as the shared value its connector reads.
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)>;
+    /// The address a listener of this node binds for the `configured` one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr;
 }
 
 struct IngestorHostInner {
@@ -1073,6 +1150,27 @@ impl IngestorHost {
         }
     }
 
+    /// The retirement this instance owes the broker session it resumes before it subscribes, or
+    /// `None` when it owes none. A connector whose sessions outlive its connections takes it once
+    /// when it opens and keeps it until it recorded the retirement.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes its instance's owed retirement once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            session_retirement,
+            reason = "hands over the retirement the instance owes its broker session"
+        )
+    )]
+    pub fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.inner.services.session_retirement()
+    }
+
     /// The signaling protocol the host compiled for this ingestor, as the shared value `P` its
     /// connector reads, or `None` for an ingestor that names no protocol.
     #[cfg_attr(
@@ -1094,6 +1192,27 @@ impl IngestorHost {
                 HostServiceError::SignalingProtocolOfOtherConnector,
             )),
         }
+    }
+
+    /// The address a listener of this node binds for the `configured` one its client declares.
+    ///
+    /// A connector that binds a listener takes it once when it opens and binds it on every resume.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            listener,
+            reason = "hands over the address a listener of this node binds"
+        )
+    )]
+    pub fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        self.inner.services.listener_bind_addr(configured)
     }
 }
 

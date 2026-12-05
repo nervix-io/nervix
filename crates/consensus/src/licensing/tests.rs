@@ -184,7 +184,11 @@ fn generated_committed_transitions(arbitrary: &mut Arbitrary<'_>) -> CommittedLi
 pub(crate) fn generated_transitions(
     arbitrary: &mut Arbitrary<'_>,
 ) -> Vec<nervix_licensing_protocol::documents::Transition> {
-    use nervix_licensing_protocol::{conditions::Quota, documents::*, test_fixture::FIXTURE_QUOTA};
+    use nervix_licensing_protocol::{
+        conditions::{Quota, STORAGE_ENCRYPTION},
+        documents::*,
+        test_fixture::FIXTURE_QUOTA,
+    };
     let mut transitions = Vec::new();
     for index in 0..arbitrary.entropy().count(3) {
         let started_at = arbitrary
@@ -205,12 +209,18 @@ pub(crate) fn generated_transitions(
             deadline: deadline.into_datetime(),
             trigger: TransitionTrigger::Release { request_id },
             reason: TransitionReason::Released,
-            affected: vec![AffectedQuota {
-                condition: FIXTURE_QUOTA.to_owned(),
-                previous: Quota::Unlimited,
-                target: Quota::Bounded { value: 0 },
-                usage: arbitrary.entropy().between(1..=u64::MAX),
-            }],
+            affected: if arbitrary.entropy().flag() {
+                AffectedConditions::Quotas(vec![AffectedQuota {
+                    condition: FIXTURE_QUOTA.to_owned(),
+                    previous: Quota::Unlimited,
+                    target: Quota::Bounded { value: 0 },
+                    usage: arbitrary.entropy().between(1..=u64::MAX),
+                }])
+            } else {
+                AffectedConditions::Capabilities(vec![AffectedCapability {
+                    condition: STORAGE_ENCRYPTION.to_owned(),
+                }])
+            },
         });
     }
     transitions

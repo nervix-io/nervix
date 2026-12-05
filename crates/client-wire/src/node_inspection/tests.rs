@@ -10,13 +10,14 @@
     nervix::layer(harness, reason = "verifies the node inspection boundary")
 )]
 
+use flatbuffers::FlatBufferBuilder;
 use nervix_arbitrary::{Arbitrary, Domain};
 
 use super::*;
 use crate::{
     CommandDisposition, Reply, ReplyBody,
     tests::{
-        fixtures::{name, request, round_trip_reply},
+        fixtures::{decode_error, limits, name, request, round_trip_reply},
         samples::command_outcome,
     },
 };
@@ -32,6 +33,7 @@ pub(crate) fn example() -> NodeInspection {
                 voter: true,
                 cordoned: false,
                 terminating: false,
+                lost: None,
                 record: Some(NodeInspectionRecord {
                     revision: u64::MAX,
                     cpu_count: NonZeroU64::new(24),
@@ -69,6 +71,20 @@ pub(crate) fn example() -> NodeInspection {
                 voter: false,
                 cordoned: true,
                 terminating: true,
+                lost: None,
+                record: None,
+            },
+            NodeInspectionRow {
+                name: name("node-3"),
+                live: false,
+                voter: true,
+                cordoned: false,
+                terminating: false,
+                lost: Some(NodeLoss {
+                    incarnation: ClusterNodeIncarnation::new(u64::MAX),
+                    since: Timestamp::from_unix_nanos(1_790_000_000_123_456_789),
+                    term: 5,
+                }),
                 record: None,
             },
         ],
@@ -120,6 +136,55 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
 }
 
 #[test]
+fn a_loss_without_its_run_time_or_term_is_refused() {
+    let complete = wire::NodeLossArgs {
+        incarnation: Some(0),
+        since: Some(0),
+        term: Some(0),
+    };
+    assert_eq!(
+        decoded_loss(&complete).assured("every field of the loss is present"),
+        NodeLoss {
+            incarnation: ClusterNodeIncarnation::new(0),
+            since: Timestamp::from_unix_nanos(0),
+            term: 0,
+        }
+    );
+    let without_run = wire::NodeLossArgs {
+        incarnation: None,
+        ..complete
+    };
+    let without_time = wire::NodeLossArgs {
+        since: None,
+        ..complete
+    };
+    let without_term = wire::NodeLossArgs {
+        term: None,
+        ..complete
+    };
+    for (args, field) in [
+        (without_run, "NodeLoss.incarnation"),
+        (without_time, "NodeLoss.since"),
+        (without_term, "NodeLoss.term"),
+    ] {
+        assert_eq!(
+            decode_error(decoded_loss(&args)),
+            WireDecodeError::MissingField { field }
+        );
+    }
+}
+
+/// The loss a table written from `args` decodes into.
+fn decoded_loss(args: &wire::NodeLossArgs) -> Result<NodeLoss, Report<WireDecodeError>> {
+    let mut builder = FlatBufferBuilder::new();
+    let loss = wire::NodeLoss::create(&mut builder, args);
+    builder.finish_minimal(loss);
+    let loss = flatbuffers::root::<wire::NodeLoss<'_>>(builder.finished_data())
+        .assured("the fixture wrote one loss table");
+    decode_loss(Decoder::new(&limits()), loss)
+}
+
+#[test]
 fn bolero_node_inspection_preserves_every_committed_and_observed_fact() {
     bolero::check!().with_type::<[u8; 512]>().for_each(|input| {
         let mut arbitrary = Arbitrary::new(&input[4..], Domain::Vocabulary);
@@ -131,12 +196,18 @@ fn bolero_node_inspection_preserves_every_committed_and_observed_fact() {
             } else {
                 None
             };
+            let lost = if flags & 32 == 0 {
+                None
+            } else {
+                Some(arbitrary.node_loss())
+            };
             nodes.push(NodeInspectionRow {
                 name: name(&format!("node-{index}")),
                 live: flags & 1 != 0,
                 voter: flags & 2 != 0,
                 cordoned: flags & 4 != 0,
                 terminating: flags & 8 != 0,
+                lost,
                 record,
             });
         }

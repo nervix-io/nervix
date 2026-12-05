@@ -1,6 +1,6 @@
 Feature: Entity-pause model alterations
   @entity_pause_junction_swap_sibling_uninterrupted @retained_task_handles
-  Scenario Outline: A junction swap preserves sibling delivery and concrete branch identity
+  Scenario Outline: A junction swap preserves sibling delivery and branch identity
     Given entity gate deadline is configured as "5s"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -16,24 +16,24 @@ Feature: Entity-pause model alterations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY outgoing SCHEMA routed_event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}-entity-swap.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION altered_path FROM incoming BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION altered_path FROM incoming PARAMETRIZED BY by_tenant
         TO outgoing
         SET tenant = input.tenant, seq = input.seq, route = 'altered'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION sibling_path FROM incoming BRANCHED BY by_tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION sibling_path FROM incoming PARAMETRIZED BY by_tenant
         TO outgoing
         SET tenant = input.tenant, seq = input.seq, route = 'sibling'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -120,24 +120,24 @@ Feature: Entity-pause model alterations
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED CAPACITY 1;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED CAPACITY 1;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED CAPACITY 1;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED CAPACITY 1;
       CREATE VHOST edge http-{{test_id}}-entity-timeout.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION altered_path FROM incoming UNBRANCHED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION altered_path FROM incoming UNPARAMETRIZED
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
       };
       CREATE ZEROMQ PUSH EMITTER blocked_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And emitter "blocked_emitter" enters stall mode
@@ -228,10 +228,10 @@ Feature: Entity-pause model alterations
       CREATE SCHEMA scoped_output ( seq I64, route STRING );
       CREATE WIRE JSON SCHEMA scoped_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC scoped_codec FROM WIRE SCHEMA scoped_wire TO SCHEMA scoped_event;
-      CREATE RELAY affected_input SCHEMA scoped_event UNBRANCHED;
-      CREATE RELAY affected_output SCHEMA scoped_output UNBRANCHED;
-      CREATE RELAY disjoint_input SCHEMA scoped_event UNBRANCHED;
-      CREATE RELAY disjoint_output SCHEMA scoped_output UNBRANCHED;
+      CREATE RELAY affected_input SCHEMA scoped_event UNPARAMETRIZED;
+      CREATE RELAY affected_output SCHEMA scoped_output UNPARAMETRIZED;
+      CREATE RELAY disjoint_input SCHEMA scoped_event UNPARAMETRIZED;
+      CREATE RELAY disjoint_output SCHEMA scoped_output UNPARAMETRIZED;
       CREATE VHOST affected_edge http-{{test_id}}-affected-scope.example.com;
       CREATE VHOST disjoint_edge http-{{test_id}}-disjoint-scope.example.com;
       CREATE HTTP ENDPOINT affected_ingress ON affected_edge PATH '/events';
@@ -239,22 +239,22 @@ Feature: Entity-pause model alterations
       CREATE HTTP ENDPOINT INGESTOR affected_ingestor
         FROM affected_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
-        TO affected_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO affected_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR disjoint_ingestor
         FROM disjoint_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
-        TO disjoint_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION altered_path FROM affected_input UNBRANCHED
+        TO disjoint_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION altered_path FROM affected_input UNPARAMETRIZED
         TO affected_output SET seq = input.seq, route = 'altered'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION shared_path FROM affected_input UNBRANCHED
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION shared_path FROM affected_input UNPARAMETRIZED
         TO affected_output SET seq = input.seq, route = 'shared'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION disjoint_path FROM disjoint_input UNBRANCHED
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION disjoint_path FROM disjoint_input UNPARAMETRIZED
         TO disjoint_output SET seq = input.seq, route = 'disjoint'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION affected_subscription TO affected_output;
       CREATE SUBSCRIPTION disjoint_subscription TO disjoint_output;
       START;
@@ -317,10 +317,10 @@ Feature: Entity-pause model alterations
       CREATE PARAMETRIZER by_parked_tenant SCHEMA parked_tenant TTL 5m;
       CREATE RELAY parked_state
         SCHEMA parked_event
-        BRANCHED BY by_parked_tenant
+        PARAMETRIZED BY by_parked_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY parked_input SCHEMA parked_event BRANCHED BY by_parked_tenant;
-      CREATE RELAY parked_output SCHEMA parked_event BRANCHED BY by_parked_tenant;
+      CREATE RELAY parked_input SCHEMA parked_event PARAMETRIZED BY by_parked_tenant;
+      CREATE RELAY parked_output SCHEMA parked_event PARAMETRIZED BY by_parked_tenant;
       CREATE VHOST edge http-{{test_id}}-parked-gate.example.com;
       CREATE HTTP ENDPOINT parked_state_ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT parked_input_ingress ON edge PATH '/events';
@@ -329,30 +329,27 @@ Feature: Entity-pause model alterations
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parked_event_codec
         TO parked_state
           INHERIT ALL
-          BRANCHED BY by_parked_tenant
+          PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR parked_input_ingestor
         FROM parked_input_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parked_event_codec
         TO parked_input
           INHERIT ALL
-          BRANCHED BY by_parked_tenant
+          PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION enrich_parked
         FROM parked_input
-        BRANCHED BY by_parked_tenant
+        PARAMETRIZED BY by_parked_tenant
         USING MATERIALIZED STATE parked_state REQUIRED WAIT
         TO parked_output
           INHERIT ALL
           SET state = relay_state.parked_state.value
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-parked-gate.example.com" path "/events"

@@ -47,7 +47,7 @@ internal schema, and surplus keys in the program's output are silently dropped.
 Reuse the vhost from [HTTP Ingestion](./quickstart-http-ingestion.md) with a second path:
 
 ```plexus
-CREATE RELAY partner_orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY partner_orders SCHEMA order_record UNPARAMETRIZED;
 
 CREATE HTTP ENDPOINT partner_ingress ON edge PATH '/partner-orders';
 
@@ -56,9 +56,8 @@ CREATE HTTP ENDPOINT INGESTOR partner_order_source
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING partner_order_codec
   TO partner_orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

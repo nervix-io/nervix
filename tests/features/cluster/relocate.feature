@@ -19,16 +19,16 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY moving_state SCHEMA state_event BRANCHED BY by_tenant
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR state_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
-        TO moving_state INHERIT ALL BRANCHED BY by_tenant
+        TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -52,6 +52,82 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff
+  Scenario: A relocated materialized relay's install waits for state-read memory while it holds no bulk memory
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA state_event ( tenant STRING, id I64 );
+      CREATE WIRE JSON SCHEMA state_event_wire MODE STRICT (
+        tenant string,
+        id integer
+      );
+      CREATE WIRE JSON CODEC state_event_codec
+        FROM WIRE SCHEMA state_event_wire
+        TO SCHEMA state_event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge install-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
+      CREATE HTTP ENDPOINT INGESTOR state_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
+        TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And http payload is posted to node "node-1" with host "install-{{test_id}}.example.com" path "/state"
+      """
+      {"tenant":"acme","id":1}
+      """
+    And http payload is posted to node "node-1" with host "install-{{test_id}}.example.com" path "/state"
+      """
+      {"tenant":"beta","id":2}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "moving_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
+      {"branch":{"tenant":"beta"},"fields":{"id":2,"tenant":"beta"}}
+      """
+    # The scenario stands for an operation that holds the destination's state-read memory and needs
+    # its whole bulk memory to finish. The install of the rows the owner hands over waits for
+    # state-read memory meanwhile. It must hold no bulk memory while it waits, or neither of the two
+    # could ever go on.
+    When state-read memory on node "node-2" keeps only "1" bytes free
+    And these Plexus commands begin executing in the background
+      """
+      RELOCATE RELAY moving_state ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then within "60s" a charge waits for state-read memory on node "node-2"
+    And within "30s" node "node-2" grants its whole bulk memory
+    When state-read memory on node "node-2" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And within "30s" node "node-2" eventually reports materialized state for relay "moving_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
+      {"branch":{"tenant":"beta"},"fields":{"id":2,"tenant":"beta"}}
+      """
+
+  @ownership-state-handoff
   Scenario: A persisted owner checkpoint promptly wakes its replica
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And runtime state replica polling is paused
@@ -70,16 +146,16 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY moving_state SCHEMA state_event BRANCHED BY by_tenant
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR state_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
-        TO moving_state INHERIT ALL BRANCHED BY by_tenant
+        TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -124,20 +200,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stopped-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/stopped';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -208,20 +284,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge empty-stopped-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/empty-stopped';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
@@ -272,24 +348,23 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE SCHEMA event ( value I32 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY raw_events SCHEMA event UNBRANCHED;
-      CREATE RELAY restored_events SCHEMA event UNBRANCHED;
+      CREATE RELAY raw_events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY restored_events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge rejecting-wasm-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/rejecting-wasm';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO raw_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO raw_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR stateful_guest FROM raw_events
         USING RESOURCE rejecting_guest VERSION 1
         FILE 'processors/filter_even.wasm'
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
-        TO restored_events SET value = value
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        UNPARAMETRIZED
+        TO restored_events SET value = value ON GLOBAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -309,7 +384,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"value":1}
       """
-    When these Plexus commands fail with "wasm processor 'stateful_guest' application state restoration failed (unbranched, resource 'rejecting_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_load_state', saved state revision"
+    When these Plexus commands fail with "wasm processor 'stateful_guest' application state restoration failed (unparametrized, resource 'rejecting_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_load_state', saved state revision"
       """
       RELOCATE WASM PROCESSOR stateful_guest ONTO NODE node-2 IGNORE PREFERENCES;
       """
@@ -340,10 +415,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY inbound SCHEMA event UNBRANCHED;
-      CREATE RELAY outbound SCHEMA event UNBRANCHED;
-      CREATE JUNCTION moving_route FROM inbound UNBRANCHED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -413,10 +488,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY inbound SCHEMA event UNBRANCHED;
-      CREATE RELAY outbound SCHEMA event UNBRANCHED;
-      CREATE JUNCTION moving_route FROM inbound UNBRANCHED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -491,24 +566,24 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY audited SCHEMA audit_entry BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY audited SCHEMA audit_entry PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/restarted-destination';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION audit_route FROM inbound BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION audit_route FROM inbound PARAMETRIZED BY by_tenant
         TO audited SET tenant = input.tenant, audited_id = input.transaction_id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -631,20 +706,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/relocate';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -701,8 +776,8 @@ Feature: Relocating runtime nodes onto a named cluster node
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the command finalization pause on node "node-1" is released
     Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
-    # The refused activation leaves the move's hold to end at its lease, so fresh transactions
-    # show when records reach the moved deduplicator again before repeats are checked.
+    # The refused activation releases the move's hold once each node runs the move, so fresh
+    # transactions show when records reach the moved deduplicator again before repeats are checked.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/relocate"
       """
       {"tenant":"acme","transaction_id":"txn-probe","amount":3}
@@ -770,20 +845,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/relocate';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -886,6 +961,278 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"}
       """
 
+  # The coordinator stalls after the destination confirmed its copy of the deduplicator's state and
+  # before it commits the move, for longer than twice the entity gate deadline. No deadline ends the
+  # move's hold while the coordinator still leads: the records that arrive meanwhile wait at it, so
+  # the deduplicator on its owner never moves past the copy the move installs. Once the move is
+  # committed they reach the deduplicator on its new owner, which knows every key the old one saw.
+  @ownership-state-handoff @shutdown_qualification
+  Scenario: A relocation that commits long after the entity gate deadline keeps its hold and every key the deduplicator saw
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And entity gate deadline is configured as "5s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/late-commit';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION deduped_seen TO deduped;
+      """
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-warmup","amount":1}
+      """
+    And within "20s" the relay subscription receives a payload
+      """
+      "transaction_id":"txn-warmup"
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":10,"tenant":"acme","transaction_id":"txn-1"} | key={"tenant":"acme"}
+      {"amount":20,"tenant":"beta","transaction_id":"txn-1"} | key={"tenant":"beta"}
+      """
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    Then the relay subscription does not receive a payload within "15s"
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
+    And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
+      {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    Then the relay subscription does not receive a payload within "5s"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-3","amount":12}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-3","amount":22}
+      """
+    Then within "15s" the relay subscription receives payloads
+      """
+      {"amount":12,"tenant":"acme","transaction_id":"txn-3"}
+      {"amount":22,"tenant":"beta","transaction_id":"txn-3"}
+      """
+
+  # Leadership moves after the destination confirmed its copy of the deduplicator's state and before
+  # the coordinator commits the move. The new leader ends the hold that the former leader's move
+  # left, and runs the relocation again itself. The former leader's commit, released only afterwards,
+  # must not install its copy: the deduplicator keeps every key it saw, wherever it ran.
+  @ownership-state-handoff @shutdown_qualification @slots_4
+  Scenario: A relocation whose leader loses its leadership before the commit loses no key the deduplicator saw
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And entity gate deadline is configured as "5s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/moved-leadership';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION deduped_seen TO deduped;
+      """
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-warmup","amount":1}
+      """
+    And within "20s" the relay subscription receives a payload
+      """
+      "transaction_id":"txn-warmup"
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":10,"tenant":"acme","transaction_id":"txn-1"} | key={"tenant":"acme"}
+      {"amount":20,"tenant":"beta","transaction_id":"txn-1"} | key={"tenant":"beta"}
+      """
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    And leadership is transferred from node "node-1" to node "node-3"
+    Then within "60s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
+      {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
+      """
+    And within "60s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then within "60s" the background Plexus execution reaches a terminal outcome
+    And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    Then the relay subscription does not receive a payload within "5s"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-3","amount":12}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-3","amount":22}
+      """
+    Then within "15s" the relay subscription receives payloads
+      """
+      {"amount":12,"tenant":"acme","transaction_id":"txn-3"}
+      {"amount":22,"tenant":"beta","transaction_id":"txn-3"}
+      """
+
   @ownership-state-handoff @shutdown_qualification @slots_2
   Scenario: A lost prepare response is reconciled before a later relocation
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
@@ -904,10 +1251,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY inbound SCHEMA event UNBRANCHED;
-      CREATE RELAY outbound SCHEMA event UNBRANCHED;
-      CREATE JUNCTION moving_route FROM inbound UNBRANCHED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -951,10 +1298,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY inbound SCHEMA event UNBRANCHED;
-      CREATE RELAY outbound SCHEMA event UNBRANCHED;
-      CREATE JUNCTION moving_route FROM inbound UNBRANCHED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -999,10 +1346,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY inbound SCHEMA event UNBRANCHED;
-      CREATE RELAY outbound SCHEMA event UNBRANCHED;
-      CREATE JUNCTION moving_route FROM inbound UNBRANCHED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1053,16 +1400,16 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY moving_state SCHEMA state_event BRANCHED BY by_tenant
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge forced-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/forced-state';
       CREATE HTTP ENDPOINT INGESTOR state_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
-        TO moving_state INHERIT ALL BRANCHED BY by_tenant
+        TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -1104,7 +1451,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE SCHEMA state_event ( tenant STRING, id I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY moving_state SCHEMA state_event BRANCHED BY by_tenant
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
@@ -1158,20 +1505,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/relocate';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1204,7 +1551,8 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"amount":10,"tenant":"acme","transaction_id":"txn-1"} | key={"tenant":"acme"}
       {"amount":20,"tenant":"beta","transaction_id":"txn-1"} | key={"tenant":"beta"}
       """
-    When these Plexus commands are executed on the active session
+    When within "20s" every node applies the same schedule records of the active domain, which are captured
+    And these Plexus commands are executed on the active session
       """
       RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 FOLLOW PREFERENCES;
       """
@@ -1226,6 +1574,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       hold duration:
       """
+    And within "20s" every node applies a later record of "deduplicator" "dedup_txns" and no other change of the active domain's schedule records
     When these Plexus commands are executed on the active session
       """
       SHOW CLUSTER STATUS;
@@ -1274,18 +1623,18 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA corridor_event ( id I64 );
-      CREATE RELAY corridor_input SCHEMA corridor_event UNBRANCHED;
-      CREATE RELAY corridor_stage_one SCHEMA corridor_event UNBRANCHED;
-      CREATE RELAY corridor_stage_two SCHEMA corridor_event UNBRANCHED;
-      CREATE RELAY corridor_output SCHEMA corridor_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM corridor_input UNBRANCHED
-        TO corridor_stage_one INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_middle FROM corridor_stage_one UNBRANCHED
-        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_bypass FROM corridor_stage_one UNBRANCHED
-        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM corridor_stage_two UNBRANCHED
-        TO corridor_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY corridor_input SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE RELAY corridor_stage_one SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE RELAY corridor_stage_two SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE RELAY corridor_output SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM corridor_input UNPARAMETRIZED
+        TO corridor_stage_one INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_middle FROM corridor_stage_one UNPARAMETRIZED
+        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_bypass FROM corridor_stage_one UNPARAMETRIZED
+        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM corridor_stage_two UNPARAMETRIZED
+        TO corridor_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1361,13 +1710,13 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA group_event ( id I64 );
-      CREATE RELAY group_input SCHEMA group_event UNBRANCHED;
-      CREATE RELAY group_middle SCHEMA group_event UNBRANCHED;
-      CREATE RELAY group_output SCHEMA group_event UNBRANCHED;
-      CREATE JUNCTION group_head FROM group_input UNBRANCHED
-        TO group_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION group_tail FROM group_middle UNBRANCHED
-        TO group_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY group_input SCHEMA group_event UNPARAMETRIZED;
+      CREATE RELAY group_middle SCHEMA group_event UNPARAMETRIZED;
+      CREATE RELAY group_output SCHEMA group_event UNPARAMETRIZED;
+      CREATE JUNCTION group_head FROM group_input UNPARAMETRIZED
+        TO group_middle INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION group_tail FROM group_middle UNPARAMETRIZED
+        TO group_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_group FROM group_head TO group_tail REQUIRE COLOCATION;
       START;
       """
@@ -1429,16 +1778,16 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA chain_event ( id I64 );
-      CREATE RELAY chain_input SCHEMA chain_event UNBRANCHED;
-      CREATE RELAY chain_first SCHEMA chain_event UNBRANCHED;
-      CREATE RELAY chain_second SCHEMA chain_event UNBRANCHED;
-      CREATE RELAY chain_third SCHEMA chain_event UNBRANCHED;
-      CREATE JUNCTION chain_head FROM chain_input UNBRANCHED
-        TO chain_first INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION chain_partner FROM chain_first UNBRANCHED
-        TO chain_second INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION chain_distant FROM chain_second UNBRANCHED
-        TO chain_third INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY chain_input SCHEMA chain_event UNPARAMETRIZED;
+      CREATE RELAY chain_first SCHEMA chain_event UNPARAMETRIZED;
+      CREATE RELAY chain_second SCHEMA chain_event UNPARAMETRIZED;
+      CREATE RELAY chain_third SCHEMA chain_event UNPARAMETRIZED;
+      CREATE JUNCTION chain_head FROM chain_input UNPARAMETRIZED
+        TO chain_first INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION chain_partner FROM chain_first UNPARAMETRIZED
+        TO chain_second INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION chain_distant FROM chain_second UNPARAMETRIZED
+        TO chain_third INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_first FROM chain_head TO chain_partner PREFER COLOCATION RANK 1;
       CREATE PLACEMENT prefer_second FROM chain_partner TO chain_distant PREFER COLOCATION RANK 1;
       START;
@@ -1543,13 +1892,13 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA split_event ( id I64 );
-      CREATE RELAY split_input SCHEMA split_event UNBRANCHED;
-      CREATE RELAY split_first SCHEMA split_event UNBRANCHED;
-      CREATE RELAY split_second SCHEMA split_event UNBRANCHED;
-      CREATE JUNCTION split_head FROM split_input UNBRANCHED
-        TO split_first INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION split_partner FROM split_first UNBRANCHED
-        TO split_second INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY split_input SCHEMA split_event UNPARAMETRIZED;
+      CREATE RELAY split_first SCHEMA split_event UNPARAMETRIZED;
+      CREATE RELAY split_second SCHEMA split_event UNPARAMETRIZED;
+      CREATE JUNCTION split_head FROM split_input UNPARAMETRIZED
+        TO split_first INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION split_partner FROM split_first UNPARAMETRIZED
+        TO split_second INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_split FROM split_head TO split_partner PREFER COLOCATION RANK 2;
       CREATE PLACEMENT spread_split FROM split_head TO split_partner SUGGEST SEPARATION RANK 1;
       START;
@@ -1598,10 +1947,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA plan_event ( id I64 );
-      CREATE RELAY plan_input SCHEMA plan_event UNBRANCHED;
-      CREATE RELAY plan_output SCHEMA plan_event UNBRANCHED;
-      CREATE JUNCTION plan_route FROM plan_input UNBRANCHED
-        TO plan_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY plan_input SCHEMA plan_event UNPARAMETRIZED;
+      CREATE RELAY plan_output SCHEMA plan_event UNPARAMETRIZED;
+      CREATE JUNCTION plan_route FROM plan_input UNPARAMETRIZED
+        TO plan_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1645,10 +1994,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA noop_event ( id I64 );
-      CREATE RELAY noop_input SCHEMA noop_event UNBRANCHED;
-      CREATE RELAY noop_output SCHEMA noop_event UNBRANCHED;
-      CREATE JUNCTION noop_route FROM noop_input UNBRANCHED
-        TO noop_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY noop_input SCHEMA noop_event UNPARAMETRIZED;
+      CREATE RELAY noop_output SCHEMA noop_event UNPARAMETRIZED;
+      CREATE JUNCTION noop_route FROM noop_input UNPARAMETRIZED
+        TO noop_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1695,17 +2044,17 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE WIRE JSON CODEC reject_event_codec
         FROM WIRE SCHEMA reject_event_wire
         TO SCHEMA reject_event;
-      CREATE RELAY reject_input SCHEMA reject_event UNBRANCHED;
-      CREATE RELAY reject_output SCHEMA reject_event UNBRANCHED;
+      CREATE RELAY reject_input SCHEMA reject_event UNPARAMETRIZED;
+      CREATE RELAY reject_output SCHEMA reject_event UNPARAMETRIZED;
       CREATE VHOST edge reject-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reject_ingress ON edge PATH '/reject';
       CREATE HTTP ENDPOINT INGESTOR listener_ingestor
         FROM reject_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reject_event_codec
-        TO reject_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION reject_route FROM reject_input UNBRANCHED
-        TO reject_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO reject_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION reject_route FROM reject_input UNPARAMETRIZED
+        TO reject_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands fail with "junction 'missing_route' does not exist in domain '{{domain}}'"
@@ -1783,17 +2132,17 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE WIRE JSON CODEC failover_event_codec
         FROM WIRE SCHEMA failover_event_wire
         TO SCHEMA failover_event;
-      CREATE RELAY failover_input SCHEMA failover_event UNBRANCHED;
-      CREATE RELAY failover_output SCHEMA failover_event UNBRANCHED;
+      CREATE RELAY failover_input SCHEMA failover_event UNPARAMETRIZED;
+      CREATE RELAY failover_output SCHEMA failover_event UNPARAMETRIZED;
       CREATE VHOST edge failover-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT failover_ingress ON edge PATH '/failover';
       CREATE HTTP ENDPOINT INGESTOR failover_ingestor
         FROM failover_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING failover_event_codec
-        TO failover_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION failover_route FROM failover_input UNBRANCHED
-        TO failover_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO failover_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION failover_route FROM failover_input UNPARAMETRIZED
+        TO failover_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1856,7 +2205,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA promote_event;
       CREATE SCHEMA promote_tenant ( tenant STRING );
       CREATE PARAMETRIZER promote_by_tenant SCHEMA promote_tenant TTL 5m;
-      CREATE RELAY promote_output SCHEMA promote_event BRANCHED BY promote_by_tenant;
+      CREATE RELAY promote_output SCHEMA promote_event PARAMETRIZED BY promote_by_tenant;
       CREATE KAFKA CLIENT promote_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1867,9 +2216,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE SUSPEND DECODE USING promote_event_codec
         TIMESTAMP NOW
         TO promote_output INHERIT ALL
-        BRANCHED BY promote_by_tenant
+        PARAMETRIZED BY promote_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -1933,10 +2282,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA exclusive_event ( id I64 );
-      CREATE RELAY exclusive_input SCHEMA exclusive_event UNBRANCHED;
-      CREATE RELAY exclusive_output SCHEMA exclusive_event UNBRANCHED;
-      CREATE JUNCTION exclusive_route FROM exclusive_input UNBRANCHED
-        TO exclusive_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY exclusive_input SCHEMA exclusive_event UNPARAMETRIZED;
+      CREATE RELAY exclusive_output SCHEMA exclusive_event UNPARAMETRIZED;
+      CREATE JUNCTION exclusive_route FROM exclusive_input UNPARAMETRIZED
+        TO exclusive_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1981,10 +2330,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus statements are executed on the leader node
       """
       CREATE SCHEMA lease_event ( id I64 );
-      CREATE RELAY lease_input SCHEMA lease_event UNBRANCHED;
-      CREATE RELAY lease_output SCHEMA lease_event UNBRANCHED;
-      CREATE JUNCTION lease_route FROM lease_input UNBRANCHED
-        TO lease_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY lease_input SCHEMA lease_event UNPARAMETRIZED;
+      CREATE RELAY lease_output SCHEMA lease_event UNPARAMETRIZED;
+      CREATE JUNCTION lease_route FROM lease_input UNPARAMETRIZED
+        TO lease_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed through the client on node "node-1"
@@ -2033,17 +2382,17 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE WIRE JSON CODEC abort_event_codec
         FROM WIRE SCHEMA abort_event_wire
         TO SCHEMA abort_event;
-      CREATE RELAY abort_input SCHEMA abort_event UNBRANCHED;
-      CREATE RELAY abort_staged SCHEMA abort_event UNBRANCHED CAPACITY 1;
+      CREATE RELAY abort_input SCHEMA abort_event UNPARAMETRIZED;
+      CREATE RELAY abort_staged SCHEMA abort_event UNPARAMETRIZED CAPACITY 1;
       CREATE VHOST edge abort-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT abort_ingress ON edge PATH '/abort';
       CREATE HTTP ENDPOINT INGESTOR abort_ingestor
         FROM abort_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING abort_event_codec
-        TO abort_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION abort_route FROM abort_input UNBRANCHED
-        TO abort_staged INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO abort_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION abort_route FROM abort_input UNPARAMETRIZED
+        TO abort_staged INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT abort_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -2051,7 +2400,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM abort_staged
         TO abort_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING abort_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2136,12 +2485,12 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE WIRE JSON CODEC wait_event_codec
         FROM WIRE SCHEMA wait_event_wire
         TO SCHEMA wait_event;
-      CREATE RELAY untouched_state SCHEMA wait_event UNBRANCHED
+      CREATE RELAY untouched_state SCHEMA wait_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY untouched_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY untouched_output SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY moved_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY moved_output SCHEMA wait_event UNBRANCHED;
+      CREATE RELAY untouched_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY untouched_output SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY moved_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY moved_output SCHEMA wait_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT wait_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -2151,22 +2500,22 @@ Feature: Relocating runtime nodes onto a named cluster node
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 500ms
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
-        TO untouched_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO untouched_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'untouched_state_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_untouched_state_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
-        TO untouched_state INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION untouched_waiter FROM untouched_input UNBRANCHED
+        TO untouched_state INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION untouched_waiter FROM untouched_input UNPARAMETRIZED
         USING MATERIALIZED STATE untouched_state REQUIRED WAIT
         TO untouched_output INHERIT ALL
         SET source = relay_state.untouched_state.source
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION moved_route FROM moved_input UNBRANCHED
-        TO moved_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION moved_route FROM moved_input UNPARAMETRIZED
+        TO moved_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2217,10 +2566,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA durable_event ( seq I64 );
-      CREATE RELAY durable_input SCHEMA durable_event UNBRANCHED;
-      CREATE RELAY durable_output SCHEMA durable_event UNBRANCHED;
-      CREATE JUNCTION durable_route FROM durable_input UNBRANCHED
-        TO durable_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY durable_input SCHEMA durable_event UNPARAMETRIZED;
+      CREATE RELAY durable_output SCHEMA durable_event UNPARAMETRIZED;
+      CREATE JUNCTION durable_route FROM durable_input UNPARAMETRIZED
+        TO durable_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2284,10 +2633,10 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA state_event;
       CREATE SCHEMA state_tenant ( tenant STRING );
       CREATE PARAMETRIZER state_by_tenant SCHEMA state_tenant TTL 5m;
-      CREATE RELAY moving_state SCHEMA state_event BRANCHED BY state_by_tenant
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY state_by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY reader_input SCHEMA state_event BRANCHED BY state_by_tenant;
-      CREATE RELAY reader_output SCHEMA state_event BRANCHED BY state_by_tenant;
+      CREATE RELAY reader_input SCHEMA state_event PARAMETRIZED BY state_by_tenant;
+      CREATE RELAY reader_output SCHEMA state_event PARAMETRIZED BY state_by_tenant;
       CREATE KAFKA CLIENT state_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -2297,23 +2646,23 @@ Feature: Relocating runtime nodes onto a named cluster node
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 500ms
         ON QUIESCE SUSPEND DECODE USING state_event_codec
-        TO moving_state INHERIT ALL BRANCHED BY state_by_tenant
+        TO moving_state INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR reader_ingestor
         FROM state_kafka TOPIC 'relay_reader_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_relay_reader_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 500ms
         ON QUIESCE SUSPEND DECODE USING state_event_codec
-        TO reader_input INHERIT ALL BRANCHED BY state_by_tenant
+        TO reader_input INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION state_reader FROM reader_input BRANCHED BY state_by_tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION state_reader FROM reader_input PARAMETRIZED BY state_by_tenant
         USING MATERIALIZED STATE moving_state REQUIRED WAIT
         TO reader_output INHERIT ALL
         SET source = relay_state.moving_state.source
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """

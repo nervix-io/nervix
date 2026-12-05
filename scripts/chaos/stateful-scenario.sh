@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster, the baseline graph and the stateful graph
-# are ready. Drives two interleaved concrete branches through a deduplicator, a window processor, a
+# are ready. Drives two interleaved branches through a deduplicator, a window processor, a
 # junction reading materialized relay state, a checkpointed WASM processor and a stateful
 # inferencer, holds the stateful source at an observed durability milestone, composes one fault with
 # that state, and judges every processor's output against the external ledger of what the source
@@ -80,32 +80,30 @@ stateful_fault_seconds() {
 
 # Prints one JSON object naming the owner and replicas of a stateful entity, read from its DESCRIBE
 # answer in FILE. Most kinds print one `owner:` and `replicas:` pair, or one `partition N:` line per
-# partition. DESCRIBE INFERENCER prints one block per execution unit instead: `unit: Single` or
-# `unit: Partition(N)`, then that unit's `owner:` and `replicas:` lines and the state its owner
-# reports. A unit block naming any other unit leaves the entity without an owner.
+# partition. DESCRIBE INFERENCER prints each execution unit's `owner:` and `replicas:` lines, then
+# the state its owner reports: a single unit's unprefixed, as most kinds print them, and a
+# partition's prefixed with its label, as in `partition 2 owner: node-1`. Every kind writes `-` for
+# a unit without an execution node and for one without replicas, and the reader keeps it. A unit
+# labelled as anything but a partition leaves the entity without an owner.
 stateful_entity_placement() {
     jq -Rn --rawfile description "$1" '
         ($description | split("\n")) as $lines
         | [range(0; $lines | length) as $at
-           | ($lines[$at] | capture("^unit: (?<label>.+)$")?) as $block
-           | {label: $block.label,
-              owner: ((($lines[$at + 1] // "") | capture("^  owner: (?<value>.+)$")? | .value) // "-"),
-              replicas: ((($lines[$at + 2] // "") | capture("^  replicas: (?<value>.+)$")? | .value) // "-")}]
-          as $blocks
-        | ($blocks | map(select(.label | test("^Partition\\([0-9]+\\)$"))
-            | {unit: (.label | capture("^Partition\\((?<index>[0-9]+)\\)$") | .index | tonumber), owner, replicas}))
-          as $partition_blocks
-        | ($blocks | map(select(.label == "Single"))) as $single_blocks
+           | ($lines[$at] | capture("^(?<kind>[a-z]+) (?<index>[0-9]+) owner: (?<owner>.+)$")?) as $unit
+           | ($lines[$at + 1] // "") as $next
+           | {kind: $unit.kind, unit: ($unit.index | tonumber), owner: $unit.owner,
+              replicas: (($next | capture("^\($unit.kind) \($unit.index) replicas: (?<value>.*)$")? | .value)
+                         // "")}]
+          as $labelled
+        | ($labelled | map(select(.kind == "partition") | {unit, owner, replicas})) as $partition_units
         | (($lines | map(capture("^partition (?<index>[0-9]+): owner=(?<owner>[^ ]+) replicas=(?<replicas>.*)$")?
-            | {unit: (.index | tonumber), owner, replicas})) + $partition_blocks) as $units
-        | if ($blocks | length) > ($partition_blocks | length) + ($single_blocks | length) then
+            | {unit: (.index | tonumber), owner, replicas})) + $partition_units) as $units
+        | if ($labelled | length) > ($partition_units | length) then
             {units: [], owner: "-", replicas: "-"}
           elif ($units | length) > 0 then
             {units: $units,
              owner: ($units | map(.owner) | unique | if length == 1 then .[0] else "-" end),
              replicas: ($units | map(.replicas) | unique | join(";"))}
-          elif ($single_blocks | length) > 0 then
-            {units: [], owner: $single_blocks[0].owner, replicas: $single_blocks[0].replicas}
           else
             {units: [], owner: ($lines | map(capture("^owner: (?<value>.*)$")? | .value) | first),
              replicas: ($lines | map(capture("^replicas: (?<value>.*)$")? | .value) | first)}
@@ -264,10 +262,10 @@ stateful_checkpoints_committed() {
     local output="$2"
     cli_host="${host}"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSON;' >"${output%.json}.txt" 2>&1 \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' >"${output%.json}.txt" 2>&1 \
         || return 1
-    # The answer is the JSON document after the administration container's own progress lines.
-    sed -n '/^{/,$p' "${output%.json}.txt" >"${output}"
+    sed -n '/^{.*}$/p' "${output%.json}.txt" \
+        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     local active_units=1
     if ((stateful_partitions > 1)); then active_units=2; fi
     # One page must list every branch entry, so a continuation means entries were left unread.
@@ -460,7 +458,7 @@ stateful_recover() {
     stateful_recovered_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
     cli_host="${node_hosts[0]}"
     cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/recovered/cluster-status.txt" 2>&1 || true
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSON;' \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
         >"${case_dir}/recovered/wasm-checkpoints.txt" 2>&1 || true
     stateful_profiles_at "${stateful_profile_milestone}" "${node_hosts[0]}" "${case_dir}/recovered/profiles" || true
 }

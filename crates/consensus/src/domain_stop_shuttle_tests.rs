@@ -5,7 +5,9 @@
 //! - **Owns.** The invariant that the clauses of a stop's requests acting together, an operator's
 //!   `ENFORCE AFTER` against the licensing stop's forced ending, beside a stale owner's ending, a
 //!   completed drain, a `CANCEL` and a late request, commit exactly one ending, which resolves
-//!   exactly the requests held when it applied, in every order their entries apply.
+//!   exactly the requests held when it applied, in every order their entries apply; and the
+//!   invariant that a `CANCEL '<id>'`, an `ENFORCE '<id>'` and the stop's completion acting on one
+//!   request together give it exactly one outcome, which each command's record agrees with.
 //! - **Depends on.** The production command apply, the licensing gate fixture and the Shuttle
 //!   runner.
 //! - **Must not know.** The leader's stop owner, the interconnect or any node's teardown.
@@ -20,7 +22,8 @@ use std::{collections::BTreeSet, time::Duration};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
-    OperatorStopRequest, StopEnding, StopRequest, StopRequestId, Timestamp, WaitLimit,
+    OperationResolution, OperatorStopRequest, StopDomain, StopEnding, StopRequest, StopRequestId,
+    Timestamp, UserName, WaitLimit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -29,8 +32,10 @@ use nervix_primitives::{
 use openraft::{type_config::alias::LeaderIdOf, vote::RaftLeaderIdExt};
 
 use crate::{
-    AppliedConsensusCommand, ConsensusCommand, ConsensusResponse, LogIdOf, StateMachineData,
-    TypeConfig, apply_consensus_command,
+    AppliedConsensusCommand, CommandExecution, CommandExecutionAdmissionPolicy,
+    CommandExecutionEffect, ConsensusCommand, ConsensusResponse, LogIdOf,
+    OperationResolutionOutcome, StateMachineData, StopRequestWithdrawal, TypeConfig,
+    apply_consensus_command,
     licensing::stop_gate_tests::{ephemeral_state, pass_expiry},
 };
 
@@ -273,6 +278,190 @@ fn clauses_acting_together_commit_one_ending() {
             "an enforced ending names a request the stop held"
         );
     }
+}
+
+const WAITING: &str = "operator-waiting";
+const CANCEL_COMMAND: &str = "command-cancel";
+const ENFORCE_COMMAND: &str = "command-enforce";
+
+/// Admits a command that resolves the waiting request and proposes its decision, twice: the
+/// second entry is the retry a resumed leader proposes.
+fn propose_resolution(
+    fixture: &Arc<Mutex<Fixture>>,
+    command: &'static str,
+    resolution: OperationResolution,
+) -> thread::JoinHandle<()> {
+    let fixture = fixture.clone();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            thread::yield_now();
+            let applied = fixture.lock().apply(&ConsensusCommand::ResolveOperation {
+                reference: reference(command),
+            });
+            assert_eq!(
+                applied.response,
+                ConsensusResponse::Applied,
+                "{resolution:?}"
+            );
+        }
+    })
+}
+
+fn applying(command: &str, effect: CommandExecutionEffect) -> CommandExecution {
+    CommandExecution::applying(
+        reference(command),
+        UserName::parse("operator").assured("the literal follows the name rule"),
+        None,
+        [0; 32],
+        Timestamp::from_unix_nanos(1),
+        effect,
+    )
+}
+
+fn record(fixture: &mut Fixture, execution: CommandExecution) {
+    let policy = CommandExecutionAdmissionPolicy::at(
+        Timestamp::from_unix_nanos(1),
+        Duration::from_secs(60),
+        16,
+    );
+    fixture
+        .state
+        .command_executions
+        .insert_admitted(execution, &policy);
+}
+
+fn recorded_outcome(fixture: &Fixture, command: &str) -> OperationResolutionOutcome {
+    fixture
+        .state
+        .command_executions
+        .get(&reference(command))
+        .verified("the check recorded the command")
+        .operation_resolution()
+        .verified("the command proposed its decision before it joined")
+        .clone()
+}
+
+fn commands_and_completion_give_a_request_one_outcome() {
+    let mut fixture = Fixture {
+        state: ephemeral_state(),
+        index: 0,
+        held_at_ending: None,
+        endings: 0,
+    };
+    let mut running = crate::tests::running_domain_state(DOMAIN);
+    running.status = DomainStatus::Running;
+    fixture.apply(&ConsensusCommand::PutDomain {
+        domain: Box::new(running),
+        mutation: None,
+    });
+    fixture.request(operator_request(WAITING, None));
+    record(
+        &mut fixture,
+        applying(
+            WAITING,
+            CommandExecutionEffect::StopDomain {
+                source: "STOP;".to_string(),
+                stop: StopDomain::default(),
+                start_version: 1,
+                withdrawn: None,
+            },
+        ),
+    );
+    for (command, resolution) in [
+        (CANCEL_COMMAND, OperationResolution::Cancel),
+        (ENFORCE_COMMAND, OperationResolution::Enforce),
+    ] {
+        record(
+            &mut fixture,
+            applying(
+                command,
+                CommandExecutionEffect::ResolveOperation {
+                    operation: reference(WAITING),
+                    resolution,
+                    outcome: None,
+                },
+            ),
+        );
+    }
+    let began_at_revision = fixture
+        .state
+        .domains
+        .get(&domain())
+        .verified("the fixture created the domain")
+        .stopping()
+        .verified("the request began the stop")
+        .began_at_revision;
+    let fixture = Arc::new(Mutex::new(fixture));
+    let cancel = propose_resolution(&fixture, CANCEL_COMMAND, OperationResolution::Cancel);
+    let enforce = propose_resolution(&fixture, ENFORCE_COMMAND, OperationResolution::Enforce);
+    let completed = thread::spawn({
+        let fixture = fixture.clone();
+        move || {
+            thread::yield_now();
+            fixture.lock().end(began_at_revision, StopEnding::Completed);
+        }
+    });
+    for participant in [cancel, enforce, completed] {
+        participant.join().assured(PARTICIPANT_JOINS);
+    }
+
+    let fixture = fixture.lock();
+    let state = fixture
+        .state
+        .domains
+        .get(&domain())
+        .verified("the fixture created the domain");
+    let cancelled = matches!(
+        recorded_outcome(&fixture, CANCEL_COMMAND),
+        OperationResolutionOutcome::StopCancelled { .. }
+    );
+    let enforced = matches!(
+        recorded_outcome(&fixture, ENFORCE_COMMAND),
+        OperationResolutionOutcome::StopEnforced { .. }
+    );
+    assert!(
+        !(cancelled && enforced),
+        "a request is never both cancelled and enforced"
+    );
+    let withdrawn = fixture
+        .state
+        .command_executions
+        .get(&reference(WAITING))
+        .verified("the check recorded the STOP")
+        .stop_withdrawal()
+        .cloned();
+    let cancelled_by = cancelled.then(|| StopRequestWithdrawal::Command(reference(CANCEL_COMMAND)));
+    assert_eq!(
+        withdrawn, cancelled_by,
+        "the STOP's record tells whether a command withdrew its request"
+    );
+    match state.stop_ending() {
+        None => {
+            assert!(cancelled, "only a cancel leaves the domain running");
+            assert_eq!(state.status, DomainStatus::Running);
+            assert_eq!(fixture.endings, 0);
+        }
+        Some(ending) => {
+            assert!(!cancelled, "a cancelled request calls its stop off");
+            assert_eq!(state.status, DomainStatus::Stopped);
+            let by_command = ending.ending
+                == StopEnding::Enforced {
+                    by: StopRequestId::Operator(reference(WAITING)),
+                };
+            assert_eq!(by_command, enforced, "the ending is the one that applied");
+            assert_eq!(fixture.endings, usize::from(!enforced));
+        }
+    }
+}
+
+/// A `CANCEL '<id>'`, an `ENFORCE '<id>'`, the retry of each and the stop's own completion reach
+/// the state machine in every order: the request is cancelled, enforced or completed exactly once,
+/// and both commands' records and the STOP's record agree with it.
+#[test]
+fn shuttle_a_cancel_an_enforce_and_completion_give_a_request_exactly_one_outcome() {
+    nervix_model_harness::shuttle::check_interleavings(
+        commands_and_completion_give_a_request_one_outcome,
+    );
 }
 
 /// An operator's `ENFORCE AFTER` and the licensing stop's forced ending acting at the same

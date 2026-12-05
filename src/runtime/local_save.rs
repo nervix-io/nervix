@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 
 use nervix_interconnect::domain_stop::StopDrainStatus;
-use nervix_models::StopCut;
+use nervix_models::StopCuts;
 
 use super::{domain_stop::StopTeardown, *};
 
@@ -58,7 +58,7 @@ pub(in crate::runtime) enum NodeSave {
 /// What a node's save cut: for each domain, the held work whose kind has no saved form yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalSaveReport {
-    pub(crate) cuts: BTreeMap<DomainName, Vec<StopCut>>,
+    pub(crate) cuts: BTreeMap<DomainName, StopCuts>,
 }
 
 /// Where the save of one domain stands between two views of it.

@@ -253,6 +253,7 @@ impl CommandReplyScript {
     fn domain_listing(domain: &DomainName) -> ReplyBody {
         ReplyBody::DomainList(DomainList {
             domains: vec![DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: domain.clone(),
                 status: DomainStatus::Running,
@@ -280,6 +281,8 @@ impl CommandReplyScript {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
     }
 }

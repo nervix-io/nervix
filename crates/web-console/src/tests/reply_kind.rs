@@ -12,8 +12,12 @@ use nervix_client_wire::{
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
     ReadEmitterBatchOutcome, ReadEmitterDisposition, ReplyBodyKind, RequestRejected,
     RequestRejection, SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome,
+    WasmStateBinding,
 };
-use nervix_models::{ClientProducerRefusal, ClientSubmissionOutcome};
+use nervix_models::{
+    ClientProducerRefusal, ClientSubmissionOutcome, DomainNodeRef, ModelKind, ModelName,
+    WasmStateInspectionFormat,
+};
 use strum::IntoEnumIterator as _;
 
 use super::*;
@@ -157,6 +161,20 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
             }
             ReplyBody::Command(Box::new(outcome))
         }
+        ReplyBodyKind::WasmStateRecord => {
+            let name = ModelName::parse("count").assured("the processor name is valid");
+            ReplyBody::WasmStateRecord(Box::new(WasmStateRecord::Started {
+                entity: DomainNodeRef::node_in(tenant, ModelKind::WasmProcessor, name),
+                binding: WasmStateBinding {
+                    resource: ResourceName::parse("counter").assured("the resource name is valid"),
+                    version: 1,
+                    file: "counter.wasm".to_string(),
+                },
+                unit_count: 1,
+                statement: 0,
+                format: WasmStateInspectionFormat::Jsonl,
+            }))
+        }
         ReplyBodyKind::Attach => attached(),
         ReplyBodyKind::Suggest => ReplyBody::Suggest(SuggestOutcome {
             status: SuggestionStatus::Ready,
@@ -174,6 +192,7 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
         ReplyBodyKind::Choice => ready_choice_reply(),
         ReplyBodyKind::DomainList => ReplyBody::DomainList(DomainList {
             domains: vec![DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: domain_name("demo"),
                 status: DomainStatus::Running,
@@ -328,14 +347,28 @@ fn answer_sample(sample: Sample, reply: ReplyBodyKind) -> ClientRequestKind {
         let issued = requests.issue(sample.request(signals));
         let message = sent(requests.accept(issued));
         let kind = ClientRequestKind::from(&message.request);
-        let frame = reply_frame(&Reply {
+        let reply_message = Reply {
             request_id: message.request_id,
             body: reply_of(reply, &message.request),
-        });
+        };
+        let frame = reply_frame(&reply_message);
         let before = Presented::of(signals);
         let lines_before = terminal_text(signals).len();
 
         let step = receive_frame(signals, state, &mut requests, &frame);
+        if kind == ClientRequestKind::Command
+            && let ReplyBody::WasmStateRecord(record) = reply_message.body
+        {
+            assert!(matches!(step, SessionStep::Continue));
+            assert!(requests.in_flight[&message.request_id].awaited.is_some());
+            let lines = terminal_text(signals);
+            assert_eq!(
+                &lines[lines_before..],
+                &[record.json_line()],
+                "the console writes the state record as soon as it arrives"
+            );
+            return kind;
+        }
         if kind.is_answered_by(reply) {
             assert!(
                 !matches!(step, SessionStep::Abandon),

@@ -22,11 +22,11 @@
 )]
 
 use error_stack::ResultExt as _;
-use futures_util::future::Either;
 use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, TransportError};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     remote_ack_owner::RecordStorage,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
@@ -194,6 +194,8 @@ pub(crate) enum RemoteRelayDecodeError {
     MetadataCount { metadata: usize, rows: usize },
     #[error("remote ack count {acks} does not match batch row count {rows}")]
     AckCount { acks: usize, rows: usize },
+    #[error("the routed message position cannot address all {rows} batch rows")]
+    MessageSpan { rows: u64 },
     #[error("subscription fanout payload must not carry remote ack registrations")]
     SubscriptionAcks,
     #[error("failed to decode the remote branch key")]
@@ -643,8 +645,9 @@ impl RemoteDispatcher {
                     }),
                 );
             }
-            // No body was granted. Retain this payload and its ACKs under the held channel gate.
-            // A fresh channel starts at zero, so it can need no further reopening attempt.
+            // No run admitted the batch: none took its body without refusing it. Retain this
+            // payload and its ACKs under the held channel gate. A fresh channel starts at zero, so
+            // it can need no further reopening attempt.
             Err::<RelayAdmitted, _>(error).discarded(
                 "the unopened channel admitted no body; its one fresh-channel attempt supplies \
                  the outcome",
@@ -704,22 +707,24 @@ impl RemoteDispatcher {
         };
         if let Err(error) = dispatch_result {
             self.clear_pending_relay_admission(&registration);
-            if matches!(
-                error.current_context(),
+            match error.current_context() {
+                // The receiver holds nothing of the delivery to cancel or reconcile.
                 RemoteDispatchError::ReceiveBounds { .. }
-            ) {
-                cancellation_guard.disarm();
-                return Err(error);
-            }
-            if matches!(
-                error.current_context(),
-                RemoteDispatchError::GrantRefused {
+                | RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
+                } => {
+                    cancellation_guard.disarm();
+                    return Err(error);
                 }
-            ) {
-                cancellation_guard.disarm();
-                return Err(error);
+                // The receiver's run never opened the channel, so it has nothing to cancel either,
+                // and no run that could decide the delivery answers for it any more.
+                RemoteDispatchError::AdmissionIndeterminate { .. } => {
+                    cancellation_guard.disarm();
+                    channel.slot.reopen_delivery_channel();
+                    return Err(error);
+                }
+                _ => {}
             }
             let Some(receiver_run) = progress.receiver_run() else {
                 // No send started an exchange, so the receiver holds no attempt of this delivery
@@ -803,9 +808,9 @@ impl RemoteDispatcher {
     /// receiver that has not decided yet, and a cancellation that failed in transport while the
     /// receiver stays live, are asked again at the delivery's retry cadence, and each ask keeps the
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
-    /// leaves the cluster, the run that held the attempt ended, or the transport refuses the
-    /// cancellation for good; the delivery's cancellation guard then keeps cancelling it in the
-    /// background.
+    /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
+    /// answers for the channels it never opened, or the transport refuses the cancellation for good;
+    /// the delivery's cancellation guard then keeps cancelling it in the background.
     async fn resolve_failed_relay_admission(
         &self,
         node_id: &ClusterNodeName,
@@ -847,10 +852,17 @@ impl RemoteDispatcher {
                     | RelayAdmissionStatus::Indeterminate),
                 ) => break status,
                 Ok(
-                    RelayAdmissionStatus::Reserved
+                    status @ (RelayAdmissionStatus::Reserved
                     | RelayAdmissionStatus::BodyReceived
-                    | RelayAdmissionStatus::Unknown,
-                ) => {}
+                    | RelayAdmissionStatus::Unknown),
+                ) => {
+                    debug!(
+                        target_node = %node_id,
+                        sequence = delivery.sequence,
+                        ?status,
+                        "a relay cancellation its receiver has not decided is asked again"
+                    );
+                }
                 Err(error) => {
                     if !error.current_context().is_transient() {
                         let report = error
@@ -1071,7 +1083,7 @@ impl RemoteDispatcher {
                     ack_timing: timing,
                     decoded_bytes,
                     delivery,
-                    kind: RelayPayloadKind::SubscriptionFanout,
+                    route: RelayPayloadRoute::SubscriptionFanout,
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
@@ -1114,7 +1126,9 @@ impl RemoteDispatcher {
     /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
     /// again, until a permanent refusal, the receiver leaving the cluster, or `deadline`, the
     /// delivery's admission bound. A definitive sizing refusal returns to the slice owner;
-    /// uncertain attempts still reconcile.
+    /// uncertain attempts still reconcile. A receiver that never opened the delivery's channel ends
+    /// it as indeterminate when an earlier run took the body without deciding it, and leaves it to
+    /// its channel's owner to open another one when no run can have admitted it.
     async fn dispatch_relay_payload(
         &self,
         node_id: &ClusterNodeName,
@@ -1163,12 +1177,16 @@ impl RemoteDispatcher {
                     }));
                 }
                 TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
-                    if unresolved_attempt =>
+                    if progress.undecided_run().is_some() =>
                 {
-                    // A later refusal cannot prove what an earlier interrupted attempt did.
-                    return Err(error.change_context(RemoteDispatchError::Send {
-                        target: node_id.clone(),
-                    }));
+                    // The run that took the batch's body no longer answers for the channel, and this
+                    // one never opened it, so no receiver can tell whether the batch was admitted.
+                    return Err(error.change_context(
+                        RemoteDispatchError::AdmissionIndeterminate {
+                            target: node_id.clone(),
+                            sequence: payload.delivery.sequence,
+                        },
+                    ));
                 }
                 TransportError::RelayGrantRefused(refusal) => RelaySendFailure::Refused(*refusal),
                 transport => {
@@ -1446,8 +1464,8 @@ impl Runtime {
             .pause_remote_relay_admission_if_armed(&payload.domain, branch.as_deref())
             .await;
         let mut admitted = false;
-        let result = match payload.kind {
-            RelayPayloadKind::Routed => {
+        let result = match payload.route {
+            RelayPayloadRoute::Routed(_) => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
                     false,
@@ -1460,7 +1478,7 @@ impl Runtime {
                 )
                 .await
             }
-            RelayPayloadKind::SubscriptionFanout => {
+            RelayPayloadRoute::SubscriptionFanout => {
                 self.handle_remote_subscription_payload_with_admission(
                     payload,
                     routing,
@@ -1472,7 +1490,7 @@ impl Runtime {
                 )
                 .await
             }
-            RelayPayloadKind::Ingress => {
+            RelayPayloadRoute::Ingress => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
                     true,
@@ -1651,7 +1669,7 @@ impl Runtime {
         }
         let key = BranchKey::from_remote_key(std::mem::replace(
             &mut remote.key,
-            nervix_models::RemoteBranchKey::Unbranched,
+            nervix_models::RemoteBranchKey::Unparametrized,
         ))
         .change_context(RemoteRelayDecodeError::BranchKey)?;
         Ok(DecodedRemoteRows { batch, key })
@@ -1747,6 +1765,20 @@ impl Runtime {
                 &remote.relay,
             )));
         }
+        let span = match remote.route {
+            RelayPayloadRoute::Routed(first) => {
+                let rows = decoded.batch.batch().num_rows().arch_into();
+                let span = first
+                    .span(rows)
+                    .ok_or_else(|| Report::new(RemoteRelayDecodeError::MessageSpan { rows }))
+                    .change_context(RuntimeError::decode_remote_relay(
+                        &remote.domain,
+                        &remote.relay,
+                    ))?;
+                Some(span)
+            }
+            RelayPayloadRoute::Ingress | RelayPayloadRoute::SubscriptionFanout => None,
+        };
         let mut watches = Vec::with_capacity(watch_count);
         let mut acks = Vec::with_capacity(remote.acks.len());
         for registration in remote.acks {
@@ -1772,7 +1804,7 @@ impl Runtime {
                 remote.ack_timing,
             );
         }
-        let batch = RelayRecordBatch::from_runtime_batch(
+        let mut batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
@@ -1791,32 +1823,17 @@ impl Runtime {
         // acknowledging admission releases that owner's dispatch permit, so a cluster drain
         // cannot see the batch missing from both nodes. Owner ingress still waits for its gate
         // before entering the owner buffer.
-        let dispatch = if owner_ingress {
-            Either::Left(self.ingest_stream_boundary_message(
-                &remote.domain,
-                &remote.relay,
-                &services,
-                &batch,
-            ))
+        let routed = if owner_ingress {
+            None
         } else {
-            Either::Right(services.inject_remote_message(remote.unit, &batch))
+            Some(services.begin_routed_admission(remote.unit))
         };
-        let dispatch = async {
-            let dispatch = dispatch.await;
-            if dispatch.is_ok() {
-                for ack in batch.acks.iter() {
-                    ack.ack_success();
-                }
-                return Ok(());
-            }
-            for ack in batch.acks.iter() {
-                ack.no_ack("failed to dispatch remote relay message through local runtime");
-            }
-            Err(Report::new(RuntimeError::DispatchRemoteRelay {
-                domain: remote.domain.clone(),
-                relay: remote.relay.clone(),
-            }))
-        };
+        if let Some(span) = span {
+            // A peer can observe admission through a status request before its ACK. Publish the
+            // hold before either path can tell the sender it may release its copy.
+            batch.relay_hold =
+                RelayHeldMessages::admit_routed(services.fanout.held_messages(), span);
+        }
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());
@@ -1828,9 +1845,27 @@ impl Runtime {
                 .fault_injection
                 .pause_remote_relay_dispatch_if_armed(&remote.domain)
                 .await;
-            return dispatch.await;
         }
-        dispatch.await
+        let dispatch = if owner_ingress {
+            self.ingest_stream_boundary_message(&remote.domain, &remote.relay, &services, &batch)
+                .await
+        } else {
+            services.dispatch_routed_message(remote.unit, &batch).await
+        };
+        drop(routed);
+        if dispatch.is_ok() {
+            for ack in &batch.acks {
+                ack.ack_success();
+            }
+            return Ok(());
+        }
+        for ack in &batch.acks {
+            ack.no_ack("failed to dispatch remote relay message through local runtime");
+        }
+        Err(Report::new(RuntimeError::DispatchRemoteRelay {
+            domain: remote.domain,
+            relay: remote.relay,
+        }))
     }
 
     async fn handle_remote_subscription_payload_with_admission(
@@ -1995,8 +2030,14 @@ impl Runtime {
                 dispatcher.local_node_id(),
                 &dispatcher.executor,
             );
-        match RemoteAckWatchCharge::hold(&dispatcher.executor, watches, cancelled, total_timeout)
-            .await?
+        match RemoteAckWatchCharge::hold(
+            &dispatcher.executor,
+            watches,
+            cancelled,
+            total_timeout,
+            self.inner.remote_dispatch.relay_memory_recheck(),
+        )
+        .await?
         {
             RemoteAckWatchHold::Charged(charge) => {
                 Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })
@@ -2231,6 +2272,10 @@ mod properties;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests;
+
+#[cfg(test)]
+#[path = "remote_dispatch_receiver_restart_tests.rs"]
+mod receiver_restart_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "remote_dispatch_shuttle_tests.rs"]

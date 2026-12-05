@@ -38,19 +38,24 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, PositionClass, PropertyDeclaration, PropertyType, RetryPolicy,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm,
+    OptionPresence, PositionClass, PropertyDeclaration, PropertyType, RetryPolicy,
 };
 
 mod config;
 #[cfg(test)]
 mod config_tests;
+mod outcomes;
 
 pub use config::{
     MqttBroker, MqttClientConfig, MqttClientConfigError, MqttPassword, MqttTlsFiles,
     MqttTlsIdentity, MqttTransport,
+};
+pub use outcomes::{
+    MQTT_EMITTER_REASON_CODES, MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttConnectRefusal,
 };
 
 configured_client!(Mqtt: unpooled, config CLIENT_CONFIG, CreateClientMqtt => MqttConfigEntry);
@@ -463,6 +468,9 @@ const MQTT_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclara
 ]);
 
 impl IngestorDeclaration for MqttTopicIngestor {
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] =
+        outcomes::INGESTOR_OUTCOMES;
+
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::None,
         events: crate::DeclaredEvents::NONE,
@@ -472,7 +480,16 @@ impl IngestorDeclaration for MqttTopicIngestor {
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: MQTT_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                // In an acknowledging mode the host takes in unacknowledged only what a quiesce
+                // retained, and each retained publish replays as an ingest group of its own, as
+                // each batch such a mode reads is.
+                flush: IntakeFlush::EachIntakeOfAcknowledgedMode,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Mqtt),
         // A persistent session's broker delivers again every publish a lost connection did not
         // acknowledge, and an acknowledgement is complete once its PUBACK, or at QoS 2 its PUBREC,
@@ -527,6 +544,17 @@ impl IngestorDeclaration for MqttTopicIngestor {
 }
 
 impl MqttTopicIngestor {
+    /// Whether the broker session an instance of `replacement` connects may still hold a
+    /// subscription this input declared and `replacement` does not: both keep their sessions, and
+    /// the topic or the quality of service differs. The clients are not compared, so an instance
+    /// that may share its session with this input's instance of the same index owes a retirement
+    /// whichever client it reaches the broker through.
+    pub fn may_leave_subscription_for(&self, replacement: &Self) -> bool {
+        let persistent = self.session == MqttSession::Persistent
+            && replacement.session == MqttSession::Persistent;
+        persistent && (self.topic != replacement.topic || self.qos != replacement.qos)
+    }
+
     /// The choice a statement that subscribes with `session` at `qos` makes for the declared
     /// option opened by `option`: the two options a requirement of this entity names.
     pub fn subscription_choice(
@@ -828,12 +856,7 @@ impl EmitterDeclaration for MqttTopicEmitter {
                 ty: PropertyType::Bytes,
             },
         ],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "MQTT 5 reason code",
-            form: "a decimal number, the reason code byte of the broker's PUBACK, PUBREC or \
-                   PUBCOMP",
-            example: "135",
-        }),
+        external_code: Some(MQTT_EMITTER_REASON_CODES),
         bounds: MQTT_EMITTER_BOUNDS,
     };
 }

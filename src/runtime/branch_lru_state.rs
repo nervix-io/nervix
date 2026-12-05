@@ -21,7 +21,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
 use super::{
-    BackupBranchLifecycleEntry, BranchInstanceSnapshotEntry, BranchKey,
+    BackupBranchLifecycleEntry, BranchKey, BranchSnapshotEntry,
     native_checkpoint_encoding::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
@@ -160,7 +160,7 @@ pub(super) enum BranchLruSnapshotError {
 }
 
 pub(super) fn encode_branch_lru_snapshot(
-    entries: &[BranchInstanceSnapshotEntry<Option<BranchKey>>],
+    entries: &[BranchSnapshotEntry<Option<BranchKey>>],
 ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
     let snapshot = BranchLruSnapshot {
         entries: entries
@@ -187,8 +187,7 @@ pub(super) fn encode_branch_lru_snapshot(
 
 pub(super) fn decode_branch_lru_snapshot(
     payload: &[u8],
-) -> error_stack::Result<Vec<BranchInstanceSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
-{
+) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError> {
     let snapshot = access_snapshot(payload)?;
     let mut entries = Vec::with_capacity(snapshot.entries.len());
     for (index, entry) in snapshot.entries.iter().enumerate() {
@@ -210,8 +209,7 @@ impl ArchivedBranchLruSnapshotEntry {
     fn instance(
         &self,
         index: usize,
-    ) -> error_stack::Result<BranchInstanceSnapshotEntry<Option<BranchKey>>, BranchLruSnapshotError>
-    {
+    ) -> error_stack::Result<BranchSnapshotEntry<Option<BranchKey>>, BranchLruSnapshotError> {
         let incarnation = self.incarnation.to_native();
         if incarnation == 0 {
             return Err(Report::new(BranchLruSnapshotError::Incarnation {
@@ -220,7 +218,7 @@ impl ArchivedBranchLruSnapshotEntry {
         }
         let key = BranchKey::from_remote_key(self.stored_key()?)
             .change_context(BranchLruSnapshotError::BranchKey { entry: index })?;
-        Ok(BranchInstanceSnapshotEntry {
+        Ok(BranchSnapshotEntry {
             key,
             last_ingestion: self.last_ingestion(),
             incarnation,
@@ -288,7 +286,7 @@ pub(crate) struct LifecycleBranch<'a> {
 
 impl LifecycleBranch<'_> {
     /// The branch with its typed key, which also names its fingerprint.
-    pub(crate) fn typed(self) -> BranchInstanceSnapshotEntry<Option<BranchKey>> {
+    pub(crate) fn typed(self) -> BranchSnapshotEntry<Option<BranchKey>> {
         self.entry
             .instance(self.index)
             .verified("every branch was validated when the lifecycle was read")
@@ -347,8 +345,8 @@ fn key_bits(key: &Option<BranchKey>) -> Vec<u8> {
 /// Asserts that `restored` holds exactly the entries of `expected`, in order, with bit-exact keys.
 #[cfg(test)]
 fn assert_same_entries(
-    restored: &[BranchInstanceSnapshotEntry<Option<BranchKey>>],
-    expected: &[BranchInstanceSnapshotEntry<Option<BranchKey>>],
+    restored: &[BranchSnapshotEntry<Option<BranchKey>>],
+    expected: &[BranchSnapshotEntry<Option<BranchKey>>],
 ) {
     assert_eq!(restored.len(), expected.len());
     for (restored, expected) in restored.iter().zip(expected) {
@@ -367,7 +365,7 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
 ) {
     use meticulous::ResultExt as _;
 
-    let entries = arbitrary.records(|arbitrary| BranchInstanceSnapshotEntry {
+    let entries = arbitrary.records(|arbitrary| BranchSnapshotEntry {
         key: BranchKey::generated_scope(arbitrary),
         last_ingestion: arbitrary.timestamp(),
         incarnation: arbitrary.positive_u64().get(),
@@ -417,7 +415,7 @@ mod tests {
 
     #[test]
     fn lifecycle_snapshot_preserves_the_branch_incarnation() {
-        let entries = vec![BranchInstanceSnapshotEntry {
+        let entries = vec![BranchSnapshotEntry {
             key: None,
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
@@ -436,7 +434,7 @@ mod tests {
     fn lifecycle_snapshot_refuses_an_absent_incarnation() {
         let snapshot = BranchLruSnapshot {
             entries: vec![BranchLruSnapshotEntry {
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],
@@ -460,17 +458,17 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_validated_lifecycle_walks_every_branch_in_order_each_time() {
         let entries = vec![
-            BranchInstanceSnapshotEntry {
+            BranchSnapshotEntry {
                 key: super::super::string_branch_key("tenant", "beta"),
                 last_ingestion: Timestamp::from_unix_nanos(7),
                 incarnation: 3,
             },
-            BranchInstanceSnapshotEntry {
+            BranchSnapshotEntry {
                 key: None,
                 last_ingestion: Timestamp::from_unix_nanos(5),
                 incarnation: 1,
             },
-            BranchInstanceSnapshotEntry {
+            BranchSnapshotEntry {
                 key: super::super::string_branch_key("tenant", "alpha"),
                 last_ingestion: Timestamp::from_unix_nanos(9),
                 incarnation: 8,
@@ -516,7 +514,7 @@ mod tests {
     async fn validating_a_lifecycle_keeps_the_decoder_s_typed_failures() {
         let zero = BranchLruSnapshot {
             entries: vec![BranchLruSnapshotEntry {
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],
@@ -605,8 +603,8 @@ mod tests {
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
             .expect("the current snapshot shape must encode");
-        let invalid_key = decode_branch_lru_snapshot(&payload)
-            .expect_err("a concrete branch key cannot have zero fields");
+        let invalid_key =
+            decode_branch_lru_snapshot(&payload).expect_err("a branch key cannot have zero fields");
         assert!(matches!(
             invalid_key.current_context(),
             BranchLruSnapshotError::BranchKey { entry: 0 }

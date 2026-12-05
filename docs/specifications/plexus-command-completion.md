@@ -387,7 +387,7 @@ client interfaces, with browser-specific behavior covered through the normal bro
 | Incomplete uploads do not invent content | Interrupt before the declared complete body. No completed upload is reported; retrying the identity with the complete body can finish. |
 | Definitions are immediately observable | Create a domain, user, or resource and immediately select, authenticate, or describe through another node. Test a stopped domain and an empty graph. |
 | Lookup initialization is part of creation | After successful hash map creation, immediately query a known key from each node while the domain is stopped. Malformed resource records fail the creating command. |
-| Runtime creation and alteration complete | Immediately use newly created or altered routes after success. Exercise dynamic changes, entity pause, domain pause, and existing concrete branches while preserving unaffected state. |
+| Runtime creation and alteration complete | Immediately use newly created or altered routes after success. Exercise dynamic changes, entity pause, domain pause, and existing branches while preserving unaffected state. |
 | Runtime removal completes | After successful `DROP`, a new observation and a new attempted use see the removal on every relevant node without a cleanup delay. |
 | START waits for source readiness | Hold a remote source before its subscription acknowledgement or listener activation. Once released and `START` succeeds, immediately send through the external source or every configured listener. |
 | STOP waits for remote stopping | Hold remote teardown. Release it and require immediate stopped observation and stopped intake following success, including when this is the last running domain. |
@@ -405,7 +405,7 @@ client interfaces, with browser-specific behavior covered through the normal bro
 | Transport stays active during a long command | Keep a session command pending while exercising keepalives and blocking subscription delivery. Control responses and drain work make progress without a transport-induced deadlock. |
 | Node administration completes | Immediately observe eligibility after cordon changes, destination operation after relocation or drain, and effective remaining membership and ownership after node removal. |
 | No-op and session commands complete their own effect | Immediately use an existing valid object after a no-op, publish after subscription creation, and recreate a subscription after deletion under the current session delivery contract. |
-| Streaming remains asynchronous | Start an empty branched graph with generators, windows, and `REQUIRED WAIT`; command completion does not require inventing branches or data. Existing cadence, delivery, and error-policy scenarios continue to pass. |
+| Streaming remains asynchronous | Start an empty parametrized graph with generators, windows, and `REQUIRED WAIT`; command completion does not require inventing branches or data. Existing cadence, delivery, and error-policy scenarios continue to pass. |
 
 Hold-and-release scenarios use explicit progress gates and bounded waits for named events. They
 must prove response ordering without relying on a short silence window or scheduler timing. The

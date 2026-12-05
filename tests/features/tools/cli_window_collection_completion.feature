@@ -18,28 +18,28 @@ Feature: CLI completion offers the collection aggregates a window route can call
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading ( device STRING, cpu F64 );
       CREATE SCHEMA history ( device STRING, cpu_values <array_type> );
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY histories SCHEMA history UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY histories SCHEMA history UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     And the CLI completion of the word ending each input on node "{{leader}}" offers exactly
-      | input                                                                                                                                                                           | offers                     |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = COLLECT_                                                | COLLECT_ARRAY, COLLECT_VEC |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = collect_                                                | COLLECT_ARRAY, COLLECT_VEC |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 10s DURATION STEP 1s DURATION UNBRANCHED TO histories SET cpu_values = COLLECT_                                             |                            |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 10s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB UNBRANCHED TO histories SET cpu_values = COLLECT_                         | COLLECT_VEC                |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES 10s DURATION STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = COLLECT_                                   | COLLECT_VEC                |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET device = LAST(input.device), cpu_values = list_flatten(COLLECT_      | COLLECT_ARRAY, COLLECT_VEC |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = list_med                                                | list_median                |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = COLLECT_ARRAY(COLLECT_                                  |                            |
-      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = COLLECT_ARRAY(input.cpu) WHERE output.device = COLLECT_ |                            |
-      | CREATE JUNCTION copy FROM readings UNBRANCHED TO histories SET cpu_values = COLLECT_                                                                                            |                            |
-    When the CLI suggests for "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET device = LAST(input.device), cpu_values = COLLECT_A|" on node "{{leader}}"
+      | input                                                                                                                                                                               | offers                     |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = COLLECT_                                                | COLLECT_ARRAY, COLLECT_VEC |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = collect_                                                | COLLECT_ARRAY, COLLECT_VEC |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 10s DURATION STEP 1s DURATION UNPARAMETRIZED TO histories SET cpu_values = COLLECT_                                             |                            |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 10s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB UNPARAMETRIZED TO histories SET cpu_values = COLLECT_                         | COLLECT_VEC                |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES 10s DURATION STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = COLLECT_                                   | COLLECT_VEC                |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = list_flatten(COLLECT_      | COLLECT_ARRAY, COLLECT_VEC |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = list_med                                                | list_median                |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = COLLECT_ARRAY(COLLECT_                                  |                            |
+      | CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = COLLECT_ARRAY(input.cpu) WHERE output.device = COLLECT_ |                            |
+      | CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO histories SET cpu_values = COLLECT_                                                                                            |                            |
+    When the CLI suggests for "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_A|" on node "{{leader}}"
     Then the CLI offers exactly "COLLECT_ARRAY"
-    And the CLI suggestion "COLLECT_ARRAY" applied to "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET device = LAST(input.device), cpu_values = COLLECT_A|" yields "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY"
+    And the CLI suggestion "COLLECT_ARRAY" applied to "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_A|" yields "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY"
     When these Plexus commands are executed on the leader node
       """
-      CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY(input.cpu) ON MESSAGE ERROR LOG;
+      CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY(input.cpu);
       """
     And the CLI executes "SHOW CREATE WINDOW PROCESSOR history;" on node "{{leader}}"
     Then the CLI output contains "collect_array(input.cpu)"

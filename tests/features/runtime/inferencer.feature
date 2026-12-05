@@ -10,8 +10,8 @@ Feature: Inferencer resources
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector <vector_type> );
       CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "inspection_leader"
     When bulk execution on node "{{inspection_leader}}" is saturated
@@ -22,11 +22,10 @@ Feature: Inferencer resources
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <input_tensor_type> = input.vector }
         OUTPUT SCHEMA { "score" <output_tensor_type> }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the background command request has not completed within "2s"
     When bulk execution on node "{{inspection_leader}}" is released
@@ -73,8 +72,8 @@ Feature: Inferencer resources
         TO SCHEMA features;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_feature_source;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_feature_source;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress
         ON edge
@@ -84,21 +83,19 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        BRANCHED BY by_feature_source
+        PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        BRANCHED BY by_feature_source
+        PARAMETRIZED BY by_feature_source
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -128,18 +125,17 @@ Feature: Inferencer resources
       CREATE SCHEMA scored (
         score <score_type>
       );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
         FILE 'models/not_a_model.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error message contains "Protobuf parsing failed" exactly once
 
@@ -176,8 +172,8 @@ Feature: Inferencer resources
         TO SCHEMA features;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_feature_source;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_feature_source;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress
         ON edge
@@ -187,21 +183,19 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        BRANCHED BY by_feature_source
+        PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
         FILE 'models/<model_file>' WORKING MEMORY RELEASED
         INPUTS { "<input_tensor>" <tensor_type>[<input_dimensions>] = input.vector }
         OUTPUT SCHEMA { "<output_tensor>" <tensor_type>[<output_dimensions>] }
-        BRANCHED BY by_feature_source
+        PARAMETRIZED BY by_feature_source
         TO scored
         SET score = <output_tensor>
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Examples:
       | cluster_size | replica_count | vector_type   | score_type    | model_file        | input_tensor | output_tensor | input_dimensions | output_dimensions | tensor_type       | expected_error                       |
@@ -229,18 +223,17 @@ Feature: Inferencer resources
         mask <field_type>
       );
       CREATE SCHEMA scored ( scores <field_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER invalid_batch_schema FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[<features_dimensions>] = input.features, "mask" <tensor_type>[<mask_dimensions>] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[<output_dimensions>] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -262,11 +255,10 @@ Feature: Inferencer resources
         FILE 'model.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <unsupported_tensor_type>[2] = input.features }
         OUTPUT SCHEMA { "scores" <supported_tensor_type>[2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -288,18 +280,17 @@ Feature: Inferencer resources
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( features <field_type> );
       CREATE SCHEMA scored ( scores <field_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER incomplete_bindings FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[BATCH, 2] = input.features }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, 2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -327,18 +318,17 @@ Feature: Inferencer resources
         mask <field_type>
       );
       CREATE SCHEMA scored ( scores <field_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER fixed_dynamic_axis FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[3, 2] = input.features, "mask" <tensor_type>[3, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[3, 2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -379,8 +369,8 @@ Feature: Inferencer resources
       CREATE WIRE JSON CODEC inference_value_codec
         FROM WIRE SCHEMA inference_value_wire
         TO SCHEMA inference_value;
-      CREATE RELAY inference_values SCHEMA inference_value UNBRANCHED;
-      CREATE RELAY inference_results SCHEMA inference_result UNBRANCHED;
+      CREATE RELAY inference_values SCHEMA inference_value UNPARAMETRIZED;
+      CREATE RELAY inference_results SCHEMA inference_result UNPARAMETRIZED;
       CREATE VHOST edge infer-execution-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/value';
       CREATE HTTP ENDPOINT INGESTOR inference_ingestor
@@ -389,9 +379,8 @@ Feature: Inferencer resources
         TIMESTAMP NOW
         TO inference_values
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER observe_execution_time FROM inference_values
         USING RESOURCE inference VERSION 1
@@ -403,11 +392,10 @@ Feature: Inferencer resources
           END
         }
         OUTPUT SCHEMA { "result" <tensor_type>[] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO inference_results
         SET result = result
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inference_results_subscription TO inference_results;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -441,8 +429,8 @@ Feature: Inferencer resources
       CREATE SCHEMA transformed_matrices ( transformed <matrix_type> );
       CREATE WIRE JSON SCHEMA matrices_wire MODE STRICT ( matrix array );
       CREATE WIRE JSON CODEC matrices_codec FROM WIRE SCHEMA matrices_wire TO SCHEMA matrices;
-      CREATE RELAY matrices SCHEMA matrices UNBRANCHED;
-      CREATE RELAY transformed_matrices SCHEMA transformed_matrices UNBRANCHED;
+      CREATE RELAY matrices SCHEMA matrices UNPARAMETRIZED;
+      CREATE RELAY transformed_matrices SCHEMA transformed_matrices UNPARAMETRIZED;
       CREATE VHOST edge infer-matrix-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/matrix';
       CREATE HTTP ENDPOINT INGESTOR matrix_ingestor
@@ -450,20 +438,18 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING matrices_codec
         TO matrices
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER transform_matrix FROM matrices
         USING RESOURCE inference VERSION 1
         FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
         INPUTS { "matrix" <tensor_type>[2, 3] = input.matrix }
         OUTPUT SCHEMA { "transformed" <tensor_type>[2, 3] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO transformed_matrices
         SET transformed = transformed
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -500,8 +486,8 @@ Feature: Inferencer resources
       CREATE SCHEMA scored_sequences ( scores <sequence_type> );
       CREATE WIRE JSON SCHEMA sequences_wire MODE STRICT ( features array, mask array );
       CREATE WIRE JSON CODEC sequences_codec FROM WIRE SCHEMA sequences_wire TO SCHEMA sequences;
-      CREATE RELAY sequences SCHEMA sequences UNBRANCHED;
-      CREATE RELAY scored_sequences SCHEMA scored_sequences UNBRANCHED;
+      CREATE RELAY sequences SCHEMA sequences UNPARAMETRIZED;
+      CREATE RELAY scored_sequences SCHEMA scored_sequences UNPARAMETRIZED;
       CREATE VHOST edge infer-dynamic-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sequence';
       CREATE HTTP ENDPOINT INGESTOR sequence_ingestor
@@ -509,20 +495,18 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sequences_codec
         TO sequences
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_sequence FROM sequences
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[DYNAMIC, 2] = input.features, "mask" <tensor_type>[DYNAMIC, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[DYNAMIC, 2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored_sequences
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -562,8 +546,8 @@ Feature: Inferencer resources
       CREATE SCHEMA scored_sequences ( scores <sequence_type> );
       CREATE WIRE JSON SCHEMA sequences_wire MODE STRICT ( features array, mask array );
       CREATE WIRE JSON CODEC sequences_codec FROM WIRE SCHEMA sequences_wire TO SCHEMA sequences;
-      CREATE RELAY sequences SCHEMA sequences UNBRANCHED;
-      CREATE RELAY scored_sequences SCHEMA scored_sequences UNBRANCHED;
+      CREATE RELAY sequences SCHEMA sequences UNPARAMETRIZED;
+      CREATE RELAY scored_sequences SCHEMA scored_sequences UNPARAMETRIZED;
       CREATE VHOST edge infer-dynamic-batch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sequence';
       CREATE HTTP ENDPOINT INGESTOR sequence_ingestor
@@ -571,9 +555,8 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sequences_codec
         TO sequences
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_sequence_batch FROM sequences
         COLLECT FOR 1h MAX BATCH SIZE 88B
@@ -581,11 +564,10 @@ Feature: Inferencer resources
         FILE 'models/dynamic_batch_score.onnx' WORKING MEMORY RETAINED
         INPUTS { "features" <tensor_type>[BATCH, DYNAMIC, 2] = input.features, "mask" <tensor_type>[BATCH, DYNAMIC, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, DYNAMIC, 2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored_sequences
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -649,9 +631,9 @@ Feature: Inferencer resources
       CREATE SCHEMA audited ( model_score <output_field_type> );
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
-      CREATE RELAY audited SCHEMA audited UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE RELAY audited SCHEMA audited UNPARAMETRIZED;
       CREATE VHOST edge infer-per-message-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -659,24 +641,21 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_messages FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
         FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG
         TO audited
         SET model_score = score
-        FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 16mb;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -735,8 +714,8 @@ Feature: Inferencer resources
         mask array
       );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE VHOST edge infer-batch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -744,9 +723,8 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER batch_score_messages FROM features
         COLLECT FOR 1h MAX BATCH SIZE 48B
@@ -754,11 +732,10 @@ Feature: Inferencer resources
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[BATCH, 2] = input.features, "mask" <tensor_type>[BATCH, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, 2] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -806,7 +783,7 @@ Feature: Inferencer resources
       | 3            | 0             | DENSE TENSOR<F32> | ARRAY<F32, 2>    | ARRAY<F32, 2>     |
 
   @inferencer_branch_batches @deloxide_stress
-  Scenario Outline: Batched inferencer isolates interleaved concrete branches
+  Scenario Outline: Batched inferencer isolates interleaved branches
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
@@ -837,8 +814,8 @@ Feature: Inferencer resources
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-branch-batch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -846,10 +823,9 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER branch_batch_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 512B
@@ -857,11 +833,10 @@ Feature: Inferencer resources
         FILE 'models/batch_score.onnx' WORKING MEMORY RETAINED
         INPUTS { "features" <tensor_type>[BATCH, 2] = input.features, "mask" <tensor_type>[BATCH, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, 2] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -923,9 +898,9 @@ Feature: Inferencer resources
       CREATE SCHEMA preference ( theme STRING, hint STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
-      CREATE RELAY default_preferences SCHEMA preference UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY default_preferences SCHEMA preference UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE VHOST edge infer-default-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -933,23 +908,21 @@ Feature: Inferencer resources
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_defaults FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE default_preferences DEFAULT { theme = "system", hint = "unset" }
         TO scored
         SET score = score,
             theme = relay_state.default_preferences.theme,
             hint = relay_state.default_preferences.hint
-        FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 16mb;
       """
     And these Plexus commands are executed on the leader node
       """

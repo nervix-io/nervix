@@ -15,7 +15,7 @@ Feature: Model alteration quiesce classification
       CREATE WIRE JSON CODEC alter_event_codec
         FROM WIRE SCHEMA alter_event_wire
         TO SCHEMA alter_event;
-      CREATE RELAY alter_events SCHEMA alter_event UNBRANCHED CAPACITY 3;
+      CREATE RELAY alter_events SCHEMA alter_event UNPARAMETRIZED CAPACITY 3;
 
       CREATE ZEROMQ CLIENT alter_sink
         CONFIG {
@@ -29,16 +29,14 @@ Feature: Model alteration quiesce classification
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING alter_event_codec
         TO alter_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER alter_out
         FROM alter_events
         TO alter_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING alter_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

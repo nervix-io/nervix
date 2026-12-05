@@ -388,23 +388,72 @@ pub fn run(options: Options, repository: &Path) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::symlink;
 
-    use meticulous::OptionExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
 
     fn analyzer(target: &Path, version: &str, output: &str, stderr: &str) {
         let path = executable(target);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'cargo-crap {version}'; exit 0; \
-             fi\nprintf '%s' '{output}'\nprintf '%s' '{stderr}' >&2\n"
-        );
-        let ready = path.with_extension("ready");
-        fs::write(&ready, script).unwrap();
-        fs::set_permissions(&ready, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::rename(ready, path).unwrap();
+        let bin = path
+            .parent()
+            .assured("the analyzer is inside its bin directory");
+        fs::create_dir_all(bin).assured("the fixture can create its private bin directory");
+        fs::write(
+            path.with_extension("version"),
+            format!("{CRATE} {version}\n"),
+        )
+        .assured("the fixture can write its version data");
+        fs::write(path.with_extension("report"), output)
+            .assured("the fixture can write its report data");
+        fs::write(path.with_extension("diagnostics"), stderr)
+            .assured("the fixture can write its diagnostic data");
+
+        // Parallel child launches can inherit a write handle before it closes at exec.
+        // Only the data files are written during the tests, so no such handle blocks the script.
+        if !path.is_symlink() {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cargo-crap.sh");
+            symlink(script, path).assured("the private bin directory has no analyzer executable");
+        }
+    }
+
+    #[test]
+    fn fixture_runs_with_its_generated_files_open_for_writing() {
+        let directory = tempfile::tempdir().assured("the test has a private fixture directory");
+        let root = directory.path();
+        let target = root.join("target");
+        let report = r#"{"version":"0.6.1","entries":[]}"#;
+        let warning = "skipped source";
+        analyzer(&target, VERSION, report, warning);
+
+        let program = executable(&target);
+        let bin = program
+            .parent()
+            .assured("the analyzer is inside its bin directory");
+        let entries = fs::read_dir(bin).assured("the fixture created its bin directory");
+        let mut writers = Vec::new();
+        for entry in entries {
+            let entry = entry.assured("the private fixture directory remains readable");
+            let file_type = entry.file_type().assured("the fixture entry still exists");
+            if file_type.is_file() {
+                let writer = fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .assured("the fixture generated this regular file in its private directory");
+                writers.push(writer);
+            }
+        }
+        assert!(!writers.is_empty(), "the fixture generated writable files");
+
+        // A concurrent child can retain these write handles after their parent closes its copies.
+        let mut command = analysis_command(root, &target, &[])
+            .assured("the version probe runs while the generated files have write handles");
+        let result = command.output().assured("the analyzer fixture can run");
+        assert!(result.status.success());
+        assert_eq!(result.stdout, report.as_bytes());
+        assert_eq!(result.stderr, warning.as_bytes());
+        drop(writers);
     }
 
     #[test]
@@ -417,14 +466,17 @@ mod tests {
                 .contains("just install-cargo-crap")
         );
         analyzer(directory.path(), "0.5.0", "", "");
+        let refusal = verified_executable(directory.path())
+            .err()
+            .assured("the version probe refuses the wrong version");
         assert!(
-            verified_executable(directory.path())
-                .unwrap_err()
-                .to_string()
-                .contains("pins 0.6.1")
+            refusal.to_string().contains("pins 0.6.1"),
+            "expected the pinned-version refusal, received {refusal:#}"
         );
         analyzer(directory.path(), VERSION, "", "");
-        assert!(verified_executable(directory.path()).is_ok());
+        let program = verified_executable(directory.path())
+            .assured("the analyzer that reports the pinned version can run");
+        assert_eq!(program, executable(directory.path()));
     }
 
     #[test]

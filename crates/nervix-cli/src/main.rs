@@ -23,6 +23,7 @@
 
 use std::{
     collections::BTreeSet,
+    io::Write as _,
     net::SocketAddr,
     ops::Range,
     path::{Path, PathBuf},
@@ -41,7 +42,7 @@ use nervix_client_core::{
     TransactionLifecycle, TransactionStatus,
 };
 use nervix_dns::{DnsConfiguration, NameServers};
-use nervix_models::{ClusterNodeName, InspectionFormat, Statement};
+use nervix_models::{ClusterNodeName, InspectionFormat, Statement, WasmStateInspectionFormat};
 use nervix_plexus::client_statement::{
     ClientStatement, local_path_fragment, parse_client_statements, parse_upload_resource_query,
 };
@@ -64,6 +65,7 @@ use thiserror::Error;
 
 mod backup;
 mod interrupt;
+mod operation_wait;
 mod restore;
 mod statement;
 mod status;
@@ -618,9 +620,9 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
         return Ok(RunEnd::Completed);
     }
     if let Some(command) = args.command.as_deref()
-        && is_json_inspection_command(command)
+        && let Some(output) = machine_inspection_output(command)
     {
-        run_json_inspection_mode(&args, command).await?;
+        run_json_inspection_mode(&args, command, output).await?;
         return Ok(RunEnd::Completed);
     }
 
@@ -828,27 +830,36 @@ fn refuse_arguments(message: &str) -> ! {
         .exit()
 }
 
-/// A one-shot JSON inspection reserves stdout for exactly one machine-readable document.
-fn is_json_inspection_command(query: &str) -> bool {
-    let Ok(statements) = parse_client_statements(query) else {
-        return false;
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MachineInspectionOutput {
+    Document,
+    WasmLines,
+}
+
+/// Machine-readable inspection reserves stdout for the inspection's public format.
+fn machine_inspection_output(query: &str) -> Option<MachineInspectionOutput> {
+    let statements = parse_client_statements(query).ok()?;
     let [ClientStatement::Server(statement)] = statements.as_slice() else {
-        return false;
+        return None;
     };
-    match statement {
+    let document = match statement {
         Statement::DescribeTransaction(describe) => describe.format == InspectionFormat::Json,
         Statement::ShowRelayMaterializedState(show) => show.format == InspectionFormat::Json,
         Statement::ShowProcessorState(show) => show.format == InspectionFormat::Json,
-        Statement::ShowWasmProcessorState(show) => show.format == InspectionFormat::Json,
+        Statement::ShowWasmProcessorState(show) => {
+            return (show.format == WasmStateInspectionFormat::Jsonl)
+                .then_some(MachineInspectionOutput::WasmLines);
+        }
         Statement::ShowNodes(show) => show.format == InspectionFormat::Json,
         _ => false,
-    }
+    };
+    document.then_some(MachineInspectionOutput::Document)
 }
 
 async fn run_json_inspection_mode(
     args: &Args,
     query: &str,
+    output: MachineInspectionOutput,
 ) -> Result<(), StackReport<ClientError>> {
     let options = match connect_options_from_args(args) {
         Ok(options) => options,
@@ -875,6 +886,9 @@ async fn run_json_inspection_mode(
         EventOutput::Stderr,
         SubscriptionEndPolicy::Continue,
     ));
+    if output == MachineInspectionOutput::WasmLines {
+        return run_wasm_state_json_lines(&client, query).await;
+    }
     let outcome = match client.execute(query).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -908,6 +922,60 @@ async fn run_json_inspection_mode(
     print_node_inspection_diagnostics(&outcome);
     println!("{}", outcome.message);
     Ok(())
+}
+
+async fn run_wasm_state_json_lines(
+    client: &Client,
+    query: &str,
+) -> Result<(), StackReport<ClientError>> {
+    let written = Arc::new(Mutex::new(Ok(false)));
+    let output = written.clone();
+    let outcome = client
+        .execute_with_wasm_state_records(query, move |record| {
+            if output.lock().is_ok() {
+                let line = record.json_line();
+                let mut stdout = std::io::stdout().lock();
+                let result = match writeln!(stdout, "{line}") {
+                    Ok(()) => stdout.flush().map(|()| true),
+                    Err(error) => Err(error),
+                };
+                drop(stdout);
+                *output.lock() = result;
+            }
+        })
+        .await;
+    let wrote_records = match &*written.lock() {
+        Ok(wrote) => *wrote,
+        Err(error) => {
+            return Err(StackReport::new(ClientError::InspectionFailed {
+                message: format!("writing WASM state records failed: {error}"),
+            }));
+        }
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if !wrote_records {
+                print_json_inspection_error("REQUEST_FAILED", &format!("{error:#}"));
+            }
+            return Err(error.change_context(ClientError::Request));
+        }
+    };
+    if outcome.succeeded() {
+        return Ok(());
+    }
+    if !wrote_records {
+        if outcome.state.is_some() {
+            println!("{}", outcome.message);
+        } else {
+            print_json_inspection_error("INSPECTION_REFUSED", &outcome.message);
+        }
+    } else if outcome.state.is_some() {
+        eprintln!("{}", outcome.message);
+    }
+    Err(StackReport::new(ClientError::InspectionFailed {
+        message: outcome.message,
+    }))
 }
 
 fn print_json_inspection_error(code: &str, message: &str) {
@@ -1925,42 +1993,32 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_json_mode_requires_one_complete_inspection_statement() {
-        assert!(is_json_inspection_command(
-            "DESCRIBE TRANSACTION 'tx-1' OPERATION 1 FORMAT JSON;"
-        ));
-        assert!(is_json_inspection_command(
-            "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;"
-        ));
-        assert!(is_json_inspection_command(
-            "SHOW WASM PROCESSOR worker STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;"
-        ));
-        assert!(!is_json_inspection_command(
-            "SHOW WASM PROCESSOR worker STATE;"
-        ));
-        assert!(is_json_inspection_command(
-            "SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;"
-        ));
-        assert!(is_json_inspection_command(
-            "SHOW CORRELATOR settle STATE FORMAT JSON;"
-        ));
-        assert!(is_json_inspection_command(
-            "SHOW INFERENCER running STATE LIMIT 1 FORMAT JSON;"
-        ));
-        assert!(!is_json_inspection_command(
-            "SHOW RELAY events MATERIALIZED STATE FORMAT TEXT;"
-        ));
-        assert!(!is_json_inspection_command("SHOW CORRELATOR settle STATE;"));
-        assert!(!is_json_inspection_command(
-            "SHOW INFERENCER running STATE;"
-        ));
-        assert!(!is_json_inspection_command("DESCRIBE TRANSACTION;"));
-        assert!(!is_json_inspection_command(
-            "DESCRIBE TRANSACTION FORMAT JSON; SHOW TRANSACTIONS;"
-        ));
-        assert!(!is_json_inspection_command(
-            "DESCRIBE TRANSACTION FORMAT JSON; ???"
-        ));
+    fn one_shot_inspection_uses_the_statement_machine_output() {
+        for query in [
+            "DESCRIBE TRANSACTION 'tx-1' OPERATION 1 FORMAT JSON;",
+            "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;",
+            "SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;",
+            "SHOW CORRELATOR settle STATE FORMAT JSON;",
+            "SHOW INFERENCER running STATE LIMIT 1 FORMAT JSON;",
+        ] {
+            assert!(machine_inspection_output(query) == Some(MachineInspectionOutput::Document));
+        }
+        assert!(
+            machine_inspection_output(
+                "SHOW WASM PROCESSOR worker STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSONL;"
+            ) == Some(MachineInspectionOutput::WasmLines)
+        );
+        for query in [
+            "SHOW WASM PROCESSOR worker STATE;",
+            "SHOW RELAY events MATERIALIZED STATE FORMAT TEXT;",
+            "SHOW CORRELATOR settle STATE;",
+            "SHOW INFERENCER running STATE;",
+            "DESCRIBE TRANSACTION;",
+            "DESCRIBE TRANSACTION FORMAT JSON; SHOW TRANSACTIONS;",
+            "DESCRIBE TRANSACTION FORMAT JSON; ???",
+        ] {
+            assert!(machine_inspection_output(query).is_none());
+        }
     }
 
     #[test]
@@ -2607,8 +2665,8 @@ mod tests {
         };
 
         let mut batch =
-            SubscriptionRowsEncoder::unbranched(live_subscription(), &SessionLimits::DEFAULT)
-                .assured("an unbranched batch starts within the limits");
+            SubscriptionRowsEncoder::unparametrized(live_subscription(), &SessionLimits::DEFAULT)
+                .assured("an unparametrized batch starts within the limits");
         for id in [1, 2] {
             batch
                 .push_row(|cells| cells.push_u64(id))
@@ -2654,7 +2712,7 @@ mod tests {
     #[test]
     fn subscription_rows_display_branch_null_and_redaction_from_typed_cells() {
         use nervix_client_core::wire::{
-            RowBranch, ServerEvent as WireEvent, ServerMessage, SessionLimits,
+            RowParametrization, ServerEvent as WireEvent, ServerMessage, SessionLimits,
             SubscriptionRowsEncoder,
         };
         use nervix_models::{FieldName, ParseAsType, SchemaField};
@@ -2665,7 +2723,7 @@ mod tests {
             optional,
             sensitive,
         };
-        let mut batch = SubscriptionRowsEncoder::branched(
+        let mut batch = SubscriptionRowsEncoder::parametrized(
             live_subscription(),
             &SessionLimits::DEFAULT,
             |key| key.push_string("north"),
@@ -2688,7 +2746,7 @@ mod tests {
         else {
             panic!("the frame contains typed subscription rows");
         };
-        let branch = RowBranch::new(
+        let branch = RowParametrization::new(
             nervix_models::ParametrizerName::parse("by_tenant")
                 .assured("the test branch name is valid"),
             vec![field("tenant", ParseAsType::String, false, false)],

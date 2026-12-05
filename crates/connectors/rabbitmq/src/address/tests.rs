@@ -1,3 +1,12 @@
+//! Checks of the broker a RabbitMQ client's `addr` names, through the production reading of it.
+//!
+//! Layer: test harness.
+//! - **Owns.** Addresses of every accepted and refused form, the broker or the refusal each must
+//!   yield, and the generated addresses of the registered property with the broker written into
+//!   them.
+//! - **Depends on.** The address owner, Lapin's URI types and Bolero.
+//! - **Must not know.** A connection, a broker or a resolver.
+
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,

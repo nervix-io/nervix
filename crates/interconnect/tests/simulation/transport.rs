@@ -23,11 +23,10 @@ use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, InterconnectRequest,
     JoinTerms, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope, RelayDelivery, RelayPayload,
-    RelayPayloadKind, RemoteOperationFailure, RemoteOperationSubject, RequestError,
-    RequestSubquota, RuntimeState, StateCheckpointAvailable, StatePlacementEnvelope,
-    StateReplicationAck, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
-    TlsConfigBundle, Transport, TransportClock, TransportEntropy, TransportError,
-    TransportIdentity, TransportOptions,
+    RemoteOperationFailure, RemoteOperationSubject, RequestError, RequestSubquota, RuntimeState,
+    StateCheckpointAvailable, StatePlacementEnvelope, StateReplicationAck, StateSnapshotEnvelope,
+    StateSyncRequest, StateSyncResponse, TlsConfigBundle, Transport, TransportClock,
+    TransportEntropy, TransportError, TransportIdentity, TransportOptions,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelKind, ModelName,
@@ -62,6 +61,8 @@ mod capabilities;
 mod entity_drop;
 #[path = "materialized.rs"]
 mod materialized;
+#[path = "node_loss.rs"]
+mod node_loss;
 #[path = "parameters.rs"]
 mod parameters;
 #[path = "partition_claims.rs"]
@@ -387,7 +388,7 @@ fn state_frame_placement(generation: u64) -> StatePlacementEnvelope {
         kind: ModelKind::WasmProcessor,
         identifier: ModelName::parse("guest").assured("fixture processor is valid"),
         unit: nervix_models::Unit::SINGLE,
-        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
     }
 }
 
@@ -564,11 +565,13 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             channel_incarnation: [49; 16],
                             sequence: 0,
                         },
-                        kind: RelayPayloadKind::Routed,
+                        route: nervix_interconnect::RelayPayloadRoute::Routed(
+                            nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+                        ),
                         domain: DomainName::parse("simulated").assured("fixture domain is valid"),
                         relay: RelayName::parse("records").assured("fixture relay is valid"),
                         unit: nervix_models::Unit::SINGLE,
-                        key: nervix_models::RemoteBranchKey::Unbranched,
+                        key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc,
                         metadata: Vec::new(),
                         acks: Vec::new(),

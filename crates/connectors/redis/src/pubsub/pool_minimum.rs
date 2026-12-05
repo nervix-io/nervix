@@ -6,8 +6,8 @@
 //!   counting the ones publishers have checked out with the idle ones, the signal each pooled
 //!   connection gives that task when it closes, and what the task asks its pool for to restore the
 //!   minimum.
-//! - **Depends on.** `error-stack`, and the primitives boundary's notification and tasks. The pool
-//!   it keeps is behind [`KeptPool`].
+//! - **Depends on.** `error-stack`, the recovery classes, the declared connector name, and the
+//!   primitives boundary's notification and tasks. The pool it keeps is behind [`KeptPool`].
 //! - **Must not know.** Emitters and their publishes, the host's lease, how a connection is opened,
 //!   or the driver's pool internals.
 
@@ -43,6 +43,7 @@ use std::{fmt, future::Future, num::NonZeroU32, pin::pin};
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_models::ConnectorKind;
 use nervix_primitives::{
     sync::{Arc, Notify},
     task::{AbortOnDropHandle, consume_budget, spawn},
@@ -109,7 +110,7 @@ pub(super) struct Restoration {
 pub(super) enum PoolMinimumError {
     /// One of the checkouts did not finish; the cause beneath is the deadline it ran out of or the
     /// connection that failed.
-    #[error("restoring the Redis command pool to its minimum of {minimum} connections failed")]
+    #[error("restoring the {connector} command pool to its minimum of {minimum} connections failed", connector = ConnectorKind::Redis)]
     NotRestored { minimum: NonZeroU32 },
 }
 

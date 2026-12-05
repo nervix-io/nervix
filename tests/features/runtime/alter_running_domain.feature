@@ -22,7 +22,7 @@ Feature: Altering schemas on a running domain
         FROM WIRE SCHEMA running_event_wire
         TO SCHEMA running_event;
 
-      CREATE RELAY running_events SCHEMA running_event UNBRANCHED;
+      CREATE RELAY running_events SCHEMA running_event UNPARAMETRIZED;
 
       CREATE ZEROMQ CLIENT running_event_sink
         CONFIG {
@@ -38,9 +38,8 @@ Feature: Altering schemas on a running domain
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING running_event_codec
         TO running_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER running_event_out
@@ -48,7 +47,6 @@ Feature: Altering schemas on a running domain
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
         FLUSH EACH 30s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -70,7 +68,6 @@ Feature: Altering schemas on a running domain
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       COMMIT;
       """
@@ -109,7 +106,7 @@ Feature: Altering schemas on a running domain
       CREATE WIRE JSON CODEC timeout_event_codec
         FROM WIRE SCHEMA timeout_event_wire
         TO SCHEMA timeout_event;
-      CREATE RELAY timeout_events SCHEMA timeout_event UNBRANCHED;
+      CREATE RELAY timeout_events SCHEMA timeout_event UNPARAMETRIZED;
 
       CREATE ZEROMQ CLIENT timeout_sink
         CONFIG {
@@ -124,16 +121,14 @@ Feature: Altering schemas on a running domain
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timeout_event_codec
         TO timeout_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER timeout_out
         FROM timeout_events
         TO timeout_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING timeout_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -212,11 +207,11 @@ Feature: Altering schemas on a running domain
 
       CREATE RELAY mutable_state
         SCHEMA mutable_event
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY stable_state
         SCHEMA stable_event
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST state_edge http-{{test_id}}-alter-state.example.com;
@@ -230,20 +225,18 @@ Feature: Altering schemas on a running domain
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING mutable_event_codec
         TO mutable_state
         INHERIT ALL
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR stable_ingestor
         FROM stable_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING stable_event_codec
         TO stable_state
         INHERIT ALL
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -326,7 +319,7 @@ Feature: Altering schemas on a running domain
         FROM WIRE SCHEMA rollback_event_wire
         TO SCHEMA rollback_event;
 
-      CREATE RELAY rollback_events SCHEMA rollback_event UNBRANCHED CAPACITY 3;
+      CREATE RELAY rollback_events SCHEMA rollback_event UNPARAMETRIZED CAPACITY 3;
 
       CREATE ZEROMQ CLIENT rollback_sink
         CONFIG {
@@ -342,9 +335,8 @@ Feature: Altering schemas on a running domain
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rollback_event_codec
         TO rollback_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER rollback_out
@@ -352,7 +344,6 @@ Feature: Altering schemas on a running domain
         TO rollback_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING rollback_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

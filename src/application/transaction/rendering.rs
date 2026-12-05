@@ -458,7 +458,7 @@ fn coverage_text(coverage: &ImpactNodeCoverage) -> String {
 fn branches_text(branches: &ConcreteBranchCoverage) -> String {
     let kind = branches.as_ref();
     match branches {
-        ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unbranched => kind.to_string(),
+        ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unparametrized => kind.to_string(),
         ConcreteBranchCoverage::AllOfParametrizer { parametrizer } => {
             format!("{kind} parametrizer={}", parametrizer.as_str())
         }

@@ -204,6 +204,9 @@ violates instead of softening the contract to match today's imports.
   key-version change still refreshes interests, prerequisites and routes without offering a
   membership event. Every server notice carries its semantic kind, and clients and bindings route
   notices by that kind; notice text is display-only.
+- A typed command outcome travels as tables of the session protocol, never as JSON or another
+  document inside a string field or a string cell. The command's text and JSON messages are
+  projections of that one value, and clients and bindings read the typed value, never its rendering.
 - Branch runtime ownership and its relation to scheduling are defined in
   [A branch owns its runtime](#a-branch-owns-its-runtime).
 - Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
@@ -219,7 +222,8 @@ violates instead of softening the contract to match today's imports.
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
   deadlines, keepalive, and body and message caps charged to an executor memory class before the
   bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
-  interconnect's included, and a node-local one waits the declared pause.
+  interconnect's included, and a node-local one waits the declared pause. The replacement for
+  class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
@@ -388,31 +392,39 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   only in the Turmoil build. Timers grant no clock permission: UTC and physical deadlines keep the
   owners `scripts/check_clock_boundaries.py` declares, logical deadlines stay in the domain clock's
   coordinate, and only tests of elapsed-time behavior enable the `test-util` paused clock.
-- **The bounded executor.** Work off the async workers goes through `nervix-execution` with its CPU
-  or storage class, a charged memory class and `Cancellation` checks between bounded units; operator
-  code the node cannot bound (UDF calls, JAQ transformations, ONNX model runs) takes the extension
-  class and password hashing the credentials class. Its worker classes and memory classes are
-  backpressure on machine resources, never a reason to refuse work, requests included. A worker
-  class is a semaphore over its workers, with no queue or setting bounding how many jobs wait: every
-  job waits for a worker in FIFO order and every charge waits for room. Its owner holds back
-  whatever feeds it while it waits, lets its own limit end the wait (a statement's deadline, a
-  request's lifetime, shutdown, a new quiesce) and keeps or re-decides the work. Admission fails
-  only for an operation larger than its whole class, which no wait could hold, and once the executor
-  admits no more work, which its owner treats as its own stop; `try_reserve` and
-  `Reservation::try_grow_to` serve only an optional extra, such as a cache or a row after an
-  inspection page's first, that proceeds without its charge, and within an allowance their miss is
-  never a shortfall that runs the operation again. Nothing waits for room while it holds
-  part of the same class, since a queued charge takes every byte its class frees: an operation takes
-  its whole working set while it holds nothing, as one charge or as an allowance
-  (`Executor::within_allowance`) it draws every charge of that class from without waiting, and a
-  synchronous job that outgrows its charge gives everything back and runs again under the charge it
-  needs (`Executor::run_cpu_growing`). An operation that holds several classes takes them in one
-  order, state-read and restore metadata before bulk. Loss is reserved for cluster disruption
-  ([Planned operations cost backpressure, never
-  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` belongs to the
-  executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
-  by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
-  compilation) is pinned or disabled where the executor already owns that admission.
+- **The bounded executor.** Work off the async workers goes through `nervix-execution` with a
+  charged memory class and `Cancellation` checks between bounded units. Operators' files and
+  non-consensus database calls use the blocking runtime directly. Connector calls acquire a turn on
+  one node-wide FIFO semaphore, with no blocking thread occupied during admission. Consensus owns
+  one ordered lane, and its runtime capacity is protected alongside CPU work. Operator code the node
+  cannot bound (UDF calls, JAQ transformations, ONNX model runs, WASM state renders) runs behind the
+  data-path semaphore, one permit for each CPU, and password hashing behind the password semaphore,
+  one permit; a job waits for a permit holding no thread and runs on a protected blocking thread
+  once granted one. Its worker classes, semaphores and memory classes are backpressure on machine
+  resources, never a reason to refuse work, requests included. A worker class is a semaphore over
+  its workers, with no queue or setting bounding how many jobs wait: every job waits for a worker or
+  a permit in FIFO order and every charge waits for room. Its owner holds back whatever feeds it
+  while it waits, lets its own limit end the wait (a statement's deadline, a request's lifetime,
+  shutdown, a new quiesce) and keeps or re-decides the work. Admission fails only for an operation
+  larger than its whole class, which no wait could hold, and once the executor admits no more work,
+  which its owner treats as its own stop; `try_reserve` and `Reservation::try_grow_to` serve only an
+  optional extra, such as a cache or a row after an inspection page's first, that proceeds without
+  its charge, and within an allowance their miss is never a shortfall that runs the operation again.
+  Nothing waits for room while it holds part of the same class, since a queued charge takes every
+  byte its class frees: an operation takes its whole working set while it holds nothing, as one
+  charge or as an allowance (`Executor::within_allowance`) it draws every charge of that class from
+  without waiting, and a synchronous job that outgrows its charge gives everything back and runs
+  again under the charge it needs (`Executor::run_cpu_growing`). An operation that holds several
+  classes takes them in one order, state-read and restore metadata before bulk and before it opens a
+  bulk stream, and charges what it keeps while a later step waits for memory to the class it takes
+  first. Loss is reserved for cluster disruption ([Planned operations cost backpressure, never
+  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` and
+  `task::spawn_blocking_on` belong to the executor's dispatch owner. It uses `task::spawn_blocking`
+  for ordinary I/O and admitted connector jobs, with the consensus lane using the selected blocking
+  primitive in modeled builds. `block_in_place` belongs to no file by default. An embedded engine's
+  own parallelism (ONNX Runtime's threads, WASM parallel compilation) is pinned or disabled where
+  the executor already owns that admission. See [Node memory and CPU](#node-memory-and-cpu) for the
+  replacement of the memory and worker classes.
 - **Memory admission.** Work takes the memory it needs one step ahead of spending it, at an
   admission that holds nothing and waits for room until its owner's own limit ends the wait (the
   caller's deadline); only a size the class could never hold is refused, at once
@@ -425,7 +437,8 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   received before its bytes, and from the charge rule of the owner that spends them, never from a
   guessed factor or cap; a derived size keeps its invariant executable, as related constants do
   ([Panics and recovery](#panics-and-recovery)), and work without an exact size proceeds in bounded
-  units under backpressure.
+  units under backpressure. [Node memory and CPU](#node-memory-and-cpu) defines admission after the
+  transition from classes.
 - **Exact permissions.** Any other file naming `spawn_blocking` or `block_in_place`, or creating a
   thread through `thread::{spawn, Builder, scope, spawn_detached}` or `unmodeled::thread::Builder`,
   lists exactly those items in `crates/primitives/blocking-permissions.toml` with its owner, why it
@@ -439,7 +452,8 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   assertion relies on; the browser console takes its `futures` channel, `select!` and abort handles
   from `unmodeled::futures` this way. Nothing is exempt, neither tests, models, harnesses,
   `cfg(test)` modules, inactive branches nor authored macros, and unlisted uses, unused entries,
-  nonexistent items and directory, glob or ungoverned-file entries all fail.
+  nonexistent items and directory, glob or ungoverned-file entries all fail. See [Node memory and
+  CPU](#node-memory-and-cpu) for the change to `spawn_blocking` ownership.
 - **No ambient atomics.** A selected atomic belongs to the model execution that constructs it: never
   in a `static`, directly or wrapped, or a `thread_local!`, and never built in a const context,
   which Loom does not support. Process-wide state moves onto the owner whose lifetime it has, such
@@ -536,6 +550,14 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - [Transaction Quiescence And Impact Inspection](docs/src/transaction-quiescence.md): transaction
   operation or step impact, affected topology, preview identity or freshness, actual engagement,
   report persistence, inspection presentation.
+- [State Inspection](docs/src/state-inspection.md): the `SHOW ... STATE` family and every other read
+  of runtime state through the `StateInspection` envelope, `DESCRIBE LICENSE` included: what each
+  kind reads and from which source, owner routing and read origins, counts, sections and metadata
+  sections, continuations and their fences, the typed refusals, the inspection bounds and their
+  memory admission, sensitivity and withheld guest state, the guest's description of its state, and
+  adding a readable state, section, count or bound. [Client Session
+  Protocol](docs/src/client-session-protocol.md#state-inspection-envelope) keeps the envelope's wire
+  form and [Cluster Interconnect](docs/src/interconnect.md) the page operations.
 - [Domain Clock](docs/src/domain-clock.md): the domain-clock architecture, domain architecture that
   changes how time is established, propagated or consumed, and how a client session attaches to and
   follows a domain clock, including a receiver node's attachment to its clock authority.
@@ -556,7 +578,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   programs and their prepared artifacts, the runtime bridge and execution context, scalar operands,
   selected-row execution of conditional arms, row and batch errors, kernel selection and SIMD use,
   function-family implementations, list conversions and kernels, injected functions, window
-  aggregation and sketches, and retained sequence representation, bounds and recovery.
+  aggregation and sketches, retained sequence representation, bounds and recovery, and adding an
+  internal type or a function.
   [Expression Functions](docs/src/filter-map-functions.md) owns every public function contract.
 - [SIMD Kernels](docs/src/simd-kernels.md): kernel ownership, dispatch or build targets, arithmetic
   or bitmap contracts, byte scanning, typed run execution, scalar/level qualification, SIMD
@@ -564,8 +587,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - [Wire Schema Binding](docs/src/wire-schema-binding.md): a wire format's vocabulary and its Models,
   how a wire type binds internal types, codec `ENCODE` rules, a schemaful codec's decoder, encoder
   or the value model it decodes through, value fidelity, and the stored shapes and canonical text a
-  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements and
-  the public binding table.
+  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements, the
+  internal types and the public binding table.
 - [Resource Versions And Bindings](docs/src/resource-versions.md): the resource catalog, upload
   installation or replication, version resolution, how a binding is validated, classified, pinned or
   loaded, `REBIND RESOURCE`, the HTTPS listener's certificate installation.
@@ -652,7 +675,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Graphs without loops
 
 - A domain's graph has no loops: data never comes back to a relay it already passed, whether it
-  travels along a route, an `ON MESSAGE ERROR SEND TO` route or an `ON CORRELATION TIMEOUT SEND
+  travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
@@ -700,8 +723,14 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Types and sensitivity
 
 - All schemaful operations are exact-type operations. Implicit casts, parsing, stringification,
-  numeric widening or narrowing, datetime/string interchange and wire/internal coercions are
-  forbidden.
+  numeric widening or narrowing, datetime/string and duration/number interchange and wire/internal
+  coercions are forbidden.
+- Every boundary an internal type reaches (a codec, a function family, a client binding, a guest or
+  UDF signature, a connector's mapped value, a stored or peer shape) either carries it in a
+  representation the boundary declares or refuses it when the statement is created, with a typed
+  error naming the field. A statement that creation accepted never fails at run time because a path
+  forgot the type. A change that adds such a boundary, or a type, follows [Adding An Internal
+  Type](docs/src/vm-functions.md#adding-an-internal-type).
 - Scalar operators and scalar functions use their declared scalar operands. Computation on
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
@@ -714,29 +743,34 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
-- Multiple ordinary inputs to one processor reference the same declared schema Model, and they share
-  the exact parametrizer or are all unbranched. Correlators apply the same rule independently to the
-  left and right sides.
+- Multiple ordinary inputs to one processor reference the same declared schema Model, and they
+  share the exact parametrizer or are all unparametrized. Correlators apply the same rule
+  independently to the left and right sides.
 
 ### Wire schemas
 
 - A wire type names a representation its format actually has, never a Nervix type, and a format
   declares no wire type that no internal type can bind.
-- A wire type binds exactly the internal types whose every value its representation carries and
-  returns unchanged. The exact-type rule above admits no other binding: AVRO `int` binds only `I32`
-  and `long` only `I64`.
-- A text interchange of a non-text internal type, a `DATETIME` as RFC 3339 text or `BYTES` as
-  base64 text, is an explicit `ENCODE` rule on the codec. The rule declares the representation its
-  pair of wire type and internal type already fixes and selects no alternative; a value the format
-  carries natively takes no rule.
+- A wire type binds an internal type only through a representation that returns every value it
+  carries unchanged. The exact-type rule above admits no widening or narrowing binding: of the
+  integer types, AVRO `int` binds only `I32` and `long` only `I64`.
+- An interchange of a non-text internal type, as text or as a number of a unit, is an explicit
+  `ENCODE` rule on the codec, and a value the format carries natively takes no rule. A rule may
+  select among the representations its internal type declares: `DATETIME` and `BYTES` keep their
+  single rules, RFC 3339 text and base64 text, while a `DURATION` travels as ISO 8601 text under
+  `ISO8601` or as a number of a unit under `NANOS`, `MICROS`, `MILLIS` or `SECONDS`. A
+  representation that cannot carry every value refuses the values it cannot carry, or rounds them
+  only under a rounding word the rule writes, `ROUND`, `CEIL` or `FLOOR`; nothing is changed
+  silently.
 - An AVRO array declares its item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY` and `VEC` levels, while JSON and CBOR arrays stay bare. Every element binds by the scalar
   rule of its innermost type, under the list field's `ENCODE` rule.
-- A format's decoder and encoder work from the validated pair of wire type and internal type, and
-  never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header
-  and the consensus keyspace namespace in the same change. A new wire type or rule lands with its
-  binding-matrix entry, a public scenario and its generator, as the checklist in [Wire Schema
+- A format's decoder and encoder work from the validated pair of wire type and internal type, with
+  the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
+- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
+  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+  wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
+  checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.
 
 ### Construction
@@ -759,11 +793,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 ### Branches
 
-- Unbranched execution is an absent branch key; a concrete branch key is non-empty and typed. Never
-  encode unbranched execution with an empty string, empty map, zero-field schema, synthetic root
-  branch or reserved user identifier.
+- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
+  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
+  or reserved user identifier.
 - Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unbranched or constructs a key for a
+- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
   named parametrization distinct from every input relay's. Equal key schemas or values still
   require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
@@ -773,10 +807,10 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
 - Normal processors never subscribe to a mixed logical relay, combine branch keys, share mutable
-  processing state across branches, or publish through a fallback that bypasses concrete branch
+  processing state across branches, or publish through a fallback that bypasses branch
   routing.
 - Error routes preserve the branch in which the failed operation executed, and their target relay
-  has the same exact parametrizer; ingestor errors are unbranched.
+  has the same exact parametrizer; ingestor errors are unparametrized.
 
 ### A branch owns its runtime
 
@@ -819,7 +853,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 
 ### Flush and route errors
 
-- `FLUSH` and `ON MESSAGE ERROR` are route-local contracts; a general or global error policy is
+- `FLUSH` and error arms are route-local contracts; a general or global error policy is
   node-wide.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
@@ -833,10 +867,18 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   anywhere in the domain, an entity gate, a drain, a stop or a backup. On an overloaded machine it
   may leave slightly after the bound. Early delivery is perfectly fine and correct behavior, never
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
-- Message errors are structured and carry a stable reference, code, operation, affected fields,
-  timestamp and non-sensitive message. Error handlers may inspect the original eligible input, the
-  exact captured materialized-state snapshot and an all-optional `partial_output` view.
-- Error handling never recursively invokes the same policy when constructing the error record fails.
+- Message errors are structured and carry a stable reference, class, operation, affected fields,
+  timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
+  captured materialized-state snapshot and an all-optional `partial_output` view.
+- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
+  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
+  covers the error and whose condition holds runs, an arm no error can reach is refused before the
+  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
+  way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
+  the outcomes.
+- Error handling never recurses: an arm that fails is reported, its row is not acknowledged, and no
+  arm is offered that failure.
 
 ### Connector envelopes and subscriptions
 
@@ -890,21 +932,23 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   forgets, refuses or invalidates work or that bookkeeping when it fills, and work fails only when
   its own captured deadline passes or the cluster is disrupted. An existing limit that loses,
   forgets or refuses work in place of backpressure is a defect recorded on ClickUp, never extended
-  or copied.
+  or copied. [Node memory and CPU](#node-memory-and-cpu) specifies the replacement for class-based
+  charging, capacity refusals and held deliveries.
 - Control commands are answered apart from data-plane work. Commands (lifecycle steps, checkpoints,
   handoffs, resets, partition-move steps, inspections, stops) are light, rare and time-sensitive;
   data work is heavy and backpressured. A command never triggers heavy work by blocking the answers
   to its owner's other commands, and never refuses that work to stay responsive: the heavy work a
   command needs runs on the owner's data side, and the command is answered when that work completes
   while the owner keeps answering its other commands. New owners serve the two planes from separate
-  tasks. A loop that still serves both runs the heavy work a command needs as an attempt that runs
-  alone while it makes progress and answers commands beside it while it waits for capacity.
+  tasks. A loop that still serves both runs the heavy work a command needs on a task of its own that
+  reports back to the loop, which holds back only what that work changes, or as an attempt that
+  runs alone while it makes progress and answers commands beside it while it waits for capacity.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#control-commands-beside-data-work)
   owns the rule and names the loops that still serve both planes.
 - In async code, a loop whose body performs async work calls
   `nervix_primitives::task::consume_budget().await` once per iteration, near the top of the body.
 - State that changes for every record, row, batch, remote frame or acknowledgement has exactly one
-  mutable owner: a task, a concrete branch, a delivery channel or an ingestor attempt. The owner keeps
+  mutable owner: a task, a branch, a delivery channel or an ingestor attempt. The owner keeps
   it in ordinary collections and uses their `entry` API freely; exclusive ownership does not pin the
   task to an operating-system thread. Other tasks observe it only through an immutable value the
   owner publishes when it changes, never through the owner's collection.
@@ -921,6 +965,84 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   and whose accesses stay off recurring data-plane paths. State one owner mutates stays in an
   ordinary collection that owner holds.
 
+### Node memory and CPU
+
+[EPIC: Node memory and CPU](https://app.clickup.com/t/86bd821ec) defines the transition to these
+rules. They govern new work now. The class-based rules elsewhere in this file describe the
+mechanisms still in service. Each removal task updates the passages that describe its mechanism
+in the same change.
+
+- **One total.** A node accounts for everything its graphs hold in one total. It includes work in
+  motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
+  a limit on that total. The embedded database stays outside it.
+- **Four extras.** The Data Completion Extra lets accepted work finish. The Transfer Extra covers
+  transfer bytes on both nodes, including copies of state. The Emitting Extra supports sends to
+  external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
+  Data Completion Extra are full, and capturing and saving state and unprocessed input locally.
+  Work can reserve above Data within the unused allowance of its kind. Every reservation counts
+  in the same total, and using one extra leaves the others' allowance available. As memory frees,
+  the use of the extra taken first shrinks first. An extra admits no work of its own and never
+  sets the size of a batch or buffer.
+- **Admission order.** Work this node has accepted comes first, then a batch arriving from another
+  node, then what a source brings in, including an ingestor's read or a generator's output. While
+  the total is above Data, freed memory goes to no request without an extra. A query's input
+  batch counts like any other retained batch. Its request uses the Emitting Extra, and the rows
+  that return are accepted work eligible for the Data Completion Extra.
+- **At the limit.** Work waits for room. An ingestor stops reading and an endpoint's request
+  waits. Each transport determines what happens to input it cannot hold while Nervix stops
+  reading. Nervix never drops, rejects or fails work because memory is short. A wait for memory
+  has no time limit and engages no `ON QUIESCE` mode.
+- **A point of rest.** Work holding memory may wait for more only before it makes an effect
+  visible, where it can withdraw its request and be put down. A planned move carries that input
+  with the unit and a stop saves it as unprocessed input.
+- **Control-plane memory.** Its buffers and channels have declared capacities. Control work has
+  no memory pool, no reserve and no memory-admission backpressure.
+- **Outside Data.** Every buffer outside the total has a declared bound. The node declares no
+  reserve. Driver and listener buffers count in the total where Nervix supplies the buffer or
+  holds the read back. Otherwise their owner sets a bound through the component's configuration.
+  Database write buffers keep their database bounds. Operator bulk work streams in bounded
+  chunks and reserves in Data for memory that grows with the state or archive.
+- **Deliveries between nodes.** The sender names the size in the stream head. The receiver
+  reserves room in Data before reading the body. The transport holds the sender back on that
+  stream while other streams, including messages that free memory, can progress. The node sets
+  no limit of its own on the largest delivery.
+- **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
+  runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
+  `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control
+  semaphore for heavy control work such as compiling a statement. Connector-related blocking
+  calls that use little CPU use `spawn_blocking` behind the node's connector semaphore. Other
+  blocking calls use plain `spawn_blocking`. Consensus storage keeps its writes ordered on one
+  lane of its own.
+
+**Defaults.** Each value can be set explicitly. A node whose memory is unknown requires an
+explicit size at startup and reports the setting to supply. An unknown CPU count gives the
+data-path semaphore one permit.
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| Data and the four extras together | 70% of the node's memory | The most the node's graphs can hold |
+| Data | 80% of that combined budget | The total for requests without an extra |
+| Each extra | 5% of that combined budget | How far its kind of work can take the total above Data |
+| Data-path semaphore | One permit per CPU | Concurrent data-path CPU work that cannot yield |
+| Password semaphore | One permit | Concurrent password work |
+| Control semaphore | One permit | Concurrent heavy control-plane CPU work that cannot yield |
+| Connector semaphore | Half the blocking pool's thread ceiling | Concurrent connector-related blocking calls |
+
+**Transition.** The mechanisms below are still present. Each is debt until its removal task lands.
+Never extend, copy or cite one as precedent. New work adds no memory pool, memory class, worker
+class or control-plane charge to a pool. The rules above on waiting and declared buffer bounds
+apply throughout the transition.
+
+| Current mechanism | Removed by |
+| --- | --- |
+| The `relay` and `intake` memory pools | [Node Memory 05](https://app.clickup.com/t/86bd821rz) |
+| The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
+| The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
+| The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
+| The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
+| The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
+| Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
+
 ### Branch-local runtime state
 
 - A branch-local runtime state kind, state a placement names by its branch, joins the shared
@@ -933,6 +1055,21 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
   Recovery](docs/src/wasm-state.md) owns.
 
+### State inspection
+
+- A relay's materialized rows and the state each stateful processor keeps for its branches are
+  readable through the one typed `StateInspection` envelope by the entity's
+  `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
+  generation or a copy its branch task makes between two batches, selects and bounds the page
+  before it crosses the interconnect, redacts it exactly as a subscription would, never carries a
+  guest-state value, and fences its continuation to the cut it read. A read never changes the state
+  it reads, refreshes an expiry, emits, or holds up the work that changes the state.
+- A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
+  envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
+  [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State
+  Inspection](docs/src/state-inspection.md#guarantees-and-limits) names the state no statement reads
+  yet and the state that stays outside inspection by decision.
+
 ### Inference
 
 - Every inferencer runs through one implementation: the model runs once for each admitted batch,
@@ -943,6 +1080,15 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
+
+### WASM guest ABI
+
+- Every export the host resolves on a guest is required, and a module without one fails
+  instantiation rather than falling back to a host default. A change that adds an export adds in the same change
+  its default in the Rust SDK's `Processor` trait and export macro, the export in the [Go
+  sketch](docs/src/wasm-processor-guests.md#go-sketch) and the Rust and Go example guests, and the
+  WAT fixtures that instantiate a guest. [WASM Processor Guests](docs/src/wasm-processor-guests.md)
+  owns the ABI.
 
 ### Domains and external systems
 
@@ -1278,7 +1424,7 @@ at `tests/`, depends on `httparse`.
   the exact error type or return contract, naming the actual behavior and never inherited from an
   enclosing callable, module or package; no numeric allowance replaces it ([Errors And
   Diagnostics](docs/src/errors-and-diagnostics.md)).
-- Text naming a concrete branch uses the runtime's `BranchScope`, the key's fingerprint, never its
+- Text naming a branch uses the runtime's `BranchScope`, the key's fingerprint, never its
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 
@@ -1379,9 +1525,12 @@ at `tests/`, depends on `httparse`.
   declared inside the function when their use stays there and at module level otherwise; a type
   alias for a tuple is not a name for its elements.
 - Internal runtime, application, persistence and domain-clock time uses semantic datetime or
-  timestamp types, never raw Unix integers. Nanosecond Unix integers are boundary representations
-  for serialization, public or cross-node protocols and Arrow timestamp arrays, converted to typed
-  timestamps immediately after decoding and back only at the boundary.
+  timestamp types, never raw Unix integers. A length of time in a Model, a plan or a public value is
+  a `DURATION` or a typed duration, never a bare integer with an unwritten unit; a clause's fixed
+  duration may stay the text its statement wrote, read only by the vocabulary's one duration parser.
+  Nanosecond integers, since the Unix epoch or of elapsed time, are boundary representations for
+  serialization, public or cross-node protocols and Arrow timestamp and duration arrays, converted
+  to the typed value immediately after decoding and back only at the boundary.
 
 ### Collections, conversions and sharing
 
@@ -1422,14 +1571,14 @@ at `tests/`, depends on `httparse`.
 ## Architecture Rules and the Debt Ratchet
 
 [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) owns the complete
-contract matrix, the eleven source-contract annotations, source and compiler scope,
+contract matrix, source-contract annotations, source and compiler scope,
 report identity and reuse, the analysis toolchain and its upgrade, qualification and its CI
 selection, what each form of evidence establishes, and the workaround audit and its review limits.
 
 ### Source contracts
 
 Real Nervix compiler diagnostics, across the complete declared configuration matrix, check Model
-consumption, language dependencies, recurring cluster awaits, node identities, installation state,
+consumption, language and connector dependencies, recurring cluster awaits, node identities, installation state,
 synchronization, failure signatures, discarded outcomes, canonical panic APIs, report-bearing
 tracing fields, integer and `Duration` clamped arithmetic, `Option` and `Result` adapter control
 flow, [numeric policy outside declared settings](#node-settings), [branch collection

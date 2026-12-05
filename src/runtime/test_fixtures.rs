@@ -25,12 +25,12 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BranchSelection, ClusterNodeIncarnation,
-    ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace,
-    DomainState, DomainStatus, ErrorPolicies, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, MessageErrorPolicy, ModelKind, ModelName, OutputBranch,
-    ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedBranching,
-    ScheduledNode, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
+    CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
+    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
+    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
+    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -53,9 +53,40 @@ use crate::{
     },
 };
 
+/// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
+/// a test of the unit's lifecycle commands alone.
+pub(super) fn scheduled_unit_without_reads(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
+    let (reads, _unread) =
+        mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
+}
+
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
+
+/// A runtime with the host's resolver installed, as every node's runtime has one.
+pub(super) async fn runtime_with_dns() -> Runtime {
+    let dns = nervix_dns::DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .expect("the host's resolver configuration should load");
+    let environment = RuntimeEnvironment {
+        dns: Some(dns),
+        ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+    };
+    Runtime::with_environment(environment, RuntimeSettings::default())
+        .expect("a runtime without persistence builds")
+}
 
 pub(super) fn named<N>(raw: &str) -> N
 where
@@ -182,8 +213,8 @@ pub(super) fn window_outputs(relay: &str, set: &str) -> ProcessorOutputs {
         relay: named(relay),
         construction: construction(set),
         flush_policy: None,
-        message_error_policy: MessageErrorPolicy::Log,
-        branch: None,
+        error_arms: ErrorArms::NONE,
+        parametrization: None,
     }])
 }
 
@@ -253,12 +284,6 @@ pub(super) fn branch_key(
         .into()
 }
 
-pub(super) fn concrete_branch_key(
-    fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>,
-) -> BranchKey {
-    branch_key(fields).expect("test branch key must be concrete")
-}
-
 pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
@@ -274,7 +299,7 @@ pub(super) fn branch_lifecycle_snapshot(
 ) -> PersistedRuntimeStateEntry {
     let mut entries = Vec::new();
     for key in branches {
-        entries.push(BranchInstanceSnapshotEntry {
+        entries.push(BranchSnapshotEntry {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
@@ -301,22 +326,22 @@ pub(super) fn nonzero_capacity(capacity: usize) -> NonZeroUsize {
     NonZeroUsize::new(capacity).expect("test relay capacity must be nonzero")
 }
 
-pub(super) fn branched_by(relay: &str, fields: &[&str]) -> OutputBranch {
+pub(super) fn parametrized_by(relay: &str, fields: &[&str]) -> RouteParametrization {
     if fields.is_empty() {
-        OutputBranch::Unbranched
+        RouteParametrization::Unparametrized
     } else {
-        OutputBranch::BranchedBy {
+        RouteParametrization::ParametrizedBy {
             parametrizer: named(&format!("by_{relay}")),
             assignments: branch_mappings(fields),
         }
     }
 }
 
-pub(super) fn processor_branched_by(relay: &str, fields: &[&str]) -> BranchSelection {
+pub(super) fn processor_parametrized_by(relay: &str, fields: &[&str]) -> NodeParametrization {
     if fields.is_empty() {
-        BranchSelection::unbranched()
+        NodeParametrization::unparametrized()
     } else {
-        BranchSelection::branched_by(named(&format!("by_{relay}")))
+        NodeParametrization::parametrized_by(named(&format!("by_{relay}")))
     }
 }
 
@@ -333,7 +358,7 @@ pub(super) fn branch_mappings(fields: &[&str]) -> Vec<Assignment> {
         .collect()
 }
 
-pub(super) fn branch_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
+pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
     let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
     PlannedModel {
         kind: ModelKind::Parametrizer,
@@ -372,6 +397,16 @@ pub(super) async fn attach_loopback_cluster(
     node_id: &ClusterNodeName,
 ) -> ClusterNodeIncarnation {
     let interconnect = crate::application::test_fixtures::test_interconnect("test", node_id).await;
+    attach_loopback_cluster_over(runtime, node_id, interconnect).await
+}
+
+/// [`attach_loopback_cluster`] over `interconnect`, a transport bound under the node's name whose
+/// test keeps what it receives.
+pub(super) async fn attach_loopback_cluster_over(
+    runtime: &super::Runtime,
+    node_id: &ClusterNodeName,
+    interconnect: Transport,
+) -> ClusterNodeIncarnation {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
@@ -564,22 +599,25 @@ pub(super) fn test_schema(fields: &[(&str, ParseAsType)]) -> Arc<super::Compiled
     }))
 }
 
-pub(super) fn test_branching(fields: &[(&str, ParseAsType)]) -> ResolvedBranching {
-    test_named_branching("test_branch", fields)
+pub(super) fn test_parametrization(fields: &[(&str, ParseAsType)]) -> ResolvedParametrization {
+    test_named_parametrization("test_branch", fields)
 }
 
-/// The definition an unbranched relay of `fields` declares to its session subscribers.
-pub(super) fn unbranched_subscription_definition(
+/// The definition an unparametrized relay of `fields` declares to its session subscribers.
+pub(super) fn unparametrized_subscription_definition(
     fields: &[(&str, ParseAsType)],
 ) -> RelaySubscriptionDefinition {
-    RelaySubscriptionDefinition::new(test_schema(fields), ResolvedBranching::unbranched())
+    RelaySubscriptionDefinition::new(
+        test_schema(fields),
+        ResolvedParametrization::unparametrized(),
+    )
 }
 
-pub(super) fn test_named_branching(
+pub(super) fn test_named_parametrization(
     branch: &str,
     fields: &[(&str, ParseAsType)],
-) -> ResolvedBranching {
-    ResolvedBranching::branched(
+) -> ResolvedParametrization {
+    ResolvedParametrization::parametrized(
         named(branch),
         CreateSchema {
             labels: Default::default(),
@@ -871,7 +909,6 @@ pub(super) fn validate_wasm_test_output_groups(
                 relay: relay.clone(),
                 construction: nervix_models::RouteConstruction::default(),
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
@@ -993,16 +1030,17 @@ pub(super) fn planned_entrypoints_for_test(
     domain: &DomainName,
     models: Vec<nervix_models::Model>,
 ) -> EntrypointPlans {
-    let nodes = models
-        .into_iter()
-        .map(scheduled_model)
-        .map(|node| (node.identity(), node))
-        .collect::<ScheduledNodes>();
-    let activation = DomainActivationPlan::from_scheduled_nodes(domain, &nodes)
+    let nodes = models.into_iter().map(scheduled_model);
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    let activation = DomainActivationPlan::from_scheduled_nodes(domain, &schedule.nodes)
         .assured("the fixture surfaces resolve");
     EntrypointPlans::from_scheduled_nodes(
         domain,
-        &nodes,
+        &schedule.nodes,
+        &placement,
         &activation,
         &nervix_models::PartitionTopology::default(),
         &BTreeMap::new(),
@@ -1011,12 +1049,12 @@ pub(super) fn planned_entrypoints_for_test(
 }
 
 /// The relays an entrypoint test plans over: every relay holds one schema of `fields`, decoded by
-/// the JSON codec `payload_codec`, and is branched by `by_<relay>` over `branch_fields` when those
-/// are given and unbranched otherwise.
+/// the JSON codec `payload_codec`, and is parametrized by `by_<relay>` over `branch_fields` when those
+/// are given and unparametrized otherwise.
 /// The decisions a domain build makes for one [`EntrypointTestDomain`].
 pub(super) struct EntrypointTestPlans {
     pub(super) entrypoints: EntrypointPlans,
-    pub(super) nodes: ScheduledNodes,
+    pub(super) scheduled: ScheduledDomain,
 }
 
 pub(super) struct EntrypointTestDomain<'a> {
@@ -1046,12 +1084,12 @@ impl EntrypointTestDomain<'_> {
         }
     }
 
-    /// The branch schema every branched relay of this domain resolves to.
-    pub(super) fn branching(&self, relay: &str) -> ResolvedBranching {
+    /// The branch schema every parametrized relay of this domain resolves to.
+    pub(super) fn parametrization(&self, relay: &str) -> ResolvedParametrization {
         if self.branch_fields.is_empty() {
-            return ResolvedBranching::unbranched();
+            return ResolvedParametrization::unparametrized();
         }
-        ResolvedBranching::branched(
+        ResolvedParametrization::parametrized(
             named(&format!("by_{relay}")),
             CreateSchema {
                 labels: Default::default(),
@@ -1079,7 +1117,7 @@ impl EntrypointTestDomain<'_> {
     ) -> EntrypointTestPlans {
         let fingerprint = SchemaFingerprint::from_digest([1; 32]);
         let mut nodes = vec![
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Schema(CreateSchema {
                     labels: Default::default(),
                     name: named("entrypoint_payload"),
@@ -1087,7 +1125,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Schema(CreateSchema {
                     labels: Default::default(),
                     name: named("entrypoint_branch"),
@@ -1095,7 +1133,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::WireJsonSchema(nervix_models::CreateJsonWireSchema {
                     labels: Default::default(),
                     name: named("entrypoint_wire"),
@@ -1112,7 +1150,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Codec(nervix_models::CreateCodec {
                     labels: Default::default(),
                     name: named("payload_codec"),
@@ -1126,11 +1164,11 @@ impl EntrypointTestDomain<'_> {
             ),
         ];
         for relay in self.relays {
-            let branching = if self.branch_fields.is_empty() {
-                nervix_models::RelayBranching::unbranched()
+            let parametrization = if self.branch_fields.is_empty() {
+                nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
-                nodes.push(ScheduledNode::new(
+                nodes.push(NodeSchedule::new(
                     nervix_models::Model::Parametrizer(CreateParametrizer {
                         labels: Default::default(),
                         name: parametrizer.clone(),
@@ -1141,41 +1179,43 @@ impl EntrypointTestDomain<'_> {
                     }),
                     fingerprint,
                 ));
-                nervix_models::RelayBranching::branched_by(parametrizer)
+                nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
-                ScheduledNode::new(
+                NodeSchedule::new(
                     nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
                         name: named(relay),
                         schema: named("entrypoint_payload"),
                         buffer: nonzero_capacity(2),
-                        branching,
+                        parametrization,
                         materialized_state: None,
                     }),
                     fingerprint,
                 )
-                .with_resolved_branching(Some(self.branching(relay))),
+                .with_resolved_parametrization(Some(self.parametrization(relay))),
             );
         }
         for model in models {
-            nodes.push(ScheduledNode::new(model, fingerprint));
+            nodes.push(NodeSchedule::new(model, fingerprint));
         }
-        let nodes = nodes
-            .into_iter()
-            .map(|node| (node.identity(), node))
-            .collect::<ScheduledNodes>();
-        let activation = DomainActivationPlan::from_scheduled_nodes(domain, &nodes)
-            .assured("the fixture surfaces resolve");
+        let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(domain, &scheduled.schedule.nodes)
+                .assured("the fixture surfaces resolve");
         let entrypoints = EntrypointPlans::from_scheduled_nodes(
             domain,
-            &nodes,
+            &scheduled.schedule.nodes,
+            &scheduled.placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &BTreeMap::new(),
         )
         .assured("the fixture entrypoints plan");
-        EntrypointTestPlans { entrypoints, nodes }
+        EntrypointTestPlans {
+            entrypoints,
+            scheduled,
+        }
     }
 
     /// Plans `reingestor` in this domain.
@@ -1231,63 +1271,63 @@ impl EntrypointTestDomain<'_> {
     }
 }
 
-pub(super) fn scheduled_model(model: nervix_models::Model) -> ScheduledNode {
-    let resolved_branching = match &model {
+pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
+    let resolved_parametrization = match &model {
         nervix_models::Model::Relay(model) => {
             assert!(
-                model.branching.is_unbranched(),
-                "branched schedule fixtures must provide their resolved branch and schema"
+                model.parametrization.is_unparametrized(),
+                "parametrized schedule fixtures must provide their resolved branch and schema"
             );
-            Some(ResolvedBranching::unbranched())
+            Some(ResolvedParametrization::unparametrized())
         }
         nervix_models::Model::Generator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Inferencer(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::WasmProcessor(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Deduplicator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Correlator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Junction(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Reorderer(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::WindowProcessor(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         _ => None,
     };
-    ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
-        .with_resolved_branching(resolved_branching)
+    NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+        .with_resolved_parametrization(resolved_parametrization)
         .placed_on(
             Some(ClusterNodeName::parse("node-1").expect("valid name")),
             vec![ClusterNodeName::parse("node-1").expect("valid name")],
         )
 }
 
-fn assert_unbranched_schedule_fixture(
-    branching: &nervix_models::BranchSelection,
-) -> Option<ResolvedBranching> {
+fn assert_unparametrized_schedule_fixture(
+    parametrization: &nervix_models::NodeParametrization,
+) -> Option<ResolvedParametrization> {
     assert!(
-        branching.is_unbranched(),
-        "branched schedule fixtures must provide their resolved branch and schema"
+        parametrization.is_unparametrized(),
+        "parametrized schedule fixtures must provide their resolved branch and schema"
     );
-    Some(ResolvedBranching::unbranched())
+    Some(ResolvedParametrization::unparametrized())
 }
 
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,
-    nodes: Vec<ScheduledNode>,
+    nodes: Vec<NodeSchedule>,
     routing: DomainRoutingSnapshot,
 ) {
     let (shutdown, _) = watch::channel(false);
@@ -1302,7 +1342,7 @@ pub(super) fn install_test_domain_execution(
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
-            branched_entrypoints: HashMap::default(),
+            parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
             emitter_tasks: HashMap::default(),
@@ -1316,21 +1356,35 @@ pub(super) fn install_test_domain_execution(
     );
 }
 
+/// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
+pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
+/// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
+pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .target(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
 pub(super) fn test_execution_revision(
     domain: &DomainName,
-    nodes: Vec<ScheduledNode>,
+    nodes: Vec<NodeSchedule>,
 ) -> Arc<ExecutionRevision> {
-    ExecutionRevision::from_schedule(&DomainSchedule::new(domain.clone(), nodes, Vec::new()))
+    ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
 }
 
 pub(super) fn junction_branch_template(
     processor: &str,
     input_relay: &str,
-) -> super::BranchInstanceTemplate {
+) -> super::BranchTemplate {
     let processor = named::<ModelName>(processor);
     let input_relay = named::<RelayName>(input_relay);
-    super::BranchInstanceTemplate {
+    super::BranchTemplate {
         revision: super::ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(ModelKind::Junction, RelayName::from(&processor.clone())),
@@ -1339,8 +1393,8 @@ pub(super) fn junction_branch_template(
         root_relay: input_relay.clone(),
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
-        error_policies: ErrorPolicies::handled_by_log(),
+        branch_max_branches: None,
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1349,7 +1403,7 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                error_policies: ErrorPolicies::handled_by_log(),
+                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1478,7 +1532,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         domain,
         emitter,
         unit: Unit::SINGLE,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }
@@ -1494,24 +1548,76 @@ pub(crate) async fn assert_no_runtime_events(events: &mut broadcast::Receiver<Ru
     );
 }
 
-/// An executor with one worker in every class, so a test can keep a class's only worker busy.
+/// An executor with one worker in every class and one permit in every CPU semaphore, so a test can
+/// keep a class's only worker, or a semaphore's only permit, busy.
 pub(crate) fn single_worker_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(nervix_execution::ExecutionConfig {
         workers: nervix_execution::WorkerCounts {
             control_cpu: one,
-            credentials_cpu: one,
             data_cpu: one,
-            extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
         },
+        permits: nervix_execution::CpuPermitCounts {
+            data_path: one,
+            password: one,
+        },
+        connector_blocking_permits: Some(one),
         ..nervix_execution::ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
+}
+
+/// Where a CPU job a test holds runs: a worker class, or behind a CPU semaphore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuPlace {
+    Class(nervix_execution::CpuClass),
+    Semaphore(nervix_execution::CpuSemaphore),
+}
+
+impl From<nervix_execution::CpuClass> for CpuPlace {
+    fn from(class: nervix_execution::CpuClass) -> Self {
+        Self::Class(class)
+    }
+}
+
+impl From<nervix_execution::CpuSemaphore> for CpuPlace {
+    fn from(semaphore: nervix_execution::CpuSemaphore) -> Self {
+        Self::Semaphore(semaphore)
+    }
+}
+
+impl CpuPlace {
+    /// Jobs running in this place, as `snapshot` reports them.
+    pub(crate) fn running(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
+        match self {
+            Self::Class(class) => snapshot.cpu_class(class).running,
+            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).running,
+        }
+    }
+
+    /// Jobs waiting for a place, as `snapshot` reports them.
+    pub(crate) fn waiting(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
+        match self {
+            Self::Class(class) => snapshot.cpu_class(class).waiting,
+            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).waiting,
+        }
+    }
+
+    /// Run `job` in this place on `executor`.
+    async fn run<T: Send + 'static>(
+        self,
+        executor: &Executor,
+        reservation: nervix_execution::Reservation,
+        job: impl FnOnce(nervix_execution::Reservation, &nervix_execution::Cancellation) -> T
+        + Send
+        + 'static,
+    ) -> Result<T, error_stack::Report<nervix_execution::ExecutionError>> {
+        match self {
+            Self::Class(class) => executor.run_cpu(class, reservation, job).await,
+            Self::Semaphore(semaphore) => executor.run_behind(semaphore, reservation, job).await,
+        }
+    }
 }
 
 /// Exercise a program's worker contract even when its fixture has only one row.
@@ -1543,7 +1649,7 @@ pub(super) fn offloaded_route_program(
             settings: offloaded_vm_settings(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -1568,14 +1674,14 @@ pub(crate) fn accepted_large_value_batch(acks: AckSet) -> RelayRecordBatch {
         .assured("each accepted row has its metadata and ACK share")
 }
 
-/// Drive a production owner to charged admission with its class full, then free it and finish.
+/// Drive a production owner to charged admission with its CPU place full, then free it and finish.
 /// Refusal is a completed failure; waiting retains the charge and its unchanged input.
 pub(crate) async fn accepted_work_after_cpu_room<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: impl Into<CpuPlace>,
     future: F,
 ) -> F::Output {
-    accepted_work_with_full_cpu_class(executor, class, future, false).await
+    accepted_work_with_full_cpu_place(executor, place.into(), future, false).await
 }
 
 /// Aggregate emission reads its accumulators through an injector rather than input columns.
@@ -1583,22 +1689,22 @@ pub(crate) async fn accepted_work_after_cpu_room<F: std::future::Future>(
 /// is independently red on refusal and pending on the full class.
 pub(crate) async fn accepted_zero_charge_work_after_cpu_room<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: impl Into<CpuPlace>,
     future: F,
 ) -> F::Output {
-    accepted_work_with_full_cpu_class(executor, class, future, true).await
+    accepted_work_with_full_cpu_place(executor, place.into(), future, true).await
 }
 
-async fn accepted_work_with_full_cpu_class<F: std::future::Future>(
+async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: CpuPlace,
     future: F,
     expect_zero_charge: bool,
 ) -> F::Output {
-    let filled = FilledCpuClass::fill(executor, class).await;
-    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| match class {
-        nervix_execution::CpuClass::Bulk => snapshot.bulk_memory.reserved_bytes,
-        _ => snapshot.relay_memory.reserved_bytes,
+    let filled = FilledCpuPlace::fill(executor, place).await;
+    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| match place {
+        CpuPlace::Class(nervix_execution::CpuClass::Bulk) => snapshot.bulk_memory.reserved_bytes,
+        CpuPlace::Class(_) | CpuPlace::Semaphore(_) => snapshot.relay_memory.reserved_bytes,
     };
     let baseline = reserved(executor.snapshot());
     let mut future = std::pin::pin!(future);
@@ -1625,25 +1731,34 @@ async fn accepted_work_with_full_cpu_class<F: std::future::Future>(
     let first = first.assured("the owner reaches CPU admission within its finite projection");
     match first {
         std::task::Poll::Ready(_) => {
-            panic!("accepted work completed while its worker class had no place")
+            panic!("accepted work completed while its CPU place had no room")
         }
         std::task::Poll::Pending => future.await,
     }
 }
 
-/// The only worker of one CPU class of a [`single_worker_executor`], held with one job waiting
-/// behind it, so the next job submitted to the class waits for the worker too.
-pub(crate) struct FilledCpuClass {
+/// The only worker of one CPU class, or the only permit of one CPU semaphore, of a
+/// [`single_worker_executor`], held with one job waiting behind it, so the next job submitted to
+/// that place waits too.
+pub(crate) struct FilledCpuPlace {
     executor: Executor,
-    class: nervix_execution::CpuClass,
+    place: CpuPlace,
     release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
+    /// The fixture's own jobs: the one holding the place and the one waiting behind it.
+    jobs: [nervix_primitives::task::JoinHandle<()>; 2],
 }
 
-impl FilledCpuClass {
-    /// Fill `class` of `executor`: one job holds its worker until the fill is released, and a
-    /// second waits behind it.
-    pub(crate) async fn fill(executor: &Executor, class: nervix_execution::CpuClass) -> Self {
-        Self::fill_with_charge(executor, class, nervix_execution::MemoryClass::Relay, 0).await
+impl FilledCpuPlace {
+    /// Fill `place` of `executor`: one job holds its worker or permit until the fill is released,
+    /// and a second waits behind it.
+    pub(crate) async fn fill(executor: &Executor, place: impl Into<CpuPlace>) -> Self {
+        Self::fill_with_charge(
+            executor,
+            place.into(),
+            nervix_execution::MemoryClass::Relay,
+            0,
+        )
+        .await
     }
 
     /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
@@ -1652,11 +1767,11 @@ impl FilledCpuClass {
     #[cfg(feature = "shuttle")]
     pub(crate) async fn fill_with_bulk_charge(
         executor: &Executor,
-        class: nervix_execution::CpuClass,
+        place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
-            class,
+            place.into(),
             nervix_execution::MemoryClass::Bulk,
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
@@ -1665,69 +1780,79 @@ impl FilledCpuClass {
 
     async fn fill_with_charge(
         executor: &Executor,
-        class: nervix_execution::CpuClass,
+        place: CpuPlace,
         memory: nervix_execution::MemoryClass,
         bytes: u64,
     ) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
         let (started, is_started) = nervix_primitives::sync::oneshot::channel();
         let holder = executor.clone();
-        nervix_primitives::task::spawn(async move {
+        let holding = nervix_primitives::task::spawn(async move {
             let reservation = holder
                 .try_reserve(memory, bytes)
                 .expect("the fixture's bounded charge fits");
-            holder
-                .run_cpu(class, reservation, move |_charge, _cancellation| {
+            place
+                .run(&holder, reservation, move |_charge, _cancellation| {
                     started
                         .send(())
-                        .assured("the fixture waits for its occupied worker");
+                        .assured("the fixture waits for its occupied place");
                     // Releasing the fill disconnects the channel, which is the release.
                     match held.recv() {
                         Ok(()) | Err(nervix_primitives::sync::blocking::mpsc::RecvError) => {}
                     }
                 })
                 .await
-                .expect("the holding job runs once the class has a worker");
+                .expect("the holding job runs once the place has room");
         });
         is_started
             .await
-            .assured("the fixture's only worker is occupied");
+            .assured("the fixture's only place is occupied");
         let (queued, is_queued) = nervix_primitives::sync::oneshot::channel();
         let waiter = executor.clone();
-        nervix_primitives::task::spawn(async move {
+        let waiting = nervix_primitives::task::spawn(async move {
             let reservation = waiter
                 .try_reserve(memory, bytes)
                 .expect("the fixture's bounded charge fits");
             let mut run =
-                std::pin::pin!(waiter.run_cpu(class, reservation, |_charge, _cancellation| ()));
+                std::pin::pin!(place.run(&waiter, reservation, |_charge, _cancellation| ()));
             assert!(futures_util::poll!(run.as_mut()).is_pending());
             queued
                 .send(())
-                .assured("the fixture waits for its job behind the held worker");
+                .assured("the fixture waits for its job behind the held place");
             run.await
                 .expect("the waiting job runs once the holder leaves");
         });
         is_queued
             .await
-            .assured("a fixture job waits behind the held worker");
-        assert_eq!(executor.snapshot().cpu_class(class).waiting, 1);
+            .assured("a fixture job waits behind the held place");
+        assert_eq!(place.waiting(&executor.snapshot()), 1);
         Self {
             executor: executor.clone(),
-            class,
+            place,
             release,
+            jobs: [holding, waiting],
         }
     }
 
-    /// Let the held jobs finish, and return once the class is idle again.
+    /// Let the held jobs finish, and return once both of the fixture's own jobs have ended. A
+    /// freed worker takes the next waiting job itself, so a worker class is idle again too; a
+    /// freed permit is granted to the next waiting job, which runs once its own task does, after
+    /// this returns.
     pub(crate) async fn release(self) {
         drop(self.release);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let state = self.executor.snapshot().cpu_class(self.class);
-            if state.running == 0 && state.waiting == 0 {
-                return;
+        for job in self.jobs {
+            job.await
+                .assured("the fixture's jobs end once the fill is released");
+        }
+        if let CpuPlace::Class(_) = self.place {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let snapshot = self.executor.snapshot();
+                if self.place.running(&snapshot) == 0 && self.place.waiting(&snapshot) == 0 {
+                    return;
+                }
+                nervix_primitives::task::yield_now().await;
             }
-            nervix_primitives::task::yield_now().await;
         }
     }
 }

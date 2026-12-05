@@ -13,7 +13,6 @@
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 
 use super::*;
-use crate::RelayPayloadKind;
 
 struct PeerFixture {
     owner: StdArc<RelayPeerOwner>,
@@ -64,6 +63,66 @@ fn a_continued_channel_on_a_fresh_receiver_is_definitely_unopened() {
         RelayGrantPosition::Next,
         "the retained channel takes only its next position"
     );
+}
+
+/// A run that never opened a channel holds nothing of a delivery that continues it, and no request
+/// that still reaches this run can open the channel at that position. Its answer about the delivery
+/// is therefore final, whether it comes to a query or to a cancellation, and it records nothing, so
+/// the channel stays as unopened as it was. A channel the run opened keeps answering a position it
+/// skipped as unknown, and so does the position that opens a channel.
+#[test]
+fn a_continuation_of_a_channel_this_run_never_opened_is_answered_indeterminate() {
+    let fixture = PeerFixture::new(2);
+    let continued = PeerFixture::attempt(1, 1);
+    assert_eq!(
+        fixture.status(&continued),
+        RelayAdmissionStatus::Indeterminate
+    );
+    assert_eq!(
+        fixture.cancel(&continued),
+        RelayAdmissionStatus::Indeterminate
+    );
+    let unfenced = fixture.owner.control(
+        &continued,
+        default_retention(),
+        RelayControl::Cancel { fence: None },
+    );
+    assert_eq!(
+        unfenced.status,
+        RelayAdmissionStatus::Indeterminate,
+        "the answer needs no fence, so a closed budget does not hold it back"
+    );
+    assert_eq!(
+        fixture.owner.snapshot().watermarks,
+        0,
+        "an answer about a channel the run never opened opens it no further"
+    );
+    assert_eq!(
+        fixture
+            .owner
+            .grant_position(&continued, default_retention()),
+        RelayGrantPosition::Unopened
+    );
+
+    fixture.deliver(2, 0, 1);
+    let skipped = PeerFixture::attempt(2, 2);
+    assert_eq!(fixture.status(&skipped), RelayAdmissionStatus::Unknown);
+    assert_eq!(fixture.cancel(&skipped), RelayAdmissionStatus::Unknown);
+    assert_eq!(
+        fixture.status(&PeerFixture::attempt(3, 0)),
+        RelayAdmissionStatus::Unknown,
+        "the position that opens a channel can still be granted"
+    );
+    assert_eq!(
+        fixture.cancel(&PeerFixture::attempt(3, 0)),
+        RelayAdmissionStatus::Cancelled
+    );
+    assert_eq!(
+        fixture.cancel(&PeerFixture::attempt(3, 1)),
+        RelayAdmissionStatus::Cancelled,
+        "the fence of its opening position opened the channel"
+    );
+    fixture.assert_watermarks_charged();
 }
 
 #[test]
@@ -171,11 +230,11 @@ impl PeerFixture {
         let metadata = wire::RelayMetadata {
             ack_timing: timing,
             decoded_bytes: 0,
-            kind: RelayPayloadKind::Routed,
+            route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
             domain: nervix_models::DomainName::parse("test").assured("the fixture domain is valid"),
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unbranched,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: Some(registration),
@@ -1880,6 +1939,7 @@ impl TurnoverModel {
                 RelayAdmissionStatus::Retired,
                 "a continued channel is answered only as forgotten, at {identity:?}"
             );
+            self.assert_reconciled(identity, timing, RelayAdmissionStatus::Retired);
             self.channels[index].abandoned = true;
             return;
         }
@@ -1897,6 +1957,7 @@ impl TurnoverModel {
                 forgotten,
                 "only a channel the owner forgot is answered as unopened, at {identity:?}"
             );
+            self.assert_reconciled(identity, timing, RelayAdmissionStatus::Indeterminate);
             self.channels[index].abandoned = true;
             return;
         }
@@ -1934,6 +1995,29 @@ impl TurnoverModel {
         model.undecided = true;
         self.undecided
             .push(RetainedTurnoverAttempt { channel, record });
+    }
+
+    /// A query and a cancellation of a continuation the owner refuses for good end at once, with the
+    /// same answer, and record nothing.
+    fn assert_reconciled(
+        &self,
+        identity: TurnoverIdentity,
+        timing: nervix_models::RemoteAckTiming,
+        expected: RelayAdmissionStatus,
+    ) {
+        let attempt = PeerFixture::attempt(identity.channel, identity.sequence);
+        let watermarks = self.fixture.owner.snapshot().watermarks;
+        assert_eq!(
+            self.fixture.status_with_timing(&attempt, timing),
+            expected,
+            "{identity:?} is queried"
+        );
+        assert_eq!(
+            self.fixture.cancel_with_timing(&attempt, timing).status,
+            expected,
+            "{identity:?} is cancelled"
+        );
+        assert_eq!(self.fixture.owner.snapshot().watermarks, watermarks);
     }
 
     /// A delayed or repeated request for an identity the owner registered, carrying the timing its

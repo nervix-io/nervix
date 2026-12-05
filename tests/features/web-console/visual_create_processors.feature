@@ -9,15 +9,15 @@ Feature: Web console visual junction and reingestor creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE UNPACED DOMAIN {{domain}}_other;
       CREATE SCHEMA visual_scope_event (message STRING);
-      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNBRANCHED;
-      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNBRANCHED;
+      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNPARAMETRIZED;
+      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "visual_scope_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_scope_input"
     Then selector ".create-processor-input [data-value='visual_scope_input']" exists
     When selector ".create-processor-input [data-value='visual_scope_input']" is clicked
@@ -26,7 +26,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_scope_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE JUNCTION visual_scope_junction"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked
@@ -49,8 +48,8 @@ Feature: Web console visual junction and reingestor creation
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_reconnect_event (message STRING);
-      CREATE RELAY visual_reconnect_input SCHEMA visual_reconnect_event UNBRANCHED;
-      CREATE RELAY visual_reconnect_output SCHEMA visual_reconnect_event UNBRANCHED;
+      CREATE RELAY visual_reconnect_input SCHEMA visual_reconnect_event UNPARAMETRIZED;
+      CREATE RELAY visual_reconnect_output SCHEMA visual_reconnect_event UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "old_leader"
     And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
@@ -61,7 +60,7 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "visual_reconnected_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_reconnect_input"
     Then selector ".create-processor-input [data-value='visual_reconnect_input']" exists
     When selector ".create-processor-input [data-value='visual_reconnect_input']" is clicked
@@ -70,7 +69,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_reconnect_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -93,23 +91,23 @@ Feature: Web console visual junction and reingestor creation
       CREATE SCHEMA visual_other_event (message STRING, extra STRING);
       CREATE SCHEMA visual_tenant_key (tenant STRING);
       CREATE PARAMETRIZER visual_tenant SCHEMA visual_tenant_key TTL 5m;
-      CREATE RELAY visual_order_input SCHEMA visual_order_event UNBRANCHED;
-      CREATE RELAY visual_order_output SCHEMA visual_order_event UNBRANCHED;
-      CREATE RELAY visual_wrong_schema SCHEMA visual_other_event UNBRANCHED;
-      CREATE RELAY visual_wrong_branch SCHEMA visual_order_event BRANCHED BY visual_tenant;
-      CREATE RELAY visual_order_state SCHEMA visual_order_event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY visual_order_input SCHEMA visual_order_event UNPARAMETRIZED;
+      CREATE RELAY visual_order_output SCHEMA visual_order_event UNPARAMETRIZED;
+      CREATE RELAY visual_wrong_schema SCHEMA visual_other_event UNPARAMETRIZED;
+      CREATE RELAY visual_wrong_branch SCHEMA visual_order_event PARAMETRIZED BY visual_tenant;
+      CREATE RELAY visual_order_state SCHEMA visual_order_event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".prompt-row" contains "{{domain}} tx"
-    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_input SCHEMA visual_order_event UNBRANCHED;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_input SCHEMA visual_order_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "1 accepted"
     When selector ".transaction-inspector button[aria-label='Close transaction inspector']" is clicked
-    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_output SCHEMA visual_order_event UNBRANCHED;"
+    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_output SCHEMA visual_order_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "2 accepted"
@@ -117,7 +115,7 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "visual_order_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_order_input"
     Then selector ".create-processor-input [data-value='visual_order_input']" exists
     When selector ".create-processor-input [data-value='visual_order_input']" is clicked
@@ -139,16 +137,14 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_order_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-processor-add-route" is clicked
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_staged_output"
     Then selector ".create-processor-route-relay [data-value='visual_staged_output']" exists
     When selector ".create-processor-route-relay [data-value='visual_staged_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-processor-route-up" is clicked
-    Then selector ".create-preview" contains "TO visual_staged_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO visual_order_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    Then selector ".create-preview" contains "TO visual_staged_output INHERIT ALL FLUSH IMMEDIATE TO visual_order_output INHERIT ALL FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -166,7 +162,6 @@ Feature: Web console visual junction and reingestor creation
       TO visual_staged_output
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO visual_order_output
       """
 
@@ -180,13 +175,13 @@ Feature: Web console visual junction and reingestor creation
       CREATE SCHEMA visual_route_event (message STRING, result STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA visual_route_wire MODE STRICT (message string, result string OPTIONAL);
       CREATE WIRE JSON CODEC visual_route_codec FROM WIRE SCHEMA visual_route_wire TO SCHEMA visual_route_event;
-      CREATE RELAY visual_route_input SCHEMA visual_route_event UNBRANCHED;
-      CREATE RELAY visual_route_output SCHEMA visual_route_event UNBRANCHED;
+      CREATE RELAY visual_route_input SCHEMA visual_route_event UNPARAMETRIZED;
+      CREATE RELAY visual_route_output SCHEMA visual_route_event UNPARAMETRIZED;
       CREATE VHOST visual_route_host route-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_route_endpoint ON visual_route_host PATH '/route';
       CREATE HTTP ENDPOINT INGESTOR visual_route_ingestor FROM visual_route_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_route_codec
-        TO visual_route_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -194,7 +189,7 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "visual_route_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_route_input"
     Then selector ".create-processor-input [data-value='visual_route_input']" exists
     When selector ".create-processor-input [data-value='visual_route_input']" is clicked
@@ -207,7 +202,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-output-fields [data-value='result']" is clicked
     And selector ".create-processor-assignment-expression" is filled with "input.message"
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE JUNCTION visual_route_junction"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -244,15 +238,15 @@ Feature: Web console visual junction and reingestor creation
       CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_partition_key TTL 5m;
       CREATE WIRE JSON SCHEMA visual_partition_wire MODE STRICT (tenant string, message string);
       CREATE WIRE JSON CODEC visual_partition_codec FROM WIRE SCHEMA visual_partition_wire TO SCHEMA visual_partition_event;
-      CREATE RELAY visual_partition_input SCHEMA visual_partition_event BRANCHED BY visual_incoming_tenant;
-      CREATE RELAY visual_partition_output SCHEMA visual_partition_event BRANCHED BY visual_by_tenant;
+      CREATE RELAY visual_partition_input SCHEMA visual_partition_event PARAMETRIZED BY visual_incoming_tenant;
+      CREATE RELAY visual_partition_output SCHEMA visual_partition_event PARAMETRIZED BY visual_by_tenant;
       CREATE VHOST visual_partition_host partition-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_partition_endpoint ON visual_partition_host PATH '/partition';
       CREATE HTTP ENDPOINT INGESTOR visual_partition_ingestor FROM visual_partition_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_partition_codec
         TO visual_partition_input INHERIT ALL
-        BRANCHED BY visual_incoming_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        PARAMETRIZED BY visual_incoming_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -263,7 +257,7 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_partition_input"
     Then selector ".create-processor-input [data-value='visual_partition_input']" exists
     When selector ".create-processor-input [data-value='visual_partition_input']" is clicked
-    And selector ".create-processor-route-branching [data-branch='named']" is clicked
+    And selector ".create-processor-route-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-route-parametrizer .create-choice-search" is filled with "visual_by_tenant"
     Then selector ".create-processor-route-parametrizer [data-value='visual_by_tenant']" exists
     When selector ".create-processor-route-parametrizer [data-value='visual_by_tenant']" is clicked
@@ -276,9 +270,8 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_partition_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE REINGESTOR visual_partition_stage"
-    And selector ".create-preview" contains "BRANCHED BY visual_by_tenant SET tenant = lower(input.tenant)"
+    And selector ".create-preview" contains "PARAMETRIZED BY visual_by_tenant SET tenant = lower(input.tenant)"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -322,13 +315,13 @@ Feature: Web console visual junction and reingestor creation
       CREATE SCHEMA visual_sensitive_output (message STRING, secret STRING);
       CREATE WIRE JSON SCHEMA visual_sensitive_wire MODE STRICT (message string, secret string);
       CREATE WIRE JSON CODEC visual_sensitive_codec FROM WIRE SCHEMA visual_sensitive_wire TO SCHEMA visual_sensitive_input;
-      CREATE RELAY visual_sensitive_in SCHEMA visual_sensitive_input UNBRANCHED;
-      CREATE RELAY visual_sensitive_out SCHEMA visual_sensitive_output UNBRANCHED;
+      CREATE RELAY visual_sensitive_in SCHEMA visual_sensitive_input UNPARAMETRIZED;
+      CREATE RELAY visual_sensitive_out SCHEMA visual_sensitive_output UNPARAMETRIZED;
       CREATE VHOST visual_sensitive_host sensitive-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_sensitive_endpoint ON visual_sensitive_host PATH '/sensitive';
       CREATE HTTP ENDPOINT INGESTOR visual_sensitive_ingestor FROM visual_sensitive_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_sensitive_codec
-        TO visual_sensitive_in INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -336,7 +329,7 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "visual_sensitive_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_sensitive_in"
     Then selector ".create-processor-input [data-value='visual_sensitive_in']" exists
     When selector ".create-processor-input [data-value='visual_sensitive_in']" is clicked
@@ -349,7 +342,6 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-processor-input-fields [data-value='secret']" is clicked
     And selector ".create-processor-inherited-field:has-text('secret') .create-processor-leak" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "INHERIT message, secret LEAK SENSITIVE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"

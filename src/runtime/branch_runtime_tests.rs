@@ -107,7 +107,7 @@ async fn materialized_membership_is_reconciled_against_the_routing_its_epoch_fol
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]
         .into_iter()
@@ -334,7 +334,7 @@ async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluatio
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]
         .into_iter()
@@ -440,7 +440,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         domain: domain.clone(),
         ingestor: ingestor.clone(),
         template: IngestorRouteTemplate {
-            branch: BranchInstanceTemplate {
+            branch: BranchTemplate {
                 revision: ProcessorPlanRevision::new(),
                 owner: NodeUnitRef::new(
                     NodeRef::new(ModelKind::Ingestor, named::<ModelName>("orders_source")),
@@ -449,14 +449,14 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
                 root_relay: relay.clone(),
                 parametrizer: None,
                 branch_ttl: None,
-                branch_max_instances: None,
-                error_policies: ErrorPolicies::handled_by_log(),
+                branch_max_branches: None,
+                general_error_policy: GeneralErrorPolicy::Log,
                 relays: HashMap::default(),
                 processors: HashMap::default(),
                 wasm_state_reset: None,
                 partition_transition: None,
             },
-            ack_boundary: BranchInstanceAckBoundary::Preserve,
+            ack_boundary: BranchAckBoundary::Preserve,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::from(u32::MAX),
@@ -591,7 +591,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         domain: domain.clone(),
         ingestor: ingestor.clone(),
         template: IngestorRouteTemplate {
-            branch: BranchInstanceTemplate {
+            branch: BranchTemplate {
                 revision: ProcessorPlanRevision::new(),
                 owner: NodeUnitRef::new(
                     NodeRef::new(ModelKind::Ingestor, named::<ModelName>("orders_source")),
@@ -600,14 +600,14 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
                 root_relay: relay.clone(),
                 parametrizer: None,
                 branch_ttl: None,
-                branch_max_instances: None,
-                error_policies: ErrorPolicies::handled_by_log(),
+                branch_max_branches: None,
+                general_error_policy: GeneralErrorPolicy::Log,
                 relays: HashMap::default(),
                 processors: HashMap::default(),
                 wasm_state_reset: None,
                 partition_transition: None,
             },
-            ack_boundary: BranchInstanceAckBoundary::Preserve,
+            ack_boundary: BranchAckBoundary::Preserve,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::from(u32::MAX),

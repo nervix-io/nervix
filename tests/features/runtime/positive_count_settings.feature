@@ -14,11 +14,11 @@ Feature: Positive count settings
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( tenant STRING );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
       """
     And these Plexus commands fail with "invalid relay capacity '0'; expected a positive integer"
       """
-      CREATE RELAY empty_capacity SCHEMA notification UNBRANCHED CAPACITY 0;
+      CREATE RELAY empty_capacity SCHEMA notification UNPARAMETRIZED CAPACITY 0;
       """
     And these Plexus commands fail with "invalid relay capacity '0'; expected a positive integer"
       """
@@ -30,14 +30,14 @@ Feature: Positive count settings
       """
     Then the last command output contains
       """
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
       """
 
-  Scenario: Branch MAX INSTANCES must be a positive count
-    When these Plexus commands fail with "MAX INSTANCES must be greater than 0"
+  Scenario: Branch MAX BRANCHES must be a positive count
+    When these Plexus commands fail with "MAX BRANCHES must be greater than 0"
       """
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 0 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 0 EVICT LRU;
       """
 
   Scenario: Ingest INSTANCES and confirmation windows must be positive counts
@@ -47,7 +47,7 @@ Feature: Positive count settings
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string );
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
     And these Plexus commands fail with "instances must be greater than 0"
@@ -56,8 +56,8 @@ Feature: Positive count settings
         FROM kafka_main TOPIC 'notifications' OFFSET BY CONSUMER GROUP 'counts' START AT LATEST INSTANCES 0
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus commands fail with "parallel max in-flight must be greater than zero"
       """
@@ -66,15 +66,15 @@ Feature: Positive count settings
           MODE ACK PARALLEL MAX 0 BATCH TIMEOUT 1s ACK TIMEOUT 1s
           RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   Scenario: Emitter BATCH MAX MESSAGES must be a positive count
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( tenant STRING );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = 'postgresql://nervix:nervix@127.0.0.1:5432/nervix?sslmode=disable'
       };
@@ -84,15 +84,15 @@ Feature: Positive count settings
       CREATE POSTGRES TABLE EMITTER postgres_out FROM notifications
         TO postgres_main TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tenant" = input.tenant } BATCH MAX MESSAGES 0 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   Scenario: WASM processor MAX FUEL and MAX MEMORY must be positive counts
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( tenant STRING );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY processed SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY processed SCHEMA notification UNPARAMETRIZED;
       CREATE RESOURCE wasm_guest;
       """
     And these Plexus commands fail with "MAX FUEL must be greater than zero"
@@ -103,9 +103,8 @@ Feature: Positive count settings
         MAX FUEL 0
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
-        TO processed SET tenant = tenant
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        UNPARAMETRIZED
+        TO processed SET tenant = tenant ON GLOBAL ERROR LOG;
       """
     And these Plexus commands fail with "MAX MEMORY must be greater than zero"
       """
@@ -115,9 +114,8 @@ Feature: Positive count settings
         MAX FUEL 1000000
         MAX MEMORY 0B
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
-        TO processed SET tenant = tenant
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        UNPARAMETRIZED
+        TO processed SET tenant = tenant ON GLOBAL ERROR LOG;
       """
 
   Scenario: Array lengths and inferencer tensor dimensions must be positive counts
@@ -129,8 +127,8 @@ Feature: Positive count settings
       """
       CREATE SCHEMA embedding ( vector ARRAY<F32, 2> );
       CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-      CREATE RELAY embeddings SCHEMA embedding UNBRANCHED;
-      CREATE RELAY scores SCHEMA scored UNBRANCHED;
+      CREATE RELAY embeddings SCHEMA embedding UNPARAMETRIZED;
+      CREATE RELAY scores SCHEMA scored UNPARAMETRIZED;
       CREATE RESOURCE fraud_model;
       """
     And these Plexus commands fail with "tensor dimension must be a positive integer, DYNAMIC, or BATCH"
@@ -140,21 +138,20 @@ Feature: Positive count settings
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" DENSE TENSOR<F32>[0] = input.vector }
         OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scores
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
   Scenario: Placement RANK must be a positive count
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( tenant STRING );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY forwarded SCHEMA notification UNBRANCHED;
-      CREATE JUNCTION forwarder FROM notifications UNBRANCHED
-        TO forwarded INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY forwarded SCHEMA notification UNPARAMETRIZED;
+      CREATE JUNCTION forwarder FROM notifications UNPARAMETRIZED
+        TO forwarded INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "RANK 0"
       """

@@ -15,9 +15,10 @@
 
 use std::io::{self, BufWriter, Write};
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, Reservation, StorageClass};
+use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact, StagedSnapshotWriter};
@@ -86,66 +87,121 @@ impl StagedSnapshotWriter {
             .assured("the validated bulk chunk fits the node address width");
         let mut quota = self._reservation;
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    let (length, result) = {
-                        let mut buffered =
-                            BufWriter::with_capacity(chunk_bytes, file.as_file_mut());
-                        let mut writer = EncodingWriter {
-                            file: &mut buffered,
-                            hasher: &mut hasher,
-                            cancellation,
-                            maximum,
-                            written: 0,
-                            chunk_bytes,
-                        };
-                        let result = encode(&mut writer, cancellation)?;
-                        writer
-                            .flush()
-                            .map_err(Report::new)
-                            .change_context(SnapshotStagingError::Encode)?;
-                        (writer.written, result)
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let (length, result) = {
+                    let mut buffered = BufWriter::with_capacity(chunk_bytes, file.as_file_mut());
+                    let mut writer = EncodingWriter {
+                        file: &mut buffered,
+                        hasher: &mut hasher,
+                        cancellation,
+                        maximum,
+                        written: 0,
+                        chunk_bytes,
                     };
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    file.as_file()
-                        .sync_all()
+                    let result = encode(&mut writer, cancellation)?;
+                    writer
+                        .flush()
                         .map_err(Report::new)
                         .change_context(SnapshotStagingError::Encode)?;
-                    let blocks =
-                        usize::try_from(length.div_ceil(super::STAGING_PERMIT_BYTES).max(1))
-                            .verified(
-                                "an artifact cannot exceed its previously admitted disk quota",
-                            );
-                    let excess = quota
-                        .num_permits()
-                        .checked_sub(blocks)
-                        .verified("encoding cannot exceed the admitted maximum length");
-                    drop(quota.split(excess));
-                    Ok::<_, Report<SnapshotStagingError>>((
-                        StagedArtifact {
-                            file,
-                            length,
-                            digest: *hasher.finalize().as_bytes(),
-                            executor: artifact_executor,
-                            _reservation: quota,
-                        },
-                        result,
-                    ))
-                },
-            )
+                    (writer.written, result)
+                };
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                file.as_file()
+                    .sync_all()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Encode)?;
+                let blocks = usize::try_from(length.div_ceil(super::STAGING_PERMIT_BYTES).max(1))
+                    .verified("an artifact cannot exceed its previously admitted disk quota");
+                let excess = quota
+                    .num_permits()
+                    .checked_sub(blocks)
+                    .verified("encoding cannot exceed the admitted maximum length");
+                drop(quota.split(excess));
+                Ok::<_, Report<SnapshotStagingError>>((
+                    StagedArtifact {
+                        file,
+                        length,
+                        digest: *hasher.finalize().as_bytes(),
+                        executor: artifact_executor,
+                        _reservation: quota,
+                    },
+                    result,
+                ))
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?
     }
 }
 
 impl StagedArtifact {
+    /// Read the `length` bytes at an exact position whole, charged to the bulk budget through
+    /// `executor`, which may draw from its caller's allowance. The charge is the section's own
+    /// bytes, taken before the read allocates them, and stays with the returned bytes.
+    pub(crate) async fn read_section(
+        artifact: Arc<Self>,
+        executor: &Executor,
+        position: u64,
+        length: u64,
+    ) -> Result<nervix_execution::ChargedBytes, Report<SnapshotStagingError>> {
+        use std::io::Read as _;
+
+        artifact.contains(position, length)?;
+        let size: usize = length.arch_into();
+        let charge = executor
+            .reserve(nervix_execution::MemoryClass::Bulk, length.max(1))
+            .await
+            .change_context(SnapshotStagingError::Admission)?;
+        let block_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
+        executor
+            .run_blocking(charge, move |charge, cancellation| {
+                let mut file = artifact.open_at(position)?;
+                let mut bytes = vec![0_u8; size];
+                for block in bytes.chunks_mut(block_bytes) {
+                    cancellation
+                        .check()
+                        .change_context(SnapshotStagingError::Cancelled)?;
+                    file.read_exact(block)
+                        .map_err(Report::new)
+                        .change_context(SnapshotStagingError::Read)?;
+                }
+                Ok::<_, Report<SnapshotStagingError>>(nervix_execution::ChargedBytes::from_owned(
+                    bytes, charge,
+                ))
+            })
+            .await
+            .change_context(SnapshotStagingError::Execution)?
+    }
+
+    /// Refuses a read of `length` bytes at `position` that the artifact does not hold whole.
+    fn contains(&self, position: u64, length: u64) -> Result<(), Report<SnapshotStagingError>> {
+        match position.checked_add(length) {
+            Some(end) if end <= self.length => Ok(()),
+            _ => Err(Report::new(SnapshotStagingError::Window {
+                position,
+                length,
+                artifact_length: self.length,
+            })),
+        }
+    }
+
+    /// The artifact's file, opened to read from `position`.
+    fn open_at(&self, position: u64) -> Result<std::fs::File, Report<SnapshotStagingError>> {
+        use std::io::{Seek as _, SeekFrom};
+
+        let mut file = std::fs::File::open(self.path())
+            .map_err(Report::new)
+            .change_context(SnapshotStagingError::Read)?;
+        file.seek(SeekFrom::Start(position))
+            .map_err(Report::new)
+            .change_context(SnapshotStagingError::Read)?;
+        Ok(file)
+    }
+
     /// Read at most one transfer chunk at an exact position. The reservation covers the read
     /// buffer and its outgoing transport copy and stays with the returned bytes.
     pub(crate) async fn read_window(
@@ -153,19 +209,16 @@ impl StagedArtifact {
         position: u64,
         length: u64,
     ) -> Result<nervix_execution::ChargedBytes, Report<SnapshotStagingError>> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::io::Read as _;
 
-        if length > artifact.executor.limits().bulk_chunk_bytes.as_u64()
-            || position
-                .checked_add(length)
-                .is_none_or(|end| end > artifact.length)
-        {
+        if length > artifact.executor.limits().bulk_chunk_bytes.as_u64() {
             return Err(Report::new(SnapshotStagingError::Window {
                 position,
                 length,
                 artifact_length: artifact.length,
             }));
         }
+        artifact.contains(position, length)?;
         let working = length
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(1))
@@ -176,28 +229,23 @@ impl StagedArtifact {
             .await
             .change_context(SnapshotStagingError::Admission)?;
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    let read = || -> io::Result<Vec<u8>> {
-                        let mut file = std::fs::File::open(artifact.path())?;
-                        file.seek(SeekFrom::Start(position))?;
-                        let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
-                        file.read_exact(&mut bytes)?;
-                        Ok(bytes)
-                    };
-                    let bytes = read()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    Ok::<_, Report<SnapshotStagingError>>(
-                        nervix_execution::ChargedBytes::from_owned(bytes, charge),
-                    )
-                },
-            )
+            .run_blocking(charge, move |charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let mut file = artifact.open_at(position)?;
+                let mut read = || -> io::Result<Vec<u8>> {
+                    let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
+                    file.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                };
+                let bytes = read()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                Ok::<_, Report<SnapshotStagingError>>(nervix_execution::ChargedBytes::from_owned(
+                    bytes, charge,
+                ))
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?
     }
@@ -397,6 +445,88 @@ mod tests {
                     if *actual_position == position && *actual_length == length && *artifact_length == artifact.length()
             ));
         }
+    }
+
+    /// A section longer than one chunk reads whole from its exact position, under a charge of
+    /// exactly its own bytes, which a share of no more than those bytes grants.
+    #[nervix_primitives::test]
+    async fn a_section_reads_whole_under_a_charge_of_exactly_its_bytes() {
+        let directory = tempfile::tempdir().assured("the staging directory opens");
+        let executor = Executor::new(ExecutionConfig::default()).assured("default limits validate");
+        let staging = SnapshotStaging::new(
+            directory.path().to_path_buf(),
+            executor.clone(),
+            SnapshotStagingLimits::default(),
+        );
+        let written = (0..400_000_u32)
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let length = u64::try_from(written.len()).assured("a small artifact's length fits 64 bits");
+        let writer = staging
+            .stage(length)
+            .await
+            .assured("disk quota is available");
+        let charge = executor
+            .reserve(MemoryClass::Bulk, length)
+            .await
+            .assured("the encoded bytes are admitted");
+        let encoded = written.clone();
+        let artifact = writer
+            .encode_artifact(charge, move |output, _cancellation| {
+                output
+                    .write_all(&encoded)
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Encode)
+            })
+            .await
+            .assured("encoding finishes under its admitted quota");
+        let artifact = Arc::new(artifact);
+        let chunk = executor.limits().bulk_chunk_bytes.as_u64();
+        let chunk_length = usize::try_from(chunk).assured("a chunk is addressable");
+        for (position, length) in [
+            (0, length),
+            (1, 3 * chunk),
+            (chunk, 2 * chunk + 17),
+            (5, 100),
+            (length, 0),
+        ] {
+            let share = executor
+                .reserve_allowance(MemoryClass::Bulk, length.max(1))
+                .await
+                .assured("the section's share is admitted");
+            let read = StagedArtifact::read_section(artifact.clone(), &share, position, length)
+                .await
+                .assured("the section reads within a share of its own bytes");
+            let start = usize::try_from(position).assured("a test position is addressable");
+            let end = start
+                .checked_add(usize::try_from(length).assured("a test length is addressable"))
+                .assured("a test section is addressable");
+            assert_eq!(read.as_ref(), &written[start..end]);
+            assert_eq!(
+                executor.memory(MemoryClass::Bulk).reserved_bytes,
+                length.max(1),
+                "the section holds its share and nothing beside it"
+            );
+            drop((share, read));
+            assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        }
+        assert!(written.len() > 4 * chunk_length, "sections span chunks");
+        for (position, length) in [(length, 1), (0, length + 1), (u64::MAX, 1)] {
+            let failure =
+                StagedArtifact::read_section(artifact.clone(), &executor, position, length)
+                    .await
+                    .err()
+                    .assured("a section outside the artifact is refused");
+            assert!(matches!(
+                failure.current_context(),
+                SnapshotStagingError::Window { position: refused, .. } if *refused == position
+            ));
+        }
+        assert_eq!(
+            executor.memory(MemoryClass::Bulk).reserved_bytes,
+            0,
+            "a refused section charges nothing"
+        );
     }
 
     #[nervix_primitives::test]

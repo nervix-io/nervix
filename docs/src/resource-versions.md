@@ -46,10 +46,10 @@ directory is its name.
 
 Registry validation and the transaction planner decide from the catalog inputs captured with a plan:
 the declared resources of the domain and its completed versions. Before a plan commits, the leader
-also checks three kinds of content against its own copy of a version: a VHOST's TLS bundle must
-load, a hash map's file must exist at its path, and an inferencer's ONNX model must load and match
-the tensors the inferencer declares. The rest of a version's content is proven by the consumers that
-load it.
+also checks four kinds of content against its own copy of a version: a VHOST's TLS bundle must
+load, a hash map's file must exist at its path, a signaling protocol's protobuf sources must compile
+and describe both of its messages, and an inferencer's ONNX model must load and match the tensors
+the inferencer declares. The rest of a version's content is proven by the consumers that load it.
 
 Domain activation resolves codec, signaling-protocol, and VHOST bindings into typed specifications
 with their pinned resource identity before a node installs them. Runtime compilation loads that
@@ -305,8 +305,8 @@ clause. Omitting the clause is a parse error.
 | --- | --- | --- |
 | `VHOST ... WITH TLS` | `tls.crt`, `tls.key`, and `ca.crt` at the version root | When a node installs the TLS VHOSTs of a runtime revision into its HTTPS listener: on every live node, for running and stopped domains |
 | Protobuf `CODEC` | The `.proto` sources its configuration selects, or every `.proto` file in the version when it selects none, compiled into descriptors | When a node builds the domain's execution: on every live node, for running and stopped domains |
-| Protobuf `SIGNALING PROTOCOL` | The `.proto` sources it selects the same way, compiled into the descriptors of its send and wait messages | When a node builds the domain's execution: on every live node, for running and stopped domains |
-| `INFERENCER` | The ONNX model file it names | When a branch instance admits its first batch; each branch instance holds its own inference session |
+| Protobuf `SIGNALING PROTOCOL` | The `.proto` sources it selects the same way, compiled into the descriptors of its send and wait messages | When a node builds the domain's execution: on every live node, for running and stopped domains; and when a `WEBSOCKETS CONNECTION` ingestor starts with a protocol declared since that build |
+| `INFERENCER` | The ONNX model file it names | When a branch admits its first batch; each branch holds its own inference session |
 | `WASM PROCESSOR` | The module file it names, compiled into machine code | When a node builds the execution of a running domain or replaces the processor; a node keeps the compiled module only while the schedule assigns the processor to it as owner or replica, and each branch instantiates it when it first needs its guest |
 | `HASH MAP` | The file it names, decoded line by line through its codec into an in-memory index | When a node builds the domain's execution: on every live node, whatever the schedule assigns, for running and stopped domains |
 | `CLIENT ... MOUNT` | The version's content directory, linked into a temporary mount root; the connector reads the files it names from there | Whenever the client is instantiated, such as by an ingestor or emitter when it starts, or once per node for a pooled client; each client instance keeps its mount root for its lifetime |
@@ -433,9 +433,10 @@ sees models that earlier statements of the same transaction create or drop.
 4. The planner rebuilds each selected model with the target number. A usage that already binds the
    target contributes no change and is reported as `unchanged`.
 5. The rebuilt models pass the same checks as `CREATE`: registry validation of the complete
-   candidate graph, and the leader's content checks for each changed VHOST, hash map, inferencer,
-   and WASM processor against the target version. One failing model rejects the whole statement, and
-   the error names it, for example `INFERENCER '<name>' binding validation failed in domain '<domain>': ...`.
+   candidate graph, and the leader's content checks for each changed VHOST, hash map, signaling
+   protocol, inferencer, and WASM processor against the target version. One failing model rejects the
+   whole statement, and the error names it, for example
+   `INFERENCER '<name>' binding validation failed in domain '<domain>': ...`.
 
 A rejection at any of these steps happens before any effect: no model is stored, nothing pauses,
 and every usage keeps its version.
@@ -445,14 +446,17 @@ binding also replaces the guest state of every branch: a module discovered to be
 afterwards has already invalidated the state its predecessor saved. The compiled module the check
 produces is the one activation installs, so nothing is compiled twice.
 
+A signaling protocol's descriptors are compiled for the check and again by whatever opens with the
+protocol. A version never changes, so a protocol the check accepts compiles on every node after the
+commit.
+
 The remaining content that only a consumer can prove is proven when nodes build the consumers
-from the committed schedule's typed plans: the protobuf sources a codec or signaling protocol
-compiles, and every line of a hash-map file. A client mount only needs the version's directory; the
-connector reads the files it names when it uses them. A version that fails during activation fails
-the command after its models were committed, as described in
-[Failure Semantics And Recovery](#failure-semantics-and-recovery). A stopped domain builds only its
-codecs and hash maps, so an unusable version bound by one of its other consumers surfaces when the
-domain starts.
+from the committed schedule's typed plans: the protobuf sources a codec compiles, and every line of a
+hash-map file. A client mount only needs the version's directory; the connector reads the files it
+names when it uses them. A version that fails during activation fails the command after its models
+were committed, as described in [Failure Semantics And Recovery](#failure-semantics-and-recovery). A
+stopped domain builds its codecs, signaling protocols and hash maps, so an unusable version bound by
+one of its other consumers surfaces when the domain starts.
 
 ### Classification And State Effects
 
@@ -465,16 +469,16 @@ highest level among the usages it changes:
 | Protobuf `CODEC`, `SIGNALING PROTOCOL` | `DOMAIN_PAUSE` | The domain pauses and rebuilds with descriptors compiled from the new version. |
 | `HASH MAP` | `DOMAIN_PAUSE` | The domain pauses and every live node builds the index of the new version before the command succeeds. |
 | `CLIENT` mount | `DOMAIN_PAUSE` | The domain pauses and rebuilds; its ingestors and emitters instantiate their clients with a mount of the new version. |
-| `INFERENCER` | `ENTITY_PAUSE` | The inferencer and its downstream pause. The replacement's branch instances load new inference sessions from the new model file. With `STATE`, every branch starts from its declared `INITIAL` tensors under the replacement model fingerprint; applying the running domain's schedule removes snapshots under the replaced fingerprint. |
+| `INFERENCER` | `ENTITY_PAUSE` | The inferencer and its downstream pause. The replacement's branches load new inference sessions from the new model file. With `STATE`, every branch starts from its declared `INITIAL` tensors under the replacement model fingerprint; applying the running domain's schedule removes snapshots under the replaced fingerprint. |
 | `WASM PROCESSOR` | `ENTITY_PAUSE` | The processor and its downstream pause, and each branch is flushed. Every branch starts a new guest-state generation, so the replacement instances, created from the new module, initialize without guest state. The candidate module is compiled before the statement commits. |
 
 [Control Plane](./control-plane.md#alter-lock-and-quiesce-classification) defines what each level
 pauses and drains. A rebinding in a stopped domain has no running work to pause, so it runs and
-reports `DYNAMIC`. A stopped domain still keeps its codecs compiled and its hash maps loaded on
-every node, and its VHOSTs in every listener, so those move to the new version before the command
-returns; signaling protocols, inferencers, WASM processors, and client mounts load it when the
-domain starts. A WASM processor's new guest-state generations are published with the rebinding
-even while the domain is stopped, so the processor starts without guest state.
+reports `DYNAMIC`. A stopped domain still keeps its codecs and signaling protocols compiled and its
+hash maps loaded on every node, and its VHOSTs in every listener, so those move to the new version
+before the command returns; inferencers, WASM processors, and client mounts load it when the domain
+starts. A WASM processor's new guest-state generations are published with the rebinding even while
+the domain is stopped, so the processor starts without guest state.
 
 An inferencer's state fingerprint includes its resource, pinned version, file and complete `STATE`
 declaration. Changing the pinned version starts fresh state even when both resource versions hold
@@ -667,10 +671,10 @@ cluster. Local reports remain typed until that projection.
 | Failure | Outcome |
 | --- | --- |
 | A statement binds a missing, applying, or failed version, uses `LATEST` with no completed version, names an unknown resource, or lists a missing or non-binding `FOR` member | The statement is rejected before any effect. No model is stored, nothing pauses, and every usage keeps its version. |
-| A VHOST's TLS bundle does not load, a hash map's file is missing, an ONNX model does not match its inferencer, or a WASM module does not compile | The leader's content checks reject the statement before any effect. |
+| A VHOST's TLS bundle does not load, a hash map's file is missing, a signaling protocol's protobuf sources do not compile or do not describe both of its messages, an ONNX model does not match its inferencer, or a WASM module does not compile | The leader's content checks reject the statement before any effect. |
 | An upload completes in the domain between capture and apply | The step is rejected as stale before any model is committed, and whatever it engaged is released. An ordinary command plans again as another attempt under the same execution reference; an explicit transaction reports the conflict instead of replanning. |
 | An HTTPS listener cannot install a VHOST change in a step that did not pause | The failure record restores the previous models and schedule, and every listener presents the restored certificates before the command reports the failure. |
-| A consumer cannot load the version during activation, such as protobuf sources that do not compile or a hash-map line that does not decode | The step releases any pause it engaged, the committed models remain, and the command or transaction reports the activation failure. Nothing returns the models to their previous versions; a later model change, such as a rebinding to a usable version, repairs the binding. |
+| A consumer cannot load the version during activation, such as a codec's protobuf sources that do not compile or a hash-map line that does not decode | The step releases any pause it engaged, the committed models remain, and the command or transaction reports the activation failure. Nothing returns the models to their previous versions; a later model change, such as a rebinding to a usable version, repairs the binding. |
 | One node cannot install a version during its upload, including a transfer that is interrupted | The upload fails with that node's reason. The number stays assigned and is never bindable. |
 | Consensus refuses the start of an upload before proposing it, such as a leader that cannot confirm its lease | Nothing is assigned. A native client receives a leader redirect and sends the upload again; the console receives `409 Conflict` and sends the same files under the same identity again for as long as its upload dialog stays open. |
 | Consensus refuses the publication of an upload's version, such as a leader that cannot confirm it still leads | The uploading client receives a leader redirect and sends the upload again. The leader's next reconciliation publishes its own installed copy, so the upload completes, and the repetition joins it or recovers its outcome. |

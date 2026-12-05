@@ -4,7 +4,7 @@
 //! - **Owns.** Exact equality of a `DURATION` column across the Roto column bridge into a UDF and
 //!   back, and through its nanosecond view: every value, null, row and type.
 //! - **Depends on.** The production UDF executor, its column bridges and its duration catalog.
-//! - **Must not know.** Expression lowering, the VM's batches or the node's extension workers.
+//! - **Must not know.** Expression lowering, the VM's batches or the node's data-path semaphore.
 
 #![cfg_attr(
     nervix_lint,

@@ -25,9 +25,9 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC calculation_codec
         FROM WIRE SCHEMA calculation_wire
         TO SCHEMA calculation;
-      CREATE RELAY calculations SCHEMA calculation UNBRANCHED;
-      CREATE RELAY calculated SCHEMA calculation UNBRANCHED;
-      CREATE RELAY calculation_errors SCHEMA calculation_error UNBRANCHED;
+      CREATE RELAY calculations SCHEMA calculation UNPARAMETRIZED;
+      CREATE RELAY calculated SCHEMA calculation UNPARAMETRIZED;
+      CREATE RELAY calculation_errors SCHEMA calculation_error UNPARAMETRIZED;
       CREATE VHOST edge conditional-expression-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/calculations';
       CREATE HTTP ENDPOINT INGESTOR calculation_ingestor
@@ -35,13 +35,12 @@ Feature: Conditional expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING calculation_codec
         TO calculations
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
-        UNBRANCHED
+        UNPARAMETRIZED
         TO calculated
           INHERIT ALL
           SET result = CASE
@@ -49,7 +48,7 @@ Feature: Conditional expressions
             ELSE 0
           END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
             SET source_id = input.id,
                 error_code = error.class;
       CREATE SUBSCRIPTION calculated_subscription TO calculated;
@@ -97,8 +96,8 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC conditional_sample_codec
         FROM WIRE SCHEMA conditional_sample_wire
         TO SCHEMA conditional_sample;
-      CREATE RELAY conditional_samples SCHEMA conditional_sample UNBRANCHED;
-      CREATE RELAY conditional_summaries SCHEMA conditional_summary UNBRANCHED;
+      CREATE RELAY conditional_samples SCHEMA conditional_sample UNPARAMETRIZED;
+      CREATE RELAY conditional_summaries SCHEMA conditional_summary UNPARAMETRIZED;
       CREATE VHOST edge conditional-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/conditional-window';
       CREATE HTTP ENDPOINT INGESTOR conditional_sample_ingestor
@@ -106,21 +105,19 @@ Feature: Conditional expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING conditional_sample_codec
         TO conditional_samples
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR conditional_window
         FROM conditional_samples
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        UNBRANCHED
+        UNPARAMETRIZED
         TO conditional_summaries
           SET result = CASE
             WHEN COUNT(input.value) > 1 THEN SUM(input.value)
             ELSE 0
-          END
-          ON MESSAGE ERROR LOG;
+          END;
       CREATE SUBSCRIPTION conditional_summaries_subscription TO conditional_summaries;
       START;
       """
@@ -176,8 +173,8 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC conditional_input_codec
         FROM WIRE SCHEMA conditional_input_wire
         TO SCHEMA conditional_input;
-      CREATE RELAY conditional_inputs SCHEMA conditional_input UNBRANCHED;
-      CREATE RELAY conditional_outputs SCHEMA conditional_output UNBRANCHED;
+      CREATE RELAY conditional_inputs SCHEMA conditional_input UNPARAMETRIZED;
+      CREATE RELAY conditional_outputs SCHEMA conditional_output UNPARAMETRIZED;
       CREATE VHOST edge conditional-forms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/conditional-forms';
       CREATE HTTP ENDPOINT INGESTOR conditional_ingestor
@@ -185,13 +182,12 @@ Feature: Conditional expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING conditional_input_codec
         TO conditional_inputs
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_conditionals
         FROM conditional_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO conditional_outputs
           INHERIT ALL
           SET simple_result = CASE input.kind
@@ -209,8 +205,7 @@ Feature: Conditional expressions
                 WHEN input.kind = "a" THEN 1
               END
           WHERE IF input.active THEN TRUE ELSE FALSE END
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION conditional_outputs_subscription TO conditional_outputs;
       START;
       """
@@ -269,9 +264,9 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC routed_text_codec
         FROM WIRE SCHEMA routed_text_wire
         TO SCHEMA routed_text;
-      CREATE RELAY routed_texts SCHEMA routed_text UNBRANCHED;
-      CREATE RELAY routed_results SCHEMA routed_result UNBRANCHED;
-      CREATE RELAY routed_text_errors SCHEMA routed_text_error UNBRANCHED;
+      CREATE RELAY routed_texts SCHEMA routed_text UNPARAMETRIZED;
+      CREATE RELAY routed_results SCHEMA routed_result UNPARAMETRIZED;
+      CREATE RELAY routed_text_errors SCHEMA routed_text_error UNPARAMETRIZED;
       CREATE VHOST edge nested-arms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/routed-texts';
       CREATE HTTP ENDPOINT INGESTOR routed_text_ingestor
@@ -279,13 +274,12 @@ Feature: Conditional expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_text_codec
         TO routed_texts
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_texts
         FROM routed_texts
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed_results
           INHERIT ALL
           SET result = CASE
@@ -294,7 +288,7 @@ Feature: Conditional expressions
             ELSE 0
           END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_text_errors
+          ON ANY ERROR SEND TO routed_text_errors
             SET source_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION routed_results_subscription TO routed_results;
@@ -395,8 +389,8 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC support_request_codec
         FROM WIRE SCHEMA support_request_wire
         TO SCHEMA support_request;
-      CREATE RELAY support_requests SCHEMA support_request UNBRANCHED;
-      CREATE RELAY support_decisions SCHEMA support_decision UNBRANCHED;
+      CREATE RELAY support_requests SCHEMA support_request UNPARAMETRIZED;
+      CREATE RELAY support_decisions SCHEMA support_decision UNPARAMETRIZED;
       CREATE VHOST edge guarded-udf-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/support-requests';
       CREATE HTTP ENDPOINT INGESTOR support_request_ingestor
@@ -404,21 +398,19 @@ Feature: Conditional expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING support_request_codec
         TO support_requests
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION decide_support
         FROM support_requests
-        UNBRANCHED
+        UNPARAMETRIZED
         TO support_decisions
           INHERIT ALL
           SET supported = CASE
             WHEN input.kind = 'check' THEN udf::supported(input.text)
             ELSE false
           END
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION support_decisions_subscription TO support_decisions;
       START;
       """
@@ -468,7 +460,7 @@ Feature: Conditional expressions
       CREATE WIRE JSON CODEC tagged_note_codec
         FROM WIRE SCHEMA tagged_note_wire
         TO SCHEMA tagged_note;
-      CREATE RELAY routed_notes SCHEMA routed_note UNBRANCHED;
+      CREATE RELAY routed_notes SCHEMA routed_note UNPARAMETRIZED;
       CREATE VHOST edge header-arms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notes';
       CREATE HTTP ENDPOINT INGESTOR note_ingestor
@@ -486,9 +478,8 @@ Feature: Conditional expressions
                 read_header('route'),
                 'absent'
               )
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION routed_notes_subscription TO routed_notes;
       START;

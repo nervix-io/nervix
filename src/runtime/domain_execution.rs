@@ -23,11 +23,10 @@
 #[cfg(test)]
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use nervix_connector_websockets::CompiledSignalingProtocol;
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
-use super::*;
+use super::{signaling_protocols::DomainSignalingProtocols, *};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -52,14 +51,15 @@ pub(super) enum DomainRoutingError {
 #[cfg_attr(any(test, feature = "benchmarks"), derive(Default))]
 pub(crate) struct DomainRoutingSnapshot {
     pub(super) passive_only: bool,
-    pub(super) message_error_plans: Arc<BoundMessageErrorRoutes>,
-    /// The error counters of every node of the revision, resolved when it was installed.
+    pub(super) error_arms: Arc<BoundErrorArms>,
+    /// The error counters of every node of the revision, resolved when it was installed, which
+    /// each binding of its error arms holds beside the arms.
     pub(super) message_errors: MessageErrorCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
     pub(super) relay_services: HashMap<RelayName, Arc<RelayBoundaryServices>>,
     pub(super) lookups: HashMap<LookupName, Arc<LookupRuntime>>,
     pub(super) udfs: UdfExecutor,
-    pub(super) relay_branchings: HashMap<RelayName, ResolvedBranching>,
+    pub(super) relay_parametrizations: HashMap<RelayName, ResolvedParametrization>,
     pub(super) materialized_stream_specs: HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) materialized_stream_reads:
         HashMap<RelayName, materialized_read::MaterializedRelayReads>,
@@ -72,12 +72,13 @@ pub(crate) struct DomainRoutingSnapshot {
     /// not claimed yet.
     pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
-    pub(super) signaling_protocols: HashMap<SignalingProtocolName, Arc<CompiledSignalingProtocol>>,
+    pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
 }
 
 /// The counters of every error each node of an installed revision handles, resolved once when the
-/// revision is installed so that counting an error looks up nothing but this map.
+/// revision is installed. Its error arms are bound with them, so that one lookup of a failed row's
+/// node finds both.
 #[derive(Clone, Default)]
 pub(crate) struct MessageErrorCounters {
     nodes: Arc<HashMap<NodeRef, NodeMessageErrors>>,
@@ -103,16 +104,28 @@ impl MessageErrorCounters {
         }
     }
 
-    /// The counters of `node`, when the installed revision declares it.
-    pub(super) fn node(&self, node: &NodeRef) -> Option<&NodeMessageErrors> {
-        self.nodes.get(node)
+    /// The counters of each node the installed revision declares.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = (&NodeRef, &NodeMessageErrors)> {
+        self.nodes.iter()
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(NodeRef, NodeMessageErrors)> for MessageErrorCounters {
+    fn from_iter<Nodes>(nodes: Nodes) -> Self
+    where
+        Nodes: IntoIterator<Item = (NodeRef, NodeMessageErrors)>,
+    {
+        Self {
+            nodes: Arc::new(nodes.into_iter().collect()),
+        }
     }
 }
 
 impl DomainRoutingSnapshot {
     /// How the keys of `relay` are divided among its units, as its branch declares.
     pub(super) fn relay_partitioning(&self, relay: &RelayName) -> RelayPartitioning {
-        RelayPartitioning::of(self.relay_branchings.get(relay))
+        RelayPartitioning::of(self.relay_parametrizations.get(relay))
     }
 
     /// How the previous partition count placed the keys of `relay`, while its branch is in a
@@ -250,7 +263,7 @@ impl DomainRouting {
 
     pub(super) fn activate(&mut self, runtime: &Runtime, domain: &DomainName) {
         if !self.current.passive_only {
-            self.current.message_error_plans.activate(runtime, domain);
+            self.current.error_arms.activate(runtime, domain);
         }
     }
 
@@ -297,7 +310,7 @@ pub(super) struct DomainExecution {
     pub(super) domain_clock: DomainClock,
     pub(super) shutdown: watch::Sender<bool>,
     pub(super) routing: DomainRouting,
-    pub(super) branched_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
+    pub(super) parametrized_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
     pub(super) node_tasks: HashMap<NodeUnitRef, ScheduledNodeTask>,
     pub(super) emitter_tasks: HashMap<NodeUnitRef, ScheduledEmitterTask>,
@@ -776,7 +789,7 @@ impl Runtime {
         self.install_state_identities_from_unplaced_revision(domain, &revision);
         let (shutdown_tx, _) = watch::channel(false);
         let mut relay_builders = HashMap::new();
-        let mut relay_branchings = HashMap::new();
+        let mut relay_parametrizations = HashMap::new();
         let mut relay_schemas = HashMap::new();
         let mut materialized_stream_specs = HashMap::new();
         let mut materialized_stream_owner_nodes = HashMap::new();
@@ -787,7 +800,7 @@ impl Runtime {
         let mut node_tasks = HashMap::new();
         let mut emitter_tasks = HashMap::new();
         let mut generator_tasks = HashMap::new();
-        let branched_specs = &revision.processors;
+        let parametrized_specs = &revision.processors;
         let activation_plan = &revision.activation;
         let resource_plans = &revision.resources;
         let udf_executor = self
@@ -797,7 +810,7 @@ impl Runtime {
             .change_context_lazy(build)?;
         let entrypoints = &revision.entrypoints;
         let emitter_plans = &revision.emitters;
-        let branch_relays = branch_relays_from_plans(branched_specs, entrypoints);
+        let branch_relays = branch_relays_from_plans(parametrized_specs, entrypoints);
         let ActivatedDomainSurfaces {
             codecs,
             signaling_protocols,
@@ -810,7 +823,7 @@ impl Runtime {
             // A branch relay shares the presence of each unit with the unit's state placement,
             // which outlives this execution; any other relay starts from presences of its own. An
             // unplaced graph owns every unit wherever it runs.
-            let partitioning = RelayPartitioning::of(Some(&relay.branching));
+            let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let shared = branch_relays.contains(&relay.name);
             let branch_presences = self
                 .relay_branch_presences(domain, &relay.name, partitioning, |_| shared)
@@ -823,7 +836,10 @@ impl Runtime {
                     domain,
                     &relay.name,
                     relay.capacity,
-                    RelaySubscriptionDefinition::new(relay.schema.clone(), relay.branching.clone()),
+                    RelaySubscriptionDefinition::new(
+                        relay.schema.clone(),
+                        relay.parametrization.clone(),
+                    ),
                 )
                 .await;
             relay_builders.insert(
@@ -837,7 +853,7 @@ impl Runtime {
                     remote_runtime_consumers: Vec::new(),
                 },
             );
-            relay_branchings.insert(relay.name.clone(), relay.branching.clone());
+            relay_parametrizations.insert(relay.name.clone(), relay.parametrization.clone());
             relay_schemas.insert(relay.name.clone(), relay.schema.clone());
             if relay.materialized {
                 materialized_stream_specs.insert(
@@ -845,7 +861,7 @@ impl Runtime {
                     RuntimeMaterializedRelaySpec::new(
                         relay.schema.arrow_schema(),
                         relay.schema.vm_sensitivity(),
-                        relay.branching.clone(),
+                        relay.parametrization.clone(),
                     ),
                 );
                 materialized_stream_owner_nodes
@@ -929,7 +945,7 @@ impl Runtime {
         }
 
         let mut processor_input_specs = Vec::new();
-        for node_spec in &branched_specs.processors {
+        for node_spec in &parametrized_specs.processors {
             let identity = NodeRef::new(node_spec.spec.kind, node_spec.spec.processor.clone());
             let node = revision
                 .nodes
@@ -997,14 +1013,14 @@ impl Runtime {
         let lookup_runtimes = lookup_specs.iter().cloned().collect::<HashMap<_, _>>();
         let previous_processor_plans = HashMap::default();
         let processor_plans = bind_published_processor_plans(
-            &branched_specs.processors,
+            &parametrized_specs.processors,
             ProcessorPlanBindingContext {
                 runtime: self,
                 domain,
                 local_node_id: None,
                 relay_schemas: &relay_schemas,
                 relay_services: &relay_services,
-                relay_branchings: &relay_branchings,
+                relay_parametrizations: &relay_parametrizations,
                 materialized_stream_specs: &materialized_stream_specs,
                 lookups: &lookup_runtimes,
                 udfs: Some(&udf_executor),
@@ -1016,12 +1032,14 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookup_runtimes,
@@ -1046,7 +1064,7 @@ impl Runtime {
                     &shutdown_tx,
                     template,
                     inputs,
-                    self.inner.branch_instance_expiration_scan_interval,
+                    self.inner.branch_expiration_scan_interval,
                 ),
             );
         }
@@ -1055,7 +1073,7 @@ impl Runtime {
             vm_settings: self.inner.vm_settings,
             domain,
             relay_schemas: &relay_schemas,
-            relay_branchings: &relay_branchings,
+            relay_parametrizations: &relay_parametrizations,
             materialized_relay_specs: &materialized_stream_specs,
             lookups: &lookup_runtimes,
             udfs: Some(&udf_executor),
@@ -1124,7 +1142,7 @@ impl Runtime {
         }
 
         let ReingestorRuntimes {
-            branched_entrypoints,
+            parametrized_entrypoints,
             tasks: reingestor_tasks,
         } = self
             .start_reingestor_runtimes(
@@ -1142,7 +1160,6 @@ impl Runtime {
             Some(state) => state.start_version,
             None => 0,
         };
-        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         self.install_domain_execution(
             domain,
             DomainExecution {
@@ -1155,13 +1172,13 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
+                        error_arms,
                         message_errors,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,
                         udfs: udf_executor,
-                        relay_branchings,
+                        relay_parametrizations,
                         materialized_stream_reads: self.materialized_relay_publications(
                             domain,
                             &materialized_stream_specs,
@@ -1177,7 +1194,7 @@ impl Runtime {
                         processor_plans,
                     },
                 ),
-                branched_entrypoints,
+                parametrized_entrypoints,
                 endpoint_routes,
                 node_tasks,
                 emitter_tasks,
@@ -1207,13 +1224,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nervix_models::{
-        AckMode, BranchSelection, ClusterNodeIdentity, ClusterNodeIncarnation, CodecWireFormat,
-        CreateCodec, CreateEndpoint, CreateGenerator, CreateLookup, CreateParametrizer,
-        CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost,
-        CreateWireSchema, DomainClockState, DomainConfig, DomainPace, DomainState, DomainStatus,
-        DomainTick, DomainTimeRate, FlushPolicy, JsonType, MaterializedRelayState,
-        MessageErrorPolicy, Model, OutputBranch, ParseAsType, ProcessorInputs, ProcessorOutput,
-        ProcessorOutputs, RelayBranching, SchemaField, SchemaFingerprint,
+        AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, CodecWireFormat, CreateCodec,
+        CreateEndpoint, CreateGenerator, CreateLookup, CreateParametrizer, CreateReingestor,
+        CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWireSchema,
+        DomainClockState, DomainConfig, DomainPace, DomainState, DomainStatus, DomainTick,
+        DomainTimeRate, ErrorArms, FlushPolicy, JsonType, MaterializedRelayState, Model,
+        NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+        RelayParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
         SignalingProtocolOnConnect, SignalingWireFormat, Timestamp, WireSchemaField,
     };
     use nonzero_ext::nonzero;
@@ -1521,7 +1538,7 @@ mod tests {
             clock_domain.clone(),
             paced_domain_state("paced"),
         )]));
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let result = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1563,7 +1580,7 @@ mod tests {
             &BTreeMap::from([(clock_domain.clone(), state)]),
             &BTreeMap::new(),
         );
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let result = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1596,7 +1613,7 @@ mod tests {
         let mut stopped = unpaced_domain_state(clock_domain.as_str());
         stopped.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(clock_domain.clone(), stopped)]));
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let execution = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1622,7 +1639,7 @@ mod tests {
         let mut stopped = unpaced_domain_state(domain.as_str());
         stopped.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(domain.clone(), stopped)]));
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(Model::Schema(CreateSchema {
@@ -1659,7 +1676,7 @@ mod tests {
                     name: named("events"),
                     schema: named("payload"),
                     buffer: nonzero!(7usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: Some(MaterializedRelayState::LastByTimestamp),
                 })),
                 scheduled_model(Model::Vhost(CreateVhost {
@@ -1701,7 +1718,12 @@ mod tests {
         assert!(execution.relay_schemas.contains_key("events"));
         assert!(execution.materialized_stream_specs.contains_key("events"));
         assert!(execution.materialized_stream_reads.contains_key("events"));
-        assert!(execution.signaling_protocols.contains_key("handshake"));
+        assert!(
+            execution
+                .signaling_protocols
+                .compiled(&named("handshake"))
+                .is_some()
+        );
         assert_eq!(
             execution.endpoint_routes["receive"].hostnames,
             vec!["events.example.com".to_string()]
@@ -1748,18 +1770,18 @@ mod tests {
         }
     }
 
-    fn tenant_relay(name: &str, branching: RelayBranching) -> Model {
+    fn tenant_relay(name: &str, parametrization: RelayParametrization) -> Model {
         Model::Relay(CreateRelay {
             labels: Default::default(),
             name: named(name),
             schema: named("payload"),
             buffer: nonzero!(4usize),
-            branching,
+            parametrization,
             materialized_state: None,
         })
     }
 
-    /// A reingestor copying `incoming` into `outgoing`, whose route leaves its records unbranched.
+    /// A reingestor copying `incoming` into `outgoing`, whose route leaves its records unparametrized.
     fn repartitioning_reingestor() -> Model {
         Model::Reingestor(CreateReingestor {
             labels: Default::default(),
@@ -1767,7 +1789,7 @@ mod tests {
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
@@ -1784,11 +1806,11 @@ mod tests {
         )]));
         let models = [
             Model::Schema(tenant_schema("payload")),
-            tenant_relay("incoming", RelayBranching::unbranched()),
-            tenant_relay("outgoing", RelayBranching::unbranched()),
+            tenant_relay("incoming", RelayParametrization::unparametrized()),
+            tenant_relay("outgoing", RelayParametrization::unparametrized()),
             repartitioning_reingestor(),
         ];
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             models.into_iter().map(scheduled_model),
             Vec::new(),
@@ -1820,7 +1842,7 @@ mod tests {
                     .reingestor(&named("repartition"))
                     .is_some()
             );
-            assert_eq!(execution.branched_entrypoints[&repartition].len(), 1);
+            assert_eq!(execution.parametrized_entrypoints[&repartition].len(), 1);
             assert_eq!(
                 execution.reingestor_tasks[&NodeRef::new(ModelKind::Reingestor, repartition)].len(),
                 1
@@ -1841,7 +1863,8 @@ mod tests {
             domain.clone(),
             unpaced_domain_state(domain.as_str()),
         )]));
-        let Model::Relay(mut source) = tenant_relay("notifications", RelayBranching::unbranched())
+        let Model::Relay(mut source) =
+            tenant_relay("notifications", RelayParametrization::unparametrized())
         else {
             unreachable!("the relay fixture returns a relay");
         };
@@ -1850,7 +1873,7 @@ mod tests {
             labels: Default::default(),
             name: named("synth"),
             materialized_relay: source.name.clone(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             each: "100ms".parse().assured("the fixture cadence is positive"),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                 relay: named("generated"),
@@ -1859,16 +1882,16 @@ mod tests {
                 )
                 .assured("the fixture route is valid Plexus"),
                 flush_policy: Some(FlushPolicy::Immediate),
-                message_error_policy: MessageErrorPolicy::Log,
-                branch: None,
+                error_arms: ErrorArms::NONE,
+                parametrization: None,
             }]),
         });
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             [
                 Model::Schema(tenant_schema("payload")),
                 Model::Relay(source),
-                tenant_relay("generated", RelayBranching::unbranched()),
+                tenant_relay("generated", RelayParametrization::unparametrized()),
                 generator,
             ]
             .into_iter()
@@ -1911,7 +1934,7 @@ mod tests {
             domain.clone(),
             unpaced_domain_state(domain.as_str()),
         )]));
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             [
                 Model::Schema(tenant_schema("payload")),
@@ -1975,18 +1998,21 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_build_rejects_a_route_its_relay_is_not_branched_for() {
+    async fn a_build_rejects_a_route_its_relay_is_not_parametrized_for() {
         let domain = domain("branch_mismatch");
-        let branched = ScheduledNode::new(
-            tenant_relay("outgoing", RelayBranching::branched_by(named("by_tenant"))),
+        let parametrized = NodeSchedule::new(
+            tenant_relay(
+                "outgoing",
+                RelayParametrization::parametrized_by(named("by_tenant")),
+            ),
             SchemaFingerprint::from_digest([1; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::branched(
+        .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
             named("by_tenant"),
             tenant_schema("tenant_key"),
             nervix_models::ResolvedParametrizerPartitions::ONE,
         )));
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(Model::Schema(tenant_schema("payload"))),
@@ -1999,16 +2025,19 @@ mod tests {
                     partitions: nervix_models::ParametrizerPartitions::ONE,
                     eviction: None,
                 })),
-                scheduled_model(tenant_relay("incoming", RelayBranching::unbranched())),
-                branched,
+                scheduled_model(tenant_relay(
+                    "incoming",
+                    RelayParametrization::unparametrized(),
+                )),
+                parametrized,
                 scheduled_model(repartitioning_reingestor()),
             ],
             Vec::new(),
         );
 
-        let error = ExecutionRevision::from_schedule(&schedule)
+        let error = ExecutionRevision::from_scheduled(&schedule)
             .err()
-            .assured("an unbranched route to a branched relay does not plan");
+            .assured("an unparametrized route to a parametrized relay does not plan");
 
         assert!(matches!(
             error.current_context(),

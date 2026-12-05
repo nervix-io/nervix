@@ -17,7 +17,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_single
         SCHEMA tenant_branch TTL 5m PARTITIONS 1;
@@ -31,7 +31,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
       """
     When these Plexus commands are executed on node "<reader>"
       """
@@ -56,7 +56,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
       """
 
     Examples:
@@ -96,7 +96,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE ZEROMQ CLIENT partitioned_out
         CONFIG {
@@ -112,10 +112,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER partitioned_notifications_out
@@ -123,7 +122,6 @@ Feature: Relay partitions
         ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -221,7 +219,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         CAPACITY 3;
 
       START;
@@ -300,12 +298,12 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -317,21 +315,19 @@ Feature: Relay partitions
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
         EACH 100ms
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO generated_notifications
           SET tenant = relay_state.notifications.tenant,
               seq = relay_state.notifications.seq
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       START;
       """
@@ -438,7 +434,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -448,10 +444,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -507,7 +502,7 @@ Feature: Relay partitions
       | 1            | node-1 |
       | 3            | node-2 |
 
-  Scenario Outline: MAX INSTANCES EVICT LRU and the branch TTL are enforced by each partition owner on its own keys
+  Scenario Outline: MAX BRANCHES EVICT LRU and the branch TTL are enforced by each partition owner on its own keys
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -531,18 +526,18 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX INSTANCES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_short
         SCHEMA tenant_branch TTL 3s PARTITIONS 2;
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE RELAY short_lived
         SCHEMA notification
-        BRANCHED BY by_tenant_short;
+        PARAMETRIZED BY by_tenant_short;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -553,10 +548,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_short_lived
@@ -564,15 +558,18 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO short_lived
         INHERIT ALL
-        BRANCHED BY by_tenant_short
+        PARAMETRIZED BY by_tenant_short
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
+      """
+      max branches: 1
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"eta","seq":1}
       """
@@ -678,7 +675,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         CAPACITY 1;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -690,10 +687,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_flowing
@@ -701,10 +697,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -794,7 +789,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -804,10 +799,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -897,7 +891,7 @@ Feature: Relay partitions
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -907,10 +901,9 @@ Feature: Relay partitions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

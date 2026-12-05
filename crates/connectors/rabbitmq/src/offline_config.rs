@@ -1,8 +1,10 @@
 //! Network-free validation of the configuration the host is preparing to commit.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The driver's offline configuration refusal, with its complete typed cause.
-//! - **Depends on.** The connector contract, configuration entries and this connector's driver.
+//! - **Owns.** The offline refusal of a RabbitMQ client, with its complete typed cause: an `addr` that
+//!   names no broker, or whose credentials, virtual host or options the driver cannot read.
+//! - **Depends on.** The connector contract, configuration entries, the vocabulary's connector kind,
+//!   and the crate's address owner.
 //! - **Must not know.** Models, transaction admission, resource resolution or runtime execution.
 
 #![cfg_attr(
@@ -24,7 +26,7 @@ use crate::address::RabbitMqAddress;
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::RabbitMq.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::RabbitMq)
         .change_context(OfflineClientConfigError::key("addr"))?;
     RabbitMqAddress::parse(&address).change_context(OfflineClientConfigError::key("addr"))?;
     Ok(())

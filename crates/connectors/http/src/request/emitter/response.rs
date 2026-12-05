@@ -3,10 +3,10 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Classifying a complete final status, refusing a status outside the range HTTP
-//!   defines, reading the one `Retry-After` value a final head states and the delay it asks for,
-//!   and reading the one `Location` a redirect states.
-//! - **Depends on.** The `http` types hyper hands back, the HTTP-date grammar, the vocabulary
-//!   timestamp and typed connector errors.
+//!   defines, keeping the back-off hint a final head states, and reading the one `Location` a
+//!   redirect states.
+//! - **Depends on.** The `http` types hyper hands back, the contract's one reading of a
+//!   `Retry-After` field, the vocabulary timestamp and typed connector errors.
 //! - **Must not know.** How the response was received, emitter buffers, acknowledgements or retry
 //!   cadence.
 
@@ -22,14 +22,10 @@
     )
 )]
 
-use std::time::{Duration, UNIX_EPOCH};
-
 use error_stack::Report;
-use http::{
-    HeaderMap, Response,
-    header::{LOCATION, RETRY_AFTER},
-};
-use nervix_models::Timestamp;
+use http::{HeaderMap, Response, header::LOCATION};
+use nervix_connector::BackoffHint;
+use nervix_models::{ConnectorOutcome, EmitterDeclaration as _, ExternalResponseCode, Timestamp};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -50,30 +46,26 @@ pub(super) enum Disposition {
     Rejected,
     AuthenticationFailure,
     RetryableFailure,
+    Misconfigured,
 }
 
-/// A complete final response head: its status, the one `Retry-After` value it states, and the one
-/// `Location` a redirect states.
+/// A complete final response head: its status, the back-off hint its one `Retry-After` value
+/// states, and the one `Location` a redirect states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FinalResponse {
     status: FinalStatus,
-    retry_after: Option<RetryAfter>,
+    backoff_hint: Option<BackoffHint>,
     location: Option<String>,
 }
 
-/// The one `Retry-After` value a final head states, in either form RFC 9110 defines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryAfter {
-    /// `delay-seconds`: whole seconds, measured physically from the response's arrival.
-    Seconds(u64),
-    /// `HTTP-date`: an instant, compared with actual UTC when the response arrives.
-    Date(Timestamp),
-}
-
 impl FinalResponse {
-    /// The final response `response` is, which hyper delivers once its head is complete; its body
+    /// The final response `response` is, which hyper delivers once its head is complete, as it
+    /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. Its body
     /// is neither awaited nor read.
-    pub(super) fn read<B>(response: &Response<B>) -> ResponseHeadResult<Self> {
+    pub(super) fn read<B>(
+        response: &Response<B>,
+        received_at: Timestamp,
+    ) -> ResponseHeadResult<Self> {
         let status = response.status().as_u16();
         if !(100..=599).contains(&status) {
             return Err(Report::new(ResponseHeadError::StatusOutOfRange { status }));
@@ -81,7 +73,7 @@ impl FinalResponse {
         let headers = response.headers();
         Ok(Self {
             status: FinalStatus(status),
-            retry_after: RetryAfter::stated(headers),
+            backoff_hint: BackoffHint::retry_after(headers, received_at),
             location: Self::location_stated(status, headers),
         })
     }
@@ -96,24 +88,10 @@ impl FinalResponse {
         self.location.as_deref()
     }
 
-    /// The delay this response asks for before the next attempt, measured from `received_at`, the
-    /// actual UTC when it arrived.
-    ///
-    /// Seconds ask for exactly that many, and a date for the time until it, which is none for a
-    /// date already past. A head stating no single valid `Retry-After` asks for no delay, and so
-    /// does one whose delay would end outside the instants a timestamp represents.
-    pub(super) fn retry_delay(&self, received_at: Timestamp) -> Option<Duration> {
-        match self.retry_after? {
-            RetryAfter::Seconds(seconds) => {
-                let delay = Duration::from_secs(seconds);
-                if received_at.checked_add(delay).is_err() {
-                    return None;
-                }
-                Some(delay)
-            }
-            // A date already past asks for no wait beyond the host's own backoff.
-            RetryAfter::Date(at) => Some(at.duration_since(received_at).unwrap_or(Duration::ZERO)),
-        }
+    /// The back-off hint this response's one valid `Retry-After` states, measured from its
+    /// arrival, or `None` where it states none or asks for no wait.
+    pub(super) fn backoff_hint(&self) -> Option<BackoffHint> {
+        self.backoff_hint
     }
 
     /// The one `Location` value `headers` state for a `3xx` `status`. Two such fields state none,
@@ -132,44 +110,25 @@ impl FinalResponse {
     }
 }
 
-impl RetryAfter {
-    /// The one `Retry-After` value `headers` state. Two such fields state none, however valid either
-    /// one is.
-    fn stated(headers: &HeaderMap) -> Option<Self> {
-        let mut values = headers.get_all(RETRY_AFTER).iter();
-        let value = values.next()?;
-        if values.next().is_some() {
-            return None;
-        }
-        Self::parse(value.as_bytes())
-    }
-
-    /// Reads the value of one `Retry-After` field: `1*DIGIT` seconds, or an IMF-fixdate, RFC 850
-    /// or asctime date. Anything else, and a number or date no timestamp represents, is `None`.
-    fn parse(value: &[u8]) -> Option<Self> {
-        let text = std::str::from_utf8(value).ok()?;
-        let text = text.trim_matches([' ', '\t']);
-        if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
-            let seconds = text.parse::<u64>().ok()?;
-            return Some(Self::Seconds(seconds));
-        }
-        let date = httpdate::parse_http_date(text).ok()?;
-        // The grammar admits dates from 1970 through 9999; a timestamp ends in 2262.
-        let since_epoch = date.duration_since(UNIX_EPOCH).ok()?;
-        let unix_nanos = i64::try_from(since_epoch.as_nanos()).ok()?;
-        Some(Self::Date(Timestamp::from_unix_nanos(unix_nanos)))
-    }
-}
-
 impl FinalStatus {
     pub(super) fn code(self) -> u16 {
         self.0
     }
 
     pub(super) fn disposition(self) -> Disposition {
+        let answer = ExternalResponseCode::Number(u32::from(self.0));
+        if let Some(codes) = nervix_models::HttpRequestEmitter::CAPABILITIES.external_code
+            && let Some(outcome) = codes.outcome_of(answer)
+        {
+            return match outcome {
+                ConnectorOutcome::RecordRejection => Disposition::Rejected,
+                ConnectorOutcome::Transient => Disposition::RetryableFailure,
+                ConnectorOutcome::Misconfiguration => Disposition::Misconfigured,
+            };
+        }
         match self.0 {
             200..=299 => Disposition::Delivered,
-            401 | 403 | 407 => Disposition::AuthenticationFailure,
+            401 | 407 => Disposition::AuthenticationFailure,
             408 | 425 | 429 | 500..=599 => Disposition::RetryableFailure,
             _ => Disposition::Rejected,
         }
@@ -199,7 +158,8 @@ mod tests {
     }
 
     fn final_response(status: u16, fields: &[(&'static str, &[u8])]) -> FinalResponse {
-        FinalResponse::read(&response(status, fields)).expect("the test status is in range")
+        FinalResponse::read(&response(status, fields), received_at())
+            .expect("the test status is in range")
     }
 
     #[test]
@@ -210,12 +170,13 @@ mod tests {
         for code in [101, 300, 304, 400, 404, 409, 413, 499] {
             assert_eq!(FinalStatus(code).disposition(), Disposition::Rejected);
         }
-        for code in [401, 403, 407] {
+        for code in [401, 407] {
             assert_eq!(
                 FinalStatus(code).disposition(),
                 Disposition::AuthenticationFailure
             );
         }
+        assert_eq!(FinalStatus(403).disposition(), Disposition::Misconfigured);
         for code in [408, 425, 429, 500, 503, 599] {
             assert_eq!(
                 FinalStatus(code).disposition(),
@@ -227,7 +188,7 @@ mod tests {
     #[test]
     fn a_status_outside_the_range_http_defines_has_no_class() {
         for status in [600, 999] {
-            let error = FinalResponse::read(&response(status, &[]))
+            let error = FinalResponse::read(&response(status, &[]), received_at())
                 .expect_err("a status above 599 has no class");
             assert!(matches!(
                 error.current_context(),
@@ -239,76 +200,38 @@ mod tests {
     /// The RFC 9110 example instant, `Sun, 06 Nov 1994 08:49:37 GMT`.
     const EXAMPLE_DATE_SECONDS: i64 = 784_111_777;
 
-    fn unix_seconds(seconds: i64) -> Timestamp {
-        Timestamp::from_unix_nanos(seconds * 1_000_000_000)
-    }
-
-    fn retry_delay(retry_after: &str, received_at: Timestamp) -> Option<Duration> {
-        final_response(503, &[("retry-after", retry_after.as_bytes())]).retry_delay(received_at)
+    fn received_at() -> Timestamp {
+        Timestamp::from_unix_nanos((EXAMPLE_DATE_SECONDS - 30) * 1_000_000_000)
     }
 
     #[test]
-    fn retry_after_states_whole_seconds_or_one_http_date_in_any_of_its_forms() {
-        let received_at = unix_seconds(EXAMPLE_DATE_SECONDS - 30);
-        assert_eq!(
-            retry_delay("120", received_at),
-            Some(Duration::from_secs(120))
-        );
-        assert_eq!(retry_delay("0", received_at), Some(Duration::ZERO));
-        assert_eq!(
-            retry_delay("007", received_at),
-            Some(Duration::from_secs(7))
-        );
-        for date in [
-            "Sun, 06 Nov 1994 08:49:37 GMT",
-            "Sunday, 06-Nov-94 08:49:37 GMT",
-            "Sun Nov  6 08:49:37 1994",
-        ] {
+    fn a_final_head_keeps_the_hint_its_one_retry_after_states_from_its_arrival() {
+        for (retry_after, delay) in [("120", 120), ("Sun, 06 Nov 1994 08:49:37 GMT", 30)] {
+            let head = final_response(503, &[("retry-after", retry_after.as_bytes())]);
+            let hint = head
+                .backoff_hint()
+                .expect("the head states one valid Retry-After");
             assert_eq!(
-                retry_delay(date, received_at),
-                Some(Duration::from_secs(30)),
-                "{date}"
+                hint.delay(),
+                std::time::Duration::from_secs(delay),
+                "{retry_after}"
+            );
+            assert_eq!(
+                hint.source(),
+                nervix_connector::BackoffHintSource::RetryAfter
             );
         }
-        let later = unix_seconds(EXAMPLE_DATE_SECONDS + 5);
-        assert_eq!(
-            retry_delay("Sun, 06 Nov 1994 08:49:37 GMT", later),
-            Some(Duration::ZERO),
-            "a date already past asks for no wait"
-        );
     }
 
     #[test]
-    fn a_repeated_malformed_or_unrepresentable_retry_after_states_no_delay() {
-        let received_at = unix_seconds(EXAMPLE_DATE_SECONDS);
-        for malformed in [
-            "",
-            "3600.5",
-            "-1",
-            "+5",
-            "5 s",
-            "1e3",
-            "Sun, 06 Nov 1994 08:49:37 UTC",
-            "Mon, 06 Nov 1994 08:49:37 GMT",
-            "Sun, 06 Nov 1994 08:49:37 GMT, 5",
-        ] {
-            assert_eq!(retry_delay(malformed, received_at), None, "{malformed:?}");
-        }
-        for unrepresentable in [
-            "99999999999999999999999",
-            "18446744073709551615",
-            "Fri, 31 Dec 9999 23:59:59 GMT",
-        ] {
-            assert_eq!(
-                retry_delay(unrepresentable, received_at),
-                None,
-                "{unrepresentable}"
-            );
-        }
+    fn a_final_head_without_one_valid_retry_after_keeps_no_hint() {
         let repeated = final_response(429, &[("retry-after", b"5"), ("retry-after", b"5")]);
-        assert_eq!(repeated.retry_delay(received_at), None);
-        let absent = final_response(503, &[]);
-        assert_eq!(absent.retry_delay(received_at), None);
+        assert_eq!(repeated.backoff_hint(), None);
+        assert_eq!(final_response(503, &[]).backoff_hint(), None);
+        assert_eq!(
+            final_response(503, &[("retry-after", b"3600.5")]).backoff_hint(),
+            None
+        );
     }
 
     #[test]

@@ -290,14 +290,14 @@ impl Runtime {
         }
     }
 
-    /// Whether this node runs any task or branched entrypoint of the reingestor `entity`.
+    /// Whether this node runs any task or parametrized entrypoint of the reingestor `entity`.
     fn reingestor_runs_here(&self, domain: &DomainName, entity: &NodeRef) -> bool {
         let Some(execution) = self.inner.executions.get(domain) else {
             return false;
         };
         execution.reingestor_tasks.contains_key(entity)
             || execution
-                .branched_entrypoints
+                .parametrized_entrypoints
                 .contains_key(&entity.identifier)
     }
 }

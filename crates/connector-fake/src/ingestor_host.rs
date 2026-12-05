@@ -7,12 +7,13 @@
 //!   primitives.
 //! - **Must not know.** Metric registries, graph execution, real drivers or server runtime types.
 
-use std::{any::Any, collections::BTreeMap, time::Duration};
+use std::{any::Any, collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, UndeclaredConnectorEvent,
+    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, SessionRetirement,
+    UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -50,9 +51,11 @@ pub struct FakeIngestorHost {
     dns: Option<DnsResolver>,
     tls_policy: OutwardTlsPolicy,
     domain_offsets: Option<DomainOffsets>,
+    session_retirement: Option<SessionRetirement>,
     /// A trait object takes the standard reference count, because the boundary's `Arc` cannot be
     /// coerced to one.
     signaling_protocol: Option<StdArc<dyn Any + Send + Sync>>,
+    listener_bind_addr: Option<SocketAddr>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
     dropped_payloads: Arc<AtomicU64>,
@@ -67,7 +70,9 @@ impl Default for FakeIngestorHost {
             dns: None,
             tls_policy: OutwardTlsPolicy::default(),
             domain_offsets: None,
+            session_retirement: None,
             signaling_protocol: None,
+            listener_bind_addr: None,
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
             dropped_payloads: Arc::new(AtomicU64::new(0)),
@@ -124,10 +129,22 @@ impl FakeIngestorHost {
         self
     }
 
+    /// This host, handing its instance `retirement` as what it owes its broker session.
+    pub fn with_session_retirement(mut self, retirement: SessionRetirement) -> Self {
+        self.session_retirement = Some(retirement);
+        self
+    }
+
     /// This host, with `protocol` as the signaling protocol it compiled for its ingestor: the
     /// shared value its connector reads.
     pub fn with_signaling_protocol<P: Any + Send + Sync>(mut self, protocol: P) -> Self {
         self.signaling_protocol = Some(StdArc::new(protocol));
+        self
+    }
+
+    /// This host, on a node whose listeners bind `addr` whatever address their client configures.
+    pub fn with_listener_bind_addr(mut self, addr: SocketAddr) -> Self {
+        self.listener_bind_addr = Some(addr);
         self
     }
 
@@ -259,10 +276,21 @@ impl IngestorHostServices for FakeIngestorHost {
         self.domain_offsets.clone()
     }
 
+    fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.session_retirement.clone()
+    }
+
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.signaling_protocol {
             Some(protocol) => Some(protocol.as_ref()),
             None => None,
+        }
+    }
+
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        match self.listener_bind_addr {
+            Some(addr) => addr,
+            None => configured,
         }
     }
 }

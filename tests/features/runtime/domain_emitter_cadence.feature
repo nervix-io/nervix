@@ -22,7 +22,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-cadence-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_cadence_endpoint
         ON edge
@@ -33,9 +33,8 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -44,7 +43,6 @@ Feature: Domain-paced emitter cadence
       CREATE KAFKA TOPIC EMITTER kafka_cadence FROM notifications TO kafka_main TOPIC 'emitter_cadence_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 20s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 20.0;
       """
@@ -100,7 +98,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-hold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_hold_endpoint
         ON edge
@@ -111,9 +109,8 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -122,7 +119,6 @@ Feature: Domain-paced emitter cadence
       CREATE KAFKA TOPIC EMITTER kafka_hold FROM notifications TO kafka_main TOPIC 'emitter_hold_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """
@@ -168,7 +164,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-immediate-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_immediate_endpoint
         ON edge
@@ -179,9 +175,8 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -190,7 +185,6 @@ Feature: Domain-paced emitter cadence
       CREATE KAFKA TOPIC EMITTER kafka_immediate FROM notifications TO kafka_main TOPIC 'emitter_immediate_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """
@@ -235,7 +229,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-cadence-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT iceberg_cadence_endpoint
         ON edge
@@ -246,9 +240,8 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -264,7 +257,6 @@ Feature: Domain-paced emitter cadence
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_cadence FROM notifications TO s3_main TABLE 'cadence_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/cadence_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 40s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } <batch> FLUSH EACH 40s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 20.0;
       """
@@ -315,7 +307,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -326,14 +318,12 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'ack_keepalive_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """

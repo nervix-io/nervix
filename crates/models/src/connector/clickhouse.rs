@@ -174,6 +174,7 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
             form: "upper-case words joined by underscores, the exception ClickHouse refused a row \
                    with",
             example: "VIOLATED_CONSTRAINT",
+            outcomes: &[],
         }),
         bounds: CLICKHOUSE_BOUNDS,
     };

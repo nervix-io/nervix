@@ -1,15 +1,15 @@
 //! Processor program instantiation and branch-state binding.
 //!
 //! Layer: data plane.
-//! - **Owns.** Binding each prepared processor program to one unit's concrete branch state.
+//! - **Owns.** Binding each prepared processor program to one unit's branch state.
 //! - **Depends on.** Typed plans, prepared engines and unit-qualified runtime state services.
 //! - **Must not know.** Plexus parsing, semantic Models or placement policy.
 
 use error_stack::{Report, ResultExt as _};
 
-use super::{branch_runtime::BranchInstanceRuntime, *};
+use super::{branch_runtime::BranchLaneRuntime, *};
 
-/// Which executor handle building a concrete branch opens the state its processors retain on.
+/// Which executor handle building a branch opens the state its processors retain on.
 ///
 /// Every opening waits for its places and its room; the opening only chooses whether anyone is told
 /// while it waits.
@@ -32,12 +32,12 @@ impl RetainedStateOpening {
     }
 }
 
-/// The concrete branch a processor node is built for.
+/// The branch a processor node is built for.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProcessorNodeBranch<'a> {
     /// The scheduled unit that runs the branch.
     pub(super) unit: Unit,
-    /// The branch's key, absent for unbranched execution.
+    /// The branch's key, absent for unparametrized execution.
     pub(super) key: &'a Option<BranchKey>,
     /// The incarnation of the branch lifetime, which its retained state belongs to.
     pub(super) incarnation: u64,
@@ -155,12 +155,10 @@ impl RelayProcessorOutputsNode {
 
         let mut changed = false;
         for (runtime, desired) in self.routes.iter_mut().zip(&template.routes) {
-            let program_changed = runtime.construction != desired.construction
-                || runtime.message_error_policy != desired.message_error_policy;
-            changed |= program_changed || runtime.flush_policy != desired.flush_policy;
+            changed |= runtime.construction != desired.construction
+                || runtime.flush_policy != desired.flush_policy;
             runtime.construction = desired.construction.clone();
             runtime.flush_policy = desired.flush_policy;
-            runtime.message_error_policy = desired.message_error_policy.clone();
             runtime.compiled_program = desired.compiled_program.clone();
         }
         Ok(changed)
@@ -458,7 +456,6 @@ impl RelayProcessorTemplate {
             relay: output.output_relay.clone(),
             construction: output.construction.clone(),
             flush_policy: output.flush_policy,
-            message_error_policy: output.message_error_policy.clone(),
             pending: Vec::new(),
             flush_timer: BranchBufferTimer::default(),
             compiled_program: output.compiled_program.clone(),
@@ -508,7 +505,7 @@ impl RelayProcessorTemplate {
                 .iter()
                 .map(|(relay, policy)| (relay.clone(), RuntimeInputCollector::new(*policy)))
                 .collect(),
-            error_policies: self.error_policies.clone(),
+            general_error_policy: self.general_error_policy.clone(),
             from_where: self.from_where.clone(),
             compiled_from_where: self.compiled_from_where.clone(),
             filter_where: self.filter_where.clone(),
@@ -770,7 +767,7 @@ impl RelayProcessorTemplate {
     }
 }
 
-impl BranchInstanceTemplate {
+impl BranchTemplate {
     /// Prepare every inferencer's shared definition: its output schema and, for an inferencer
     /// that declares `STATE`, the initial generation every new branch starts from.
     pub(super) async fn prepare_inferencers(
@@ -862,7 +859,7 @@ impl BranchInstanceTemplate {
         key: Option<BranchKey>,
         incarnation: u64,
         opening: &RetainedStateOpening,
-    ) -> error_stack::Result<BranchInstanceRuntime, ProcessorTemplateError> {
+    ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
         let delivery_lifetime = CancellationToken::new();
         let relays = self
             .relays
@@ -905,7 +902,7 @@ impl BranchInstanceTemplate {
         }
         let dispatcher = runtime.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        // Unbranched execution has no per-branch series: it records only the node's own.
+        // Unparametrized execution has no per-branch series: it records only the node's own.
         let branch = key.as_ref().map(BranchKey::fingerprint);
         let source_metrics =
             runtime
@@ -1010,7 +1007,7 @@ impl BranchInstanceTemplate {
             materialized_states,
             relay_state_epoch: None,
             processors,
-            error_policies: self.error_policies.clone(),
+            general_error_policy: self.general_error_policy.clone(),
             metrics: BranchRuntimeMetrics {
                 source_dirty: runtime.unit_branch_metrics_mark(domain, &self.owner),
                 processor_dirty,
@@ -1020,7 +1017,7 @@ impl BranchInstanceTemplate {
                 processor_outputs,
             },
         });
-        Ok(BranchInstanceRuntime {
+        Ok(BranchLaneRuntime {
             delivery_lifetime,
             state,
         })
@@ -1041,8 +1038,8 @@ mod tests {
 
     use ahash::HashMap;
     use nervix_models::{
-        ErrorPolicies, MessageErrorPolicy, ModelKind, ModelName, RelayName, ResourceName,
-        WasmProcessorLimits, WasmRejectedStatePolicy,
+        GeneralErrorPolicy, ModelKind, ModelName, RelayName, ResourceName, WasmProcessorLimits,
+        WasmRejectedStatePolicy,
     };
     use nonzero_ext::nonzero;
 
@@ -1070,7 +1067,7 @@ mod tests {
             processor: processor.clone(),
             input_relays: vec![input.clone()],
             input_collect_policies: [(input.clone(), collect_policy)].into_iter().collect(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1085,7 +1082,6 @@ mod tests {
                             minimum: nervix_models::DataPlaneSettings::default()
                                 .immediate_flush_minimum(),
                         }),
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },
@@ -1174,7 +1170,7 @@ mod tests {
             processor,
             input_relays: vec![input.clone()],
             input_collect_policies: HashMap::default(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1189,7 +1185,6 @@ mod tests {
                             minimum: nervix_models::DataPlaneSettings::default()
                                 .immediate_flush_minimum(),
                         }),
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },
@@ -1236,7 +1231,6 @@ mod tests {
                 interval: Duration::from_secs(2),
                 max_batch_size: 4096,
             });
-            output_routes.routes[0].message_error_policy = MessageErrorPolicy::Ignore;
             *rejected_state_policy = WasmRejectedStatePolicy::Reset;
         }
 
@@ -1260,10 +1254,6 @@ mod tests {
                     interval: Duration::from_secs(2),
                     max_batch_size: 4096,
                 })
-            );
-            assert_eq!(
-                output_routes.routes[0].message_error_policy,
-                MessageErrorPolicy::Ignore
             );
             assert_eq!(*rejected_state_policy, WasmRejectedStatePolicy::Reset);
             assert!(compiled.is_none());
@@ -1295,7 +1285,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1310,7 +1300,6 @@ mod tests {
                             minimum: nervix_models::DataPlaneSettings::default()
                                 .immediate_flush_minimum(),
                         }),
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },

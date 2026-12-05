@@ -448,7 +448,7 @@ impl SessionProducers {
                 ),
             ));
         }
-        let Some(owner) = scheduled.execution_node().cloned() else {
+        let Some(owner) = scheduled.placed().execution_node().cloned() else {
             return Err(OpenRefusal::new(
                 ClientProducerRefusal::EndpointUnavailable,
                 format!(
@@ -532,7 +532,8 @@ impl SessionShared {
         submit: SubmitBatchRequest,
         progress: Option<ProgressInterval>,
     ) {
-        if let Err(rejection) = self.register(request_id, InFlightKind::Submission, progress) {
+        if let Err(rejection) = self.register(request_id, InFlightKind::Submission, progress, None)
+        {
             self.reject(request_id, rejection).await;
             return;
         }
@@ -557,7 +558,7 @@ impl SessionShared {
 
     /// Closes a producer. Its pump answers once every batch it submitted has its outcome.
     pub(super) async fn close_producer(&self, request_id: RequestId, close: CloseIngestorRequest) {
-        if let Err(rejection) = self.register(request_id, InFlightKind::Request, None) {
+        if let Err(rejection) = self.register(request_id, InFlightKind::Request, None, None) {
             self.reject(request_id, rejection).await;
             return;
         }

@@ -10,7 +10,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use rstest::rstest;
 
 use super::*;
@@ -28,7 +28,7 @@ fn pubsub_declarations_match_the_unacknowledged_transport() {
 
     assert_eq!(ingest.delivery, &[DeclaredDelivery::NO_ACK]);
     assert_eq!(ingest.position_class, PositionClass::None);
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(
         ingest.acknowledgement_confirmation,
         AcknowledgementConfirmation::None
@@ -52,6 +52,43 @@ fn pubsub_declarations_match_the_unacknowledged_transport() {
     assert_eq!(emit.body, EmitterBodyForm::Codec);
     assert_eq!(emit.batch, EmitterBatchLegality::Optional { maximum: None });
     assert!(!emit.requires_batch_transformation);
+}
+
+#[test]
+fn pubsub_declares_setup_refusals_for_both_directions_and_size_refusals_for_publish() {
+    let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub);
+    let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub);
+    let setup = [
+        ExternalResponseCode::Code("NOAUTH"),
+        ExternalResponseCode::Code("WRONGPASS"),
+        ExternalResponseCode::Code("NOPERM"),
+        ExternalResponseCode::Text("called without any password configured for the default user"),
+        ExternalResponseCode::Text("client sent auth, but no password is set"),
+    ]
+    .map(|answer| ExternalOutcomeDeclaration {
+        answer,
+        outcome: ConnectorOutcome::Misconfiguration,
+    });
+    let publish = [
+        ExternalResponseCode::Text("protocol error: invalid bulk length"),
+        ExternalResponseCode::Text("string exceeds maximum allowed size"),
+    ]
+    .map(|answer| ExternalOutcomeDeclaration {
+        answer,
+        outcome: ConnectorOutcome::RecordRejection,
+    });
+
+    assert_eq!(ingest.external_outcomes(), setup);
+    let emit_codes = emit
+        .capabilities()
+        .external_code
+        .assured("the Redis Pub/Sub emitter declares server replies");
+    let (emit_setup, emit_publish) = emit_codes
+        .outcomes
+        .split_at_checked(setup.len())
+        .assured("the emitter includes all setup and publish replies");
+    assert_eq!(emit_setup, setup);
+    assert_eq!(emit_publish, publish);
 }
 
 #[test]

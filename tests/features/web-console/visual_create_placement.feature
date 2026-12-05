@@ -47,22 +47,22 @@ Feature: Placement rules are created through the console's visual forms
       CREATE SCHEMA visual_place_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_place_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_place_codec FROM WIRE SCHEMA visual_place_wire TO SCHEMA visual_place_event;
-      CREATE RELAY visual_place_input SCHEMA visual_place_event UNBRANCHED;
-      CREATE RELAY visual_place_middle SCHEMA visual_place_event UNBRANCHED;
-      CREATE RELAY visual_place_output SCHEMA visual_place_event UNBRANCHED;
-      CREATE RELAY visual_place_shared SCHEMA visual_place_event UNBRANCHED;
+      CREATE RELAY visual_place_input SCHEMA visual_place_event UNPARAMETRIZED;
+      CREATE RELAY visual_place_middle SCHEMA visual_place_event UNPARAMETRIZED;
+      CREATE RELAY visual_place_output SCHEMA visual_place_event UNPARAMETRIZED;
+      CREATE RELAY visual_place_shared SCHEMA visual_place_event UNPARAMETRIZED;
       CREATE VHOST visual_place_host place-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_place_endpoint ON visual_place_host PATH '/place';
       CREATE HTTP ENDPOINT INGESTOR visual_place_listener FROM visual_place_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_place_codec
-        TO visual_place_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_place_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION visual_place_junction FROM visual_place_input UNBRANCHED
-        TO visual_place_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION visual_place_finish FROM visual_place_middle UNBRANCHED
-        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION visual_place_shared FROM visual_place_shared UNBRANCHED
-        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION visual_place_junction FROM visual_place_input UNPARAMETRIZED
+        TO visual_place_middle INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION visual_place_finish FROM visual_place_middle UNPARAMETRIZED
+        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION visual_place_shared FROM visual_place_shared UNPARAMETRIZED
+        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -134,10 +134,10 @@ Feature: Placement rules are created through the console's visual forms
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_nodes_event (message STRING);
-      CREATE RELAY visual_nodes_input SCHEMA visual_nodes_event UNBRANCHED;
-      CREATE RELAY visual_nodes_output SCHEMA visual_nodes_event UNBRANCHED;
-      CREATE JUNCTION visual_nodes_junction FROM visual_nodes_input UNBRANCHED
-        TO visual_nodes_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY visual_nodes_input SCHEMA visual_nodes_event UNPARAMETRIZED;
+      CREATE RELAY visual_nodes_output SCHEMA visual_nodes_event UNPARAMETRIZED;
+      CREATE JUNCTION visual_nodes_junction FROM visual_nodes_input UNPARAMETRIZED
+        TO visual_nodes_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -216,11 +216,11 @@ Feature: Placement rules are created through the console's visual forms
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_refuse_event (message STRING);
-      CREATE RELAY visual_refuse_input SCHEMA visual_refuse_event UNBRANCHED;
-      CREATE RELAY visual_refuse_output SCHEMA visual_refuse_event UNBRANCHED;
-      CREATE RELAY visual_refuse_dropped SCHEMA visual_refuse_event UNBRANCHED;
-      CREATE JUNCTION visual_refuse_junction FROM visual_refuse_input UNBRANCHED
-        TO visual_refuse_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY visual_refuse_input SCHEMA visual_refuse_event UNPARAMETRIZED;
+      CREATE RELAY visual_refuse_output SCHEMA visual_refuse_event UNPARAMETRIZED;
+      CREATE RELAY visual_refuse_dropped SCHEMA visual_refuse_event UNPARAMETRIZED;
+      CREATE JUNCTION visual_refuse_junction FROM visual_refuse_input UNPARAMETRIZED
+        TO visual_refuse_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -266,8 +266,8 @@ Feature: Placement rules are created through the console's visual forms
       CREATE UNPACED DOMAIN {{domain}};
       CREATE UNPACED DOMAIN {{domain}}_other;
       CREATE SCHEMA visual_scope_event (message STRING);
-      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNBRANCHED;
-      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNBRANCHED;
+      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNPARAMETRIZED;
+      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNPARAMETRIZED;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -303,10 +303,10 @@ Feature: Placement rules are created through the console's visual forms
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_context_event (message STRING);
-      CREATE RELAY visual_context_input SCHEMA visual_context_event UNBRANCHED;
-      CREATE RELAY visual_context_output SCHEMA visual_context_event UNBRANCHED;
-      CREATE JUNCTION visual_context_junction FROM visual_context_input UNBRANCHED
-        TO visual_context_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY visual_context_input SCHEMA visual_context_event UNPARAMETRIZED;
+      CREATE RELAY visual_context_output SCHEMA visual_context_event UNPARAMETRIZED;
+      CREATE JUNCTION visual_context_junction FROM visual_context_input UNPARAMETRIZED
+        TO visual_context_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

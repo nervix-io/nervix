@@ -12,7 +12,10 @@ use nervix_models::{
     ActivationKind, DomainStatus, DomainStopCause, LicensingStopReason, Timestamp,
 };
 
-use super::{verification_tests::SignedFixture, *};
+use super::{
+    verification_tests::{SignedFixture, admit_activation},
+    *,
+};
 use crate::{
     ConsensusCommand, ConsensusConflict, ConsensusResponse, StateMachineData,
     apply_consensus_command,
@@ -37,10 +40,7 @@ fn activate(
     let received = fixture.received(&decision, &held);
     let binding = ActivationBinding::from_verified(&decision, "TESTABCD".to_owned())
         .assured("the fixture decision carries current coordinates");
-    let command = ConsensusCommand::ActivateLicense {
-        binding: Box::new(binding),
-        decision: Box::new(received),
-    };
+    let command = admit_activation(state, binding, received);
     apply_consensus_command(state, &command).response
 }
 
@@ -186,10 +186,8 @@ fn a_persistent_activation_never_closes_the_gate() {
     let fixture = SignedFixture::new();
     let mut state = fixture.state();
     let received = fixture.received(&fixture.decision, &[]);
-    let command = ConsensusCommand::ActivateLicense {
-        binding: Box::new(fixture.binding_of(ActivationKind::Persistent, &received)),
-        decision: Box::new(received),
-    };
+    let binding = fixture.binding_of(ActivationKind::Persistent, &received);
+    let command = admit_activation(&mut state, binding, received);
     assert_eq!(
         apply_consensus_command(&mut state, &command).response,
         ConsensusResponse::Applied

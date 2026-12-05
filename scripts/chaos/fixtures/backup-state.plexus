@@ -1,24 +1,23 @@
 BEGIN;
 
 // Deduplicator and window state for the backup-cycles and restore-fresh-cluster scenarios, read
-// from the baseline graph's branched relay. The deduplicator keys each branch's records by their
+// from the baseline graph's parametrized relay. The deduplicator keys each branch's records by their
 // sequence modulo 30: a branch holds every sequence congruent to its own residue modulo 3, so
 // exactly the records below sequence 30 are unique and every later record repeats a key its branch
 // has seen. The window is detached, so its retained rows hold no source acknowledgement and a
 // restored window closes over rows from both sides of the backup without reading any again.
 
-CREATE RELAY chaos_unique SCHEMA chaos_record BRANCHED BY chaos_branch CAPACITY 1;
+CREATE RELAY chaos_unique SCHEMA chaos_record PARAMETRIZED BY chaos_branch CAPACITY 1;
 
 CREATE DEDUPLICATOR chaos_dedup
   FROM chaos_records
   ATTACHED
   DEDUPLICATE ON input.sequence % 30
   MAX TIME 1h
-  BRANCHED BY chaos_branch
+  PARAMETRIZED BY chaos_branch
   TO chaos_unique
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
   FROM chaos_unique
@@ -28,7 +27,6 @@ CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
     ENCODE USING chaos_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_window_summary (
@@ -51,21 +49,20 @@ CREATE WIRE JSON CODEC chaos_window_json
   FROM WIRE SCHEMA chaos_window_wire
   TO SCHEMA chaos_window_summary;
 
-CREATE RELAY chaos_windows SCHEMA chaos_window_summary BRANCHED BY chaos_branch CAPACITY 1;
+CREATE RELAY chaos_windows SCHEMA chaos_window_summary PARAMETRIZED BY chaos_branch CAPACITY 1;
 
 CREATE WINDOW PROCESSOR chaos_window
   FROM chaos_records
   DETACHED
   WIDTH 12 MESSAGES
   STEP 12 MESSAGES
-  BRANCHED BY chaos_branch
+  PARAMETRIZED BY chaos_branch
   TO chaos_windows
     SET branch_name = first(input.branch_name),
         records = count(input.sequence),
         first_sequence = min(input.sequence),
         last_sequence = max(input.sequence),
-        sequence_sum = sum(input.sequence)
-    ON MESSAGE ERROR LOG;
+        sequence_sum = sum(input.sequence);
 
 CREATE KAFKA TOPIC EMITTER chaos_window_emitter
   FROM chaos_windows
@@ -75,7 +72,6 @@ CREATE KAFKA TOPIC EMITTER chaos_window_emitter
     ENCODE USING chaos_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

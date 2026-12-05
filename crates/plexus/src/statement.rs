@@ -132,12 +132,14 @@ pub fn statement_parser<'src>()
         crate::deduplicator::alter_deduplicator_parser().map(Statement::AlterDeduplicator),
         crate::reorderer::alter_reorderer_parser().map(Statement::AlterReorderer),
         crate::emitter::alter_emitter_parser().map(Statement::AlterEmitter),
+        crate::client::alter_client_parser().map(Statement::AlterClient),
         crate::ingestor::alter_ingestor_parser().map(Statement::AlterIngestor),
         crate::reingestor::alter_reingestor_parser().map(Statement::AlterReingestor),
         crate::generator::alter_generator_parser().map(Statement::AlterGenerator),
         crate::node_control::cordon_node_parser().map(Statement::CordonNode),
         crate::node_control::uncordon_node_parser().map(Statement::UncordonNode),
         crate::node_control::drain_node_parser().map(Statement::DrainNode),
+        crate::operation::resolve_operation_parser().map(Statement::ResolveOperation),
         crate::relocation::relocate_parser().map(Statement::Relocate),
         crate::rebind_resource::rebind_resource_parser().map(Statement::RebindResource),
         crate::reset_wasm_state::reset_wasm_state_parser().map(Statement::ResetWasmState),
@@ -149,6 +151,7 @@ pub fn statement_parser<'src>()
         crate::describe_cluster::describe_cluster_parser().map(Statement::DescribeCluster),
         crate::describe_license::describe_license_parser().map(Statement::DescribeLicense),
         crate::show_transactions::show_transactions_parser().map(Statement::ShowTransactions),
+        crate::operation::show_operations_parser().map(Statement::ShowOperations),
         crate::describe_transaction::describe_transaction_parser()
             .map(Statement::DescribeTransaction),
         crate::show_create::show_create_parser().map(Statement::ShowCreate),
@@ -264,7 +267,7 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
             ..
         ]
     );
-    if !selected && !crate::show_nodes::has_head(tokens) {
+    if !selected && !crate::show_nodes::has_head(tokens) && !may_continue_error_arms(tokens) {
         return false;
     }
     let mut depth = 0usize;
@@ -277,6 +280,30 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
         }
     }
     depth == 0
+}
+
+/// Whether `tokens` are an `ALTER` that may write error arms, of which a complete statement can
+/// always hold another: it writes a route, whose `FLUSH` they follow, or an arm's `ERROR` already.
+fn may_continue_error_arms(tokens: &[Token]) -> bool {
+    let [
+        Token::Word(Word::KnownWord {
+            iden: Identifier::Alter,
+            ..
+        }),
+        rest @ ..,
+    ] = tokens
+    else {
+        return false;
+    };
+    rest.iter().any(|token| {
+        matches!(
+            token,
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Flush | Identifier::Error,
+                ..
+            })
+        )
+    })
 }
 
 pub(crate) fn statement_tail(

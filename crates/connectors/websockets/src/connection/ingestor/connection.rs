@@ -269,7 +269,8 @@ impl From<&WebsocketSignalingError> for ConnectionEnding {
             WebsocketSignalingError::SendProgram { .. }
             | WebsocketSignalingError::SendEncode { .. }
             | WebsocketSignalingError::SendTooLarge { .. }
-            | WebsocketSignalingError::Capture { .. } => Self::Close(CloseCode::Error),
+            | WebsocketSignalingError::Capture { .. }
+            | WebsocketSignalingError::CaptureNotObject { .. } => Self::Close(CloseCode::Error),
             // This client's own write failed, so the transport takes no Close either.
             WebsocketSignalingError::Send(_) => Self::Release,
             // A peer Close already queued a reply, which resume flushes before releasing it.

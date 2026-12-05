@@ -210,7 +210,7 @@ impl Case {
                     )
                     .assured("the current lifecycle decodes");
                     wire.branches = vec![crate::wire::BranchLifecycleEntryWire {
-                        key: nervix_models::BranchKeyFields::Unbranched,
+                        key: nervix_models::BranchKeyFields::Unparametrized,
                         last_ingestion_unix_nanos: 0,
                         incarnation: 0,
                     }];

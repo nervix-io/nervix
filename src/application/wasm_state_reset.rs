@@ -31,9 +31,10 @@ use nervix_interconnect::{
     WasmStateResetRuntimeResponse as RemoteWasmStateResetRuntimeResponse, WasmStateResetTarget,
 };
 use nervix_models::{
-    ClusterNodeName, CommandExecutionReference, DomainName, DomainSchedule, DomainStatus,
-    ModelKind, ModelName, NodeRef, RelayName, ResetWasmState, ResolvedBranching,
-    ResolvedStateBranchSelection, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
+    ChangeDependencies, ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus,
+    ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, ResetWasmState, ResolvedParametrization,
+    ResolvedStateBranchSelection, ScheduledDomain, WasmStateResetPhase, WasmStateResetReason,
+    WasmStateResetScope,
 };
 #[cfg(feature = "testing")]
 use nervix_recovery::NoReceiver as _;
@@ -64,7 +65,7 @@ pub(in crate::application) enum WasmStateResetError {
         domain: DomainName,
         processor: ModelName,
     },
-    #[error("reset target does not match WASM processor '{}' branching in domain '{}'", .processor.as_str(), .domain.as_str())]
+    #[error("reset target does not match WASM processor '{}' parametrization in domain '{}'", .processor.as_str(), .domain.as_str())]
     InvalidTarget {
         domain: DomainName,
         processor: ModelName,
@@ -90,7 +91,7 @@ pub(in crate::application) enum WasmStateResetError {
 
 struct WasmStateResetPlan {
     inputs: DomainPlanningInputs,
-    schedule: DomainSchedule,
+    scheduled: ScheduledDomain,
     owners: Vec<ClusterNodeName>,
     relays: Vec<RelayName>,
     entity: NodeRef,
@@ -124,20 +125,23 @@ impl SessionServiceImpl {
                 processor: processor.clone(),
             })
         })?;
-        let branching = scheduled_node.resolved_branching.as_ref().ok_or_else(|| {
-            Report::new(WasmStateResetError::ProcessorUnavailable {
-                domain: domain.clone(),
-                processor: processor.clone(),
-            })
-        })?;
-        let selection = reset.scope.resolve(branching).map_err(|error| {
+        let parametrization = scheduled_node
+            .resolved_parametrization
+            .as_ref()
+            .ok_or_else(|| {
+                Report::new(WasmStateResetError::ProcessorUnavailable {
+                    domain: domain.clone(),
+                    processor: processor.clone(),
+                })
+            })?;
+        let selection = reset.scope.resolve(parametrization).map_err(|error| {
             error.change_context(WasmStateResetError::InvalidTarget {
                 domain: domain.clone(),
                 processor: processor.clone(),
             })
         })?;
         let target = match selection {
-            ResolvedStateBranchSelection::Unbranched => WasmStateResetTarget::Unbranched,
+            ResolvedStateBranchSelection::Unparametrized => WasmStateResetTarget::Unparametrized,
             ResolvedStateBranchSelection::AllBranches => WasmStateResetTarget::AllBranches,
             ResolvedStateBranchSelection::Branch { fields, .. } => {
                 WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(fields.into()))
@@ -256,8 +260,8 @@ impl SessionServiceImpl {
         target: crate::fault_injection::WasmStateResetRequestTarget,
     ) -> error_stack::Result<(), crate::fault_injection::WasmStateResetRequestError> {
         let target = match target {
-            crate::fault_injection::WasmStateResetRequestTarget::Unbranched => {
-                WasmStateResetTarget::Unbranched
+            crate::fault_injection::WasmStateResetRequestTarget::Unparametrized => {
+                WasmStateResetTarget::Unparametrized
             }
             crate::fault_injection::WasmStateResetRequestTarget::Branch(branch) => {
                 WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(branch.into()))
@@ -394,15 +398,15 @@ impl SessionServiceImpl {
             .consensus
             .domain_planning_inputs(request.domain())
             .await;
-        let Some(schedule) = inputs.schedule() else {
+        let Some(scheduled) = inputs.scheduled() else {
             return true;
         };
         let entity = NodeRef::new(ModelKind::WasmProcessor, request.processor().clone());
-        let Some(node) = schedule.nodes.get(&entity) else {
+        let Some(placed) = scheduled.node(&entity) else {
             return true;
         };
         let Some(generations) =
-            node.wasm_state_generations_of_key(request.branch_fingerprint(), request.unit())
+            placed.wasm_state_generations_of_key(request.branch_fingerprint(), request.unit())
         else {
             return true;
         };
@@ -462,6 +466,9 @@ impl SessionServiceImpl {
                 processor: processor.clone(),
             })?;
 
+        #[cfg(feature = "testing")]
+        self.inner.runtime.pause_entity_gate_if_armed(domain).await;
+
         // Engagement publishes a branch-selective gate and waits for every dispatch permit that
         // entered that scope before publication. The processor command then drains its accepted
         // mailbox before replacing selected branch tasks, so waiting on domain-wide counters here
@@ -494,20 +501,21 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             }));
         }
-        let Some(schedule) = inputs.schedule().cloned() else {
+        let Some(scheduled) = inputs.scheduled().cloned() else {
             return Err(Report::new(WasmStateResetError::ProcessorUnavailable {
                 domain: domain.clone(),
                 processor: processor.clone(),
             }));
         };
         let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
-        let Some(node) = schedule.nodes.get(&entity) else {
+        let Some(placed) = scheduled.node(&entity) else {
             return Err(Report::new(WasmStateResetError::ProcessorUnavailable {
                 domain: domain.clone(),
                 processor: processor.clone(),
             }));
         };
-        let Some(wasm) = node.wasm_processor() else {
+        let units = &placed.placement.units;
+        let Some(wasm) = placed.node.wasm_processor() else {
             return Err(Report::new(WasmStateResetError::ProcessorUnavailable {
                 domain: domain.clone(),
                 processor: processor.clone(),
@@ -516,12 +524,11 @@ impl SessionServiceImpl {
         let (scope, branch_key) = Self::resolve_wasm_state_reset_target(
             domain,
             processor,
-            node.resolved_branching.as_ref(),
+            placed.node.resolved_parametrization.as_ref(),
             target,
         )?;
-        let selected_units = node.units_for_wasm_state_scope(&scope);
-        if node
-            .units
+        let selected_units = placed.units_for_wasm_state_scope(&scope);
+        if units
             .values()
             .filter_map(|unit| unit.wasm_state_reset.as_ref())
             .any(|current| {
@@ -539,7 +546,7 @@ impl SessionServiceImpl {
         let mut published_units = 0usize;
         let mut ready_units = 0usize;
         for unit in &selected_units {
-            if let Some(current) = node.units[unit].wasm_state_reset.as_ref() {
+            if let Some(current) = units[unit].wasm_state_reset.as_ref() {
                 if current.request() == request {
                     if current.scope() != &scope || current.reason() != reason {
                         return Err(Report::new(WasmStateResetError::RequestConflict {
@@ -569,7 +576,7 @@ impl SessionServiceImpl {
         let ready = ready_units == selected_units.len();
         let mut owners = BTreeSet::new();
         for unit in selected_units {
-            let owner = node.units[&unit].execution_node().cloned().ok_or_else(|| {
+            let owner = units[&unit].execution_node().cloned().ok_or_else(|| {
                 Report::new(WasmStateResetError::OwnerUnavailable {
                     domain: domain.clone(),
                     processor: processor.clone(),
@@ -581,7 +588,7 @@ impl SessionServiceImpl {
         let relays = wasm.from.relays().to_vec();
         Ok(WasmStateResetPlan {
             inputs,
-            schedule,
+            scheduled,
             owners,
             relays,
             entity,
@@ -596,7 +603,7 @@ impl SessionServiceImpl {
     fn resolve_wasm_state_reset_target(
         domain: &DomainName,
         processor: &ModelName,
-        branching: Option<&ResolvedBranching>,
+        parametrization: Option<&ResolvedParametrization>,
         target: WasmStateResetTarget,
     ) -> error_stack::Result<
         (WasmStateResetScope, nervix_models::RemoteBranchKey),
@@ -610,20 +617,23 @@ impl SessionServiceImpl {
             WasmStateResetTarget::BranchInUnit { key, .. } => WasmStateResetTarget::Branch(*key),
             target => target,
         };
-        match (branching, target) {
-            (Some(ResolvedBranching::Unbranched), WasmStateResetTarget::Unbranched) => Ok((
-                WasmStateResetScope::Unbranched,
-                nervix_models::RemoteBranchKey::Unbranched,
+        match (parametrization, target) {
+            (
+                Some(ResolvedParametrization::Unparametrized),
+                WasmStateResetTarget::Unparametrized,
+            ) => Ok((
+                WasmStateResetScope::Unparametrized,
+                nervix_models::RemoteBranchKey::Unparametrized,
             )),
             (
-                Some(ResolvedBranching::Branched { schema, .. }),
+                Some(ResolvedParametrization::Parametrized { schema, .. }),
                 WasmStateResetTarget::AllBranches,
             ) if !schema.fields.is_empty() => Ok((
                 WasmStateResetScope::AllBranches,
-                nervix_models::RemoteBranchKey::Unbranched,
+                nervix_models::RemoteBranchKey::Unparametrized,
             )),
             (
-                Some(ResolvedBranching::Branched { schema, .. }),
+                Some(ResolvedParametrization::Parametrized { schema, .. }),
                 WasmStateResetTarget::Branch(fields),
             ) if !schema.fields.is_empty() => {
                 let Some(key_fields) = fields.fields() else {
@@ -692,12 +702,23 @@ impl SessionServiceImpl {
         })?;
 
         if !plan.published {
-            let node = plan
-                .schedule
+            let ScheduledDomain {
+                schedule,
+                placement,
+            } = &mut plan.scheduled;
+            let node = schedule
                 .nodes
-                .get_mut(&plan.entity)
+                .get(&plan.entity)
                 .verified("the reset plan retained the WASM node it resolved");
-            let began = node.begin_wasm_state_reset(request.clone(), plan.scope, reason);
+            let began = placement
+                .of_mut(&plan.entity)
+                .verified("the reset plan selected units of the WASM node it resolved")
+                .begin_wasm_state_reset(
+                    request.clone(),
+                    plan.scope,
+                    reason,
+                    node.resolved_parametrization.as_ref(),
+                );
             if !began {
                 self.abort_unpublished_wasm_state_reset(
                     &plan.owners,
@@ -758,15 +779,25 @@ impl SessionServiceImpl {
                     observed: nervix_consensus::LeadershipObservation::NoLeader,
                 }))
             } else {
+                // The reset can only be activated by the runs that hold its gate, and it is the only
+                // one its processor has in progress.
+                let units = plan.scheduled.placement.of(&plan.entity).units.keys();
+                let held = ChangeDependencies {
+                    units: units
+                        .map(|unit| NodeUnitRef::new(plan.entity.clone(), *unit))
+                        .collect(),
+                    runs: gate.nodes().into_iter().collect(),
+                };
+                let reset = plan.inputs.guest_state_change(&plan.scheduled);
                 self.inner
                     .consensus
-                    .replace_domain_schedule(plan.inputs.clone(), Some(plan.schedule), mutation)
+                    .change_domain_schedule(plan.inputs.depending_on(reset, &held), mutation)
                     .await
             };
             if let Err(error) = publication {
                 let observed = self.inner.consensus.domain_planning_inputs(domain).await;
                 if Self::schedule_has_wasm_reset(
-                    observed.schedule(),
+                    observed.scheduled(),
                     &plan.entity,
                     request,
                     plan.scope,
@@ -806,24 +837,24 @@ impl SessionServiceImpl {
 
         let ready_inputs = self.inner.consensus.domain_planning_inputs(domain).await;
         let ready_already_committed = Self::schedule_has_wasm_reset(
-            ready_inputs.schedule(),
+            ready_inputs.scheduled(),
             &plan.entity,
             request,
             plan.scope,
             WasmStateResetPhase::Ready,
         );
         if !ready_already_committed {
-            let mut ready_schedule = ready_inputs.schedule().cloned().ok_or_else(|| {
+            let mut ready = ready_inputs.scheduled().cloned().ok_or_else(|| {
                 Report::new(WasmStateResetError::CommittedNotUsable {
                     processor: processor.clone(),
                 })
             })?;
-            let node = ready_schedule.nodes.get_mut(&plan.entity).ok_or_else(|| {
+            let placement = ready.placement.of_mut(&plan.entity).ok_or_else(|| {
                 Report::new(WasmStateResetError::CommittedNotUsable {
                     processor: processor.clone(),
                 })
             })?;
-            if !node.complete_wasm_state_reset(request) {
+            if !placement.complete_wasm_state_reset(request) {
                 return Err(Report::new(WasmStateResetError::CommittedNotUsable {
                     processor: processor.clone(),
                 }));
@@ -841,12 +872,12 @@ impl SessionServiceImpl {
             if let Err(error) = self
                 .inner
                 .consensus
-                .replace_domain_schedule(ready_inputs, Some(ready_schedule), mutation)
+                .change_domain_schedule(ready_inputs.guest_state_change(&ready), mutation)
                 .await
             {
                 let observed = self.inner.consensus.domain_planning_inputs(domain).await;
                 if !Self::schedule_has_wasm_reset(
-                    observed.schedule(),
+                    observed.scheduled(),
                     &plan.entity,
                     request,
                     plan.scope,
@@ -877,22 +908,22 @@ impl SessionServiceImpl {
     }
 
     fn schedule_has_wasm_reset(
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
         entity: &NodeRef,
         request: &CommandExecutionReference,
         scope: WasmStateResetScope,
         phase: WasmStateResetPhase,
     ) -> bool {
-        let Some(schedule) = schedule else {
+        let Some(scheduled) = scheduled else {
             return false;
         };
-        let Some(node) = schedule.nodes.get(entity) else {
+        let Some(placed) = scheduled.node(entity) else {
             return false;
         };
-        let selected = node.units_for_wasm_state_scope(&scope);
+        let selected = placed.units_for_wasm_state_scope(&scope);
         !selected.is_empty()
             && selected.iter().all(|unit| {
-                node.units[unit]
+                placed.placement.units[unit]
                     .wasm_state_reset
                     .as_ref()
                     .is_some_and(|reset| {

@@ -91,7 +91,7 @@ use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     model_mutation::{
         append_command_result, command_batch_result, command_error, command_ok,
-        command_results_message,
+        completed_batch_result,
     },
     session::outbound::{SessionOutbound, SubscriptionWithdrawal},
     session_service::SessionServiceImpl,
@@ -143,8 +143,8 @@ pub(in crate::application) enum ExpectedSubscriptionLiteral {
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum SubscriptionError {
-    #[error("stream '{relay}' is not branched and does not accept WHERE bindings")]
-    UnbranchedBindings { relay: RelayName },
+    #[error("stream '{relay}' is not parametrized and does not accept WHERE bindings")]
+    UnparametrizedBindings { relay: RelayName },
     #[error("stream '{relay}' requires WHERE bindings for {fields:?}")]
     MissingBindings {
         relay: RelayName,
@@ -204,7 +204,7 @@ pub(in crate::application) enum SubscriptionError {
         relay: RelayName,
         schema: SchemaName,
     },
-    #[error("stream '{relay}' has no resolved branch declaration in the schedule")]
+    #[error("stream '{relay}' has no resolved parametrization in the schedule")]
     MissingScheduledBranch { relay: RelayName },
 }
 
@@ -758,24 +758,24 @@ async fn select_subscription_rows(
 
 pub(in crate::application) fn validate_subscription_bindings(
     relay: &RelayName,
-    branching: &nervix_models::ResolvedBranching,
+    parametrization: &nervix_models::ResolvedParametrization,
     bindings: &[SubscriptionBinding],
 ) -> error_stack::Result<SubscriptionFilter, SubscriptionError> {
-    if branching.is_unbranched() {
+    if parametrization.is_unparametrized() {
         if bindings.is_empty() {
             return Ok(SubscriptionFilter {
                 bindings: Vec::new(),
             });
         }
-        return Err(Report::new(SubscriptionError::UnbranchedBindings {
+        return Err(Report::new(SubscriptionError::UnparametrizedBindings {
             relay: relay.clone(),
         }));
     }
 
-    let schema = branching
+    let schema = parametrization
         .schema()
-        .verified("a branched subscription target carries its resolved key schema");
-    let branch_fields = branching.field_names().cloned().collect::<Vec<_>>();
+        .verified("a parametrized subscription target carries its resolved key schema");
+    let branch_fields = parametrization.field_names().cloned().collect::<Vec<_>>();
 
     if bindings.is_empty() {
         return Err(Report::new(SubscriptionError::MissingBindings {
@@ -832,13 +832,13 @@ pub(in crate::application) fn validate_subscription_bindings(
 }
 
 pub(in crate::application) fn branch_key_from_filter(
-    branching: &nervix_models::ResolvedBranching,
+    parametrization: &nervix_models::ResolvedParametrization,
     filter: &SubscriptionFilter,
 ) -> error_stack::Result<Option<crate::runtime::BranchKey>, SubscriptionError> {
-    if branching.is_unbranched() {
+    if parametrization.is_unparametrized() {
         return Ok(None);
     }
-    let branch_fields = branching.field_names().collect::<Vec<_>>();
+    let branch_fields = parametrization.field_names().collect::<Vec<_>>();
     let mut fields = Vec::with_capacity(branch_fields.len());
     for field in branch_fields {
         let Some(binding) = filter
@@ -1069,7 +1069,7 @@ pub(in crate::application) fn parse_subscription_literal(
 pub(in crate::application) struct SubscriptionTarget {
     pub(in crate::application) relay: nervix_models::CreateRelay,
     pub(in crate::application) schema: nervix_models::CreateSchema,
-    pub(in crate::application) branching: nervix_models::ResolvedBranching,
+    pub(in crate::application) parametrization: nervix_models::ResolvedParametrization,
 }
 
 impl SessionServiceImpl {
@@ -1219,7 +1219,7 @@ impl SessionServiceImpl {
         let schedule = self.inner.consensus.current_schedule().await;
         let domain_schedule = schedule.domain(domain)?;
         let scheduled = domain_schedule.scheduled::<CreateRelay>(relay.clone())?;
-        scheduled.node.unit_execution_node(unit).cloned()
+        scheduled.placed.unit_execution_node(unit).cloned()
     }
 
     async fn process_pending_session_commands(
@@ -1227,6 +1227,7 @@ impl SessionServiceImpl {
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
         explicit_batch: bool,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = explicit_batch || commands.len() > 1;
         let mut results = Vec::new();
@@ -1276,6 +1277,7 @@ impl SessionServiceImpl {
                             &command.source,
                             command.domain.as_ref(),
                             session,
+                            output,
                         )
                         .await;
                     if !result.succeeded() {
@@ -1295,11 +1297,7 @@ impl SessionServiceImpl {
                 .verified("the empty check above already returned");
         }
 
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, None)
     }
 
     pub(in crate::application) async fn subscription_target_from_schedule(
@@ -1308,9 +1306,10 @@ impl SessionServiceImpl {
         relay: &RelayName,
     ) -> error_stack::Result<Option<SubscriptionTarget>, SubscriptionError> {
         let schedule = self.inner.consensus.current_schedule().await;
-        let Some(domain_schedule) = schedule.domain(domain) else {
+        let Some(scheduled) = schedule.domain(domain) else {
             return Ok(None);
         };
+        let domain_schedule = &scheduled.schedule;
         let Some(ScheduledModel {
             config: ack_model,
             node: relay_node,
@@ -1324,7 +1323,7 @@ impl SessionServiceImpl {
                 schema: ack_model.schema.clone(),
             }));
         };
-        let branching = relay_node.resolved_branching.clone().ok_or_else(|| {
+        let parametrization = relay_node.resolved_parametrization.clone().ok_or_else(|| {
             Report::new(SubscriptionError::MissingScheduledBranch {
                 relay: relay.clone(),
             })
@@ -1332,7 +1331,7 @@ impl SessionServiceImpl {
         Ok(Some(SubscriptionTarget {
             relay: ack_model.clone(),
             schema: schema.clone(),
-            branching,
+            parametrization,
         }))
     }
 
@@ -1431,19 +1430,19 @@ impl SessionServiceImpl {
         let SubscriptionTarget {
             relay: _,
             schema: payload_schema,
-            branching,
+            parametrization,
         } = target;
         let compiled_schema = Arc::new(runtime_schema::compile_schema(&payload_schema));
 
-        let branch_fields = branching.field_names().cloned().collect::<Vec<_>>();
-        let branch = match &branching {
-            nervix_models::ResolvedBranching::Unbranched => None,
-            nervix_models::ResolvedBranching::Branched {
+        let branch_fields = parametrization.field_names().cloned().collect::<Vec<_>>();
+        let branch = match &parametrization {
+            nervix_models::ResolvedParametrization::Unparametrized => None,
+            nervix_models::ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
                 ..
             }
-            | nervix_models::ResolvedBranching::AwaitingTopology {
+            | nervix_models::ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
             } => Some(SubscriptionBranchSchema {
@@ -1555,7 +1554,7 @@ impl SessionServiceImpl {
                 ),
             ));
         }
-        let definition = RelaySubscriptionDefinition::new(compiled_schema, branching);
+        let definition = RelaySubscriptionDefinition::new(compiled_schema, parametrization);
         let attached = self
             .inner
             .runtime
@@ -1763,18 +1762,14 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 
     pub(in crate::application) async fn process_session_command_operations(
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
         let mut results = Vec::new();
@@ -1835,10 +1830,20 @@ impl SessionServiceImpl {
                     self.revert_bound_transaction(subscriptions).await
                 }
                 SessionCommandOperation::Execute(command) => {
+                    let slot = u64::try_from(results.len()).assured("a statement index fits u64");
+                    let mut indexed = |mut record, deadline| {
+                        if let nervix_client_wire::WasmStateRecord::Started { statement, .. } =
+                            &mut record
+                        {
+                            *statement = slot;
+                        }
+                        output(record, deadline)
+                    };
                     self.process_pending_session_commands(
                         vec![command],
                         subscriptions.inspecting(),
                         false,
+                        &mut indexed,
                     )
                     .await
                 }
@@ -1863,12 +1868,7 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 }
 
@@ -1924,7 +1924,7 @@ mod tests {
     }
 
     fn user_id_batch(schema: &Arc<CompiledSchema>, user_id: u32) -> RelayRecordBatch {
-        RelayRecordBatch::unbranched_for_test(
+        RelayRecordBatch::unparametrized_for_test(
             schema.clone(),
             test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
         )
@@ -2167,7 +2167,7 @@ mod tests {
     fn branch_binding_failures_identify_the_relay_and_fields() {
         let relay = named("events");
         let field: FieldName = named("tenant");
-        let branching = nervix_models::ResolvedBranching::branched(
+        let parametrization = nervix_models::ResolvedParametrization::parametrized(
             named("by_tenant"),
             nervix_models::CreateSchema {
                 labels: Default::default(),
@@ -2185,33 +2185,36 @@ mod tests {
             field: field.clone(),
             value: SubscriptionLiteral::Number("7".to_string()),
         };
-        let unbranched = nervix_models::ResolvedBranching::unbranched();
+        let unparametrized = nervix_models::ResolvedParametrization::unparametrized();
         let error =
-            validate_subscription_bindings(&relay, &unbranched, std::slice::from_ref(&binding))
+            validate_subscription_bindings(&relay, &unparametrized, std::slice::from_ref(&binding))
                 .err()
-                .expect("an unbranched relay cannot bind a branch field");
+                .expect("an unparametrized relay cannot bind a branch field");
         assert!(
-            matches!(error.current_context(), SubscriptionError::UnbranchedBindings { relay: actual } if actual == &relay)
+            matches!(error.current_context(), SubscriptionError::UnparametrizedBindings { relay: actual } if actual == &relay)
         );
 
-        let error = validate_subscription_bindings(&relay, &branching, &[])
+        let error = validate_subscription_bindings(&relay, &parametrization, &[])
             .err()
             .expect("the branch field is required");
         assert!(
             matches!(error.current_context(), SubscriptionError::MissingBindings { relay: actual, fields } if actual == &relay && fields == std::slice::from_ref(&field))
         );
 
-        let error =
-            validate_subscription_bindings(&relay, &branching, &[binding.clone(), binding.clone()])
-                .err()
-                .expect("the same field cannot be bound twice");
+        let error = validate_subscription_bindings(
+            &relay,
+            &parametrization,
+            &[binding.clone(), binding.clone()],
+        )
+        .err()
+        .expect("the same field cannot be bound twice");
         assert!(
             matches!(error.current_context(), SubscriptionError::DuplicateBinding { field: actual } if actual == &field)
         );
 
         let error = validate_subscription_bindings(
             &relay,
-            &branching,
+            &parametrization,
             &[SubscriptionBinding {
                 field: named("region"),
                 value: binding.value.clone(),
@@ -2223,17 +2226,17 @@ mod tests {
             matches!(error.current_context(), SubscriptionError::BindingFieldsMismatch { relay: actual, fields } if actual == &relay && fields == std::slice::from_ref(&field))
         );
 
-        let empty = validate_subscription_bindings(&relay, &unbranched, &[])
-            .expect("an unbranched subscription needs no bindings");
-        let error = branch_key_from_filter(&branching, &empty)
+        let empty = validate_subscription_bindings(&relay, &unparametrized, &[])
+            .expect("an unparametrized subscription needs no bindings");
+        let error = branch_key_from_filter(&parametrization, &empty)
             .expect_err("a branch key cannot omit a declared field");
         assert!(
             matches!(error.current_context(), SubscriptionError::MissingBranchField { field: actual } if actual == &field)
         );
-        let filter = validate_subscription_bindings(&relay, &branching, &[binding])
+        let filter = validate_subscription_bindings(&relay, &parametrization, &[binding])
             .expect("the exact typed binding is valid");
         assert!(
-            branch_key_from_filter(&branching, &filter)
+            branch_key_from_filter(&parametrization, &filter)
                 .expect("the validated filter forms a key")
                 .is_some()
         );

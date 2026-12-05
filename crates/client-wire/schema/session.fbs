@@ -173,9 +173,9 @@ enum ChoiceTarget : ubyte {
   IngestSyslogSource,
   /// Codecs whose wire format can decode an ingestor payload.
   IngestCodec,
-  /// Relays with the exact route branch declaration; branched requires a parametrizer reference.
-  IngestUnbranchedRelay,
-  IngestBranchedRelay,
+  /// Relays with the exact route parametrization. The parametrized choice requires a parametrizer.
+  IngestUnparametrizedRelay,
+  IngestParametrizedRelay,
   /// Fields of the key schema selected by one parametrizer reference.
   BranchField,
   /// Relays with the same declared schema and exact branch as one selected input relay.
@@ -407,8 +407,8 @@ table ConfigurationCoverage {}
 /// Every concrete execution of the node participates.
 table AllBranchCoverage {}
 
-/// The node's single unbranched execution participates.
-table UnbranchedCoverage {}
+/// The node's single unparametrized execution participates.
+table UnparametrizedCoverage {}
 
 /// Every current and later concrete key of the parametrizer participates.
 table AllOfParametrizerCoverage {
@@ -425,7 +425,7 @@ table SelectedBranchCoverage {
 /// The executions of a relay boundary that an impact covers.
 union BranchCoverage {
   AllBranchCoverage,
-  UnbranchedCoverage,
+  UnparametrizedCoverage,
   AllOfParametrizerCoverage,
   SelectedBranchCoverage
 }
@@ -434,7 +434,7 @@ union BranchCoverage {
 union NodeBranchCoverage {
   ConfigurationCoverage,
   AllBranchCoverage,
-  UnbranchedCoverage,
+  UnparametrizedCoverage,
   AllOfParametrizerCoverage,
   SelectedBranchCoverage
 }
@@ -550,19 +550,19 @@ union TransactionOperation {
 enum ModelChangeAspect : ubyte {
   RelayCapacity,
   RelaySchema,
-  RelayBranching,
+  RelayParametrization,
   RelayMaterializedState,
   ProcessorFilter,
   ProcessorInputWhere,
   ProcessorRouteConstruction,
   ProcessorRouteFlushPolicy,
   ProcessorCollectPolicy,
-  ProcessorMessageErrorPolicy,
+  ProcessorErrorArms,
   ProcessorErrorRouteTargets,
   ProcessorInputs,
   ProcessorRoutes,
   ProcessorMode,
-  ProcessorBranching,
+  ProcessorParametrization,
   ProcessorMaterializedState,
   DeduplicatorKeyspace,
   DeduplicatorMaxTime,
@@ -579,7 +579,7 @@ enum ModelChangeAspect : ubyte {
   EmitterFlushPolicy,
   EmitterBatchPolicy,
   EmitterConstruction,
-  EmitterErrorPolicies,
+  EmitterErrorArms,
   EmitterMaterializedState,
   IngestorSource,
   IngestorCodec,
@@ -594,7 +594,7 @@ enum ModelChangeAspect : ubyte {
   ReingestorMaterializedState,
   GeneratorMaterializedState,
   GeneratorCadence,
-  GeneratorBranching,
+  GeneratorParametrization,
   GeneratorRoutes,
   CorrelatorCorrelation,
   CorrelatorMatchPolicy,
@@ -626,7 +626,8 @@ enum ModelChangeAspect : ubyte {
   EntityDropped,
   ParametrizerPartitions,
   EmitterInstances,
-  EntityLabels
+  EntityLabels,
+  EmitterGeneralError
 }
 
 table ConfigurationReason {
@@ -1061,8 +1062,8 @@ table RowField {
   sensitive: bool;
 }
 
-/// The parametrizer of a branched relay and the fields of its branch key.
-table RowBranch {
+/// The parametrizer of a parametrized relay and the fields of its branch key.
+table RowParametrization {
   parametrizer: string (required);
   /// The branch key fields in key order. Never empty.
   fields: [RowField] (required);
@@ -1070,8 +1071,8 @@ table RowBranch {
 
 table RowSchema {
   fields: [RowField] (required);
-  /// Absent exactly when the relay is unbranched.
-  branch: RowBranch;
+  /// Absent exactly when the relay is unparametrized.
+  branch: RowParametrization;
 }
 
 /// The field holds no value. Valid only for a nullable field, never as a list element.
@@ -1185,9 +1186,9 @@ table BranchKey {
   cells: [Cell] (required);
 }
 
-/// Rows of one concrete branch.
+/// Rows of one branch.
 table RowBatch {
-  /// Absent exactly when the relay is unbranched.
+  /// Absent exactly when the relay is unparametrized.
   branch_key: BranchKey;
   /// Never empty.
   rows: [Row] (required);
@@ -1726,11 +1727,11 @@ enum WasmResetReadiness : ubyte { Resetting, AwaitingUsableExecution, Ready }
 enum WasmSavedStateRejection : ubyte { SnapshotEnvelope, ApplicationState }
 /// What the one recovery attempt a refused lifetime is worth achieved.
 enum WasmRecoveryOutcome : ubyte { Attempted, Recovered, Failed }
-table WasmUnbranchedScope {}
+table WasmUnparametrizedScope {}
 table WasmBranchScope { branch: Fingerprint (required); }
 table WasmAllBranchesScope {}
 /// The executions a reset selects.
-union WasmStateScope { WasmUnbranchedScope, WasmBranchScope, WasmAllBranchesScope }
+union WasmStateScope { WasmUnparametrizedScope, WasmBranchScope, WasmAllBranchesScope }
 /// The latest coordinated reset, the generation it published for its scope and its readiness.
 table WasmResetFacts { request: string (required); scope: WasmStateScope (required); phase: WasmResetPhase = null; reason: WasmResetReason = null; generation: ulong; readiness: WasmResetReadiness = null; }
 /// Every selected checkpoint of the current lifetimes by stage, including those beyond the page.
@@ -1757,12 +1758,11 @@ union WasmGuestStateRender { WasmGuestStateSections, WasmGuestStateRenderFailure
 /// What a guest described of a branch's committed checkpoint, with the lifetime and the committed
 /// revision its render restored; the revision is absent while the lifetime has committed nothing.
 table WasmGuestStateDescription { generation: ulong; revision: ulong = null; render: WasmGuestStateRender (required); }
-/// One selected branch, absent for the unbranched execution, with at least one of its facts. Only
+/// One selected branch, absent for the unparametrized execution, with at least one of its facts. Only
 /// an entry with a checkpoint carries a guest-state description.
 table WasmBranchStateFacts { branch: Fingerprint; checkpoint: WasmCheckpointFacts; recovery: WasmRecoveryFacts; description: WasmGuestStateDescription; }
-/// One unit's guest-state lifetimes, complete counts over the selection and one page of branch
-/// entries in branch order.
-table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); recoveries: WasmRecoveryCounts (required); branches: [WasmBranchStateFacts] (required); }
+/// One unit's guest-state lifetimes and complete counts over the selection.
+table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); recoveries: WasmRecoveryCounts (required); }
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge }
@@ -1772,16 +1772,42 @@ table StateInspectionOrigin { node: string (required); incarnation: ulong; finge
 table StateRowFrame { data: [ubyte] (required); }
 table StateWatermarkColumns { low: uint; high: uint; }
 table StateInspectionSection { name: string (required); schema: RowSchema (required); frames: [StateRowFrame] (required); omitted_rows: ulong; watermarks: StateWatermarkColumns; }
-/// `wasm` carries a WASM processor unit's guest-state facts; other kinds omit it.
-table StateInspectionUnit { unit: PlacementUnit (required); owner: string (required); replicas: [string] (required); origin: StateInspectionOrigin (required); counts: StateInspectionCounts (required); sections: [StateInspectionSection] (required); wasm: WasmUnitStateFacts; }
-/// `wasm_binding` names a WASM processor's pinned module; other kinds omit it.
-table StateInspectionPage { counts: StateInspectionCounts (required); unit_count: ulong; units: [StateInspectionUnit] (required); continuation: string; wasm_binding: WasmStateBinding; }
+table StateInspectionUnit { unit: PlacementUnit (required); owner: string (required); replicas: [string] (required); origin: StateInspectionOrigin (required); counts: StateInspectionCounts (required); sections: [StateInspectionSection] (required); }
+table StateInspectionPage { counts: StateInspectionCounts (required); unit_count: ulong; units: [StateInspectionUnit] (required); continuation: string; }
 table StateInspectionRefused { reason: StateInspectionRejection = null; }
 union StateInspectionResult { StateInspectionPage, StateInspectionRefused }
 table DomainNodeInspectionEntity { domain: string (required); node: NodeRef (required); }
 table ClusterLicenseInspectionEntity {}
-union StateInspectionEntity { DomainNodeInspectionEntity, ClusterLicenseInspectionEntity }
+/// Every operation of the cluster that waits, as SHOW OPERATIONS answers.
+table ClusterOperationsInspectionEntity {}
+union StateInspectionEntity { DomainNodeInspectionEntity, ClusterLicenseInspectionEntity, ClusterOperationsInspectionEntity }
 table StateInspection { entity: StateInspectionEntity (required); result: StateInspectionResult (required); }
+
+enum WasmInspectionFormat : ubyte { Text, Jsonl }
+table WasmStateReadStarted {
+  entity: DomainNodeInspectionEntity (required);
+  binding: WasmStateBinding (required);
+  unit_count: ulong;
+  statement: ulong;
+  format: WasmInspectionFormat = null;
+}
+table WasmStateUnitRecord {
+  unit: StateInspectionUnit (required);
+  state: WasmUnitStateFacts (required);
+}
+table WasmStateBranchRecord {
+  unit: PlacementUnit (required);
+  entry: WasmBranchStateFacts (required);
+  continuation: string (required);
+}
+table WasmStateReadCompleted {
+  counts: StateInspectionCounts (required);
+  continuation: string;
+}
+union WasmStateRecordBody { WasmStateReadStarted, WasmStateUnitRecord, WasmStateBranchRecord, WasmStateReadCompleted }
+/// One independently readable part of an outstanding command. Its terminal CommandOutcome
+/// follows the last record, including when the read's deadline stopped the records early.
+table WasmStateRecord { body: WasmStateRecordBody (required); }
 
 enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DeadlineExpired, DetectionFailed, ExceedsRecordBound }
 enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed }
@@ -1812,12 +1838,23 @@ table NodeInspectionRecord {
   properties: NodeDetectedProperties (required);
   tags: [NodeTagEntry] (required);
 }
+/// The verdict that a node's recorded run is lost.
+table NodeLoss {
+  /// The lost run.
+  incarnation: ulong = null;
+  /// When the leader recorded the verdict, in nanoseconds since the Unix epoch.
+  since: long = null;
+  /// The term of the leader that recorded it.
+  term: ulong = null;
+}
 table NodeInspectionRow {
   name: string (required);
   live: bool = null;
   voter: bool = null;
   cordoned: bool = null;
   terminating: bool = null;
+  /// Present while the node's recorded run is recorded lost.
+  lost: NodeLoss;
   record: NodeInspectionRecord;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
@@ -1835,6 +1872,163 @@ table ResourceLabelOwner { domain: string (required); name: string (required); }
 table UserLabelOwner { name: string (required); }
 union EntityLabelOwner { ModelLabelOwner, DomainLabelOwner, ResourceLabelOwner, UserLabelOwner }
 table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [LabelEntry] (required); policy: EntityLabelPolicy (required); view: EntityLabelView (required); }
+
+// ---------------------------------------------------------------------------------------------
+// Drop and stop reports
+// ---------------------------------------------------------------------------------------------
+
+/// What a dropped entity held when its nodes destroyed it. The entity's share of every message of
+/// each kind was released as done.
+enum DiscardedWorkKind : ubyte {
+  /// Records an emitter had not delivered.
+  UndeliveredRecords,
+  /// Rows a reorderer held until their release time.
+  HeldRows,
+  /// Rows resting in a window.
+  WindowRows,
+  /// Records a correlator held until their partner arrived.
+  WaitingRecords,
+  /// Messages a REQUIRED WAIT retained until their materialized state was present.
+  WaitingMessages,
+  /// Payloads an ingestor retained without admitting them.
+  RetainedPayloads,
+  /// Messages a relay held for its consumers.
+  RelayMessages,
+  /// Messages a node had taken in and not passed on.
+  UnprocessedMessages
+}
+
+/// Work of one kind discarded for a dropped entity, summed over the nodes that reported.
+table DiscardedWork {
+  /// Required.
+  kind: DiscardedWorkKind = null;
+  /// Records, rows, messages or payloads, as the kind counts them.
+  items: ulong;
+}
+
+/// One entity a change dropped and what the nodes that reported discarded for it.
+table DroppedEntity {
+  entity: NodeRef (required);
+  /// In strictly ascending DiscardedWorkKind order. Empty when nothing was discarded.
+  discarded: [DiscardedWork] (required);
+}
+
+/// What the nodes discarded for the entities a change dropped.
+table DropReport {
+  /// Every entity the change dropped that runs on nodes, in strictly ascending order of its kind's
+  /// text, such as `window_processor`, and then of its name.
+  entities: [DroppedEntity] (required);
+  /// The nodes whose discards are not known, because they left, did not report in time, or
+  /// restarted after they applied the change. In strictly ascending name order.
+  unreported: [string] (required);
+}
+
+/// Every message in motion came to rest before the domain's tasks ended.
+table StopCompleted {}
+
+/// The STOP an operator requested under this execution reference.
+table OperatorStopRequest {
+  execution_reference: string (required);
+}
+
+/// The licensing stop gate's request.
+table LicensingStopRequest {}
+
+/// A request to stop a domain.
+union StopRequest {
+  OperatorStopRequest,
+  LicensingStopRequest
+}
+
+/// A request ended the domain's tasks while work was still in motion.
+table StopEnforced {
+  /// The request whose ENFORCE, or the licensing stop's fixed time, ended them.
+  by: StopRequest (required);
+}
+
+/// How the stop of a domain ended.
+union StopEnding {
+  StopCompleted,
+  StopEnforced
+}
+
+/// What a stop's teardown cut. The first five are the states of motion a stop waits for; every other
+/// kind is held work that has no saved form yet, or was discarded with the ingestor session that held
+/// it. The counts of the states of motion overlap: a record whose publish is on the wire is also one
+/// of the records its emitter holds to publish and part of the step in hand that publishes it. A
+/// count says what its own state held, and counts of different states never add up to a number of
+/// records.
+enum StopCutKind : ubyte {
+  /// Steps a node had in hand, and batches it had queued, collected or buffered for a route.
+  NodeWorkInMotion,
+  /// Batches a relay was still delivering to consumers that take them.
+  RelayBatchesInMotion,
+  /// A relay that took a batch while the node looked at what the domain held. The batch can also be
+  /// counted among the relay's batches or in its consumer's work.
+  RelayAdmitting,
+  /// Records an emitter held to publish, the records of a publish on the wire included. A record its
+  /// connector confirmed as delivered is not counted, however much of its batch is left.
+  EmitterRecordsInMotion,
+  /// Publish attempts of an emitter that were on the wire.
+  PublishOnTheWire,
+  /// The acknowledgements still pending for rows resting in a window.
+  WindowAcknowledgements,
+  /// Rows a reorderer holds until their release time.
+  ReordererRows,
+  /// Records a correlator holds until their partner arrives.
+  CorrelatorRecords,
+  /// Messages a REQUIRED WAIT retains until their state is present.
+  RequiredWaitMessages,
+  /// Records an emitter had not delivered, without the ones its connector confirmed as delivered.
+  EmitterUndelivered,
+  /// The message an entry point holds at the limit of branches.
+  BranchLimitEntry,
+  /// Batches a relay holds that its consumers cannot take.
+  RelayBatches,
+  /// Batches a node still holds that cannot move on.
+  NodeBatches,
+  /// Payloads an ingestor's quiesce buffer retained for a pause still open at the stop.
+  IngestorPauseBuffer
+}
+
+/// One cut of one entity's work on one node.
+table StopCut {
+  entity: NodeRef (required);
+  /// Required.
+  kind: StopCutKind = null;
+  /// Rows, records, messages, batches, steps, publishes or payloads, as the kind counts them. Never
+  /// zero: a kind nothing was cut of has no entry.
+  items: ulong;
+}
+
+/// Every cut of one node's teardown, empty when it cut nothing.
+table ReportedStopCuts {
+  /// In strictly ascending order of the entity's kind's text, such as `window_processor`, then of
+  /// its name, then of the cut's StopCutKind. An entity and a kind have at most one cut.
+  cuts: [StopCut] (required);
+}
+
+/// The node left or restarted before its report was collected, so what it cut is not known.
+table UnreportedStopCuts {}
+
+union NodeStopCuts {
+  ReportedStopCuts,
+  UnreportedStopCuts
+}
+
+/// What one node that ran the domain cut.
+table NodeStopReport {
+  node: string (required);
+  cuts: NodeStopCuts (required);
+}
+
+/// How the stop of a domain ended, and what its teardown cut.
+table StopReport {
+  domain: string (required);
+  ending: StopEnding (required);
+  /// Every node that ran the domain, in strictly ascending name order.
+  nodes: [NodeStopReport] (required);
+}
 
 table CommandOutcome {
   /// The execution_reference of the request.
@@ -1869,6 +2063,11 @@ table CommandOutcome {
   entity_labels: EntityLabelsInspection;
   /// Committed node facts and observed membership flags, regardless of the requested format.
   node_inspection: NodeInspection;
+  /// Present when the command dropped entities that run on nodes: a DROP of one, or the COMMIT of a
+  /// transaction that dropped some. The message renders it too.
+  drop_report: DropReport;
+  /// Present when the command was a STOP whose stop ended. The message renders it too.
+  stop_report: StopReport;
 }
 
 table TransactionAttached {
@@ -1955,6 +2154,22 @@ union DomainPace {
   PacedDomain
 }
 
+enum WaitingOperationKind : ubyte {
+  /// A domain STOP.
+  Stop
+}
+
+/// One request for an operation that still waits, with no time limit of its own.
+table WaitingOperation {
+  /// The id CANCEL and ENFORCE name: the execution reference the operation was requested under.
+  /// Absent for a request Nervix made itself, such as the licensing stop's, which nothing calls off.
+  id: string;
+  /// Required.
+  kind: WaitingOperationKind = null;
+  /// When the request was made, in nanoseconds since the Unix epoch.
+  since_unix_nanos: long;
+}
+
 table DomainInfo {
   domain: string (required);
   /// Required.
@@ -1962,6 +2177,8 @@ table DomainInfo {
   pace: DomainPace (required);
   /// Required lifecycle generation.
   start_version:ulong = null;
+  /// Every request for an operation on the domain that still waits; empty when none does.
+  waiting: [WaitingOperation] (required);
 }
 
 table DomainList {
@@ -2151,8 +2368,13 @@ table RequestRejected {
 /// request's terminal reply follows it. The server sends one at the interval the request's
 /// ClientMessage.progress_interval_ms asked for, and only for a request that asked. A client restarts
 /// its wait for the request at each one, and ignores one for a request it no longer waits on: one
-/// queued just before the terminal reply can arrive after it.
-table RequestProgress {}
+/// queued just before the terminal reply can arrive after it. While the request's command waits, each
+/// report carries the waiting operation, and the first one is sent as soon as the command begins to
+/// wait.
+table RequestProgress {
+  /// The operation the request's command waits with. Absent while it does not wait.
+  waiting: WaitingOperation;
+}
 
 /// One part of a reply too large for a single frame. The parts of one reply share its request_id
 /// and total_bytes, arrive in order with contiguous offsets starting at zero, and concatenate to a
@@ -2445,7 +2667,7 @@ table EmitterBatchReceived {
   /// Unique to this attempt. Exactly 16 bytes.
   reference: [ubyte] (required);
   source_relay: string (required);
-  /// Absent for unbranched output; otherwise an opaque 32-byte branch fingerprint.
+  /// Absent for unparametrized output; otherwise an opaque 32-byte branch fingerprint.
   branch_fingerprint: [ubyte];
   /// One uncompressed Arrow IPC stream with exactly one record batch.
   batch: [ubyte] (required);
@@ -2501,7 +2723,8 @@ union ReplyBody {
   ReadEmitterBatchOutcome,
   SettleEmitterBatchOutcome,
   CloseEmitterOutcome,
-  RequestProgress
+  RequestProgress,
+  WasmStateRecord
 }
 
 table Reply {
@@ -2536,9 +2759,11 @@ enum NoticeKind : ubyte {
   Licensing
 }
 
-/// One of the ten classes every error has, under the root `ANY` of the class tree: `Codec`
-/// through `Refused` form the `REJECTED` group, where the data itself is the problem, and
-/// `Unavailable` through `Internal` the `FAILED` group, where sending the data again may work.
+/// One of the eleven classes every error has, under the root `ANY` of the class tree: `Codec`
+/// through `Refused`, and `DestinationLimit`, form the `REJECTED` group, where the data itself is
+/// the problem, and `Unavailable` through `Internal` the `FAILED` group, where sending the data
+/// again may work. `DestinationLimit` refines `Limit`: the data is larger than the outside system
+/// it is written to can take. It follows `Internal` so that every earlier value keeps its number.
 enum ErrorClass : ubyte {
   Codec,
   Validation,
@@ -2549,7 +2774,8 @@ enum ErrorClass : ubyte {
   Throttled,
   Timeout,
   Interrupted,
-  Internal
+  Internal,
+  DestinationLimit
 }
 
 /// The error a `Runtime` notice reports: its class and the graph node that produced it.

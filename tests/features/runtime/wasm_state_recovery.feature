@@ -25,8 +25,8 @@ Feature: Recovery from a rejected WASM guest snapshot
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-recovery-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -34,10 +34,9 @@ Feature: Recovery from a rejected WASM guest snapshot
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -45,11 +44,10 @@ Feature: Recovery from a rejected WASM guest snapshot
         MAX FUEL 100000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE PRESERVE
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
@@ -125,8 +123,8 @@ Feature: Recovery from a rejected WASM guest snapshot
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-recovery-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -134,10 +132,9 @@ Feature: Recovery from a rejected WASM guest snapshot
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -145,11 +142,10 @@ Feature: Recovery from a rejected WASM guest snapshot
         MAX FUEL 100000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE RESET
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
@@ -224,8 +220,8 @@ Feature: Recovery from a rejected WASM guest snapshot
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-recovery-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -233,10 +229,9 @@ Feature: Recovery from a rejected WASM guest snapshot
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -244,11 +239,10 @@ Feature: Recovery from a rejected WASM guest snapshot
         MAX FUEL 100000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE RESET
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;

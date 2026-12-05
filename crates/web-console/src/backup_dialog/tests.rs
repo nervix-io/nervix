@@ -123,6 +123,8 @@ fn outcome(disposition: CommandDisposition) -> CommandOutcome {
         resource: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 

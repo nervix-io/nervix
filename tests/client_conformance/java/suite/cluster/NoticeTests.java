@@ -20,18 +20,18 @@ public final class NoticeTests {
         String ingestor = prefix + "_in", scorer = prefix + "_scorer";
         // A notice reaches the sessions open when it is published, so this one opens before the row is sent.
         try (var session = cluster.connect()) {
-            completed(session, "CREATE RELAY " + readings + " SCHEMA suite_row UNBRANCHED;");
-            completed(session, "CREATE RELAY " + ratios + " SCHEMA suite_row UNBRANCHED;");
+            completed(session, "CREATE RELAY " + readings + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE RELAY " + ratios + " SCHEMA suite_row UNPARAMETRIZED;");
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                + "TIMESTAMP NOW TO " + readings + " INHERIT ALL UNBRANCHED FLUSH IMMEDIATE "
-                + "ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+                + "TIMESTAMP NOW TO " + readings + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE "
+                + "ON GENERAL ERROR LOG;");
             // ANCHOR: logged_error
-            // The divisor is always zero, so the junction fails every row with an `evaluation` error, and
-            // its route's LOG policy publishes that error as a runtime notice to every session of every node.
-            completed(session, "CREATE JUNCTION " + scorer + " FROM " + readings + " UNBRANCHED TO " + ratios
+            // The divisor is always zero, so the junction fails every row with an `evaluation` error. No error
+            // arm of its route handles it, so the junction reports it as a notice to every session of every node.
+            completed(session, "CREATE JUNCTION " + scorer + " FROM " + readings + " UNPARAMETRIZED TO " + ratios
                 + " INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
-                + "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;");
+                + "FLUSH IMMEDIATE;");
             try (var producer = cluster.producer(session, ingestor); var schema = producer.schema();
                     var batch = build(schema, 1301); var cancel = deadline()) {
                 long submitted = producer.submit(batch, cancel);

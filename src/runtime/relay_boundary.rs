@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Relay fan-out, branch-local ingress and outbound ordering, concrete branch
+//! - **Owns.** Relay fan-out, branch-local ingress and outbound ordering, branch
 //!   retention, owner tasks, and materialized relay state.
 //! - **Depends on.** Validated execution graphs, compiled schemas, execution admission, and the
 //!   interconnect dispatcher.
@@ -16,13 +16,14 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
 use super::{
     relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
+    relay_held_messages::RelayHeldMessages,
     *,
 };
 
@@ -90,7 +91,7 @@ pub(super) fn addressable_count(configured: NonZeroU64) -> NonZeroUsize {
         .assured("a non-zero configured count is still non-zero at this target's pointer width")
 }
 
-/// The concrete branches this node's owner of one unit of a relay holds, as `DESCRIBE`,
+/// The branches this node's owner of one unit of a relay holds, as `DESCRIBE`,
 /// materialized reads and the console's graph observe them. The unit's owner task alone changes it,
 /// and only when a branch appears, is evicted or expires, or the owner starts or stops.
 pub(super) type RelayBranchPresence = Arc<BranchPresence<BranchKey>>;
@@ -253,7 +254,7 @@ pub(super) struct RelayBoundaryServices {
     pub(super) partitioning: RelayPartitioning,
     /// Where each unit's owner runs, published whole whenever the committed schedule moves one.
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
-    /// The concrete branches this node's owner of each unit holds, shared with the unit's state
+    /// The branches this node's owner of each unit holds, shared with the unit's state
     /// placement so materialized reads observe the same membership across execution rebuilds.
     pub(super) branch_presences: RelayBranchPresences,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
@@ -333,7 +334,7 @@ impl RelayOutboundSequence {
 
 impl RelayOutboundSlot {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_cancellation(CancellationToken::new())
     }
 
@@ -473,6 +474,7 @@ pub(super) struct RelayConsumerFanout {
     pub(super) owner_buffers: ArcSwap<RelayOwnerBuffers>,
     pub(super) owner_capacity: AtomicUsize,
     pub(super) transit: Arc<RelayTransit>,
+    held_messages: Arc<RelayHeldMessages>,
     pub(super) subscriptions: RelaySubscriptions,
     pub(super) attached_runtime_consumers: RelayBroadcast<RelayRecordBatch>,
     pub(super) detached_runtime_consumers: RelayBroadcast<RelayRecordBatch>,
@@ -633,7 +635,7 @@ pub(super) struct RelayOwnerTask {
 }
 
 pub(super) struct RelayOwnerBranchState {
-    /// The concrete branches this owner holds, each with its metric series, and the presence it
+    /// The branches this owner holds, each with its metric series, and the presence it
     /// publishes for them. Dropping it releases the presence.
     #[cfg_attr(
         nervix_lint,
@@ -744,6 +746,7 @@ impl RelayConsumerFanout {
             owner_buffers: ArcSwap::from_pointee(RelayOwnerBuffers::default()),
             owner_capacity: AtomicUsize::new(capacity.get()),
             transit: Arc::new(RelayTransit::default()),
+            held_messages: Arc::new(RelayHeldMessages::new()),
             subscriptions: RelaySubscriptions::new(),
             attached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
             detached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
@@ -1038,13 +1041,15 @@ impl RelayConsumerFanout {
         {
             warn!("detached runtime consumer receiver is unavailable");
         }
-        if detached_receiver_count > 0
-            && let Err(error) = detached_publication().broadcast(batch.detached()).await
-        {
-            warn!(
-                error = %error,
-                "detached runtime consumer relay broadcast failed"
-            );
+        if detached_receiver_count > 0 {
+            let mut detached = batch.detached();
+            detached.relay_hold = batch.relay_hold.clone();
+            if let Err(error) = detached_publication().broadcast(detached).await {
+                warn!(
+                    error = %error,
+                    "detached runtime consumer relay broadcast failed"
+                );
+            }
         }
 
         Ok(())
@@ -1209,6 +1214,10 @@ impl RelayBoundaryFanout {
         }
     }
 
+    pub(super) fn held_messages(&self) -> &Arc<RelayHeldMessages> {
+        &self.consumers().held_messages
+    }
+
     pub(super) fn dispatch_gate(&self) -> Arc<RelayDispatchGate> {
         match self {
             Self::Direct(fanout) => fanout.dispatch_gate(),
@@ -1340,26 +1349,43 @@ impl RelayRuntimeFanIn {
         Self { receiver }
     }
 
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) async fn recv(&mut self) -> Option<RelayRecordBatch> {
+        self.recv_held().await.map(RelayRecordBatch::leave_relay)
+    }
+
+    async fn recv_held(&mut self) -> Option<RelayRecordBatch> {
         nervix_primitives::task::consume_budget().await;
         self.receiver.recv().await
     }
 
     pub(super) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
-        self.receiver.try_recv()
+        match self.receiver.try_recv() {
+            RelayTryRecv::Batch(batch) => RelayTryRecv::Batch(batch.leave_relay()),
+            RelayTryRecv::Empty => RelayTryRecv::Empty,
+            RelayTryRecv::Closed => RelayTryRecv::Closed,
+        }
     }
 
     /// Leaves the relay's fan-out as the drop that destroys this consumer does, answering the
     /// batches delivered here that it has not taken; the caller releases their shares as done.
     pub(super) fn depart_releasing(&mut self) -> Vec<RelayRecordBatch> {
-        self.receiver.depart_releasing()
+        let mut batches = self.receiver.depart_releasing();
+        for batch in &mut batches {
+            if let Some(hold) = batch.relay_hold.take() {
+                hold.record_departure();
+            }
+        }
+        batches
     }
 
     pub(super) fn poll_recv(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<RelayRecordBatch>> {
-        self.receiver.poll_recv(cx)
+        self.receiver
+            .poll_recv(cx)
+            .map(|batch| batch.map(RelayRecordBatch::leave_relay))
     }
 
     pub(super) fn pending_len(&self) -> usize {
@@ -1561,7 +1587,7 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// The fingerprint of every concrete branch this node's owners of the relay's units hold.
+    /// The fingerprint of every branch this node's owners of the relay's units hold.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1769,11 +1795,12 @@ impl RelayBoundaryServices {
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
         // batch that finds the buffer full leaves no share behind.
-        match buffer
-            .batches
-            .publication()
-            .try_broadcast_with(|| batch.attached())
-        {
+        match buffer.batches.publication().try_broadcast_with(|| {
+            let mut held = batch.attached();
+            held.relay_hold =
+                RelayHeldMessages::admit_local(self.fanout.held_messages(), batch.message_count());
+            held
+        }) {
             Ok(_departures) => {}
             Err(RelayTryBroadcast::Full) => return OwnerBatchAdmission::Full(buffer),
             Err(RelayTryBroadcast::Closed(error)) => {
@@ -2146,37 +2173,50 @@ impl RelayBoundaryServices {
     /// current routes rather than committing a record no consumer processed.
     /// Retains a routed batch before its transport admission is acknowledged. Creating this
     /// future counts the batch immediately; completing or dropping it hands the batch on.
+    #[cfg(test)]
     pub(super) fn inject_remote_message<'a>(
         &'a self,
         unit: Unit,
         batch: &'a RelayRecordBatch,
     ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
-        let routed = RelayRoutedAdmission::new(self.transit_for_unit(unit));
+        let routed = self.begin_routed_admission(unit);
         async move {
             let _routed = routed;
-            // A batch routed for a relay a drop removed here counts as done, as everything the
-            // relay's dropped consumers held does.
-            if self.is_dropped() {
-                return Ok(());
-            }
-            // A routed delivery keeps refusing while a swap here holds hand-on back: it holds
-            // the sending owner's fan-out permit on its own node, so waiting here could make two
-            // nodes that swap at once wait for each other.
-            let _unit_permit = if let Some(gate) = self.unit_dispatch_gate(unit) {
-                let Some(permit) = gate.try_acquire_hand_on() else {
-                    for ack in batch.acks.iter() {
-                        ack.no_ack("relay partition routing changed before routed delivery");
-                    }
-                    return Err(Box::new(batch.clone()));
-                };
-                Some(permit)
-            } else {
-                None
-            };
-            self.fanout_local_subscriptions(batch).await;
-            self.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Routed, unit, batch)
-                .await
+            self.dispatch_routed_message(unit, batch).await
         }
+    }
+
+    pub(super) fn begin_routed_admission(&self, unit: Unit) -> RelayRoutedAdmission<'_> {
+        RelayRoutedAdmission::new(self.transit_for_unit(unit))
+    }
+
+    pub(super) async fn dispatch_routed_message(
+        &self,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        // A batch routed for a relay a drop removed here counts as done, as everything the
+        // relay's dropped consumers held does.
+        if self.is_dropped() {
+            return Ok(());
+        }
+        // A routed delivery keeps refusing while a swap here holds hand-on back: it holds
+        // the sending owner's fan-out permit on its own node, so waiting here could make two
+        // nodes that swap at once wait for each other.
+        let _unit_permit = if let Some(gate) = self.unit_dispatch_gate(unit) {
+            let Some(permit) = gate.try_acquire_hand_on() else {
+                for ack in batch.acks.iter() {
+                    ack.no_ack("relay partition routing changed before routed delivery");
+                }
+                return Err(Box::new(batch.clone()));
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        self.fanout_local_subscriptions(batch).await;
+        self.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Routed, unit, batch)
+            .await
     }
 }
 
@@ -2608,7 +2648,7 @@ impl Runtime {
 
     /// Starts the owner task of `unit` of `relay` on this node: its buffer, its branch presence and
     /// retention, its metric series and its fan-out. A partitioned relay has one such task for each
-    /// partition this node owns, and each enforces `CAPACITY`, TTL and `MAX INSTANCES` on the keys
+    /// partition this node owns, and each enforces `CAPACITY`, TTL and `MAX BRANCHES` on the keys
     /// of its own partition only.
     pub(in crate::runtime) fn spawn_relay_owner_task(
         &self,
@@ -2647,7 +2687,7 @@ impl Runtime {
             branch_ttl,
             branch_capacity,
         } = retention;
-        let expiration_scan_interval = self.inner.branch_instance_expiration_scan_interval;
+        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.
         #[cfg_attr(
@@ -2677,7 +2717,7 @@ impl Runtime {
                             break;
                         }
                     }
-                    batch = receiver.recv() => {
+                    batch = receiver.recv_held() => {
                         let Some(batch) = batch else {
                             break;
                         };
@@ -2732,7 +2772,7 @@ impl Runtime {
 
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let batch = match receiver.try_recv() {
+                let batch = match receiver.receiver.try_recv() {
                     RelayTryRecv::Batch(batch) => batch,
                     RelayTryRecv::Empty | RelayTryRecv::Closed => {
                         break;

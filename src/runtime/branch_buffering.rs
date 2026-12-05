@@ -94,7 +94,7 @@ pub(super) enum RouteOutputError {
     MissingFlushPolicy { relay: RelayName },
     #[error("failed to concatenate buffered output for relay '{relay}'")]
     Concatenate { relay: RelayName },
-    #[error("relay '{relay}' has no branched entrypoint on this node")]
+    #[error("relay '{relay}' has no parametrized entrypoint on this node")]
     MissingEntrypoint { relay: RelayName },
     #[error("failed to forward output to relay '{relay}'")]
     Forward { relay: RelayName },

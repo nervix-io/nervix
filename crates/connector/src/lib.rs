@@ -7,8 +7,10 @@
 //!   cross the boundary: a client's resolved configuration entries and the resource
 //!   mounts they read files from, the deadline keys read from them with the one meaning every
 //!   connector gives them, the TLS material and HTTP client settings built from those entries,
-//!   service URL parsing, the parsed retry policy, physical deadlines and the actual-UTC
-//!   read an ingestor stamps arrival with, the transport-header and declared-metadata traits an
+//!   service URL parsing, the parsed retry policy, the back-off hint an outside system states
+//!   with a transient answer and the one reading of an HTTP `Retry-After` field, physical
+//!   deadlines and the actual-UTC read an ingestor stamps arrival with, the transport-header and
+//!   declared-metadata traits an
 //!   ingestor message implements, the ingest metadata row with its retained copy and transport
 //!   position, and the confirmation window a brokered emitter awaits its broker's answers through.
 //! - **Depends on.** The vocabulary, Arrow, `error-stack` and Tokio, the node's bounded executor a
@@ -44,6 +46,7 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
+mod backoff_hint;
 mod client_config;
 mod client_deadline;
 mod confirmation_window;
@@ -56,14 +59,18 @@ mod ingest_metadata;
 // declares stays the only file in this crate that names the capability constructor and UTC read.
 mod emitter;
 mod emitter_observation;
+mod external_entity;
 mod ingestor;
 mod partition_inspector;
 pub mod physical_time;
+mod pool_minimum;
 mod pooled_client;
 mod row_requests;
 mod service_url;
+mod session_retirement;
 mod tls;
 
+pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
@@ -72,7 +79,9 @@ pub use client_config::{
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use confirmation_window::{
-    BrokerAnswer, BrokerVerdict, ConfirmationWindow, ConfirmationWindowError,
+    BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
+    ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
+    EmitterConfirmationSettlement,
 };
 pub use connector_events::{
     ConnectorEventCounter, ConnectorEventProvider, UndeclaredConnectorEvent,
@@ -88,15 +97,19 @@ pub use emitter::{
     EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
     EmitterNameResolution, EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordId,
-    EmitterRecordPosition, EmitterResume, EmitterRetryDelay, EmitterRowRequest,
-    EmitterStagedCommit, EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd,
-    EmitterTransientErrorStatus, EmitterWriteError, EmitterWriteResult, HttpRequestEmitter,
-    MappedEmitterCarrier, MappedEmitterMember, MappedEmitterRows, PerRecordOutcome,
-    PerRecordOutcomeParts, PreparedRowRequest, PropertyValue, RecordDestination, RecordEmitter,
-    RecordEnvelope, RecordKey, RecordProperty, RejectedEmitterMember, RowEmitter,
-    RowRequestEmitter, RowRequestPreparation, TypedRecordHeader,
+    EmitterRecordPosition, EmitterResume, EmitterRowRequest, EmitterStagedCommit,
+    EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd, EmitterTransientErrorStatus,
+    EmitterWriteError, EmitterWriteResult, HttpRequestEmitter, MappedEmitterCarrier,
+    MappedEmitterMember, MappedEmitterRows, PerRecordOutcome, PerRecordOutcomeParts,
+    PreparedRowRequest, PropertyValue, RecordDestination, RecordEmitter, RecordEnvelope, RecordKey,
+    RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestDivision, RowRequestEmitter,
+    RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart, RowRequestPreparation,
+    TypedRecordHeader,
 };
 pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};
+pub use external_entity::{
+    EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
+};
 pub use host_service::HostServiceError;
 pub use http_client::{DeclaredProxy, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{
@@ -118,6 +131,7 @@ pub use ingestor::{
 };
 pub use nervix_tls::OutwardTlsPolicy;
 pub use partition_inspector::PartitionInspectorHost;
+pub use pool_minimum::{KeptPool, PoolMinimum};
 pub use pooled_client::{
     PooledClient, PooledClientHost, PooledClientLease, PooledClientWait, PooledClientWaits,
 };
@@ -125,7 +139,13 @@ pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
-pub use tls::{RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError};
+pub use session_retirement::{
+    SessionRetirement, SessionRetirementRecordError, SessionRetirementServices,
+};
+pub use tls::{
+    HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
+    TlsClientConfigError,
+};
 
 mod retry_settings;
 pub use retry_settings::{

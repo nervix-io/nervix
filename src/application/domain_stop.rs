@@ -23,7 +23,7 @@
     )
 )]
 
-mod answer;
+pub(in crate::application) mod answer;
 mod drain;
 mod interconnect;
 mod request;
@@ -100,7 +100,17 @@ impl DomainStops {
         });
     }
 
-    fn record_cancelled(&self, reference: &CommandExecutionReference, cancelled: CancelledStop) {
+    /// Keeps what `domain`'s stop waits for now, for the request `reference` to answer with once its
+    /// cancellation withdraws it.
+    pub(in crate::application) fn record_cancelled(
+        &self,
+        reference: &CommandExecutionReference,
+        domain: &DomainName,
+    ) {
+        let cancelled = CancelledStop {
+            domain: domain.clone(),
+            waits: self.waits(domain).unwrap_or_default(),
+        };
         self.cancelled.rcu(|current| {
             let mut next = current.as_ref().clone();
             next.insert(reference.clone(), cancelled.clone());
@@ -173,7 +183,10 @@ impl SessionServiceImpl {
         if let Some(ending) = state.stop_ending()
             && !ending.resolved.is_empty()
         {
-            lines.push(format!("stop: {}", answer::ending_text(ending, None)));
+            lines.push(format!(
+                "stop: {}",
+                answer::ending_text(&ending.ending, ending.report.as_ref(), None)
+            ));
         }
         lines
     }

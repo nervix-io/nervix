@@ -4,7 +4,7 @@
 //! - **Owns.** The processor and explicit branch selection of one reset command; the command acts
 //!   on the domain its transaction is bound to.
 //! - **Depends on.** Processor names, schema field names, and scalar literals.
-//! - **Must not know.** Parsing, sessions, branch instances, coordination, or checkpoint storage.
+//! - **Must not know.** Parsing, sessions, branches, coordination, or checkpoint storage.
 
 #![cfg_attr(
     nervix_lint,
@@ -29,7 +29,7 @@ pub struct ResetWasmState {
 impl ResolvedStateBranchSelection {
     pub fn reset_scope(&self) -> WasmStateResetScope {
         match self {
-            Self::Unbranched => WasmStateResetScope::Unbranched,
+            Self::Unparametrized => WasmStateResetScope::Unparametrized,
             Self::AllBranches => WasmStateResetScope::AllBranches,
             Self::Branch { fingerprint, .. } => WasmStateResetScope::Branch(*fingerprint),
         }

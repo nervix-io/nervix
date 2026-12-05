@@ -25,8 +25,16 @@ def declarations():
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
                         "names_meaning": "a name matches only itself", "values": None},
-            "every_node": False, "position": "replayable",
+            "host": {"every_node": False, "drive": "reads",
+                     "runs": ["the host reads one batch after another",
+                              "unacknowledged intake flushes once its ingest group is full or idle",
+                              "input taken in while paused is dispatched, because a pause reads nothing further"],
+                     "resolver": "not used"},
+            "position": "replayable",
             "confirmation": "answered",
+            "external_outcomes": [],
+            "answers": {"class": "classified",
+                        "meaning": "the outcomes the entity declares classify the answers they name"},
             "bounds": {
                 "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
                 "waits": [{"wait": "connection setup", "bound": "driver default: socket.connection.setup.timeout.ms, 30 s"}],
@@ -47,16 +55,19 @@ def declarations():
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
             "envelope": [], "properties": [], "value_contract": None,
+            "answers": {"class": "classified",
+                        "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
                               "example": "MSG_SIZE_TOO_LARGE"},
+            "external_outcomes": [],
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
                 "driver_limits": [],
                 "deadline_keys": ["timeout_ms"],
             },
-            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
         }],
         "clients": [{"kind": "KAFKA", "pool": "unpooled", "config_owner": "driver", "options": [],
                      "keys": [{"name": "sasl.password", "presence": "optional", "type": "string",
@@ -77,6 +88,58 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_external_outcomes_follow_the_compiled_declaration(self):
+        outcomes = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "08006", "outcome": "transient"},
+        ]
+        rendered = "| External outcomes | `403`: misconfigured<br>`08006`: transient |"
+        self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
+
+        emitter = declarations()
+        emitter["emit"][0]["external_outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        # An emitter whose outside system answers with no code still states its outcomes.
+        codeless = declarations()
+        codeless["emit"][0]["external_code"] = None
+        codeless["emit"][0]["external_outcomes"] = outcomes
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The broker answers with no code of its own."
+        self.assertEqual(matrix.render_matrix(codeless, notes).count(rendered), 1)
+
+        ingestor = declarations()
+        ingestor["ingest"][0]["external_outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(ingestor, reasons()).count(rendered), 1)
+
+    def test_an_entity_whose_peer_answers_nothing_states_it_as_its_external_outcomes(self):
+        meaning = ("the peer answers nothing; every failed send or receive is transient, no answer "
+                   "rejects a record or reports a misconfiguration, and no external entity is verified")
+        rendered = f"| External outcomes | none: {meaning} |"
+        surface = declarations()
+        for side in ("ingest", "emit"):
+            surface[side][0]["answers"] = {"class": "none", "meaning": meaning}
+        surface["emit"][0]["external_code"] = None
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The peer answers nothing, so no answer carries a code."
+        self.assertEqual(matrix.render_matrix(surface, notes).count(rendered), 2)
+
+    def test_the_host_policy_follows_the_declaration(self):
+        surface = declarations()
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | no; scheduled owner |", text)
+        self.assertIn("| How the host runs it | the host reads one batch after another<br>"
+                      "unacknowledged intake flushes once its ingest group is full or idle<br>"
+                      "input taken in while paused is dispatched, because a pause reads nothing further |", text)
+        self.assertIn("| Node resolver | not used |", text)
+        surface["ingest"][0]["host"] = {"every_node": True, "drive": "requests",
+                                        "runs": ["this node's listeners hand the host each request as it arrives"],
+                                        "resolver": "required; the connector resolves every host it dials through it"}
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | yes |", text)
+        self.assertIn("| How the host runs it | this node's listeners hand the host each request as it arrives |", text)
+        self.assertIn("| Node resolver | required; the connector resolves every host it dials through it |", text)
+
     def test_payload_facts_render_the_declared_required_counts(self):
         surface = declarations()
         surface["ingest"][0]["payload"] = ["payload.bytes: U64", "payload.rows: U64"]

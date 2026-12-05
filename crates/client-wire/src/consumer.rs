@@ -566,7 +566,7 @@ pub struct EmitterBatchReceived {
     pub identity: Uuid,
     pub reference: Uuid,
     pub source_relay: RelayName,
-    /// Opaque identity of the concrete branch. Branch key values never cross the client boundary.
+    /// Opaque identity of the branch. Branch key values never cross the client boundary.
     pub branch_fingerprint: Option<[u8; 32]>,
     pub batch: Bytes,
     pub members: u32,

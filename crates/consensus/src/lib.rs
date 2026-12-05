@@ -47,8 +47,8 @@ use nervix_models::{
     AdmissionVerdict, AdmissionVerdicts, ClusterNodeIdentity, ClusterNodeIncarnation,
     ClusterNodeName, ClusterParameterRecord, ClusterParameterValues, ClusterSchedule,
     CommittedNodeRecord, CoordinationIdentity, DomainClockAuthority, DomainName, DomainSchedule,
-    DomainState, DomainStatus, NodeCapabilityRecord, NodeEndpoint, NodePrerequisites, NodeRecord,
-    NodeServiceUrl, PrerequisiteMismatch, ResourceId, ResourceName, ResourceNodeStatus,
+    DomainState, DomainStatus, DomainWrites, NodeCapabilityRecord, NodeEndpoint, NodePrerequisites,
+    NodeRecord, NodeServiceUrl, PrerequisiteMismatch, ResourceId, ResourceName, ResourceNodeStatus,
     ResourceUpload, ResourceUploadKey, ResourceVersion, ResourceVersionStatus, Statement,
     TransactionImpactReport, UserName,
 };
@@ -95,6 +95,7 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 mod append_submission_fault;
+mod application_hold;
 #[cfg(test)]
 mod archive_count_tests;
 mod cluster_identity;
@@ -109,25 +110,31 @@ pub use licensing::{
     StoredDecision, StoredDecisionOperation, StoredLicenseTransitions, StoredTrustDocument,
     VerifiedLicenseDecision,
 };
+mod node_losses;
 mod node_records;
 #[cfg(any(test, feature = "testing"))]
 pub use append_submission_fault::AppendSubmissionFailure;
 use append_submission_fault::AppendSubmissionFault;
 #[cfg(feature = "testing")]
 use append_submission_fault::AppendSubmissionFaults;
+#[cfg(feature = "testing")]
+use application_hold::ApplicationHold;
 pub use cluster_identity::{
     ClusterIdentity, ClusterIdentityError, ClusterIdentityRecord, ClusterKeyRotation,
     ClusterSigner, PendingClusterKey,
 };
 pub use cluster_parameters::ClusterParameterPlanningInputs;
+pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
+mod domain_change;
 mod domain_mutation;
 mod domain_pause_recovery;
 mod domain_start;
 #[cfg(all(test, feature = "shuttle"))]
 mod domain_stop_shuttle_tests;
 mod durable_batch;
+mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
 mod membership_admission;
@@ -142,6 +149,7 @@ mod records;
 mod replication;
 mod restore;
 mod retention;
+mod schedule_records;
 mod settings;
 mod snapshot;
 pub use command_execution::{
@@ -154,22 +162,29 @@ pub use command_execution::{
     CommandExecutionTransactionStatus, CommandExecutionTransactionTarget, DiagnosticSpan,
     LicensingCommandOutcome, RecordedBackupArchive,
 };
+use domain_change::validate_same_reads;
+pub use domain_change::{
+    CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
+};
 pub use domain_mutation::{
     DomainMutationError, DomainMutationLease, DomainMutationOwner, DomainMutationRecoveryFence,
 };
 pub use domain_pause_recovery::OrphanedPauseRecovery;
 pub use domain_start::{DomainStart, DomainStartClock, DomainStartControl, DomainStartRefusal};
+use leader_catch_up::OpenedLog;
 pub use leadership::LeadershipObservation;
-#[cfg(any(test, feature = "testing"))]
-pub use lease_refusal::CommandWrite;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
-use lease_refusal::RefusalTarget;
+use lease_refusal::NamedWrite;
+#[cfg(any(test, feature = "testing"))]
+pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
     RestoreExecution, RestoreStateInstallationError, RestoreStateRetention, RestoreStepEffect,
     RestoredResource,
 };
 pub use retention::RaftRetentionPolicy;
+pub use schedule_records::DomainWriteError;
+use schedule_records::ScheduleRecords;
 pub use settings::{
     ApiBatchCapacity, ApiChannelCapacity, AppendBatchEntries, AppendIdleBound,
     ConsensusEventCapacity, ELECTION_TIMEOUT_MAX_HEARTBEATS, ELECTION_TIMEOUT_MIN_HEARTBEATS,
@@ -188,7 +203,7 @@ mod storage_fault;
 mod transaction_plan;
 mod transaction_report;
 
-use records::{Records, ResourceRecords, ScheduleRecords};
+use records::{Records, ResourceRecords};
 use replication::AppendPath;
 #[cfg(test)]
 use storage::FjallLogReader;
@@ -203,26 +218,27 @@ use domain_mutation::DomainMutationAdmission;
 pub use storage_fault::{StorageBoundary, StorageFault, StoragePause};
 use transaction_report::TransactionReportRecords;
 mod entity_labels;
+mod operation_resolution;
 pub use entity_labels::{
     EntityLabelReadError, EntityLabelTransactionSnapshot, EntityLabelWriteError,
 };
+pub use operation_resolution::{OperationResolutionOutcome, StopRequestWithdrawal};
 mod wire;
 
 pub use transaction::{
-    FinishedTransaction, ReplicatedTransaction, TransactionActivity, TransactionApplicationOutcome,
-    TransactionApplyingStep, TransactionCommandResult, TransactionCommitAdmissionFailure,
-    TransactionCommitAdvance, TransactionCommitPlan, TransactionCommitPlanHeader,
-    TransactionCommitPlanStep, TransactionCommitProgress, TransactionCommitStepKind,
-    TransactionDiagnostic, TransactionEntityGatePlan, TransactionModelTransition,
-    TransactionMutationError, TransactionMutationResponse, TransactionOutcome,
-    TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
+    FinishedTransaction, PublishedTransactionDrop, ReplicatedTransaction, TransactionActivity,
+    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
+    TransactionCommitAdmissionFailure, TransactionCommitAdvance, TransactionCommitPlan,
+    TransactionCommitPlanHeader, TransactionCommitPlanStep, TransactionCommitProgress,
+    TransactionCommitStepKind, TransactionDiagnostic, TransactionEntityGatePlan,
+    TransactionModelTransition, TransactionMutationError, TransactionMutationResponse,
+    TransactionOutcome, TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest,
+    TransactionState, TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
     TransactionStepResult,
 };
 pub use transaction_plan::{
-    FrozenTransactionCommitStep, TransactionCommitAdmissionPlan, TransactionCommitPlanBuildError,
-    TransactionCommitPlanReadError, TransactionCommitPlanStoreError,
-    TransactionScheduleEligibility,
+    FrozenTransactionCommitStep, TransactionCommitAdmissionPlan, TransactionCommitPlanReadError,
+    TransactionCommitPlanStoreError, TransactionScheduleEligibility,
 };
 pub use transaction_report::{
     TransactionReportArchive, TransactionReportArchiveError, TransactionReportReadError,
@@ -326,6 +342,15 @@ impl DomainResourcePlanningInputs {
     pub fn completed_versions(&self) -> &[ResourceId] {
         self.completed_versions.as_slice()
     }
+
+    /// Holds `resource` with `labels` in the catalog, as creating it or editing its labels does.
+    fn insert_catalog_entry(
+        &mut self,
+        resource: ResourceName,
+        labels: nervix_models::EntityLabels,
+    ) {
+        self.catalog.insert(resource, labels);
+    }
 }
 
 /// Membership and operator eligibility inputs consumed by schedule decisions.
@@ -337,6 +362,7 @@ pub struct ScheduleTopologyInputs {
     voters: PlanningInputSet<ClusterNodeName>,
     cordoned: PlanningInputSet<ClusterNodeName>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    lost_runs: PlanningInputSet<ClusterNodeIdentity>,
 }
 
 impl ScheduleTopologyInputs {
@@ -344,6 +370,12 @@ impl ScheduleTopologyInputs {
     pub fn records(&self) -> &BTreeMap<ClusterNodeName, CommittedNodeRecord> {
         &self.records
     }
+
+    /// The recorded runs of members that the leader recorded lost, in node order.
+    pub fn lost_runs(&self) -> &[ClusterNodeIdentity] {
+        self.lost_runs.as_slice()
+    }
+
     pub fn members(&self) -> &[ClusterNodeName] {
         self.members.as_slice()
     }
@@ -357,79 +389,43 @@ impl ScheduleTopologyInputs {
     }
 }
 
-/// Domain-owned authoritative inputs captured together for one plan.
-///
-/// Values are compared directly at the replicated apply boundary. There is deliberately no Raft
-/// log revision: writes that do not change these inputs cannot make an otherwise current plan
-/// stale.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct DomainPlanningInputs {
-    parameters: Option<ClusterParameterRecord>,
-    domain: DomainName,
-    state: Option<Box<DomainState>>,
-    resources: DomainResourcePlanningInputs,
-    schedule: Option<Box<DomainSchedule>>,
-    topology: ScheduleTopologyInputs,
-}
-
-impl DomainPlanningInputs {
-    pub fn parameters(&self) -> Option<&ClusterParameterRecord> {
-        self.parameters.as_ref()
-    }
-    pub fn domain(&self) -> &DomainName {
-        &self.domain
-    }
-
-    pub fn state(&self) -> Option<&DomainState> {
-        self.state.as_deref()
-    }
-
-    pub fn resources(&self) -> &DomainResourcePlanningInputs {
-        &self.resources
-    }
-
-    pub fn schedule(&self) -> Option<&DomainSchedule> {
-        self.schedule.as_deref()
-    }
-
-    pub fn topology(&self) -> &ScheduleTopologyInputs {
-        &self.topology
-    }
-
-    /// Derive the authoritative state a plan expects after its own pause transition.
-    pub fn after_domain_pause(mut self) -> Self {
-        if let Some(state) = self.state.as_deref_mut() {
-            state.status = DomainStatus::Paused;
+/// The topology a decision's own tests state directly, without a consensus state behind it.
+#[cfg(feature = "testing")]
+impl ScheduleTopologyInputs {
+    /// A topology whose members are exactly `voters`, with no record, cordon or verdict.
+    pub fn of_voters(voters: impl IntoIterator<Item = ClusterNodeName>) -> Self {
+        let voters: PlanningInputSet<ClusterNodeName> = voters.into_iter().collect();
+        Self {
+            members: voters.clone(),
+            voters,
+            cordoned: [].into_iter().collect(),
+            records: BTreeMap::new(),
+            lost_runs: [].into_iter().collect(),
         }
+    }
+
+    /// The topology with `learner` as a member that does not vote.
+    pub fn with_learner(mut self, learner: ClusterNodeName) -> Self {
+        self.members = self.members.0.into_iter().chain([learner]).collect();
         self
     }
 
-    /// Derive the authoritative inputs expected after this plan publishes a schedule.
-    pub fn after_schedule(mut self, schedule: Option<DomainSchedule>) -> Self {
-        self.schedule = schedule.map(Box::new);
+    /// The topology with `committed` as its node's record.
+    pub fn with_record(mut self, committed: CommittedNodeRecord) -> Self {
+        let node = committed.record.identity().node_id().clone();
+        self.records.insert(node, committed);
         self
     }
 
-    /// Derive the authoritative inputs expected after this plan replaces domain state and schedule.
-    pub fn after_domain_update(
-        mut self,
-        state: DomainState,
-        schedule: Option<DomainSchedule>,
-    ) -> Self {
-        self.state = Some(Box::new(state));
-        self.schedule = schedule.map(Box::new);
+    /// The topology with `node` cordoned.
+    pub fn with_cordon(mut self, node: ClusterNodeName) -> Self {
+        self.cordoned = self.cordoned.0.into_iter().chain([node]).collect();
         self
     }
 
-    /// Derive the catalog expected after creating a resource or editing its labels.
-    pub fn after_resource_catalog(
-        mut self,
-        resource: ResourceName,
-        labels: nervix_models::EntityLabels,
-    ) -> Self {
-        self.resources.catalog.insert(resource, labels);
+    /// The topology with `run` recorded lost.
+    pub fn with_lost_run(mut self, run: ClusterNodeIdentity) -> Self {
+        self.lost_runs = self.lost_runs.0.into_iter().chain([run]).collect();
         self
     }
 }
@@ -473,8 +469,7 @@ pub enum ConsensusCommand {
         request_id: uuid::Uuid,
     },
     ActivateLicense {
-        binding: Box<ActivationBinding>,
-        decision: Box<ReceivedLicenseDecision>,
+        reference: nervix_models::CommandExecutionReference,
     },
     ApplyLicenseDecision {
         decision: Box<ReceivedLicenseDecision>,
@@ -538,20 +533,24 @@ pub enum ConsensusCommand {
         finished_before: nervix_models::Timestamp,
         retry_fence: nervix_models::Timestamp,
     },
-    ReplaceDomainSchedule {
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Option<Box<DomainSchedule>>,
+    /// Makes one change of a domain's schedule: its Models, the units it places, alters or removes,
+    /// or both.
+    ChangeDomainSchedule {
+        change: Box<DomainChange>,
         mutation: Option<Box<DomainMutationLease>>,
+        /// The leadership that took the hold of the planned move this change commits, when it
+        /// commits one. The entry applies only under that leadership's own term: a later leadership
+        /// ends the hold, and a move committed after that could install a copy of the moved state
+        /// that its source has run past.
+        tenure: Option<LeaderTenure>,
     },
     UpdatePartitionTopology {
         tenure: LeaderTenure,
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Box<DomainSchedule>,
+        change: Box<DomainChange>,
     },
     ApplyAutomaticDomainSchedule {
         fence: AutomaticScheduleFence,
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Option<Box<DomainSchedule>>,
+        change: Box<DomainChange>,
     },
     /// Orders ownership-handoff reconciliation after every schedule proposal inherited by this
     /// leader. The command intentionally changes no model; its committed log position is the
@@ -576,6 +575,11 @@ pub enum ConsensusCommand {
     /// calls the stop off and the domain runs on.
     WithdrawDomainStopRequest {
         domain_id: DomainName,
+        reference: nervix_models::CommandExecutionReference,
+    },
+    /// Calls off or forces through the waiting operation that the command executing under
+    /// `reference` names, and records what it did with that command.
+    ResolveOperation {
         reference: nervix_models::CommandExecutionReference,
     },
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. An enforced
@@ -663,6 +667,29 @@ pub enum ConsensusCommand {
     FenceNodeAdmission {
         identity: ClusterNodeIdentity,
     },
+    /// Records that the run a member's record names is lost, as the probes of the leader of
+    /// `tenure` judged it.
+    RecordNodeLoss {
+        run: ClusterNodeIdentity,
+        since: nervix_models::Timestamp,
+        tenure: LeaderTenure,
+    },
+    /// Records that the MQTT ingestor instance `unit` of `domain` retired the broker session it
+    /// owed a retirement since the Models write of `generation`, before it subscribes. A debt a later
+    /// write owes again stays. Only the node the committed placement runs the instance on, `payer`,
+    /// may pay: an instance a move or a failover left behind never subscribes after the node that
+    /// runs the instance now read the debt as owed.
+    PayMqttSessionRetirement {
+        domain: DomainName,
+        unit: nervix_models::NodeUnitRef,
+        generation: nervix_models::RecordGeneration,
+        payer: ClusterNodeName,
+    },
+    /// Withdraws the verdict about a run that answers the leader of `tenure` again.
+    WithdrawNodeLoss {
+        run: ClusterNodeIdentity,
+        tenure: LeaderTenure,
+    },
     OpenTransaction {
         transaction: Box<ReplicatedTransaction>,
         #[rkyv(with = nervix_models::CountAsU64)]
@@ -703,6 +730,11 @@ pub enum ConsensusCommand {
         result: Box<TransactionStepResult>,
         effect: Option<Box<TransactionStepEffect>>,
         completion: Option<TransactionOutcome>,
+        /// The leadership that took the hold of the planned move the step commits, as
+        /// [`ConsensusCommand::ChangeDomainSchedule`] carries it. It belongs to the proposal and
+        /// not to the recorded step, so a step recorded by one leader is recognized when a later
+        /// leader proposes it again.
+        tenure: Option<LeaderTenure>,
     },
     CompleteTransactionApplication {
         id: String,
@@ -735,11 +767,11 @@ pub enum ConsensusCommand {
         mutation: Box<DomainMutationLease>,
     },
     /// Starts the stopped domain of the applying `START` command `reference` with the start that
-    /// command resolved against `inputs`, and records the revision of that start in the command's
+    /// command resolved from `reads`, and records the revision of that start in the command's
     /// execution, in one applied revision.
     StartDomain {
         reference: nervix_models::CommandExecutionReference,
-        inputs: Box<DomainPlanningInputs>,
+        reads: Box<DomainReads>,
         start: Box<DomainStart>,
     },
 }
@@ -818,11 +850,20 @@ pub enum ConsensusConflict {
     RestoreInstallation {
         cause: Box<RestoreStateInstallationError>,
     },
-    /// What a proposal planned against changed before it applied; planning again may succeed.
+    /// Something a change read was changed before it applied; planning again may succeed.
     #[error("{cause}")]
-    DomainPlanningInputs { cause: DomainPlanningInputConflict },
+    DomainReads { cause: DomainReadConflict },
+    /// A change whose writes cannot be made, which was planned wrongly.
+    #[error("{cause}")]
+    DomainWrites { cause: DomainWriteError },
     #[error("{refusal}")]
     DomainStart { refusal: DomainStartRefusal },
+    #[error("{refusal}")]
+    NodeLoss { refusal: NodeLossRefusal },
+    /// A node paid the MQTT session retirement of an ingestor instance the committed placement does
+    /// not run there.
+    #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
+    MqttSessionRetirementPayer { payer: ClusterNodeName },
 }
 
 impl From<String> for ConsensusConflict {
@@ -924,36 +965,32 @@ impl std::fmt::Display for ConsensusCommand {
                 write!(f, "finish-command-execution:{reference}")
             }
             Self::ReclaimCommandExecutions { .. } => f.write_str("reclaim-command-executions"),
-            Self::ReplaceDomainSchedule {
-                inputs, schedule, ..
-            } => {
-                if schedule.is_some() {
-                    write!(f, "replace-domain-schedule:{}", inputs.domain().as_str())
+            Self::ChangeDomainSchedule { change, .. } => {
+                if change.clears_schedule() {
+                    write!(f, "clear-domain-schedule:{}", change.domain().as_str())
                 } else {
-                    write!(f, "clear-domain-schedule:{}", inputs.domain().as_str())
+                    write!(f, "change-domain-schedule:{}", change.domain().as_str())
                 }
             }
-            Self::UpdatePartitionTopology { inputs, .. } => {
+            Self::UpdatePartitionTopology { change, .. } => {
                 write!(
                     f,
                     "update-kafka-partition-schedule:{}",
-                    inputs.domain().as_str()
+                    change.domain().as_str()
                 )
             }
-            Self::ApplyAutomaticDomainSchedule {
-                inputs, schedule, ..
-            } => {
-                if schedule.is_some() {
+            Self::ApplyAutomaticDomainSchedule { change, .. } => {
+                if change.clears_schedule() {
                     write!(
                         f,
-                        "apply-automatic-domain-schedule:{}",
-                        inputs.domain().as_str()
+                        "clear-automatic-domain-schedule:{}",
+                        change.domain().as_str()
                     )
                 } else {
                     write!(
                         f,
-                        "clear-automatic-domain-schedule:{}",
-                        inputs.domain().as_str()
+                        "apply-automatic-domain-schedule:{}",
+                        change.domain().as_str()
                     )
                 }
             }
@@ -966,6 +1003,9 @@ impl std::fmt::Display for ConsensusCommand {
             }
             Self::WithdrawDomainStopRequest { domain_id, .. } => {
                 write!(f, "withdraw-domain-stop-request:{}", domain_id.as_str())
+            }
+            Self::ResolveOperation { reference } => {
+                write!(f, "resolve-operation:{reference}")
             }
             Self::EndDomainStop { domain_id, .. } => {
                 write!(f, "end-domain-stop:{}", domain_id.as_str())
@@ -980,8 +1020,8 @@ impl std::fmt::Display for ConsensusCommand {
             Self::RecoverOrphanedModelPause { domain_id, .. } => {
                 write!(f, "recover-orphaned-model-pause:{}", domain_id.as_str())
             }
-            Self::StartDomain { inputs, .. } => {
-                write!(f, "start-domain:{}", inputs.domain().as_str())
+            Self::StartDomain { reads, .. } => {
+                write!(f, "start-domain:{}", reads.domain().as_str())
             }
             Self::ReconcileDomainClockAuthority { domain_id, .. } => {
                 write!(f, "reconcile-domain-clock-authority:{}", domain_id.as_str())
@@ -1060,6 +1100,15 @@ impl std::fmt::Display for ConsensusCommand {
             Self::FenceNodeAdmission { identity } => {
                 write!(f, "fence-node-admission:{identity}")
             }
+            Self::RecordNodeLoss { run, .. } => write!(f, "record-node-loss:{run}"),
+            Self::WithdrawNodeLoss { run, .. } => write!(f, "withdraw-node-loss:{run}"),
+            Self::PayMqttSessionRetirement { domain, unit, .. } => write!(
+                f,
+                "pay-mqtt-session-retirement:{}:{}:{}",
+                domain.as_str(),
+                unit.node.identifier.as_str(),
+                unit.unit.status_field()
+            ),
             Self::OpenTransaction { transaction, .. } => {
                 write!(f, "open-transaction:{}", transaction.id)
             }
@@ -1149,6 +1198,8 @@ pub struct ConsensusSettings {
     pub raft_retention: RaftRetentionSettings,
     pub operations: RaftOperationSettings,
     pub database: nervix_models::DatabaseCapabilities,
+    /// The most members the membership may have.
+    pub largest_membership: usize,
 }
 
 /// One node as cluster discovery currently describes it.
@@ -1176,6 +1227,21 @@ pub struct GossipNode {
 }
 
 impl GossipNode {
+    /// A node known by its run alone: nothing it advertises through gossip has arrived.
+    pub fn undiscovered(run: &ClusterNodeIdentity) -> Self {
+        Self {
+            licensing: None,
+            parameters: None,
+            node_id: run.node_id().clone(),
+            incarnation: run.incarnation(),
+            terminating: false,
+            client_url: None,
+            console_url: None,
+            interconnect_endpoint: None,
+            prerequisites: None,
+        }
+    }
+
     pub fn identity(&self) -> ClusterNodeIdentity {
         ClusterNodeIdentity::new(self.node_id.clone(), self.incarnation)
     }
@@ -1206,15 +1272,16 @@ impl GossipState {
         self.latest_admission_candidates().into_keys().collect()
     }
 
-    pub fn placement_candidate_node_ids(&self) -> BTreeSet<ClusterNodeName> {
+    /// The live nodes whose newest run has not advertised that it is terminating.
+    pub fn staying_node_ids(&self) -> BTreeSet<ClusterNodeName> {
         let current = self.latest_admission_candidates();
-        let mut candidates = BTreeSet::new();
+        let mut staying = BTreeSet::new();
         for (node_id, node) in current {
             if !node.terminating {
-                candidates.insert(node_id);
+                staying.insert(node_id);
             }
         }
-        candidates
+        staying
     }
 
     pub fn latest_nodes_by_id(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
@@ -1282,6 +1349,9 @@ pub struct ConsensusRuntimeState {
     pub schedule: ClusterSchedule,
     pub domains: BTreeMap<DomainName, DomainState>,
     pub domain_clock_authorities: BTreeMap<DomainName, DomainClockAuthority>,
+    /// The MQTT session retirements each domain's ingestor instances owe, by domain. A domain that
+    /// owes none has no entry.
+    pub mqtt_session_retirements: BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
 }
 
 /// A coherent runtime state read after this process applied a quorum-confirmed Raft log boundary.
@@ -1416,12 +1486,14 @@ impl MembershipSnapshot {
 
     /// Plans this reconciliation's membership changes. A run outside the membership that
     /// `refused` holds keeps the refusal it received and stays outside, whatever else would
-    /// admit it now.
+    /// admit it now. A newcomer that would take the membership past `largest_membership` members
+    /// stays outside too.
     fn automatic_mutations(
         &self,
         gossip: &GossipState,
         admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
         refused: &RefusedRuns,
+        largest_membership: usize,
     ) -> MembershipPlan {
         let candidates = gossip.latest_admission_candidates();
         let voters = self.voter_ids();
@@ -1441,6 +1513,8 @@ impl MembershipSnapshot {
         let mut mutations = Vec::new();
         let mut desired_voters = voters.clone();
         let mut refused_newcomers = BTreeMap::new();
+        // How many members there are, the newcomers this plan admits included.
+        let mut members = self.effective.membership().nodes().count();
         for node in candidates.into_values() {
             let run = node.identity();
             let is_member = self.node(&node.node_id).is_some();
@@ -1470,10 +1544,10 @@ impl MembershipSnapshot {
                     if !is_member {
                         refused_newcomers.insert(
                             node.identity(),
-                            IncompatibleVoter {
+                            NewcomerRefusal::Incompatible(IncompatibleVoter {
                                 voter: voter.clone(),
                                 mismatch: mismatch.clone(),
-                            },
+                            }),
                         );
                     }
                 }
@@ -1492,6 +1566,25 @@ impl MembershipSnapshot {
             };
             if is_fenced {
                 continue;
+            }
+            if !is_member {
+                // A membership that is already larger keeps its members and takes no newcomer.
+                if members >= largest_membership {
+                    // The run stops on this refusal once it reads it, so later reconciliations
+                    // keep it while gossip still shows the run, whatever leaves the membership
+                    // meanwhile.
+                    let refusal = NewcomerRefusal::MembershipFull { largest_membership };
+                    verdicts.insert(run.clone(), refusal.verdict());
+                    refusals.push(AdmissionRefusal {
+                        candidate: run.clone(),
+                        reason: refusal.reported_reason(),
+                    });
+                    refused_newcomers.insert(run, refusal);
+                    continue;
+                }
+                members = members
+                    .checked_add(1)
+                    .verified("a membership smaller than the largest has room for another member");
             }
 
             let advertised = endpoint.to_string();
@@ -1614,10 +1707,9 @@ struct MembershipPlan {
     mutations: Vec<MembershipMutation>,
     refusals: Vec<AdmissionRefusal>,
     verdicts: BTreeMap<ClusterNodeIdentity, AdmissionVerdict>,
-    /// The runs outside the membership that this reconciliation refused because they cannot run
-    /// beside a live voter, with that voter. Later reconciliations keep refusing each of them
-    /// while gossip shows it.
-    refused_newcomers: BTreeMap<ClusterNodeIdentity, IncompatibleVoter>,
+    /// The runs outside the membership that this reconciliation refused, with why. Later
+    /// reconciliations keep refusing each of them while gossip shows it.
+    refused_newcomers: BTreeMap<ClusterNodeIdentity, NewcomerRefusal>,
 }
 
 /// A gossip-discovered node the leader leaves outside the membership.
@@ -1637,6 +1729,8 @@ enum AdmissionRefusalReason {
         voter: ClusterNodeName,
         mismatch: PrerequisiteMismatch,
     },
+    /// The membership already has its largest number of members.
+    MembershipFull { largest_membership: usize },
 }
 
 impl AdmissionRefusalReason {
@@ -1697,6 +1791,38 @@ impl IncompatibleVoter {
     }
 }
 
+/// Why the leader keeps a run outside the membership, where later reconciliations keep it while
+/// gossip shows the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NewcomerRefusal {
+    /// The run cannot run beside a live voter.
+    Incompatible(IncompatibleVoter),
+    /// The membership already has its largest number of members.
+    MembershipFull { largest_membership: usize },
+}
+
+impl NewcomerRefusal {
+    /// The verdict the leader publishes on the run.
+    fn verdict(&self) -> AdmissionVerdict {
+        match self {
+            Self::Incompatible(voter) => voter.verdict(),
+            Self::MembershipFull { largest_membership } => AdmissionVerdict::MembershipFull {
+                limit: *largest_membership,
+            },
+        }
+    }
+
+    /// Why the leader leaves the run outside the membership.
+    fn reported_reason(&self) -> AdmissionRefusalReason {
+        match self {
+            Self::Incompatible(voter) => voter.reported_reason(),
+            Self::MembershipFull { largest_membership } => AdmissionRefusalReason::MembershipFull {
+                largest_membership: *largest_membership,
+            },
+        }
+    }
+}
+
 /// The admission refusals the leader has reported, so each is logged once while it holds.
 #[derive(Debug, Default)]
 struct ReportedAdmissionRefusals(BTreeMap<ClusterNodeIdentity, AdmissionRefusalReason>);
@@ -1722,6 +1848,12 @@ impl ReportedAdmissionRefusals {
                         refusal = %mismatch,
                         "refused a node's run that cannot run beside a voter"
                     ),
+                    AdmissionRefusalReason::MembershipFull { largest_membership } => warn!(
+                        candidate = %refusal.candidate,
+                        largest_membership,
+                        "refused a node's run because the membership already has its largest \
+                         number of members"
+                    ),
                 }
             }
             current.insert(refusal.candidate.clone(), refusal.reason.clone());
@@ -1730,8 +1862,8 @@ impl ReportedAdmissionRefusals {
     }
 }
 
-/// The runs outside the membership that this node, while it led, refused because each cannot run
-/// beside a live voter, with the voter it was refused beside.
+/// The runs outside the membership that this node, while it led, refused, with why: each cannot
+/// run beside a live voter, or the membership was full.
 ///
 /// A refused run stops once it reads its verdict, yet the failure detector keeps it live in gossip
 /// for several of its heartbeat intervals, so later reconciliations still see it as a candidate.
@@ -1740,19 +1872,18 @@ impl ReportedAdmissionRefusals {
 /// run is forgotten once it is no longer the current run of an admission candidate; the node's next
 /// run is judged again.
 #[derive(Debug, Default)]
-struct RefusedRuns(BTreeMap<ClusterNodeIdentity, IncompatibleVoter>);
+struct RefusedRuns(BTreeMap<ClusterNodeIdentity, NewcomerRefusal>);
 
 impl RefusedRuns {
-    /// The voter this node refused `run` beside, if it refused it.
-    fn refusal_of(&self, run: &ClusterNodeIdentity) -> Option<&IncompatibleVoter> {
+    /// Why this node refused `run`, if it refused it.
+    fn refusal_of(&self, run: &ClusterNodeIdentity) -> Option<&NewcomerRefusal> {
         self.0.get(run)
     }
 
-    /// Records that this node refused each run of `refused_newcomers` because it cannot run
-    /// beside the voter named with it.
+    /// Records that this node refused each run of `refused_newcomers`, with why.
     fn record_refused_newcomers(
         &mut self,
-        refused_newcomers: BTreeMap<ClusterNodeIdentity, IncompatibleVoter>,
+        refused_newcomers: BTreeMap<ClusterNodeIdentity, NewcomerRefusal>,
     ) {
         self.0.extend(refused_newcomers);
     }
@@ -1803,6 +1934,7 @@ struct StateMachineData {
     cordoned_node_ids: Records<ClusterNodeName, ()>,
     node_admission_fences: Records<ClusterNodeName, ClusterNodeIncarnation>,
     node_records: Records<ClusterNodeName, CommittedNodeRecord>,
+    node_losses: Records<ClusterNodeName, nervix_models::NodeLoss>,
     domain_mutations: Records<DomainName, DomainMutationLease>,
     domain_restore_installations: Records<DomainName, restore::DomainRestoreInstallation>,
     transactions: Records<String, ReplicatedTransaction>,
@@ -1860,34 +1992,20 @@ impl StateMachineData {
                         .map(|record| (node.clone(), record.clone()))
                 })
                 .collect(),
+            lost_runs: membership
+                .nodes()
+                .filter_map(|(node, _)| {
+                    self.node_losses
+                        .get(node)
+                        .map(|loss| ClusterNodeIdentity::new(node.clone(), loss.incarnation))
+                })
+                .collect(),
             members: membership
                 .nodes()
                 .map(|(node_id, _)| node_id.clone())
                 .collect(),
             voters,
             cordoned,
-        }
-    }
-
-    fn domain_planning_inputs(&self, domain: &DomainName) -> DomainPlanningInputs {
-        // A stop's requests, ending and report decide nothing a transaction plans, and a step after
-        // a `STOP` step cannot know how the stop will end, so the record is no planning input.
-        let state = match self.domains.get(domain) {
-            Some(state) => {
-                let mut planned = state.clone();
-                planned.stop = None;
-                planned.labels = nervix_models::EntityLabels::default();
-                Some(Box::new(planned))
-            }
-            None => None,
-        };
-        DomainPlanningInputs {
-            parameters: self.parameters,
-            domain: domain.clone(),
-            state,
-            resources: self.domain_resource_planning_inputs(domain),
-            schedule: self.schedule.domain(domain).cloned().map(Box::new),
-            topology: self.schedule_topology_inputs(),
         }
     }
 
@@ -1899,20 +2017,23 @@ impl StateMachineData {
         }
     }
 
+    /// What every node applies from this state: the schedule, the domains, their clock authorities
+    /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
+    fn runtime_state(&self) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: self.parameters,
+            revision: self.runtime_revision,
+            schedule: (&self.schedule).into(),
+            domains: (&self.domains).into(),
+            domain_clock_authorities: (&self.domain_clock_authorities).into(),
+            mqtt_session_retirements: self.schedule.owed_session_retirements(),
+        }
+    }
+
     fn record_runtime_revision(&mut self, revision: u64, applied: &AppliedConsensusCommand) {
         if applied.schedule_changed || applied.domains_changed {
             self.runtime_revision = revision;
         }
-    }
-
-    fn replace_domain_schedule(&mut self, domain: &DomainName, schedule: Option<&DomainSchedule>) {
-        let Some(domain_schedule) = schedule else {
-            self.schedule.domains.remove(domain);
-            return;
-        };
-        self.schedule
-            .domains
-            .insert(domain.clone(), domain_schedule.clone());
     }
 
     fn advance_domain_clock_authority(
@@ -1999,10 +2120,11 @@ impl StateMachineData {
         let Some(domain) = self.domains.get_mut(domain_id) else {
             return false;
         };
-        !matches!(
-            domain.withdraw_stop_request(reference),
-            nervix_models::StopWithdrawal::NotHeld
-        )
+        if domain.withdraw_stop_request(reference) == nervix_models::StopWithdrawal::NotHeld {
+            return false;
+        }
+        self.record_stop_withdrawal(reference, StopRequestWithdrawal::Clause);
+        true
     }
 
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. Returns
@@ -2558,6 +2680,9 @@ impl RaftTopologyWatcher {
 /// because this node cannot write as the leader returns [`ConsensusError::LeadershipLost`] with
 /// what this node observed: the leader Raft names, no leader, or its own unconfirmed lease.
 ///
+/// A leader that decides a proposal from the state its node applied waits for
+/// [`Proposer::caught_up_tenure`] before it reads that state.
+///
 /// A proposer cannot change Raft membership:
 /// ```compile_fail
 /// use nervix_consensus::Proposer;
@@ -2627,15 +2752,17 @@ struct ConsensusState {
     raft: NervixRaft,
     // The Raft runtime independently owns the store as both log storage and state machine.
     store: FjallStore,
+    opened_log: OpenedLog,
     local_node_id: ClusterNodeName,
     interconnect_advertise_addr: NodeEndpoint,
     interconnect: Transport,
     connectivity: ConnectivityFault,
-    /// A test harness's refusal of one command execution's proposal; inert outside test builds.
+    /// A test harness's refusal of one proposal; inert outside test builds.
     lease_refusal: LeaseRefusal,
     membership_interruption: MembershipInterruption,
     raft_retention: RaftRetentionPolicy,
     operations: RaftOperationSettings,
+    largest_membership: usize,
     /// Serializes membership changes, and holds the admission refusals the leader has reported
     /// and the newcomer runs it refused, for the node quota or for their prerequisites.
     membership_mutation: AsyncMutex<MembershipJudgments>,
@@ -2661,6 +2788,8 @@ struct ConsensusTestProbeState {
     /// `FjallStore` retains a clone after construction so live delay and failure controls continue
     /// to reach the storage worker without borrowing this probe.
     storage_fault: StorageFault,
+    /// `FjallStore` retains a clone after construction, as it does of the storage fault.
+    application_hold: ApplicationHold,
     append_stream_counts: Mutex<BTreeMap<ClusterNodeName, AppendStreamCounts>>,
     connectivity: ConnectivityFault,
     lease_refusal: LeaseRefusal,
@@ -2763,7 +2892,7 @@ impl ConsensusTestProbe {
     ) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Command { reference, write })
+            .arm(NamedWrite::Command { reference, write })
             .await;
     }
 
@@ -2773,27 +2902,80 @@ impl ConsensusTestProbe {
         reference: &nervix_models::CommandExecutionReference,
         write: CommandWrite,
     ) -> bool {
-        let target = RefusalTarget::Command {
+        let target = NamedWrite::Command {
             reference: reference.clone(),
             write,
         };
         self.inner.lease_refusal.delivered(&target).await
     }
 
-    /// Refuse this node's next license activation proposal as an unconfirmed leader lease.
-    pub async fn refuse_next_license_activation_as_lapsed_lease(&self) {
+    /// Refuse this node's next licensing `write` the way a leader whose lease lapsed refuses a
+    /// write; the proposal after it goes ahead.
+    pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::LicenseActivation)
+            .arm(NamedWrite::Licensing(write))
             .await;
     }
 
-    /// Whether this node's activation proposal reached the armed refusal.
-    pub async fn license_activation_refused_as_lapsed_lease(&self) -> bool {
+    /// Simulate a lease lapse before the licensing refusal a scenario observes.
+    pub async fn refuse_licensing_write_after_unobserved_lapse(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::LicenseActivation)
+            .arm_after_unobserved_lapse(NamedWrite::Licensing(write))
+            .await;
+    }
+
+    /// Whether this node refused its licensing `write` as the refusal armed for it.
+    pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
+        self.inner
+            .lease_refusal
+            .delivered(&NamedWrite::Licensing(write))
             .await
+    }
+
+    /// Holds back this node's application of the next committed licensing `write`, and with it of
+    /// everything the log holds after it, until the hold is released. The node keeps replicating,
+    /// so it can become the leader with those entries still unapplied.
+    pub fn hold_next_licensing_application(&self, write: LicensingWrite) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Licensing(write));
+    }
+
+    /// Whether this node holds back its application of a committed licensing `write`.
+    pub fn holds_licensing_application(&self, write: LicensingWrite) -> bool {
+        self.inner
+            .application_hold
+            .holds(&NamedWrite::Licensing(write))
+    }
+
+    /// Holds back this node's application of `reference`'s committed `write` the same way.
+    pub fn hold_command_application(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Command { reference, write });
+    }
+
+    /// Whether this node holds back its application of `reference`'s committed `write`.
+    pub fn holds_command_application(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) -> bool {
+        self.inner.application_hold.holds(&NamedWrite::Command {
+            reference: reference.clone(),
+            write,
+        })
+    }
+
+    /// Lets this node apply the entry it holds back and everything after it.
+    pub fn release_held_application(&self) {
+        self.inner.application_hold.release();
     }
 
     /// Refuse this node's next proposal that ends `domain`'s stop the way a leader whose lease
@@ -2801,7 +2983,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_domain_stop_ending_as_lapsed_lease(&self, domain: DomainName) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::DomainStopEnding { domain })
+            .arm(NamedWrite::DomainStopEnding { domain })
             .await;
     }
 
@@ -2809,7 +2991,7 @@ impl ConsensusTestProbe {
     pub async fn domain_stop_ending_refused_as_lapsed_lease(&self, domain: &DomainName) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::DomainStopEnding {
+            .delivered(&NamedWrite::DomainStopEnding {
                 domain: domain.clone(),
             })
             .await
@@ -3005,10 +3187,11 @@ impl Consensus {
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
-        let store = FjallStore::from_database_with_storage_fault(
+        let store = FjallStore::from_database_with_test_hooks(
             db,
             settings.executor.clone(),
             test_probe.storage_fault(),
+            test_probe.inner.application_hold.clone(),
             settings.operations,
             settings.licensing.clone(),
         )
@@ -3027,25 +3210,22 @@ impl Consensus {
             .await
             .map_err(io::Error::other)?;
         executor
-            .run_storage(
-                nervix_execution::StorageClass::Consensus,
-                reservation,
-                move |_, _| {
-                    Database::builder(path)
-                        .cache_size(capacity.cache_bytes)
-                        .max_journaling_size(capacity.journal_bytes)
-                        .worker_threads(
-                            usize::try_from(capacity.workers.get())
-                                .assured("validated database workers fit the node"),
-                        )
-                        .max_cached_files(Some(
-                            usize::try_from(capacity.max_open_files.get())
-                                .assured("validated open-file limits fit this platform"),
-                        ))
-                        .open()
-                        .map_err(io::Error::other)
-                },
-            )
+            .ordered_consensus_io()
+            .run(reservation, move |_, _| {
+                Database::builder(path)
+                    .cache_size(capacity.cache_bytes)
+                    .max_journaling_size(capacity.journal_bytes)
+                    .worker_threads(
+                        usize::try_from(capacity.workers.get())
+                            .assured("validated database workers fit the node"),
+                    )
+                    .max_cached_files(Some(
+                        usize::try_from(capacity.max_open_files.get())
+                            .assured("validated open-file limits fit this platform"),
+                    ))
+                    .open()
+                    .map_err(io::Error::other)
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -3173,6 +3353,9 @@ impl Consensus {
             append_stream_open_recorder,
             snapshot_transfer_ids: Arc::new(SnapshotTransferIds::new()),
         };
+        let opened_log = OpenedLog::of(&store)
+            .await
+            .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
         let raft = Raft::new(
             settings.node_id.clone(),
             config,
@@ -3228,6 +3411,7 @@ impl Consensus {
             inner: Arc::new(ConsensusState {
                 raft,
                 store,
+                opened_log,
                 local_node_id: settings.node_id,
                 interconnect_advertise_addr: settings.interconnect_advertise_addr,
                 interconnect: settings.interconnect,
@@ -3236,6 +3420,7 @@ impl Consensus {
                 membership_interruption,
                 raft_retention: retention,
                 operations: settings.operations,
+                largest_membership: settings.largest_membership,
                 membership_mutation: AsyncMutex::new(MembershipJudgments::default()),
                 admission_verdicts: watch::channel(None).0,
                 incoming_snapshots: Mutex::new(BTreeMap::new()),
@@ -3564,6 +3749,16 @@ impl Observer {
         self.inner.store.inner.applied_tx.subscribe()
     }
 
+    /// Whether this node has applied an entry that a leadership after `tenure` wrote. Entries apply
+    /// in the order of the leaderships that wrote them, so nothing that `tenure` wrote and this node
+    /// has not applied by then is applied any more.
+    pub fn has_applied_past(&self, tenure: &LeaderTenure) -> bool {
+        match self.inner.store.inner.last_applied() {
+            Some(applied) => tenure.precedes(&applied),
+            None => false,
+        }
+    }
+
     pub fn subscribe_domains(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.domain_tx.subscribe()
     }
@@ -3594,6 +3789,14 @@ impl Observer {
             .inner
             .state()
             .domain_planning_inputs(domain)
+    }
+
+    /// Whether everything `reads` name is as it was read, in this node's applied state.
+    pub fn validate_domain_reads(
+        &self,
+        reads: &DomainReads,
+    ) -> error_stack::Result<(), DomainReadConflict> {
+        self.inner.store.inner.state().validate_domain_reads(reads)
     }
 
     pub async fn transaction_control_snapshot(
@@ -3733,14 +3936,7 @@ impl Observer {
             .reconciliation(finished_before, retry_fence)
     }
     pub async fn current_runtime_state(&self) -> ConsensusRuntimeState {
-        let state = self.inner.store.inner.state();
-        ConsensusRuntimeState {
-            parameters: state.parameters,
-            revision: state.runtime_revision,
-            schedule: (&state.schedule).into(),
-            domains: (&state.domains).into(),
-            domain_clock_authorities: (&state.domain_clock_authorities).into(),
-        }
+        self.inner.store.inner.state().runtime_state()
     }
 
     /// Return the applied log index of the newest runtime-state change.
@@ -3887,6 +4083,12 @@ impl Observer {
     pub async fn current_resources(&self) -> ResourceVersionStatus {
         (&self.inner.store.inner.state().resources).into()
     }
+    /// The committed members, voters, cordons, node records and loss verdicts a schedule decision
+    /// reads, from one applied state.
+    pub fn schedule_topology(&self) -> ScheduleTopologyInputs {
+        self.inner.store.inner.state().schedule_topology_inputs()
+    }
+
     pub async fn cordoned_node_ids(&self) -> BTreeSet<ClusterNodeName> {
         self.inner
             .store
@@ -3911,6 +4113,13 @@ impl Observer {
     /// command on this node.
     pub fn current_leader_tenure(&self) -> Option<LeaderTenure> {
         self.inner.leader_tenure()
+    }
+
+    /// What this node observes about the end of `tenure`, which it led, or nothing while it still
+    /// leads it.
+    pub fn observed_end_of(&self, tenure: &LeaderTenure) -> Option<LeadershipObservation> {
+        let current = self.inner.leader_tenure();
+        LeadershipObservation::of_end(&self.inner.local_node_id, tenure, current.as_ref())
     }
 
     /// The refusal a write would meet if this node's lease lapsed now: Raft forwards it to no one,
@@ -3955,6 +4164,24 @@ impl Observer {
                 "(none)".to_string()
             } else {
                 cordoned.into_iter().collect::<Vec<_>>().join(",")
+            }
+        ));
+        let losses = self.node_losses();
+        let mut lost = Vec::with_capacity(losses.len());
+        for (node, loss) in losses {
+            lost.push(format!(
+                "{node} incarnation={} since={} leader_term={}",
+                loss.incarnation,
+                loss.since.to_rfc3339(),
+                loss.term
+            ));
+        }
+        lines.push(format!(
+            "raft.lost_nodes: {}",
+            if lost.is_empty() {
+                "(none)".to_string()
+            } else {
+                lost.join(", ")
             }
         ));
         lines.push(format!(
@@ -4088,18 +4315,6 @@ impl Observer {
         live_voters.sort();
         live_voters.dedup();
         live_voters
-    }
-
-    pub async fn schedulable_live_voter_ids(
-        &self,
-        live_node_ids: impl IntoIterator<Item = ClusterNodeName>,
-    ) -> Vec<ClusterNodeName> {
-        let cordoned = self.cordoned_node_ids().await;
-        self.live_voter_ids(live_node_ids)
-            .await
-            .into_iter()
-            .filter(|node_id| !cordoned.contains(node_id))
-            .collect()
     }
 }
 
@@ -4316,20 +4531,15 @@ impl Proposer {
             }));
         }
 
-        let domains: BTreeMap<DomainName, DomainState> = (&state.domains).into();
-        let planning_inputs = domains
+        let runtime_state = state.runtime_state();
+        let planning_inputs = runtime_state
+            .domains
             .keys()
             .map(|domain| (domain.clone(), state.domain_planning_inputs(domain)))
             .collect();
         let topology = state.schedule_topology_inputs();
         Ok(AutomaticScheduleInput {
-            runtime_state: ConsensusRuntimeState {
-                parameters: state.parameters,
-                revision: state.runtime_revision,
-                schedule: (&state.schedule).into(),
-                domains,
-                domain_clock_authorities: (&state.domain_clock_authorities).into(),
-            },
+            runtime_state,
             planning_inputs,
             topology,
             fence: AutomaticScheduleFence {
@@ -4341,18 +4551,42 @@ impl Proposer {
         })
     }
 
-    pub async fn replace_domain_schedule(
+    /// Makes `change` under `mutation`, unless something it read was changed first.
+    pub async fn change_domain_schedule(
         &self,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
+    ) -> error_stack::Result<(), ConsensusError> {
+        self.propose_domain_change(change, mutation, None).await
+    }
+
+    /// Makes `change`, which commits a planned move, only while `tenure` leads: the leadership that
+    /// took the move's hold.
+    ///
+    /// The entry is refused once it would apply under a later leadership's term, so a move whose
+    /// hold another leadership has already ended is never recorded.
+    pub async fn change_domain_schedule_of_planned_move(
+        &self,
+        tenure: &LeaderTenure,
+        change: DomainChange,
+        mutation: Option<&DomainMutationLease>,
+    ) -> error_stack::Result<(), ConsensusError> {
+        self.propose_domain_change(change, mutation, Some(tenure))
+            .await
+    }
+
+    async fn propose_domain_change(
+        &self,
+        change: DomainChange,
+        mutation: Option<&DomainMutationLease>,
+        tenure: Option<&LeaderTenure>,
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
-            .client_write(ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(inputs),
-                schedule: schedule.map(Box::new),
+            .client_write(ConsensusCommand::ChangeDomainSchedule {
+                change: Box::new(change),
                 mutation: mutation.cloned().map(Box::new),
+                tenure: tenure.cloned(),
             })
             .await?;
         Self::applied_response(response.data)
@@ -4361,19 +4595,17 @@ impl Proposer {
     /// Publish external partition topology against the schedule it was derived from.
     ///
     /// This narrow update is allowed while a domain mutation owns broader model work. The broader
-    /// plan carries its own captured inputs and will conflict if this metadata changed its base.
+    /// plan states what it read and will conflict if this metadata changed it.
     pub async fn update_partition_topology(
         &self,
         tenure: LeaderTenure,
-        inputs: DomainPlanningInputs,
-        schedule: DomainSchedule,
+        change: DomainChange,
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
             .client_write(ConsensusCommand::UpdatePartitionTopology {
                 tenure,
-                inputs: Box::new(inputs),
-                schedule: Box::new(schedule),
+                change: Box::new(change),
             })
             .await?;
         Self::applied_response(response.data)
@@ -4382,8 +4614,7 @@ impl Proposer {
     pub async fn apply_automatic_domain_schedule(
         &self,
         fence: AutomaticScheduleFence,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
     ) -> Result<(), Report<ConsensusError>> {
         if fence.leader_tenure.leader_id != self.inner.local_node_id {
             return Err(Report::new(ConsensusError::LeadershipLost {
@@ -4397,8 +4628,7 @@ impl Proposer {
             .raft
             .client_write(ConsensusCommand::ApplyAutomaticDomainSchedule {
                 fence,
-                inputs: Box::new(inputs),
-                schedule: schedule.map(Box::new),
+                change: Box::new(change),
             })
             .await;
         let response = match written {
@@ -4777,6 +5007,30 @@ impl Proposer {
         }
     }
 
+    /// Records through Raft that the MQTT ingestor instance `unit` of `domain`, which the committed
+    /// placement runs on `payer`, retired the broker session it owed a retirement since the Models
+    /// write of `generation`. It returns once the payment is committed, so the instance subscribes
+    /// only after no later start can retire the session again, and fails with a conflict when the
+    /// placement runs the instance elsewhere.
+    pub async fn pay_mqtt_session_retirement(
+        &self,
+        domain: DomainName,
+        unit: nervix_models::NodeUnitRef,
+        generation: nervix_models::RecordGeneration,
+        payer: ClusterNodeName,
+    ) -> error_stack::Result<(), ConsensusError> {
+        let response = self
+            .inner
+            .client_write(ConsensusCommand::PayMqttSessionRetirement {
+                domain,
+                unit,
+                generation,
+                payer,
+            })
+            .await?;
+        Self::applied_response(response.data)
+    }
+
     pub async fn set_node_cordoned(
         &self,
         node_id: ClusterNodeName,
@@ -4898,6 +5152,7 @@ impl Proposer {
             result,
             effect,
             completion,
+            tenure,
         } = advance;
         self.write_transaction(ConsensusCommand::AdvanceTransactionCommit {
             id,
@@ -4907,6 +5162,7 @@ impl Proposer {
             result: Box::new(result),
             effect: effect.map(Box::new),
             completion,
+            tenure,
         })
         .await
     }
@@ -5043,7 +5299,12 @@ impl Administrator {
                 refusals,
                 verdicts,
                 refused_newcomers,
-            } = current.automatic_mutations(&gossip, &admission_fences, &judgments.refused);
+            } = current.automatic_mutations(
+                &gossip,
+                &admission_fences,
+                &judgments.refused,
+                self.inner.largest_membership,
+            );
             judgments.reported.report(&refusals);
             judgments
                 .refused
@@ -5470,11 +5731,7 @@ impl ConsensusState {
     fn leader_tenure(&self) -> Option<LeaderTenure> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let leader_id = metrics.current_leader.clone()?;
-        Some(LeaderTenure {
-            leader_id,
-            term: metrics.current_term,
-        })
+        LeaderTenure::observed(&metrics)
     }
 
     /// The report of a write Raft did not accept, given the tenure this node observed when it
@@ -6289,16 +6546,21 @@ fn refuse_stopping_domain(
     state: &StateMachineData,
     domain: &DomainName,
 ) -> error_stack::Result<(), DomainMutationError> {
-    if state
+    let Some(stopping) = state
         .domains
         .get(domain)
-        .is_some_and(|current| current.status == DomainStatus::Stopping)
-    {
-        return Err(Report::new(DomainMutationError::Stopping {
-            domain: domain.clone(),
-        }));
+        .filter(|current| current.status == DomainStatus::Stopping)
+    else {
+        return Ok(());
+    };
+    let mut waiting = Vec::new();
+    for operation in stopping.waiting_operations() {
+        waiting.extend(operation.id);
     }
-    Ok(())
+    Err(Report::new(DomainMutationError::Stopping {
+        domain: domain.clone(),
+        waiting,
+    }))
 }
 
 fn admit_domain_mutation(
@@ -6391,70 +6653,6 @@ fn validate_domain_mutation(
     }
 }
 
-/// Which of a domain's planning inputs changed after a proposal captured them.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    thiserror::Error,
-)]
-pub enum DomainPlanningInputConflict {
-    #[error("domain '{}' configuration changed", .0.as_str())]
-    Domain(DomainName),
-    #[error("domain '{}' resource inputs changed", .0.as_str())]
-    Resources(DomainName),
-    #[error("domain '{}' schedule changed", .0.as_str())]
-    Schedule(DomainName),
-    #[error("domain '{}' membership changed", .0.as_str())]
-    Membership(DomainName),
-    #[error("domain '{}' voter set changed", .0.as_str())]
-    Voters(DomainName),
-    #[error("domain '{}' node eligibility changed", .0.as_str())]
-    Eligibility(DomainName),
-    #[error("domain '{}' cluster parameters changed", .0.as_str())]
-    Parameters(DomainName),
-}
-
-fn validate_domain_planning_inputs(
-    state: &StateMachineData,
-    expected: &DomainPlanningInputs,
-) -> error_stack::Result<(), DomainPlanningInputConflict> {
-    let current = state.domain_planning_inputs(expected.domain());
-    let domain = expected.domain().clone();
-    if current.state != expected.state {
-        return Err(Report::new(DomainPlanningInputConflict::Domain(domain)));
-    }
-    if current.resources != expected.resources {
-        return Err(Report::new(DomainPlanningInputConflict::Resources(domain)));
-    }
-    if current.schedule != expected.schedule {
-        return Err(Report::new(DomainPlanningInputConflict::Schedule(domain)));
-    }
-    if current.topology.members != expected.topology.members {
-        return Err(Report::new(DomainPlanningInputConflict::Membership(domain)));
-    }
-    if current.topology.voters != expected.topology.voters {
-        return Err(Report::new(DomainPlanningInputConflict::Voters(domain)));
-    }
-    if current.topology.cordoned != expected.topology.cordoned
-        || current.topology.records != expected.topology.records
-    {
-        return Err(Report::new(DomainPlanningInputConflict::Eligibility(
-            domain,
-        )));
-    }
-    if current.parameters != expected.parameters {
-        return Err(Report::new(DomainPlanningInputConflict::Parameters(domain)));
-    }
-    Ok(())
-}
-
 fn release_domain_mutation(
     state: &mut StateMachineData,
     domain: &DomainName,
@@ -6463,6 +6661,25 @@ fn release_domain_mutation(
     validate_domain_mutation(state, domain, Some(lease))?;
     state.domain_mutations.remove(domain);
     Ok(())
+}
+
+/// Why a planned move's commit proposed under `tenure` may no longer apply, or nothing while it
+/// may. An entry's term is the term of the leader that wrote it, and only the node that took the
+/// move's hold proposes its commit. An entry of another term is therefore one that node wrote after
+/// it lost the leadership it took the hold under and was elected again.
+fn ended_planned_move_tenure(
+    tenure: Option<&LeaderTenure>,
+    context: AppliedEntryContext,
+) -> Option<String> {
+    let tenure = tenure?;
+    if context.leader_term == tenure.term {
+        return None;
+    }
+    Some(format!(
+        "the leadership that took the hold of this planned move (term {}) ended before the move \
+         was committed",
+        tenure.term
+    ))
 }
 
 fn apply_consensus_command_at(
@@ -6698,44 +6915,37 @@ fn apply_consensus_command_at(
                 .command_executions
                 .reclaim(*finished_before, *retry_fence);
         }
-        ConsensusCommand::ReplaceDomainSchedule {
-            inputs,
-            schedule,
+        ConsensusCommand::ChangeDomainSchedule {
+            change,
             mutation,
+            tenure,
         } => {
-            let domain = inputs.domain();
-            if let Err(reason) = validate_domain_mutation(state, domain, mutation.as_deref()) {
+            if let Some(reason) = ended_planned_move_tenure(tenure.as_ref(), context) {
+                return AppliedConsensusCommand::conflict(reason);
+            }
+            if let Err(reason) =
+                validate_domain_mutation(state, change.domain(), mutation.as_deref())
+            {
                 return AppliedConsensusCommand::conflict(reason.to_string());
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(domain, schedule.as_deref());
             changes.schedule_changed = true;
         }
-        ConsensusCommand::UpdatePartitionTopology {
-            tenure,
-            inputs,
-            schedule,
-        } => {
+        ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
             if context.leader_term != tenure.term {
                 return AppliedConsensusCommand::conflict(
                     "partition observation leader tenure changed".to_string(),
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(inputs.domain(), Some(schedule));
             changes.schedule_changed = true;
         }
-        ConsensusCommand::ApplyAutomaticDomainSchedule {
-            fence,
-            inputs,
-            schedule,
-        } => {
-            let domain = inputs.domain();
-            if let Err(reason) = validate_domain_mutation(state, domain, None) {
+        ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
+            if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
                 return AppliedConsensusCommand::conflict(reason.to_string());
             }
             if context.leader_term != fence.leader_tenure.term {
@@ -6743,10 +6953,9 @@ fn apply_consensus_command_at(
                     "automatic schedule decision leader tenure changed".to_string(),
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(domain, schedule.as_deref());
             changes.schedule_changed = true;
         }
         ConsensusCommand::ReconcileOwnershipHandoffPreparations { .. } => {}
@@ -6787,6 +6996,9 @@ fn apply_consensus_command_at(
             reference,
         } => {
             changes.domains_changed = state.withdraw_domain_stop_request(domain_id, reference);
+        }
+        ConsensusCommand::ResolveOperation { reference } => {
+            return operation_resolution::apply_operation_resolution(state, reference);
         }
         ConsensusCommand::EndDomainStop {
             domain_id,
@@ -6851,9 +7063,9 @@ fn apply_consensus_command_at(
         } => return state.recover_orphaned_model_pause(domain_id, mutation),
         ConsensusCommand::StartDomain {
             reference,
-            inputs,
+            reads,
             start,
-        } => return state.start_domain(reference, inputs, start),
+        } => return state.start_domain(reference, reads, start),
         ConsensusCommand::ReconcileDomainClockAuthority {
             domain_id,
             expected_start_version,
@@ -7057,6 +7269,7 @@ fn apply_consensus_command_at(
                 && committed.record.identity().incarnation() <= identity.incarnation()
             {
                 state.node_records.remove(identity.node_id());
+                node_losses::end(state, identity.node_id());
             }
             let replace = match state.node_admission_fences.get(identity.node_id()) {
                 Some(incarnation) => *incarnation < identity.incarnation(),
@@ -7067,6 +7280,38 @@ fn apply_consensus_command_at(
                     .node_admission_fences
                     .insert(identity.node_id().clone(), identity.incarnation());
             }
+        }
+        ConsensusCommand::RecordNodeLoss { run, since, tenure } => {
+            return node_losses::record(state, run, *since, tenure, context);
+        }
+        ConsensusCommand::WithdrawNodeLoss { run, tenure } => {
+            return node_losses::withdraw(state, run, tenure, context);
+        }
+        ConsensusCommand::PayMqttSessionRetirement {
+            domain,
+            unit,
+            generation,
+            payer,
+        } => {
+            // The node a move or a failover gave the instance to reads the debt in the state it
+            // applies, so an instance it took over from may pay only while it still runs there.
+            let owner = state
+                .schedule
+                .unit(domain, unit)
+                .and_then(|record| record.actual.primary_node.as_ref());
+            if owner != Some(payer) {
+                return AppliedConsensusCommand::conflict(
+                    ConsensusConflict::MqttSessionRetirementPayer {
+                        payer: payer.clone(),
+                    },
+                );
+            }
+            // Every node reads the owed retirements with the runtime state, so a payment advances
+            // the runtime revision; it changes no Models and no placement.
+            changes.schedule_changed =
+                state
+                    .schedule
+                    .pay_session_retirement(domain, unit, *generation);
         }
         ConsensusCommand::OpenTransaction {
             transaction,
@@ -7230,13 +7475,7 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if decision.steps.len() != plan.inputs().len() {
-                return AppliedConsensusCommand::transaction(
-                    Err(TransactionMutationError::InvalidCommitPlan { id: id.clone() }),
-                    changes,
-                );
-            }
-            if !plan.is_consistent() {
+            if decision.steps.len() != plan.reads().len() {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::InvalidCommitPlan { id: id.clone() }),
                     changes,
@@ -7258,9 +7497,10 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if let Some(inputs) = plan.inputs().first()
-                && let Err(reason) = validate_domain_planning_inputs(state, inputs)
-            {
+            // Every step is checked now, from the domain as the steps before it will leave it, so
+            // a change of something a later step read cannot fail the commit halfway.
+            let current_reads = plan.reads_from(state.domain_planning_inputs(&transaction.domain));
+            if let Err(reason) = validate_same_reads(plan.reads(), &current_reads) {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::PlanningInputsChanged {
                         id: id.clone(),
@@ -7394,7 +7634,7 @@ fn apply_consensus_command_at(
             };
             if current_preview.transaction_id != failure.id
                 || failure.report.domain() != &transaction.domain
-                || failure.inputs.domain() != &transaction.domain
+                || failure.reads.domain() != &transaction.domain
                 || current_preview.position.accepted_operations() != transaction.statement_count
             {
                 return AppliedConsensusCommand::transaction(
@@ -7422,7 +7662,7 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, &failure.inputs) {
+            if let Err(reason) = state.validate_domain_reads(&failure.reads) {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::PlanningInputsChanged {
                         id: failure.id.clone(),
@@ -7519,6 +7759,7 @@ fn apply_consensus_command_at(
             result,
             effect,
             completion,
+            tenure,
         } => {
             let mut transaction = match state.transactions.get(id).cloned() {
                 Some(transaction) => transaction,
@@ -7536,11 +7777,12 @@ fn apply_consensus_command_at(
                 Some(log_id) => log_id.index,
                 None => 0,
             };
-            let requested_application = TransactionApplyingStep {
+            let mut requested_application = TransactionApplyingStep {
                 effect_revision,
                 next_statement: *next_statement,
                 result: result.as_ref().clone(),
                 effect: effect.as_deref().cloned(),
+                preceding: None,
                 completion: completion.clone(),
             };
             if let TransactionState::Committing(progress) = &transaction.state
@@ -7551,6 +7793,15 @@ fn apply_consensus_command_at(
                 && current.completion == requested_application.completion
             {
                 return AppliedConsensusCommand::transaction(Ok(transaction), changes);
+            }
+            if let Some(reason) = ended_planned_move_tenure(tenure.as_ref(), context) {
+                return AppliedConsensusCommand::transaction(
+                    Err(TransactionMutationError::StepConflict {
+                        id: id.clone(),
+                        reason,
+                    }),
+                    changes,
+                );
             }
             let plan_step_index = match &transaction.state {
                 TransactionState::Committing(progress) => progress.results.len(),
@@ -7611,6 +7862,31 @@ fn apply_consensus_command_at(
             ) {
                 return AppliedConsensusCommand::transaction_report(Err(error), changes);
             }
+            let changed_schedule = match effect.as_deref() {
+                Some(TransactionStepEffect::ChangeDomainSchedule { change }) => {
+                    let scheduled = state.schedule.scheduled(change.domain());
+                    let preceding = DomainWrites::between(None, scheduled.as_ref());
+                    requested_application.preceding = Some(Box::new(preceding));
+                    match state.changed_schedule(change) {
+                        Ok(schedule) => Some(schedule),
+                        Err(refusal) => {
+                            return AppliedConsensusCommand::transaction(
+                                Err(TransactionMutationError::StepConflict {
+                                    id: id.clone(),
+                                    reason: refusal.to_string(),
+                                }),
+                                changes,
+                            );
+                        }
+                    }
+                }
+                Some(
+                    TransactionStepEffect::CreateResourceCatalog { .. }
+                    | TransactionStepEffect::EditResourceLabels { .. }
+                    | TransactionStepEffect::ResetWasmState { .. },
+                )
+                | None => None,
+            };
             if let Err(error) =
                 transaction.begin_application(*expected_next_statement, *at, requested_application)
             {
@@ -7634,6 +7910,10 @@ fn apply_consensus_command_at(
                     ),
                     changes,
                 );
+            }
+            if let Some(schedule) = changed_schedule {
+                state.schedule = schedule;
+                changes.schedule_changed = true;
             }
             if let Some(effect) = effect {
                 apply_transaction_step_effect(state, &transaction.domain, effect, &mut changes);
@@ -7663,8 +7943,8 @@ fn apply_consensus_command_at(
                 return AppliedConsensusCommand::transaction_report(Err(error), changes);
             }
             let restored_schedule = match outcome {
-                TransactionApplicationOutcome::RolledBack { inputs, .. } => {
-                    match transaction_schedule_rollback(state, &transaction, inputs) {
+                TransactionApplicationOutcome::RolledBack { reads, .. } => {
+                    match transaction_schedule_rollback(state, &transaction, reads) {
                         Ok(schedule) => Some(schedule),
                         Err(error) => {
                             return AppliedConsensusCommand::transaction_report(
@@ -7712,7 +7992,7 @@ fn apply_consensus_command_at(
                 );
             }
             if let Some(schedule) = restored_schedule {
-                state.replace_domain_schedule(&transaction.domain, schedule.as_ref());
+                state.schedule = schedule;
                 changes.schedule_changed = true;
             }
             if matches!(transaction.state, TransactionState::Finished(_))
@@ -7948,9 +8228,9 @@ fn validate_transaction_step_effect(
             id: transaction.id.clone(),
         }));
     }
-    let effect_matches = transaction.domain == *effect.inputs().domain()
+    let effect_matches = transaction.domain == *effect.reads().domain()
         && match effect {
-            TransactionStepEffect::ReplaceDomainSchedule { .. } => statements
+            TransactionStepEffect::ChangeDomainSchedule { .. } => statements
                 .iter()
                 .all(|statement| statement.statement.is_model_mutation()),
             TransactionStepEffect::CreateResourceCatalog {
@@ -7965,14 +8245,14 @@ fn validate_transaction_step_effect(
                     && state.validate_label_set(labels).is_ok()
             }
             TransactionStepEffect::EditResourceLabels {
-                inputs,
+                reads,
                 identifier,
                 labels,
             } => {
                 statements.len() == 1
                     && entity_labels::matches_resource_edit(
                         &statements[0].statement,
-                        inputs,
+                        reads,
                         identifier,
                         labels,
                     )
@@ -7992,7 +8272,7 @@ fn validate_transaction_step_effect(
         }));
     }
 
-    match validate_domain_planning_inputs(state, effect.inputs()) {
+    match state.validate_domain_reads(effect.reads()) {
         Err(reason) => Err(Report::new(TransactionMutationError::StepConflict {
             id: transaction.id.clone(),
             reason: reason.to_string(),
@@ -8001,16 +8281,16 @@ fn validate_transaction_step_effect(
     }
 }
 
-/// The schedule a failed model step replaced, which a rollback of that step puts back.
+/// The schedule once the one a failed model step found is put back.
 ///
-/// Only a step that replaced the domain schedule can roll back, and only while `inputs`, captured
-/// after that step, still describe the domain; the schedule itself comes from the planning basis
-/// the step recorded, so a rollback cannot install anything but the schedule the step replaced.
+/// Only a step that changed the domain's schedule can roll back, and only while `reads`, captured
+/// after that step, still describe the domain. What is put back comes from the record applying the
+/// step left, so a rollback cannot install anything but the schedule the step found.
 fn transaction_schedule_rollback(
     state: &StateMachineData,
     transaction: &ReplicatedTransaction,
-    inputs: &DomainPlanningInputs,
-) -> Result<Option<DomainSchedule>, Report<TransactionMutationError>> {
+    reads: &DomainReads,
+) -> Result<ScheduleRecords, Report<TransactionMutationError>> {
     let TransactionState::Committing(progress) = &transaction.state else {
         return Err(Report::new(TransactionMutationError::NotCommitting {
             id: transaction.id.clone(),
@@ -8025,27 +8305,33 @@ fn transaction_schedule_rollback(
             },
         ));
     };
-    let Some(TransactionStepEffect::ReplaceDomainSchedule {
-        inputs: step_inputs,
-        ..
-    }) = &applying.effect
-    else {
+    let Some(preceding) = &applying.preceding else {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         }));
     };
-    if inputs.domain() != &transaction.domain {
+    let domain = &transaction.domain;
+    if reads.domain() != domain {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         }));
     }
-    if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
+    let rollback = state.domain_planning_inputs(domain).rollback(preceding);
+    if let Err(reason) = validate_same_reads(
+        std::slice::from_ref(reads),
+        std::slice::from_ref(&rollback.reads),
+    ) {
         return Err(Report::new(TransactionMutationError::StepConflict {
             id: transaction.id.clone(),
             reason: reason.to_string(),
         }));
     }
-    Ok(step_inputs.schedule().cloned())
+    state
+        .schedule
+        .after(domain, &rollback.writes)
+        .change_context_lazy(|| TransactionMutationError::EffectMismatch {
+            id: transaction.id.clone(),
+        })
 }
 
 /// Applies a committed step's effect.
@@ -8056,12 +8342,6 @@ fn apply_transaction_step_effect(
     changes: &mut StateMachineChanges,
 ) {
     match effect {
-        TransactionStepEffect::ReplaceDomainSchedule {
-            inputs, schedule, ..
-        } => {
-            state.replace_domain_schedule(inputs.domain(), schedule.as_deref());
-            changes.schedule_changed = true;
-        }
         TransactionStepEffect::CreateResourceCatalog {
             identifier, labels, ..
         } => {
@@ -8077,7 +8357,10 @@ fn apply_transaction_step_effect(
             );
             entry.labels.clone_from(labels);
         }
-        TransactionStepEffect::ResetWasmState { .. } => {}
+        // The step's own command staged the changed schedule beside its other checks, and the reset
+        // is published once the step is applying.
+        TransactionStepEffect::ChangeDomainSchedule { .. }
+        | TransactionStepEffect::ResetWasmState { .. } => {}
     }
 }
 
@@ -8115,6 +8398,7 @@ fn assert_count_command_archives(count: usize) {
         max_open_transactions: count,
     });
     let result = TransactionStepResult {
+        published_drop: None,
         impact: transaction::test_commit_plan(&id, 1).steps.remove(0).impact,
         result: TransactionCommandResult {
             success: true,
@@ -8126,6 +8410,7 @@ fn assert_count_command_archives(count: usize) {
     };
     for (expected_next_statement, next_statement) in [(count, 0), (0, count)] {
         assert_round_trip(&ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: id.clone(),
             expected_next_statement,
             next_statement,
@@ -8158,12 +8443,13 @@ mod tests {
     use nervix_models::{
         AdmissionVerdict, ClusterNodeIdentity, ClusterNodeIncarnation, ConsensusFloors,
         DomainClockAuthority, DomainClockState, DomainConfig, DomainName, DomainPace,
-        DomainSchedule, DomainStartPoint, DomainState, DomainStatus, DomainTimeRate, EntityLabels,
+        DomainStartPoint, DomainState, DomainStatus, DomainTimeRate, DomainWrites, EntityLabels,
         NodeEndpoint, NodePrerequisites, PrerequisiteMismatch, PrerequisiteTimings,
         RaftLogDurability, ResourceId, ResourceName, ResourceNodeState, ResourceNodeStatus,
         ResourceReplicaKey, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-        ResourceVersion, ResourceVersionCounter, ResourceVersionStatus, Statement, Timestamp,
-        TimingPrerequisite, TransactionPosition, TrustRootFingerprint, WireContractFingerprint,
+        ResourceVersion, ResourceVersionCounter, ResourceVersionStatus, ScheduledDomain, Statement,
+        Timestamp, TimingPrerequisite, TransactionPosition, TrustRootFingerprint,
+        WireContractFingerprint,
     };
     use nervix_primitives::sync::{Arc, atomic::AtomicU64};
     use openraft::{
@@ -8179,15 +8465,16 @@ mod tests {
         ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
         CommandExecutionDisposition, CommandExecutionEffect, CommandExecutionRequestConflict,
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
-        ConsensusResponse, FjallLogReader, FjallStore, GossipNode, GossipState,
-        IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure, MembershipMutation,
-        MembershipSnapshot, ProtocolOriginError, RefusedRuns, ResourceRecords, SnapshotChunkPart,
-        SnapshotMeta, SnapshotTransferError, SnapshotTransferIds, StateMachineData,
-        StoredMembership, TransactionApplicationOutcome, TransactionCommandResult,
-        TransactionCommitAdmissionFailure, TransactionMutationError, TransactionOutcome,
-        TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
-        TransactionStepResult, TypeConfig, UserRecord, apply_consensus_command,
-        apply_consensus_command_at, io_error, storage_decode, validate_protocol_origin,
+        ConsensusResponse, DomainChange, DomainReadConflict, FjallLogReader, FjallStore,
+        GossipNode, GossipState, IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure,
+        MembershipMutation, MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns,
+        ResourceRecords, SnapshotChunkPart, SnapshotMeta, SnapshotTransferError,
+        SnapshotTransferIds, StateMachineData, StoredMembership, TransactionApplicationOutcome,
+        TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
+        TransactionOutcome, TransactionStatement, TransactionStatementRequest,
+        TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
+        apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
+        validate_protocol_origin,
     };
     use crate::{
         ClusterNodeName, ConsensusError, LeadershipObservation, LogIdOf, ReplicatedTransaction,
@@ -8200,6 +8487,15 @@ mod tests {
 
     fn captured_inputs(state: &StateMachineData, raw: &str) -> Box<super::DomainPlanningInputs> {
         Box::new(state.domain_planning_inputs(&domain(raw)))
+    }
+
+    /// The change that leaves the domain `raw` scheduled as `after`, planned from `state`.
+    fn schedule_change(
+        state: &StateMachineData,
+        raw: &str,
+        after: Option<&ScheduledDomain>,
+    ) -> Box<DomainChange> {
+        Box::new(captured_inputs(state, raw).placement_change(after))
     }
 
     fn transaction_activity(at: i64) -> TransactionActivity {
@@ -8594,7 +8890,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_candidates_exclude_only_the_newest_terminating_incarnation() {
+    fn staying_nodes_exclude_only_the_newest_terminating_incarnation() {
         let gossip_node = |name: &str, incarnation, terminating| GossipNode {
             terminating,
             ..undiscovered_node(name, incarnation)
@@ -8617,7 +8913,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            state.placement_candidate_node_ids(),
+            state.staying_node_ids(),
             BTreeSet::from([
                 ClusterNodeName::parse("node-2").assured("the test node name is valid")
             ])
@@ -8626,7 +8922,7 @@ mod tests {
         state.live_nodes.push(gossip_node("node-1", 12, false));
 
         assert_eq!(
-            state.placement_candidate_node_ids(),
+            state.staying_node_ids(),
             BTreeSet::from([
                 ClusterNodeName::parse("node-1").assured("the test node name is valid"),
                 ClusterNodeName::parse("node-2").assured("the test node name is valid"),
@@ -8657,7 +8953,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -8687,7 +8988,12 @@ mod tests {
 
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8710,7 +9016,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -8749,7 +9060,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::UpdateAddress {
@@ -8791,7 +9107,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![MembershipMutation::UpdateAddress {
                 node_id: restarted.clone(),
@@ -8810,7 +9131,12 @@ mod tests {
         membership = uniform_membership_snapshot(membership.voter_ids(), updated_addresses);
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8836,7 +9162,12 @@ mod tests {
 
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8849,7 +9180,12 @@ mod tests {
             .incarnation = ClusterNodeIncarnation::new(3);
         assert_eq!(
             membership
-                .automatic_mutations(&restarted, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &restarted,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -8863,8 +9199,17 @@ mod tests {
         );
     }
 
-    fn domain_schedule(raw: &str) -> DomainSchedule {
-        DomainSchedule::new(domain(raw), Vec::new(), Vec::new())
+    fn scheduled_domain(raw: &str) -> ScheduledDomain {
+        ScheduledDomain::new(domain(raw), Vec::new(), Vec::new())
+    }
+
+    /// The domains `state` holds Models of.
+    fn scheduled_domains(state: &StateMachineData) -> Vec<&str> {
+        let mut domains = Vec::new();
+        for (domain, _) in state.schedule.schedules() {
+            domains.push(domain.as_str());
+        }
+        domains
     }
 
     pub(super) fn running_domain_state(raw: &str) -> DomainState {
@@ -8941,6 +9286,8 @@ mod tests {
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         );
@@ -8951,7 +9298,7 @@ mod tests {
         );
     }
 
-    /// Proposes the unpaced start the `START` command `index` resolved against `inputs`.
+    /// Proposes the unpaced start the `START` command `index` resolved from `inputs`.
     pub(super) fn propose_start(
         state: &mut StateMachineData,
         index: u64,
@@ -8961,7 +9308,7 @@ mod tests {
             state,
             &ConsensusCommand::StartDomain {
                 reference: command_reference(index),
-                inputs,
+                reads: Box::new(inputs.start_reads(None)),
                 start: Box::new(super::DomainStart {
                     start: DomainStartPoint::Resume,
                     clock: super::DomainStartClock::Unpaced,
@@ -9008,8 +9355,12 @@ mod tests {
             BTreeMap::from([(first, "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.mutations.is_empty());
         assert_eq!(
@@ -9046,8 +9397,12 @@ mod tests {
             BTreeMap::from([(first.clone(), "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         let mismatch = PrerequisiteMismatch::Timing {
             prerequisite: TimingPrerequisite::RaftHeartbeatInterval,
@@ -9104,8 +9459,12 @@ mod tests {
             BTreeMap::from([(first.clone(), "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.refusals.is_empty());
         assert_eq!(
@@ -9205,7 +9564,12 @@ mod tests {
         };
         assert_eq!(
             joint
-                .automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &BTreeMap::new(),
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![MembershipMutation::CompleteVoterChange]
         );
@@ -9219,7 +9583,12 @@ mod tests {
         let uniform = voters(&target);
         assert_eq!(
             uniform
-                .automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &BTreeMap::new(),
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -9251,14 +9620,14 @@ mod tests {
         let fences = BTreeMap::from([(removed, ClusterNodeIncarnation::new(3))]);
         assert_eq!(
             joint
-                .automatic_mutations(&gossip, &fences, &RefusedRuns::default())
+                .automatic_mutations(&gossip, &fences, &RefusedRuns::default(), usize::MAX)
                 .mutations,
             vec![MembershipMutation::CompleteVoterChange]
         );
         assert_eq!(joint.joint_target(), Some(&voters(&target).voter_ids()));
         assert!(
             voters(&target)
-                .automatic_mutations(&gossip, &fences, &RefusedRuns::default())
+                .automatic_mutations(&gossip, &fences, &RefusedRuns::default(), usize::MAX)
                 .mutations
                 .is_empty()
         );
@@ -9548,6 +9917,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         let mismatch = heartbeat_mismatch(Duration::from_millis(250), Duration::from_secs(1));
@@ -9594,6 +9964,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         assert_eq!(
@@ -9633,6 +10004,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         let mismatch = heartbeat_mismatch(Duration::from_millis(100), Duration::from_millis(250));
@@ -9672,6 +10044,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         assert_eq!(
@@ -9723,7 +10096,7 @@ mod tests {
 
         assert_eq!(
             refused.refusal_of(&node_identity("node-2", 2)),
-            Some(&refused_beside_node_4())
+            Some(&NewcomerRefusal::Incompatible(refused_beside_node_4()))
         );
         assert_eq!(refused.refusal_of(&node_identity("node-3", 3)), None);
         assert_eq!(refused.refusal_of(&node_identity("node-3", 5)), None);
@@ -9742,7 +10115,10 @@ mod tests {
     fn prerequisites_refused(runs: &[ClusterNodeIdentity]) -> RefusedRuns {
         let mut newcomers = BTreeMap::new();
         for run in runs {
-            newcomers.insert(run.clone(), refused_beside_node_4());
+            newcomers.insert(
+                run.clone(),
+                NewcomerRefusal::Incompatible(refused_beside_node_4()),
+            );
         }
         let mut refused = RefusedRuns::default();
         refused.record_refused_newcomers(newcomers);
@@ -9782,13 +10158,20 @@ mod tests {
             ]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.mutations.is_empty());
         assert_eq!(
             plan.refused_newcomers,
-            BTreeMap::from([(node_identity("node-3", 6), refused_beside_node_4())])
+            BTreeMap::from([(
+                node_identity("node-3", 6),
+                NewcomerRefusal::Incompatible(refused_beside_node_4()),
+            )])
         );
         let mut refused_runs = BTreeSet::new();
         for refusal in &plan.refusals {
@@ -9827,9 +10210,14 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
-        let unremembered =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let unremembered = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
         assert!(remembered.mutations.is_empty());
@@ -9888,6 +10276,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
@@ -9921,6 +10310,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
 
         assert!(plan.refusals.is_empty());
@@ -9964,9 +10354,14 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
-        let unremembered =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let unremembered = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert_eq!(remembered, unremembered);
         assert_eq!(
@@ -10002,6 +10397,7 @@ mod tests {
             &with_node_4,
             &BTreeMap::new(),
             &refused,
+            usize::MAX,
         );
         refused.record_refused_newcomers(first_pass.refused_newcomers);
 
@@ -10019,6 +10415,7 @@ mod tests {
             &without_node_4,
             &BTreeMap::new(),
             &refused,
+            usize::MAX,
         );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
@@ -10028,6 +10425,232 @@ mod tests {
             next_pass.verdicts.get(&node_identity("node-3", 6)),
             Some(&AdmissionVerdict::Refused { voter, mismatch })
         );
+    }
+
+    const HEARTBEAT: Duration = Duration::from_millis(300);
+
+    fn gossip_of(nodes: Vec<GossipNode>) -> GossipState {
+        GossipState {
+            live_nodes: nodes,
+            dead_node_ids: BTreeSet::new(),
+            dead_node_identities: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_newcomer_that_would_exceed_the_largest_membership_is_refused_with_the_limit() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            2,
+        );
+
+        let refused = node_identity("node-3", 3);
+        let reason = AdmissionRefusalReason::MembershipFull {
+            largest_membership: 2,
+        };
+        assert!(plan.mutations.is_empty());
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: refused.clone(),
+                reason,
+            }]
+        );
+        assert_eq!(
+            plan.verdicts.get(&refused),
+            Some(&AdmissionVerdict::MembershipFull { limit: 2 })
+        );
+        assert_eq!(
+            plan.refused_newcomers,
+            BTreeMap::from([(
+                refused,
+                NewcomerRefusal::MembershipFull {
+                    largest_membership: 2,
+                },
+            )])
+        );
+    }
+
+    #[test]
+    fn newcomers_join_until_the_membership_is_full_and_the_rest_are_refused() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+            live_voter("node-4", 4, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            3,
+        );
+
+        // Newcomers join in name order, so node-3 takes the last place.
+        let joined = ClusterNodeName::parse("node-3").assured("the test node name is valid");
+        let members = voters(&["node-1", "node-2", "node-3"]).voter_ids();
+        assert_eq!(
+            plan.mutations,
+            vec![
+                MembershipMutation::AddLearner {
+                    node_id: joined.clone(),
+                    endpoint: node_endpoint("node-3.test:7443"),
+                },
+                MembershipMutation::ChangeVoters { voters: members },
+            ]
+        );
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: node_identity("node-4", 4),
+                reason: AdmissionRefusalReason::MembershipFull {
+                    largest_membership: 3,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_membership_beyond_the_largest_keeps_its_members_and_admits_no_newcomer() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+            live_voter("node-4", 4, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2", "node-3"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            2,
+        );
+
+        assert!(plan.mutations.is_empty());
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: node_identity("node-4", 4),
+                reason: AdmissionRefusalReason::MembershipFull {
+                    largest_membership: 2,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_member_of_a_full_membership_is_never_refused_for_it() {
+        let first = ClusterNodeName::parse("node-1").assured("the test node name is valid");
+        let learner = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+        // node-2 is a learner that has not caught up, and node-1 has moved to another address.
+        let membership = uniform_membership_snapshot(
+            BTreeSet::from([first.clone()]),
+            BTreeMap::from([
+                (first.clone(), "node-1.old.test:7443".to_string()),
+                (learner.clone(), "node-2.test:7443".to_string()),
+            ]),
+        );
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+        ]);
+
+        let plan =
+            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default(), 1);
+
+        assert!(plan.refusals.is_empty());
+        assert!(plan.refused_newcomers.is_empty());
+        assert_eq!(
+            plan.mutations,
+            vec![
+                MembershipMutation::UpdateAddress {
+                    node_id: first.clone(),
+                    endpoint: node_endpoint("node-1.test:7443"),
+                },
+                MembershipMutation::AddLearner {
+                    node_id: learner.clone(),
+                    endpoint: node_endpoint("node-2.test:7443"),
+                },
+                MembershipMutation::ChangeVoters {
+                    voters: BTreeSet::from([first, learner]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_incompatible_newcomer_is_refused_for_that_rather_than_for_a_full_membership() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, Duration::from_secs(1)),
+        ]);
+
+        let plan = voters(&["node-1"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            1,
+        );
+
+        let [refusal] = plan.refusals.as_slice() else {
+            panic!("exactly one run is refused: {:?}", plan.refusals);
+        };
+        assert!(matches!(
+            refusal.reason,
+            AdmissionRefusalReason::Incompatible { .. }
+        ));
+    }
+
+    #[test]
+    fn a_newcomer_refused_for_a_full_membership_stays_refused_while_its_run_shows() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+        let mut refused = RefusedRuns::default();
+        let first_pass = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &refused,
+            2,
+        );
+        refused.record_refused_newcomers(first_pass.refused_newcomers);
+
+        // node-2 has left the membership and gossip, so there is room again, but the refused run
+        // still shows.
+        let without_node_2 = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+        refused.retain_candidates(&without_node_2.latest_admission_candidates());
+        let next_pass =
+            voters(&["node-1"]).automatic_mutations(&without_node_2, &BTreeMap::new(), &refused, 2);
+        assert!(next_pass.mutations.is_empty());
+        assert_eq!(
+            next_pass.verdicts.get(&node_identity("node-3", 3)),
+            Some(&AdmissionVerdict::MembershipFull { limit: 2 })
+        );
+
+        // Once the refused run leaves gossip, the next run of its node is judged on its own.
+        let newer = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-3", 9, HEARTBEAT),
+        ]);
+        refused.retain_candidates(&newer.latest_admission_candidates());
+        let last_pass =
+            voters(&["node-1"]).automatic_mutations(&newer, &BTreeMap::new(), &refused, 2);
+        assert!(last_pass.refusals.is_empty());
+        assert!(!last_pass.mutations.is_empty());
     }
 
     #[test]
@@ -10055,12 +10678,12 @@ mod tests {
         );
 
         admit_start_command(&mut state, "paced", 1);
-        let inputs = captured_inputs(&state, "paced");
+        let reads = captured_inputs(&state, "paced").start_reads(Some(first_owner.node_id()));
         let started = apply_consensus_command(
             &mut state,
             &ConsensusCommand::StartDomain {
                 reference: command_reference(1),
-                inputs,
+                reads: Box::new(reads),
                 start: Box::new(super::DomainStart {
                     start: DomainStartPoint::At {
                         timestamp: Timestamp::from_unix_nanos(1_000),
@@ -10229,24 +10852,24 @@ mod tests {
     }
 
     #[test]
-    fn consensus_command_display_distinguishes_replace_and_clear() {
+    fn consensus_command_display_distinguishes_change_and_clear() {
         let empty = StateMachineData::default();
-        let replace = ConsensusCommand::ReplaceDomainSchedule {
-            inputs: captured_inputs(&empty, "tenant"),
-            schedule: Some(Box::new(domain_schedule("tenant"))),
+        let change = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
+            change: schedule_change(&empty, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
         let scheduled = StateMachineData {
-            schedule: ClusterSchedule::from_iter([domain_schedule("tenant")]).into(),
+            schedule: ClusterSchedule::from_iter([scheduled_domain("tenant")]).into(),
             ..Default::default()
         };
-        let clear = ConsensusCommand::ReplaceDomainSchedule {
-            inputs: captured_inputs(&scheduled, "tenant"),
-            schedule: None,
+        let clear = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
+            change: schedule_change(&scheduled, "tenant", None),
             mutation: None,
         };
 
-        assert_eq!(replace.to_string(), "replace-domain-schedule:tenant");
+        assert_eq!(change.to_string(), "change-domain-schedule:tenant");
         assert_eq!(clear.to_string(), "clear-domain-schedule:tenant");
         assert_eq!(ConsensusResponse::Applied.to_string(), "ok");
     }
@@ -10254,9 +10877,9 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip_and_invalid_bytes_fail() {
         let state = StateMachineData::default();
-        let command = ConsensusCommand::ReplaceDomainSchedule {
-            inputs: captured_inputs(&state, "tenant"),
-            schedule: Some(Box::new(domain_schedule("tenant"))),
+        let command = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
+            change: schedule_change(&state, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
 
@@ -10278,161 +10901,73 @@ mod tests {
     }
 
     #[test]
-    fn apply_consensus_command_replaces_sorts_and_clears_schedule() {
+    fn apply_consensus_command_changes_sorts_and_clears_schedule() {
         let mut state = StateMachineData {
-            schedule: ClusterSchedule::from_iter([domain_schedule("zeta")]).into(),
+            schedule: ClusterSchedule::from_iter([scheduled_domain("zeta")]).into(),
             ..Default::default()
         };
 
-        let alpha_inputs = captured_inputs(&state, "alpha");
+        let alpha = scheduled_domain("alpha");
+        let change = schedule_change(&state, "alpha", Some(&alpha));
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: alpha_inputs,
-                schedule: Some(Box::new(domain_schedule("alpha"))),
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(
-            state
-                .schedule
-                .domains
-                .keys()
-                .map(DomainName::as_str)
-                .collect::<Vec<_>>(),
-            vec!["alpha", "zeta"]
-        );
+        assert_eq!(scheduled_domains(&state), vec!["alpha", "zeta"]);
 
-        let alpha_inputs = captured_inputs(&state, "alpha");
+        let change = schedule_change(&state, "alpha", Some(&alpha));
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: alpha_inputs,
-                schedule: Some(Box::new(domain_schedule("alpha"))),
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(state.schedule.domains.len(), 2);
+        assert_eq!(scheduled_domains(&state).len(), 2);
 
-        let zeta_inputs = captured_inputs(&state, "zeta");
+        let change = schedule_change(&state, "zeta", None);
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: zeta_inputs,
-                schedule: None,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(
-            state
-                .schedule
-                .domains
-                .keys()
-                .map(DomainName::as_str)
-                .collect::<Vec<_>>(),
-            vec!["alpha"]
-        );
+        assert_eq!(scheduled_domains(&state), vec!["alpha"]);
     }
 
     #[test]
     fn schedule_publication_rejects_a_changed_base() {
-        let committed = domain_schedule("tenant");
+        let committed = scheduled_domain("tenant");
         let mut state = StateMachineData {
             schedule: ClusterSchedule::from_iter([committed.clone()]).into(),
             ..Default::default()
         };
-        let stale = captured_inputs(&StateMachineData::default(), "tenant");
+        let stale = schedule_change(&StateMachineData::default(), "tenant", None);
 
         let applied = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: stale,
-                schedule: None,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: stale,
                 mutation: None,
             },
         );
 
         assert_eq!(
             applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' schedule changed".to_string()
-            ))
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Schedule(domain("tenant")),
+            })
         );
-        assert_eq!(state.schedule.domain(&domain("tenant")), Some(&committed));
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(committed));
         assert!(!applied.schedule_changed);
-    }
-
-    #[test]
-    fn schedule_publication_rejects_changed_cordon_inputs() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut state = StateMachineData::default();
-        let node = ClusterNodeName::parse("node-1")?;
-        let membership = openraft::Membership::new(
-            vec![BTreeSet::from([node.clone()])],
-            BTreeMap::from([(node.clone(), crate::Node::new("https://node-1.invalid"))]),
-        )?;
-        state.last_membership =
-            nervix_primitives::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-        let stale = captured_inputs(&state, "tenant");
-        apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::SetNodeCordoned {
-                node_id: node,
-                cordoned: true,
-            },
-        );
-
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: stale,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
-                mutation: None,
-            },
-        );
-
-        assert_eq!(
-            applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' node eligibility changed".to_string()
-            ))
-        );
-        assert!(state.schedule.domain(&domain("tenant")).is_none());
-        assert!(!applied.schedule_changed);
-        Ok(())
-    }
-
-    #[test]
-    fn schedule_publication_rejects_changed_membership_inputs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = StateMachineData::default();
-        let stale = captured_inputs(&state, "tenant");
-        let node = ClusterNodeName::parse("node-1")?;
-        let membership = openraft::Membership::new(
-            vec![BTreeSet::from([node.clone()])],
-            BTreeMap::from([(node, crate::Node::new("https://node-1.invalid"))]),
-        )?;
-        state.last_membership =
-            nervix_primitives::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: stale,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
-                mutation: None,
-            },
-        );
-
-        assert_eq!(
-            applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' membership changed".to_string()
-            ))
-        );
-        assert!(state.schedule.domain(&domain("tenant")).is_none());
-        assert!(!applied.schedule_changed);
-        Ok(())
     }
 
     #[test]
@@ -10443,6 +10978,7 @@ mod tests {
             .domains
             .insert(tenant.clone(), running_domain_state("tenant"));
         let inputs = state.domain_planning_inputs(&tenant).after_domain_pause();
+        let change = inputs.placement_change(Some(&scheduled_domain("tenant")));
         let pause = apply_consensus_command(
             &mut state,
             &ConsensusCommand::PauseDomain {
@@ -10454,21 +10990,22 @@ mod tests {
 
         let applied = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(inputs),
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(change),
                 mutation: None,
             },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert!(state.schedule.domain(&tenant).is_some());
+        assert!(state.schedule.schedule(&tenant).is_some());
     }
 
     #[test]
     fn partition_topology_can_advance_under_domain_ownership_and_fences_the_broader_plan() {
         let mut state = StateMachineData::default();
-        let stale = captured_inputs(&state, "tenant");
+        let topology = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
+        let stale = schedule_change(&state, "tenant", None);
         let owner = super::DomainMutationOwner::transaction("transaction".to_string());
         let lease = super::DomainMutationAdmission::decide(
             None,
@@ -10482,12 +11019,11 @@ mod tests {
         let topology_update = apply_consensus_command(
             &mut state,
             &ConsensusCommand::UpdatePartitionTopology {
-                inputs: stale.clone(),
                 tenure: LeaderTenure {
                     leader_id: ClusterNodeName::parse("node-1").assured("valid fixture node"),
                     term: 0,
                 },
-                schedule: Box::new(domain_schedule("tenant")),
+                change: topology,
             },
         );
         assert_eq!(topology_update.response, ConsensusResponse::Applied);
@@ -10495,26 +11031,26 @@ mod tests {
         let mutation = state.domain_mutations.get(&domain("tenant")).cloned();
         let broader = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: stale,
-                schedule: None,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: stale,
                 mutation: mutation.map(Box::new),
             },
         );
         assert_eq!(
             broader.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' schedule changed".to_string()
-            ))
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Schedule(domain("tenant")),
+            })
         );
-        assert!(state.schedule.domain(&domain("tenant")).is_some());
+        assert!(state.schedule.schedule(&domain("tenant")).is_some());
     }
 
     #[test]
     fn automatic_schedule_publication_rejects_a_stale_leader_tenure() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         let applied = apply_consensus_command_at(
             &mut state,
             &ConsensusCommand::ApplyAutomaticDomainSchedule {
@@ -10525,8 +11061,7 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed)),
+                change,
             },
             AppliedEntryContext { leader_term: 8 },
         );
@@ -10537,15 +11072,143 @@ mod tests {
                 "automatic schedule decision leader tenure changed".to_string()
             ))
         );
-        assert_eq!(state.schedule.domains.len(), 0);
+        assert!(scheduled_domains(&state).is_empty());
         assert!(!applied.schedule_changed);
+    }
+
+    /// The leadership of node-1 in `term`, which holds the planned moves the tests propose.
+    fn held_under(term: u64) -> LeaderTenure {
+        LeaderTenure {
+            leader_id: ClusterNodeName::parse("node-1").assured("the test node name is valid"),
+            term,
+        }
+    }
+
+    #[test]
+    fn a_planned_move_commits_only_under_the_leadership_that_holds_it() {
+        let proposed = scheduled_domain("tenant");
+        for (applied_under, commits) in [(6, false), (7, true), (8, false)] {
+            let mut state = StateMachineData::default();
+            let change = schedule_change(&state, "tenant", Some(&proposed));
+            let applied = apply_consensus_command_at(
+                &mut state,
+                &ConsensusCommand::ChangeDomainSchedule {
+                    change,
+                    mutation: None,
+                    tenure: Some(held_under(7)),
+                },
+                AppliedEntryContext {
+                    leader_term: applied_under,
+                },
+            );
+
+            if commits {
+                assert_eq!(applied.response, ConsensusResponse::Applied);
+                assert_eq!(
+                    state.schedule.scheduled(&domain("tenant")).as_ref(),
+                    Some(&proposed)
+                );
+                assert!(applied.schedule_changed);
+            } else {
+                assert_eq!(
+                    applied.response,
+                    ConsensusResponse::Conflict(ConsensusConflict::Reason(
+                        "the leadership that took the hold of this planned move (term 7) ended \
+                         before the move was committed"
+                            .to_string()
+                    ))
+                );
+                assert!(state.schedule.scheduled(&domain("tenant")).is_none());
+                assert!(!applied.schedule_changed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_step_of_a_planned_move_commits_only_under_the_leadership_that_holds_it() {
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let mut state = StateMachineData::default();
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let proposal = model_step_proposal(impact, change, Some(held_under(7)));
+
+        let refused = apply_consensus_command_at(
+            &mut state,
+            &proposal,
+            AppliedEntryContext { leader_term: 8 },
+        );
+        let ConsensusResponse::Transaction(response) = refused.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        let error = response
+            .result
+            .expect_err("a later leadership's entry cannot commit the move");
+        assert!(
+            matches!(
+                &error,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1"
+                        && reason == "the leadership that took the hold of this planned move (term 7) \
+                                      ended before the move was committed"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&before)
+        );
+
+        let committed = apply_consensus_command_at(
+            &mut state,
+            &proposal,
+            AppliedEntryContext { leader_term: 7 },
+        );
+        let ConsensusResponse::Transaction(response) = committed.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        response
+            .result
+            .expect("the leadership that holds the move commits it");
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&after)
+        );
+
+        // A later leader that proposes the recorded step again finds it recorded, whatever its own
+        // leadership is.
+        let ConsensusCommand::AdvanceTransactionCommit { tenure, .. } = &proposal else {
+            panic!("the proposal advances the transaction's commit");
+        };
+        assert_eq!(tenure, &Some(held_under(7)));
+        let mut repeated = proposal.clone();
+        let ConsensusCommand::AdvanceTransactionCommit { tenure, .. } = &mut repeated else {
+            panic!("the proposal advances the transaction's commit");
+        };
+        *tenure = Some(held_under(9));
+        let repeated = apply_consensus_command_at(
+            &mut state,
+            &repeated,
+            AppliedEntryContext { leader_term: 9 },
+        );
+        let ConsensusResponse::Transaction(response) = repeated.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        response
+            .result
+            .expect("the recorded step is recognized under a later leadership");
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&after)
+        );
     }
 
     #[test]
     fn automatic_schedule_publication_ignores_an_unrelated_state_change() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::CreateUser {
@@ -10576,22 +11239,21 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed)),
+                change,
             },
             AppliedEntryContext { leader_term: 7 },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert_eq!(state.schedule.domains.len(), 1);
+        assert_eq!(scheduled_domains(&state), vec!["tenant"]);
         assert!(applied.schedule_changed);
     }
 
     #[test]
     fn automatic_schedule_publication_applies_a_current_fence() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         let applied = apply_consensus_command_at(
             &mut state,
             &ConsensusCommand::ApplyAutomaticDomainSchedule {
@@ -10602,14 +11264,13 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed.clone())),
+                change,
             },
             AppliedEntryContext { leader_term: 7 },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert_eq!(state.schedule.domain(&domain("tenant")), Some(&proposed));
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(proposed));
         assert!(applied.schedule_changed);
     }
 
@@ -10642,17 +11303,166 @@ mod tests {
         state.record_runtime_revision(42, &user_change);
         assert_eq!(state.runtime_revision, 41);
 
-        let schedule_inputs = captured_inputs(&state, "tenant");
-        let schedule_change = apply_consensus_command(
+        let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
+        let changed = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: schedule_inputs,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
                 mutation: None,
             },
         );
-        state.record_runtime_revision(43, &schedule_change);
+        state.record_runtime_revision(43, &changed);
         assert_eq!(state.runtime_revision, 43);
+    }
+
+    /// A domain whose one ingestor, `events`, reads the persistent MQTT topic `topic` with one
+    /// instance.
+    fn mqtt_domain(raw: &str, topic: &str) -> ScheduledDomain {
+        use nervix_models::{
+            CreateIngestor, GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity,
+            IngestorInstances, Model, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
+            MqttTopicFilter, MqttTopicIngestor, NodeSchedule, ProcessorOutputs, SchemaFingerprint,
+        };
+        let input = MqttTopicIngestor {
+            client: "broker".try_into().assured("a valid client name"),
+            topic: MqttTopicFilter::parse(topic).assured("a valid topic filter"),
+            instances: IngestorInstances::ONE,
+            session: MqttSession::Persistent,
+            qos: MqttQos::Qos1,
+            mode: MqttIngestMode::NoAck,
+            rate_limits: nervix_models::RateLimits::NONE,
+            quiesce: IngestQuiesceMode::Suspend,
+        };
+        let ingestor = Model::Ingestor(CreateIngestor {
+            labels: nervix_models::EntityLabels::default(),
+            name: "events".try_into().assured("a valid ingestor name"),
+            output_routes: ProcessorOutputs::new(Vec::new()),
+            input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
+                source: IngestorEntity::Mqtt(MqttIngestor::Topic(input)),
+                codec: "codec".try_into().assured("a valid codec name"),
+            }),
+            timestamp_source: None,
+            general_error_policy: GeneralErrorPolicy::Log,
+            filter_where: None,
+        });
+        let mut node = NodeSchedule::new(ingestor, SchemaFingerprint::from_digest([1; 32]));
+        // Its one instance runs on node-1.
+        for scheduled in node.placement.units.values_mut() {
+            scheduled.primary_node = Some(mqtt_owner());
+            scheduled.assigned_nodes = vec![mqtt_owner()];
+        }
+        ScheduledDomain::new(domain(raw), [node], Vec::new())
+    }
+
+    fn mqtt_owner() -> ClusterNodeName {
+        ClusterNodeName::parse("node-1").assured("a valid node name")
+    }
+
+    #[test]
+    fn a_changed_mqtt_topic_owes_a_retirement_that_only_its_own_payment_clears() {
+        let mut state = StateMachineData::default();
+        let first = mqtt_domain("tenant", "orders");
+        let change = schedule_change(&state, "tenant", Some(&first));
+        let applied = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
+                mutation: None,
+            },
+        );
+        assert!(applied.schedule_changed);
+        assert!(
+            state.schedule.owed_session_retirements().is_empty(),
+            "a new ingestor owes nothing"
+        );
+
+        let altered = mqtt_domain("tenant", "invoices");
+        let change = schedule_change(&state, "tenant", Some(&altered));
+        apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
+                mutation: None,
+            },
+        );
+        let generation = state
+            .schedule
+            .models_generation(&domain("tenant"))
+            .assured("the domain has Models");
+        let owed = state.schedule.owed_session_retirements();
+        let debts = owed
+            .get(&domain("tenant"))
+            .assured("the altered topic leaves the instance's session owing");
+        let mut owing = Vec::new();
+        for (unit, owed) in debts.iter() {
+            owing.push((unit.clone(), owed));
+        }
+        let unit = nervix_models::NodeUnitRef::new(
+            nervix_models::NodeRef::new(
+                nervix_models::ModelKind::Ingestor,
+                nervix_models::ModelName::try_from("events").assured("a valid model name"),
+            ),
+            nervix_models::Unit::FIRST_INSTANCE,
+        );
+        assert_eq!(owing, [(unit.clone(), generation)]);
+        assert_eq!(
+            state.runtime_state().mqtt_session_retirements,
+            owed,
+            "every node reads the debts with the runtime state"
+        );
+
+        let earlier = nervix_models::RecordGeneration::FIRST;
+        let stale = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit: unit.clone(),
+                generation: earlier,
+                payer: mqtt_owner(),
+            },
+        );
+        assert!(
+            !stale.schedule_changed,
+            "a payment of an earlier debt leaves the later one owed"
+        );
+        assert!(!state.schedule.owed_session_retirements().is_empty());
+
+        let elsewhere = ClusterNodeName::parse("node-2").assured("a valid node name");
+        let left_behind = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit: unit.clone(),
+                generation,
+                payer: elsewhere.clone(),
+            },
+        );
+        assert_eq!(
+            left_behind.response,
+            ConsensusResponse::Conflict(ConsensusConflict::MqttSessionRetirementPayer {
+                payer: elsewhere,
+            }),
+            "a node the placement does not run the instance on cannot pay its debt"
+        );
+        assert!(!state.schedule.owed_session_retirements().is_empty());
+
+        let paid = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit,
+                generation,
+                payer: mqtt_owner(),
+            },
+        );
+        assert!(
+            paid.schedule_changed,
+            "a payment advances the runtime revision"
+        );
+        assert!(state.schedule.owed_session_retirements().is_empty());
     }
 
     #[test]
@@ -10784,6 +11594,8 @@ mod tests {
             transaction_admission: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         };
         for terminal in [result.clone(), result.clone()] {
             let response = apply_consensus_command(
@@ -10984,12 +11796,12 @@ mod tests {
             blocked_lifecycle.response,
             ConsensusResponse::Conflict(_)
         ));
-        let schedule_inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
         let blocked_schedule = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                inputs: schedule_inputs,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
                 mutation: None,
             },
         );
@@ -11068,6 +11880,8 @@ mod tests {
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         );
@@ -11328,7 +12142,7 @@ mod tests {
         assert!(!state.transactions.contains_key("retained"));
     }
 
-    fn vhost_schedule(raw: &str, tls_version: u64) -> DomainSchedule {
+    fn vhost_schedule(raw: &str, tls_version: u64) -> ScheduledDomain {
         let vhost = nervix_models::Model::Vhost(nervix_models::CreateVhost {
             labels: Default::default(),
             name: nervix_models::VhostName::try_from("edge").expect("valid vhost name"),
@@ -11338,9 +12152,9 @@ mod tests {
                 version: tls_version,
             }),
         });
-        DomainSchedule::new(
+        ScheduledDomain::new(
             domain(raw),
-            vec![nervix_models::ScheduledNode::new(
+            vec![nervix_models::NodeSchedule::new(
                 vhost,
                 nervix_models::SchemaFingerprint::from_digest([1; 32]),
             )],
@@ -11348,20 +12162,47 @@ mod tests {
         )
     }
 
-    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
-    /// `after`, leaving the step applying.
-    fn applying_model_step(
+    /// A domain of one relay, which runs on `owner`.
+    fn relay_schedule(raw: &str, owner: &str) -> ScheduledDomain {
+        let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
+            labels: Default::default(),
+            name: nervix_models::RelayName::parse("events")
+                .assured("the test relay is an identifier-shaped literal"),
+            schema: nervix_models::SchemaName::parse("event")
+                .assured("the test schema is an identifier-shaped literal"),
+            buffer: std::num::NonZeroUsize::MIN,
+            parametrization: nervix_models::RelayParametrization::Unparametrized,
+            materialized_state: None,
+        });
+        let owner = nervix_models::ClusterNodeName::parse(owner)
+            .assured("the test node name is a valid literal");
+        ScheduledDomain::new(
+            domain(raw),
+            vec![
+                nervix_models::NodeSchedule::new(
+                    relay,
+                    nervix_models::SchemaFingerprint::from_digest([1; 32]),
+                )
+                .placed_on(Some(owner.clone()), vec![owner]),
+            ],
+            Vec::new(),
+        )
+    }
+
+    /// Opens `tx-1` with one model mutation and admits its commit, whose one step makes `writes` of
+    /// `before`. Answers the impact of the step while it applies.
+    fn admitted_model_step(
         state: &mut StateMachineData,
-        before: &DomainSchedule,
-        after: &DomainSchedule,
-    ) {
+        before: &ScheduledDomain,
+        writes: &DomainWrites,
+    ) -> nervix_models::ExecutionStepImpactReport {
         let owner =
             UserName::parse("app_user").assured("the test owner is an identifier-shaped literal");
         let domain_id = domain("tenant");
         state
             .domains
             .insert(domain_id.clone(), running_domain_state("tenant"));
-        state.replace_domain_schedule(&domain_id, Some(before));
+        state.schedule_domain(&domain_id, Some(before));
         apply_consensus_command(
             state,
             &ConsensusCommand::OpenTransaction {
@@ -11407,7 +12248,7 @@ mod tests {
         );
         let report = crate::transaction_report::test_report_archive("tx-1", &domain_id, 1);
         let mut decision = crate::transaction::test_commit_plan("tx-1", 1);
-        decision.steps[0].kind = crate::transaction::test_schedule_step(after);
+        decision.steps[0].kind = crate::transaction::test_schedule_step(writes);
         let plan = crate::transaction_plan::test_admission_plan(state, &domain_id, decision);
         let mut step_impact = plan.decision().steps[0].impact.clone();
         *step_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
@@ -11422,38 +12263,196 @@ mod tests {
                 plan: Box::new(plan),
             },
         );
-        let inputs = captured_inputs(state, "tenant");
-        let advanced = apply_consensus_command(
-            state,
-            &ConsensusCommand::AdvanceTransactionCommit {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                next_statement: 1,
-                at: nervix_models::Timestamp::from_unix_nanos(4),
-                result: Box::new(TransactionStepResult {
-                    impact: step_impact,
-                    result: TransactionCommandResult {
-                        success: true,
-                        message: "rebound".to_string(),
-                        diagnostics: Vec::new(),
-                        already_existed: false,
-                        admission: None,
-                    },
-                }),
-                effect: Some(Box::new(TransactionStepEffect::ReplaceDomainSchedule {
-                    inputs,
-                    schedule: Some(Box::new(after.clone())),
-                })),
-                completion: Some(TransactionOutcome::Committed),
-            },
-        );
+        step_impact
+    }
+
+    /// The proposal that applies `change` as the admitted step of `tx-1`, with `impact`, and that
+    /// `tenure` holds when the step commits a planned move.
+    fn model_step_proposal(
+        impact: nervix_models::ExecutionStepImpactReport,
+        change: DomainChange,
+        tenure: Option<LeaderTenure>,
+    ) -> ConsensusCommand {
+        ConsensusCommand::AdvanceTransactionCommit {
+            id: "tx-1".to_string(),
+            expected_next_statement: 0,
+            next_statement: 1,
+            at: nervix_models::Timestamp::from_unix_nanos(4),
+            result: Box::new(TransactionStepResult {
+                published_drop: None,
+                impact,
+                result: TransactionCommandResult {
+                    success: true,
+                    message: "rebound".to_string(),
+                    diagnostics: Vec::new(),
+                    already_existed: false,
+                    admission: None,
+                },
+            }),
+            effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
+                change: Box::new(change),
+            })),
+            completion: Some(TransactionOutcome::Committed),
+            tenure,
+        }
+    }
+
+    /// Applies `change` as the admitted step of `tx-1`, with `impact`.
+    fn advance_model_step(
+        state: &mut StateMachineData,
+        impact: nervix_models::ExecutionStepImpactReport,
+        change: DomainChange,
+    ) -> super::TransactionMutationResponse {
+        let advanced = apply_consensus_command(state, &model_step_proposal(impact, change, None));
         let ConsensusResponse::Transaction(response) = advanced.response else {
             panic!("a transaction step answers with a transaction response");
         };
-        response
+        *response
+    }
+
+    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
+    /// `after`, leaving the step applying.
+    fn applying_model_step(
+        state: &mut StateMachineData,
+        before: &ScheduledDomain,
+        after: &ScheduledDomain,
+    ) {
+        let writes = DomainWrites::between(Some(before), Some(after));
+        let impact = admitted_model_step(state, before, &writes);
+        let change = captured_inputs(state, "tenant").model_change(Some(after));
+        advance_model_step(state, impact, change)
             .result
             .expect("the model step applies against the captured schedule");
-        assert_eq!(state.schedule.domains.get(&domain_id), Some(after));
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(after)
+        );
+    }
+
+    /// What putting back the schedule the applying step of `tx-1` found reads of the domain as it is
+    /// in `state`.
+    fn rollback_reads_of_applying_step(state: &StateMachineData) -> super::DomainReads {
+        let transaction = state
+            .transactions
+            .get("tx-1")
+            .verified("the model step of this transaction is applying");
+        let TransactionState::Committing(progress) = &transaction.state else {
+            panic!("the transaction must still be committing");
+        };
+        let preceding = progress
+            .applying
+            .as_ref()
+            .and_then(|applying| applying.preceding.as_deref())
+            .verified("the applied model step records the schedule it found");
+        captured_inputs(state, "tenant").rollback_reads(preceding)
+    }
+
+    /// Ends the applying step of `tx-1` as rolled back, with `reads` as the domain its rollback was
+    /// decided from.
+    fn roll_back_applying_step(
+        state: &mut StateMachineData,
+        reads: super::DomainReads,
+    ) -> super::AppliedConsensusCommand {
+        apply_consensus_command(
+            state,
+            &ConsensusCommand::CompleteTransactionApplication {
+                id: "tx-1".to_string(),
+                expected_next_statement: 0,
+                at: nervix_models::Timestamp::from_unix_nanos(5),
+                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
+                outcome: TransactionApplicationOutcome::RolledBack {
+                    error: "listener failed".to_string(),
+                    reads: Box::new(reads),
+                },
+            },
+        )
+    }
+
+    /// The domain `scheduled` with one more Model, as another change of its Models leaves it.
+    fn with_one_more_vhost(mut scheduled: ScheduledDomain) -> ScheduledDomain {
+        let added = nervix_models::Model::Vhost(nervix_models::CreateVhost {
+            labels: Default::default(),
+            name: nervix_models::VhostName::try_from("other").expect("valid vhost name"),
+            hostnames: vec!["other.example.com".to_string()],
+            tls: None,
+        });
+        let node = nervix_models::ScheduledNode::new(
+            added,
+            nervix_models::SchemaFingerprint::from_digest([1; 32]),
+        );
+        scheduled.schedule.nodes.insert(node.identity(), node);
+        scheduled
+    }
+
+    #[test]
+    fn a_transaction_step_that_reads_less_than_it_was_admitted_with_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let after = relay_schedule("tenant", "node-2");
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let unread = DomainChange {
+            reads: captured_inputs(&state, "tenant").planning_reads(),
+            writes,
+        };
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, unread)
+            .result
+            .expect_err("a step makes its change from what it was admitted with");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::InvalidStepResult { id } if id == "tx-1"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
+    }
+
+    #[test]
+    fn a_transaction_step_whose_writes_fit_no_schedule_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let (unit, placed) = before
+            .placement
+            .units()
+            .next()
+            .verified("the fixture places its relay");
+        let unscheduled = nervix_models::NodeUnitRef::new(
+            nervix_models::NodeRef::new(
+                unit.node.kind,
+                nervix_models::ModelName::parse("missing")
+                    .assured("the test entity is an identifier-shaped literal"),
+            ),
+            unit.unit,
+        );
+        let writes = DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::from([(
+                unscheduled,
+                nervix_models::UnitWrite::Place(Box::new(placed.clone())),
+            )]),
+        };
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let reads = captured_inputs(&state, "tenant")
+            .model_step_reads(&writes, &nervix_models::ChangeDependencies::default());
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, DomainChange { reads, writes })
+            .result
+            .expect_err("a unit of a node the Models do not schedule cannot be placed");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1" && reason.contains("missing")
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
     }
 
     #[test]
@@ -11519,9 +12518,8 @@ mod tests {
             TransactionMutationError::StepConflict { .. }
         ));
 
-        let wrong_domain = TransactionStepEffect::ReplaceDomainSchedule {
-            inputs: captured_inputs(&state, "another"),
-            schedule: Some(Box::new(after)),
+        let wrong_domain = TransactionStepEffect::ChangeDomainSchedule {
+            change: schedule_change(&state, "another", Some(&scheduled_domain("another"))),
         };
         let wrong_effect = super::validate_transaction_step_effect(
             &state,
@@ -11611,24 +12609,12 @@ mod tests {
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
         applying_model_step(&mut state, &before, &after);
-        let current = captured_inputs(&state, "tenant");
+        let current = rollback_reads_of_applying_step(&state);
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    inputs: current,
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, current);
 
         assert!(applied.schedule_changed);
-        assert_eq!(state.schedule.domains.get(&domain_id), Some(&before));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(before));
         let transaction = state.transactions.get("tx-1").expect("tombstone remains");
         assert!(matches!(
             transaction.finished_outcome(),
@@ -11645,29 +12631,12 @@ mod tests {
         let before = vhost_schedule("tenant", 1);
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
-        let stale = {
-            let mut probe = StateMachineData::default();
-            probe
-                .domains
-                .insert(domain_id.clone(), running_domain_state("tenant"));
-            probe.replace_domain_schedule(&domain_id, Some(&before));
-            captured_inputs(&probe, "tenant")
-        };
         applying_model_step(&mut state, &before, &after);
+        let stale = rollback_reads_of_applying_step(&state);
+        let since = with_one_more_vhost(after);
+        state.schedule_domain(&domain_id, Some(&since));
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    inputs: stale,
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, stale);
 
         let ConsensusResponse::Transaction(response) = applied.response else {
             panic!("a rollback answers with a transaction response");
@@ -11676,9 +12645,18 @@ mod tests {
             response.result,
             Err(TransactionMutationError::StepConflict { .. })
         ));
-        assert_eq!(state.schedule.domains.get(&domain_id), Some(&after));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(since));
         let transaction = state.transactions.get("tx-1").expect("transaction remains");
         assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let current = rollback_reads_of_applying_step(&state);
+        let applied = roll_back_applying_step(&mut state, current);
+        assert!(applied.schedule_changed);
+        assert_eq!(
+            state.schedule.scheduled(&domain_id),
+            Some(before),
+            "a rollback puts back exactly the schedule its step found"
+        );
     }
 
     #[test]
@@ -12027,7 +13005,7 @@ mod tests {
                 activity: transaction_activity(3),
                 expected_preview: queued_preview.clone(),
                 report: incomplete.clone(),
-                inputs: state.domain_planning_inputs(&domain_id),
+                reads: state.domain_planning_inputs(&domain_id).planning_reads(),
                 operation,
                 error: failure_message.clone(),
             }),
@@ -12057,7 +13035,7 @@ mod tests {
                 activity: transaction_activity(4),
                 expected_preview: incomplete_preview.clone(),
                 report: incomplete,
-                inputs: state.domain_planning_inputs(&domain_id),
+                reads: state.domain_planning_inputs(&domain_id).planning_reads(),
                 operation,
                 error: failure_message.clone(),
             }),
@@ -12204,13 +13182,15 @@ mod tests {
             },
         );
 
-        let inputs = captured_inputs(&state, "tenant");
+        let reads = captured_inputs(&state, "tenant").catalog_reads();
         let first_step = ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: "tx-1".to_string(),
             expected_next_statement: 0,
             next_statement: 1,
             at: nervix_models::Timestamp::from_unix_nanos(5),
             result: Box::new(TransactionStepResult {
+                published_drop: None,
                 impact: first_impact,
                 result: TransactionCommandResult {
                     success: true,
@@ -12221,7 +13201,7 @@ mod tests {
                 },
             }),
             effect: Some(Box::new(TransactionStepEffect::CreateResourceCatalog {
-                inputs,
+                reads: Box::new(reads),
                 identifier: resource("resource_0"),
                 labels: nervix_models::EntityLabels::default(),
             })),
@@ -12353,11 +13333,13 @@ mod tests {
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::AdvanceTransactionCommit {
+                tenure: None,
                 id: "tx-1".to_string(),
                 expected_next_statement: 1,
                 next_statement: 2,
                 at: nervix_models::Timestamp::from_unix_nanos(7),
                 result: Box::new(TransactionStepResult {
+                    published_drop: None,
                     impact: second_impact,
                     result: TransactionCommandResult {
                         success: false,

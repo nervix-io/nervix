@@ -22,12 +22,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{DnsLookupError, DnsLookupFailure};
 use nervix_execution::{ChargedBytes, Executor, Reservation};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CodecName, CoordinationIdentity,
-    DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName, LookupName, ModelKind,
-    ModelName, NodeEndpoint, NodePrerequisites, NodeRef, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, PrerequisiteMismatch, RelayName, RemoteAckRegistration,
-    RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError, ResourceName,
-    SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit, WasmStateResetScope,
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CodecName, ConnectorKind,
+    CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
+    LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
+    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
+    ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
+    WasmStateResetScope,
 };
 use nervix_primitives::sync::{mpsc, watch};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -39,11 +40,14 @@ pub mod backup;
 mod capability_publication;
 pub mod domain_stop;
 pub mod entity_drop;
+mod relay_message_span;
 mod relay_slicing;
+pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
 mod connection;
 mod entropy;
+mod health;
 mod identity;
 mod inferencer_description;
 mod kafka_start;
@@ -71,7 +75,14 @@ pub use connection::{
     RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
-pub use identity::{JoinTerms, TlsConfigBundle, TransportIdentity};
+pub use health::{
+    HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
+    RunProbes, RunStanding,
+};
+pub use identity::{
+    ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
+    validate_cluster_id,
+};
 pub use inferencer_description::DescribeInferencerRequest;
 pub use kafka_start::{KafkaStartAction, KafkaStartRequest, KafkaStartResponse};
 pub use listener::{AcceptRetryDelay, AcceptRetryDelayError, is_connection_accept_failure};
@@ -255,7 +266,7 @@ pub struct RelayPayload {
     /// Logical decoded bytes measured by the canonical runtime batch owner.
     pub decoded_bytes: u64,
     pub delivery: RelayDelivery,
-    pub kind: RelayPayloadKind,
+    pub route: RelayPayloadRoute,
     pub domain: DomainName,
     pub relay: RelayName,
     /// The unit of `relay` this payload is addressed to: the partition its key lands in for a relay
@@ -328,7 +339,8 @@ pub enum RelayGrantRefusal {
     /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
     /// worker to decode the request. A grant larger than the whole budget is refused this way too.
     Memory,
-    /// The application queue has no item left for another delivery.
+    /// The application queue has no item left for another delivery, or the application that reads it
+    /// has ended, as a stopping node's does before its transport.
     QueueItem,
     /// The capacity kept for the terminal admission outcomes of granted deliveries is taken.
     TerminalOutcome,
@@ -353,7 +365,8 @@ pub enum RelayGrantRefusal {
 }
 
 impl RelayGrantRefusal {
-    /// Whether the refusal is temporary: the receiver has no room for the delivery at the moment.
+    /// Whether the refusal is temporary: the receiver has no room for the delivery at the moment, or
+    /// takes none until the run that replaces it.
     pub fn is_capacity(self) -> bool {
         matches!(
             self,
@@ -392,6 +405,33 @@ pub enum RelayPayloadKind {
     Routed,
     SubscriptionFanout,
     Ingress,
+}
+
+/// Where a relay payload goes, with the original message position for runtime fan-out.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RelayPayloadRoute {
+    Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
+    SubscriptionFanout,
+    Ingress,
+}
+
+impl RelayPayloadRoute {
+    /// The per-destination delivery channel class. Positions within a batch share this channel.
+    pub const fn kind(self) -> RelayPayloadKind {
+        match self {
+            Self::Routed(_) => RelayPayloadKind::Routed,
+            Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
+            Self::Ingress => RelayPayloadKind::Ingress,
+        }
+    }
+
+    /// Preserve the original positions when the peer's receive bound splits a batch.
+    pub fn at_offset(self, rows: u64) -> Option<Self> {
+        match self {
+            Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
+            Self::SubscriptionFanout | Self::Ingress => Some(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -664,9 +704,13 @@ pub struct IngestorDescribeEnvelope {
     pub last_decode_rejection: Option<DecodeRejectionEnvelope>,
     pub oversized_payloads_total: u64,
     pub memory_backpressure_paused: bool,
-    pub transient_error: Option<String>,
+    pub connection_error: Option<String>,
+    pub misconfigured: bool,
     pub reconnect_backoff: Option<String>,
     pub reconnect_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the unit honours for its transient error: the field it
+    /// was stated in and the wait it asked for.
+    pub server_backoff: Option<String>,
     pub kafka_domain_offsets: Option<KafkaDomainOffsetDescribeEnvelope>,
     pub client_producers: Option<ClientProducersDescribeEnvelope>,
     /// What the unit's `RATE LIMIT` allowance held back and rejected on the node that executes it,
@@ -675,20 +719,29 @@ pub struct IngestorDescribeEnvelope {
     pub metrics: Vec<String>,
 }
 
-/// The latest payload an ingestor's codec refused on the node that executes the ingestor, as that
-/// node reports it. Its code and operation are the same for every decode rejection, so they do not
-/// cross.
+/// The latest payload an ingestor's codec or connector refused to decode on the node that executes
+/// the ingestor, as that node reports it. Its code and operation are the same for every decode
+/// rejection, so they do not cross.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DecodeRejectionEnvelope {
     /// The rejection's UUID reference, as its 128 bits.
     pub reference: u128,
-    pub codec: CodecName,
+    pub refused_by: DecodeRefuserEnvelope,
     pub position: Option<TransportPositionEnvelope>,
     /// The field paths the codec named at fault, sorted.
     pub fields: Vec<String>,
-    /// The codec's rendered diagnostic, which names no payload value.
+    /// The refusal's rendered diagnostic, which names no payload value.
     pub message: String,
     pub occurred_at: Timestamp,
+}
+
+/// What refused to decode a payload.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DecodeRefuserEnvelope {
+    /// The ingestor's codec.
+    Codec(CodecName),
+    /// The ingestor's connector, which could not decode one message of its source's answer.
+    Connector(ConnectorKind),
 }
 
 /// Where on its transport a refused payload was read.
@@ -742,6 +795,9 @@ pub struct DataflowNodeStatusEnvelope {
     /// How long until the emitter gives up the oldest unit it retries, absent while no unit's
     /// `GIVE UP AFTER` clock runs.
     pub give_up_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the node honours for the failure: the field it was
+    /// stated in and the wait it asked for.
+    pub server_backoff: Option<String>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -874,6 +930,10 @@ pub struct EntityDrainStatusResponse {
 pub struct EntityGateReleaseRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
+    /// The revision by which what became of the hold's planned move is settled. The hold lasts
+    /// until this node has applied it and runs the held units where the committed schedule places
+    /// them. Absent for a hold nothing was proposed under, which ends at once.
+    pub settled_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1230,11 +1290,21 @@ impl Transport {
         RelayCancellationGuard::new(self.inner.clone(), peer_node_id, delivery, timing)
     }
 
-    /// Make `endpoints` the complete set of peers this node dials, each at its advertised endpoint.
-    /// Every connection attempt resolves the endpoint again, so a changed DNS answer reaches the
-    /// next connection without retiring the established ones.
+    /// Make `endpoints` the complete set of peers this node dials, each at its advertised endpoint,
+    /// beside the ones [`Self::keep_outbound_targets`] keeps. Every connection attempt resolves the
+    /// endpoint again, so a changed DNS answer reaches the next connection without retiring the
+    /// established ones.
     pub fn replace_outbound_targets(&self, endpoints: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
         self.inner.replace_outbound_targets(endpoints);
+    }
+
+    /// Make `kept` the nodes this node goes on dialling although membership does not hold them live,
+    /// which lets an exchange that requires no live target reach them. Each keeps the target it has,
+    /// with its connections, and gets one at its endpoint only when it has none. A replaced live set
+    /// and a replaced set of targets retire none of them, and a target published for one takes its
+    /// place. Every exchange that requires a live target still ends once membership removes it.
+    pub fn keep_outbound_targets(&self, kept: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
+        self.inner.keep_outbound_targets(kept);
     }
 
     /// Authenticate an endpoint whose node identity is not known yet, then add its pool target.
@@ -1672,4 +1742,4 @@ pub use state_inspection::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, ReadWasmStatePageResponse, WasmStatePage};
+pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};

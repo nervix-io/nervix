@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 
 use nervix_interconnect::domain_stop::StopReportAnswer;
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
-    CreateJunction, CreateRelay, CreateSchema, DomainSchedule, DomainStatus, DomainStop,
-    DomainStopCause, DomainStopEnding, DomainStopping, OperatorStopRequest, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, RelayBranching, RelayName, SchemaField, SchemaName,
+    AckMode, ClusterNodeName, ClusterSchedule, CommandExecutionReference, CreateJunction,
+    CreateRelay, CreateSchema, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
+    DomainStopping, NodeParametrization, OperatorStopRequest, ParseAsType, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain, SchemaField, SchemaName,
     StopEnding, StopRequestId, Timestamp,
 };
 use nonzero_ext::nonzero;
@@ -36,13 +36,13 @@ fn state(status: DomainStatus, stop: Option<DomainStop>) -> DomainState {
     state
 }
 
-fn relay(name: &str, schema: &SchemaName) -> nervix_models::ScheduledNode {
+fn relay(name: &str, schema: &SchemaName) -> nervix_models::NodeSchedule {
     scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
         name: named::<RelayName>(name),
         schema: schema.clone(),
         buffer: nonzero!(2usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     }))
 }
@@ -57,7 +57,7 @@ fn schedule() -> ClusterSchedule {
         interval: "1h".to_string(),
         max_batch_size: "1MiB".to_string(),
     });
-    ClusterSchedule::from_iter([DomainSchedule::new(
+    ClusterSchedule::from_iter([ScheduledDomain::new(
         domain(DOMAIN),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -77,7 +77,7 @@ fn schedule() -> ClusterSchedule {
                 name: named("forward"),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: routes,
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -192,7 +192,7 @@ async fn a_stopping_domain_runs_its_tasks_until_its_stop_ends() {
     );
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(Vec::new()),
+        StopReportAnswer::Reported(nervix_models::StopCuts::default()),
         "the teardown recorded what it cut, here nothing"
     );
 }
@@ -219,7 +219,7 @@ async fn a_node_reports_what_its_stop_cut_only_once_its_teardown_ended() {
     runtime.complete_stop_ledger(&domain, teardown);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(Vec::new())
+        StopReportAnswer::Reported(nervix_models::StopCuts::default())
     );
 }
 
@@ -331,38 +331,39 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             None,
             None,
         ),
-        // Work in motion is cut as what it is when it moved after a completed stop's drain rested,
-        // and as enforced when the stop was forced.
-        case(
-            StopWaitKind::AdmittingRelay,
-            ModelKind::Relay,
-            Some(StopCutKind::RelayBatches),
-            Some(StopCutKind::Enforced),
-        ),
+        // Work in motion is cut as the held work it has become when it moved after a completed
+        // stop's drain rested, and as the state of motion it was in when the stop was forced.
         case(
             StopWaitKind::RelayBatches,
             ModelKind::Relay,
             Some(StopCutKind::RelayBatches),
-            Some(StopCutKind::Enforced),
+            Some(StopCutKind::RelayBatchesInMotion),
         ),
         case(
             StopWaitKind::NodeWork,
             ModelKind::Junction,
             Some(StopCutKind::NodeBatches),
-            Some(StopCutKind::Enforced),
+            Some(StopCutKind::NodeWorkInMotion),
         ),
         case(
             StopWaitKind::EmitterBuffer,
             ModelKind::Emitter,
             Some(StopCutKind::EmitterUndelivered),
-            Some(StopCutKind::Enforced),
+            Some(StopCutKind::EmitterRecordsInMotion),
         ),
-        // A publish still on the wire when the teardown reads it is cut by force either way.
+        // A publish on the wire and a relay admitting a batch are in motion as the teardown reads
+        // them, so each is cut under its own name either way.
+        case(
+            StopWaitKind::AdmittingRelay,
+            ModelKind::Relay,
+            Some(StopCutKind::RelayAdmitting),
+            Some(StopCutKind::RelayAdmitting),
+        ),
         case(
             StopWaitKind::PublishOnTheWire,
             ModelKind::Emitter,
-            Some(StopCutKind::Enforced),
-            Some(StopCutKind::Enforced),
+            Some(StopCutKind::PublishOnTheWire),
+            Some(StopCutKind::PublishOnTheWire),
         ),
         // Held work keeps its own kind either way.
         case(
@@ -432,8 +433,7 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
         };
         for (teardown, expected) in [(completed, case.completed), (enforced, case.enforced)] {
             let expected = expected.map(|kind| StopCut {
-                entity_kind: case.entity,
-                entity: entity.clone(),
+                entity: NodeRef::new(case.entity, entity.clone()),
                 kind,
                 items: 3,
             });
@@ -456,4 +456,203 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
     };
     assert_eq!(completed.cut_of(&domain_wide), None);
     assert_eq!(enforced.cut_of(&domain_wide), None);
+}
+
+/// The unit of `emitter` a node counts its publishing under.
+fn emitter_unit(emitter: &NodeRef, unit: Unit) -> DomainNodeUnitRef {
+    DomainNodeUnitRef::new(DomainNodeRef::new(domain(DOMAIN), emitter.clone()), unit)
+}
+
+#[nervix_primitives::test]
+async fn one_record_on_the_wire_is_named_by_each_state_it_is_in() {
+    use nervix_models::{EmitterName, StopCut, StopCutKind};
+
+    use super::super::{NodeQuiesceWorkGuard, emitter_supervision::EmitterConfirmationWaitGuard};
+
+    let runtime = Runtime::default();
+    let emitter = NodeRef::new(
+        nervix_models::ModelKind::Emitter,
+        named::<EmitterName>("published"),
+    );
+    let key = emitter_unit(&emitter, Unit::SINGLE);
+    // One record published at once: the step that publishes it is in hand, the record is still in
+    // the emitter's buffer, and its publish is on the wire.
+    let counters = runtime.node_quiesce_counters(&domain(DOMAIN), emitter.clone());
+    let _step = NodeQuiesceWorkGuard::begin(counters);
+    runtime
+        .inner
+        .emitter_buffers
+        .insert(key.clone(), Arc::new(EmitterHeldMessages::counting(1, 1)));
+    let _publish = EmitterConfirmationWaitGuard::begin(&runtime.emitter_confirmation_counter(&key));
+
+    let enforced = StopTeardown {
+        start_version: 1,
+        enforced: true,
+    };
+    let cuts = runtime.teardown_cuts(&domain(DOMAIN), enforced);
+    let expected = [
+        (StopCutKind::NodeWorkInMotion, 1),
+        (StopCutKind::EmitterRecordsInMotion, 1),
+        (StopCutKind::PublishOnTheWire, 1),
+    ]
+    .map(|(kind, items)| StopCut {
+        entity: emitter.clone(),
+        kind,
+        items,
+    });
+    assert_eq!(cuts.list(), expected);
+}
+
+#[nervix_primitives::test]
+async fn an_entity_has_one_count_of_each_kind_across_its_units() {
+    use nervix_models::{EmitterName, StopCut, StopCutKind};
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let name = named::<EmitterName>("published");
+    let emitter = NodeRef::new(nervix_models::ModelKind::Emitter, name.clone());
+    // One unit holds three records for a retry, the other four to publish.
+    runtime.record_emitter_retry_with_backoff(
+        &domain(DOMAIN),
+        &name,
+        "unreachable",
+        std::time::Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+    for (unit, records) in [(Unit::SINGLE, 3), (Unit::FIRST_INSTANCE, 4)] {
+        runtime.inner.emitter_buffers.insert(
+            emitter_unit(&emitter, unit),
+            Arc::new(EmitterHeldMessages::counting(records, records)),
+        );
+    }
+    let cut = |kind, items| StopCut {
+        entity: emitter.clone(),
+        kind,
+        items,
+    };
+    let teardown = |enforced| StopTeardown {
+        start_version: 1,
+        enforced,
+    };
+
+    // A completed stop's drain rested before either moved, so both are undelivered records, and
+    // they are different records: they add up.
+    let completed = runtime.teardown_cuts(&domain(DOMAIN), teardown(false));
+    assert_eq!(completed.list(), [cut(StopCutKind::EmitterUndelivered, 7)]);
+    // An enforced stop names the records still to publish apart from the ones a retry holds.
+    let enforced = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    assert_eq!(
+        enforced.list(),
+        [
+            cut(StopCutKind::EmitterRecordsInMotion, 4),
+            cut(StopCutKind::EmitterUndelivered, 3),
+        ]
+    );
+}
+
+/// A record its connector confirmed is no record the emitter holds, whatever else of its batch is
+/// left: neither ending of a stop counts it as cut.
+#[nervix_primitives::test]
+async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
+    use nervix_models::{EmitterName, StopCut, StopCutKind};
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let name = named::<EmitterName>("published");
+    let emitter = NodeRef::new(nervix_models::ModelKind::Emitter, name.clone());
+    runtime.inner.emitter_buffers.insert(
+        emitter_unit(&emitter, Unit::SINGLE),
+        Arc::new(EmitterHeldMessages::counting(3, 2)),
+    );
+    let cut = |kind| StopCut {
+        entity: emitter.clone(),
+        kind,
+        items: 2,
+    };
+    let teardown = |enforced| StopTeardown {
+        start_version: 1,
+        enforced,
+    };
+
+    let moving = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    assert_eq!(moving.list(), [cut(StopCutKind::EmitterRecordsInMotion)]);
+
+    runtime.record_emitter_retry_with_backoff(
+        &domain(DOMAIN),
+        &name,
+        "unreachable",
+        std::time::Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+    for enforced in [false, true] {
+        let held = runtime.teardown_cuts(&domain(DOMAIN), teardown(enforced));
+        assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
+    }
+}
+
+/// An emitter whose batch has no undelivered record left still has to finish it. Until then it
+/// holds the stop's drain open, and no ending counts a record of it.
+#[nervix_primitives::test]
+async fn an_emitter_holds_the_drain_open_until_it_finished_a_batch_of_delivered_records() {
+    use nervix_interconnect::domain_stop::{StopWaitEntry, StopWaitKind};
+    use nervix_models::EmitterName;
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let name = named::<EmitterName>("published");
+    let emitter = NodeRef::new(nervix_models::ModelKind::Emitter, name.clone());
+    let counts = |held| {
+        runtime.inner.emitter_buffers.insert(
+            emitter_unit(&emitter, Unit::SINGLE),
+            Arc::new(EmitterHeldMessages::counting(held, 0)),
+        );
+    };
+    let teardown = |enforced| StopTeardown {
+        start_version: 1,
+        enforced,
+    };
+
+    counts(3);
+    let view = runtime.observe_stopping_domain(&domain(DOMAIN));
+    assert!(view.moving(), "the batch is not finished");
+    assert_eq!(
+        view.entries,
+        [StopWaitEntry {
+            entity: Some(emitter.clone()),
+            kind: StopWaitKind::EmitterBuffer,
+            items: 0,
+        }]
+    );
+    for enforced in [false, true] {
+        assert!(
+            runtime
+                .teardown_cuts(&domain(DOMAIN), teardown(enforced))
+                .is_empty()
+        );
+    }
+
+    // What a retry holds is no motion, so a retry with nothing undelivered is nothing to report.
+    runtime.record_emitter_retry_with_backoff(
+        &domain(DOMAIN),
+        &name,
+        "unreachable",
+        std::time::Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+    let view = runtime.observe_stopping_domain(&domain(DOMAIN));
+    assert!(!view.moving());
+    assert!(view.entries.is_empty());
+
+    let runtime = Runtime::default();
+    runtime.inner.emitter_buffers.insert(
+        emitter_unit(&emitter, Unit::SINGLE),
+        Arc::new(EmitterHeldMessages::default()),
+    );
+    assert!(
+        !runtime.observe_stopping_domain(&domain(DOMAIN)).moving(),
+        "an emitter that holds nothing is at rest"
+    );
 }

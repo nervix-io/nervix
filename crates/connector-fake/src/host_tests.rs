@@ -122,7 +122,7 @@ async fn opened_ingestor(host: &FakeIngestorHost) -> FakeIngestor {
         0,
         Ok(FakeIngestor::empty(observed)),
     )]));
-    FakeIngestor::open(&plan, &host.host(), 0)
+    FakeIngestor::open(plan, &host.host(), 0)
         .await
         .assured("the configured instance opens")
 }
@@ -239,6 +239,52 @@ async fn an_ingestor_handle_refuses_each_service_its_host_does_not_provide() {
             .signaling_protocol::<Arc<CompiledProtocol>>()
             .assured("an ingestor that names no protocol is not refused one")
             .is_none()
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_ingestor_commits_what_it_acknowledges_to_the_domain_offsets_behind_its_handle() {
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let kept =
+        FakeIngestorHost::default().with_domain_offsets(DomainOffsets::new(ScriptedOffsets {
+            generation: 7,
+            committed: committed.clone(),
+        }));
+    let partition = FakeOffsetPartition {
+        topic: "orders".to_string(),
+        partition: 2,
+    };
+    let mut connector = opened_ingestor(&kept).await;
+    connector
+        .acknowledge(&[9])
+        .await
+        .assured("an instance that keeps no positions in its domain commits none");
+    connector.offset_partition = Some(partition.clone());
+    connector
+        .acknowledge(&[10, 11])
+        .await
+        .assured("the scripted offsets accept the commits");
+    let next = |offset| DomainOffsetPosition {
+        topic: "orders".to_string(),
+        partition: 2,
+        offset,
+    };
+    assert_eq!(*committed.lock(), [next(11), next(12)]);
+
+    let mut without_offsets = opened_ingestor(&FakeIngestorHost::default()).await;
+    without_offsets.offset_partition = Some(partition);
+    let refused = without_offsets
+        .acknowledge(&[10])
+        .await
+        .err()
+        .assured("the host keeps no domain offsets for this instance");
+    assert!(matches!(
+        refused.current_context(),
+        IngestorError::Acknowledge { .. }
+    ));
+    assert_eq!(
+        refused.downcast_ref(),
+        Some(&HostServiceError::DomainOffsetsNotKept)
     );
 }
 
@@ -386,7 +432,7 @@ async fn opened_pool(config: &[(&str, &str)]) -> FakePooledClient {
     FakePooledClient::open(
         &entries,
         bounds(),
-        &PooledClientHost::new(None, Executor::default()),
+        &PooledClientHost::new(None, Executor::default(), OutwardTlsPolicy::default()),
     )
     .await
     .assured("the scripted pool opens")
@@ -503,11 +549,19 @@ async fn a_leased_checkout_publishes_its_wait_only_while_the_pool_has_not_answer
 #[nervix_primitives::test]
 async fn a_pool_opens_through_the_services_its_node_provides_and_names_one_it_lacks() {
     let executor = Executor::default();
-    let without_resolver = PooledClientHost::new(None, executor.clone());
+    let tls_policy = OutwardTlsPolicy::default();
+    let without_resolver = PooledClientHost::new(None, executor.clone(), tls_policy.clone());
     assert!(is_the_nodes_executor(
         without_resolver.executor(),
         &executor
     ));
+    assert!(
+        StdArc::ptr_eq(
+            &without_resolver.tls_policy().provider(),
+            &tls_policy.provider()
+        ),
+        "the handle hands over the node's own policy publication"
+    );
 
     let refused =
         FakePooledClient::open(&entries(&[(REFUSE_OPEN, "")]), bounds(), &without_resolver)
@@ -539,7 +593,7 @@ async fn a_pool_opens_through_the_services_its_node_provides_and_names_one_it_la
     let resolved = OtherFakePooledClient::open(
         &entries(&[(RESOLVE_THROUGH_NODE, "")]),
         bounds(),
-        &PooledClientHost::new(Some(dns), Executor::default()),
+        &PooledClientHost::new(Some(dns), executor, tls_policy),
     )
     .await
     .assured("the node provides its resolver");

@@ -113,7 +113,7 @@ fn inspection(value: Option<&str>) -> nervix_client_wire::StateInspection {
     let sections = value
         .map(|value| {
             let limits = SessionLimits::DEFAULT;
-            let mut rows = StateRowsEncoder::unbranched(&limits);
+            let mut rows = StateRowsEncoder::unparametrized(&limits);
             rows.push_row(|cells| {
                 cells.push_i64(2)?;
                 cells.push_string(value)?;

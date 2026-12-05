@@ -9,7 +9,10 @@
 //!   shape, the collection ceiling its coordinator names and its coordination identity.
 //! - **Must not know.** Raft, the server's coordinator, or how a node destroys an entity.
 
-use nervix_interconnect::entity_drop::{DropReportAnswer, DropReportRequest};
+use nervix_interconnect::{
+    RelayMessagePosition,
+    entity_drop::{DropReportAnswer, DropReportRequest, DroppedRelayMessages, NodeDropReport},
+};
 use nervix_models::{CoordinationIdentity, DiscardedWork, DiscardedWorkKind};
 use nervix_primitives::time::Instant;
 
@@ -62,22 +65,35 @@ fn discarded(kind: ModelKind, name: &str, work: DiscardedWorkKind, items: u64) -
     }
 }
 
-fn prompt_report() -> Vec<DiscardedWork> {
-    vec![discarded(
-        ModelKind::Reorderer,
-        "ordered",
-        DiscardedWorkKind::HeldRows,
-        2,
-    )]
+fn prompt_report() -> NodeDropReport {
+    NodeDropReport {
+        counts: vec![discarded(
+            ModelKind::Reorderer,
+            "ordered",
+            DiscardedWorkKind::HeldRows,
+            2,
+        )],
+        ..NodeDropReport::default()
+    }
 }
 
-fn late_report() -> Vec<DiscardedWork> {
-    vec![discarded(
-        ModelKind::Emitter,
-        "published",
-        DiscardedWorkKind::UndeliveredRecords,
-        5,
-    )]
+fn late_report() -> NodeDropReport {
+    NodeDropReport {
+        counts: vec![discarded(
+            ModelKind::Emitter,
+            "published",
+            DiscardedWorkKind::UndeliveredRecords,
+            5,
+        )],
+        relay_messages: vec![DroppedRelayMessages {
+            relay: ModelName::parse("outgoing").assured("the relay name is valid"),
+            spans: vec![
+                RelayMessagePosition::new([1; 16], 12)
+                    .span(3)
+                    .assured("the test range fits"),
+            ],
+        }],
+    }
 }
 
 /// Answers liveness probes, so a peer can tell when a repaired link carries requests again.
@@ -132,6 +148,7 @@ fn report(coordination: &CoordinationIdentity) -> DropReportRequest {
         coordination: coordination.clone(),
         domain: domain(),
         revision: DROP_REVISION,
+        through_revision: Some(DROP_REVISION),
     }
 }
 
@@ -146,6 +163,7 @@ where
             assert_eq!(request.coordination.coordinator(), &node(COORDINATOR));
             assert_eq!(request.domain, domain());
             assert_eq!(request.revision, DROP_REVISION);
+            assert_eq!(request.through_revision, Some(DROP_REVISION));
             let answer = answer();
             async move { Ok(answer) }
         })

@@ -16,7 +16,7 @@ Feature: MySQL pool minimum
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN <minimum> MAX 4 CONFIG {
         'addr' = '{{mysql_counted}}'
       };
@@ -26,7 +26,6 @@ Feature: MySQL pool minimum
         VALUES { "mysql_user_id" = input.user_id, "mysql_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

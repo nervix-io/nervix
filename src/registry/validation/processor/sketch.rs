@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Requiring a finite per-branch allowance, a finite branch count, duration panes,
 //!   and enough bytes for every configured sketch pane.
-//! - **Depends on.** Window models, branch declarations and the VM's sketch reservation contract.
+//! - **Depends on.** Window models, parametrizations and the VM's sketch reservation contract.
 //! - **Must not know.** Runtime tasks, snapshots or transport.
 
 #![cfg_attr(
@@ -19,7 +19,7 @@ use nervix_models::{
 };
 use nervix_vm::window::{WindowPaneLayout, WindowSketchConfig};
 
-use crate::registry::{error::RegistryError, validation::branching::branch_model};
+use crate::registry::{error::RegistryError, validation::parametrization::parametrizer_model};
 
 pub(super) fn validate(
     domain: &DomainName,
@@ -60,8 +60,8 @@ pub(super) fn validate(
             route: route.clone(),
         }));
     };
-    if let Some(branch) = processor.branched_by.parametrizer() {
-        let branch = branch_model(domain, identifier, models, branch)?;
+    if let Some(branch) = processor.parametrized_by.parametrizer() {
+        let branch = parametrizer_model(domain, identifier, models, branch)?;
         if branch.eviction.is_none() {
             return Err(Report::new(
                 RegistryError::WindowSketchRequiresBranchLimit {
@@ -208,12 +208,11 @@ mod tests {
                 r#"
                 CREATE SCHEMA sketch_input (value I64);
                 CREATE SCHEMA sketch_output (distinct_values I64);
-                CREATE RELAY sketch_in SCHEMA sketch_input UNBRANCHED;
-                CREATE RELAY sketch_out SCHEMA sketch_output UNBRANCHED;
+                CREATE RELAY sketch_in SCHEMA sketch_input UNPARAMETRIZED;
+                CREATE RELAY sketch_out SCHEMA sketch_output UNPARAMETRIZED;
                 CREATE WINDOW PROCESSOR sketch_window FROM sketch_in
-                  {width} {step} {limit} UNBRANCHED
-                  TO sketch_out SET distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-                    ON MESSAGE ERROR LOG;
+                  {width} {step} {limit} UNPARAMETRIZED
+                  TO sketch_out SET distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
             "#
             );
             let (domain, models) = example_graph_models("sketch window state budget", &plexus);
@@ -232,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn branched_sketch_window_requires_a_branch_instance_limit() {
+    fn parametrized_sketch_window_requires_a_branch_limit() {
         let (domain, models) = example_graph_models(
             "sketch branch limit",
             r#"
@@ -240,14 +239,13 @@ mod tests {
             CREATE SCHEMA sketch_output (tenant STRING, distinct_values I64);
             CREATE SCHEMA sketch_key (tenant STRING);
             CREATE PARAMETRIZER sketch_branch SCHEMA sketch_key TTL 5m;
-            CREATE RELAY sketch_in SCHEMA sketch_input BRANCHED BY sketch_branch;
-            CREATE RELAY sketch_out SCHEMA sketch_output BRANCHED BY sketch_branch;
+            CREATE RELAY sketch_in SCHEMA sketch_input PARAMETRIZED BY sketch_branch;
+            CREATE RELAY sketch_out SCHEMA sketch_output PARAMETRIZED BY sketch_branch;
             CREATE WINDOW PROCESSOR sketch_window FROM sketch_in
               WIDTH 2s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB
-              BRANCHED BY sketch_branch
+              PARAMETRIZED BY sketch_branch
               TO sketch_out SET tenant = FIRST(input.tenant),
-                distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-                ON MESSAGE ERROR LOG;
+                distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
         "#,
         );
         let path = temp_db_path();
@@ -255,11 +253,11 @@ mod tests {
             .assured("the test fixture supplies a writable temporary registry path");
         let error = registry
             .apply_batch(&domain, models)
-            .expect_err("a branched sketch requires MAX INSTANCES");
+            .expect_err("a parametrized sketch requires MAX BRANCHES");
         assert!(
             error
                 .to_string()
-                .contains("requires its branch to declare MAX INSTANCES"),
+                .contains("requires its parametrizer to declare MAX BRANCHES"),
             "{error:#}"
         );
         fs::remove_dir_all(path).reported("remove sketch registry test directory");

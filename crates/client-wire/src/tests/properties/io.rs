@@ -117,8 +117,12 @@ impl WireValues<'_> {
                 message: self.arbitrary.string(),
             }));
         }
-        for branched in [false, true] {
-            let branch_fingerprint = if branched { Some(self.digest()) } else { None };
+        for parametrized in [false, true] {
+            let branch_fingerprint = if parametrized {
+                Some(self.digest())
+            } else {
+                None
+            };
             bodies.push(ReplyBody::ReadEmitterBatch(ReadEmitterBatchOutcome {
                 disposition: ReadEmitterDisposition::Batch(EmitterBatchReceived {
                     identity: uuid::Uuid::from_bytes(self.digest()),

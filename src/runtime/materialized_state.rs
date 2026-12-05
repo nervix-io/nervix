@@ -34,7 +34,7 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchInstanceRegistry, BranchKey, RuntimeStateOperationError, RuntimeStatePlacement,
+    BranchKey, BranchRegistry, RuntimeStateOperationError, RuntimeStatePlacement,
     StateAssignmentAuthority, StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
@@ -131,6 +131,22 @@ pub struct MaterializedRelayStateRead {
     state: Arc<ReplicatedMaterializedRelayState>,
 }
 
+/// One published row and the branch origin read with it.
+pub(super) struct PublishedMaterializedRow {
+    branch: Option<BranchKey>,
+    row: StdArc<RuntimeRow>,
+}
+
+impl PublishedMaterializedRow {
+    pub(super) fn row(&self) -> &RuntimeRow {
+        &self.row
+    }
+
+    pub(super) fn same_publication(&self, other: &Self) -> bool {
+        StdArc::ptr_eq(&self.row, &other.row) && BranchKey::same_origin(&self.branch, &other.branch)
+    }
+}
+
 /// Authoritative materialization access for one concrete assignment generation.
 #[derive(Debug)]
 pub struct MaterializedRelayStateOriginator {
@@ -167,7 +183,8 @@ pub(super) struct MaterializedRelayStateAssignment {
 }
 
 impl ReplicatedMaterializedRelayState {
-    /// Build this state from a snapshot that has already been opened, or empty when there is none.
+    /// Build this state from a snapshot that has already been opened. The rows become the state's,
+    /// and the memory they were opened in goes back to its class.
     ///
     /// A restored state adopts the revision and branch lifecycle its snapshot was captured at, so
     /// it continues that history instead of starting a new one beside it.
@@ -175,12 +192,9 @@ impl ReplicatedMaterializedRelayState {
         inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
-        restored: Option<RestoredMaterializedSnapshot>,
+        restored: RestoredMaterializedSnapshot,
     ) -> Self {
         let state = Self::new(inspection_instance, placement, schema);
-        let Some(restored) = restored else {
-            return state;
-        };
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -602,7 +616,7 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// Every record this state holds, each with the concrete branch it belongs to.
+    /// Every record this state holds, each with the branch it belongs to.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -614,7 +628,7 @@ impl MaterializedRelayStateRead {
         self.capture().records().to_vec()
     }
 
-    /// The record of exactly one branch. An absent key names the unbranched record, never every
+    /// The record of exactly one branch. An absent key names the unparametrized record, never every
     /// branch; a branch without a record simply has none.
     #[cfg_attr(
         nervix_lint,
@@ -625,12 +639,32 @@ impl MaterializedRelayStateRead {
         )
     )]
     pub(super) fn record(&self, key: &Option<BranchKey>) -> Option<MaterializedGenerationRecord> {
+        let published = self.published_record(key)?;
+        Some(MaterializedGenerationRecord {
+            branch: published.branch,
+            row: (*published.row).clone(),
+        })
+    }
+
+    /// Reads one published row with its identity intact so a release can confirm the same row
+    /// and branch origin after encoding.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "one keyed read of the branch's current published row"
+        )
+    )]
+    pub(super) fn published_record(
+        &self,
+        key: &Option<BranchKey>,
+    ) -> Option<PublishedMaterializedRow> {
         let entries = self.state.entries.load();
         let (stored, published) = entries.get_key_value(key)?;
         let row = published.load_full()?;
-        Some(MaterializedGenerationRecord {
+        Some(PublishedMaterializedRow {
             branch: stored.clone(),
-            row: (*row).clone(),
+            row,
         })
     }
 
@@ -639,7 +673,7 @@ impl MaterializedRelayStateRead {
     pub(super) fn restored_branch_instances(
         &self,
         activated_at: nervix_models::Timestamp,
-    ) -> BranchInstanceRegistry<Option<BranchKey>, ()> {
+    ) -> BranchRegistry<Option<BranchKey>, ()> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -647,7 +681,7 @@ impl MaterializedRelayStateRead {
                 reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
             )
         )]
-        let mut instances = BranchInstanceRegistry::new();
+        let mut instances = BranchRegistry::new();
         for (branch, published) in self.state.entries.load().iter() {
             if published.load_full().is_some() {
                 instances.insert_changed(branch.clone(), activated_at, ());
@@ -1030,7 +1064,7 @@ mod tests {
             1,
             test_placement("state"),
             schema,
-            Some(restored),
+            restored,
         ));
         let local = ClusterNodeName::parse("replica").assured("node is valid");
         let installer = ReplicatedMaterializedRelayState::bind(
@@ -1210,7 +1244,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn unbranched_materialized_state_snapshot_restores_entries() {
+    async fn unparametrized_materialized_state_snapshot_restores_entries() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
             .assured("the default execution configuration is internally consistent");
         let placement = test_placement("notifications");
@@ -1243,7 +1277,7 @@ mod tests {
             .read()
             .seal_after(&executor, &Runtime::new().inner.snapshot_staging, None)
             .await
-            .assured("unbranched materialized state should seal")
+            .assured("unparametrized materialized state should seal")
             .assured("a sealed generation should exist");
 
         let restored = RestoredMaterializedSnapshot::open_relay(
@@ -1258,10 +1292,7 @@ mod tests {
         .await
         .assured("the sealed generation should open");
         let restored = Arc::new(ReplicatedMaterializedRelayState::restored(
-            1,
-            placement,
-            schema,
-            Some(restored),
+            1, placement, schema, restored,
         ));
         let read = ReplicatedMaterializedRelayState::read(&restored);
 

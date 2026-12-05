@@ -26,14 +26,14 @@ use nervix_backup::{
 };
 use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
 use nervix_models::{
-    BranchKeyFingerprint, ModelKind, NodeRef, RemoteRuntimeRecordMetadata, ScheduledNode, Unit,
+    BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, RemoteRuntimeRecordMetadata, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use thiserror::Error;
 
 use super::{
     partitions::RestoredPartitions,
-    prepare::{ArchiveSectionReadError, RestoredBranchDeclarations, VerifiedArchive},
+    prepare::{ArchiveSectionReadError, RestoredParametrizations, VerifiedArchive},
     steps::remote_branch_key,
 };
 use crate::{
@@ -68,7 +68,7 @@ pub(super) enum MaterializedRestoreError {
     Identities,
     #[error(
         "the branch key of record identity {record} in archive section '{section}' does not \
-         belong to the relay's branching"
+         belong to the relay's parametrization"
     )]
     BranchKey { section: SectionPath, record: usize },
     #[error("materialized Arrow columns do not match the restored relay schema")]
@@ -126,14 +126,14 @@ async fn stage_piece(
 }
 
 /// The native sealed checkpoint of one archived materialized relay. Every record identity's branch
-/// key is admitted under `declarations`, the branching of the restored relay, before it is staged.
+/// key is admitted under `declarations`, the parametrization of the restored relay, before it is staged.
 pub(super) async fn convert_materialized_checkpoint(
     runtime: &Runtime,
     archive: &VerifiedArchive,
     descriptor: &MaterializedRelayDescriptor,
     groups: &[DescribedMaterializedGroup],
     schema: StdArc<arrow_schema::Schema>,
-    declarations: Arc<RestoredBranchDeclarations>,
+    declarations: Arc<RestoredParametrizations>,
 ) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
     let executor = runtime.executor();
     let identity_bytes = groups
@@ -199,7 +199,7 @@ async fn prepare_materialized_checkpoint(
     descriptor: &MaterializedRelayDescriptor,
     groups: &[DescribedMaterializedGroup],
     schema: &StdArc<arrow_schema::Schema>,
-    declarations: &Arc<RestoredBranchDeclarations>,
+    declarations: &Arc<RestoredParametrizations>,
 ) -> Result<StagedArtifact, Report<MaterializedRestoreError>> {
     #[cfg_attr(
         nervix_lint,
@@ -253,7 +253,7 @@ async fn prepare_materialized_checkpoint(
                         .check()
                         .change_context(MaterializedRestoreError::Cancelled)?;
                     if !branches.insert(identity.branch.clone())
-                        || (!identity.branch.is_branched() && descriptor_count != 1)
+                        || (!identity.branch.is_parametrized() && descriptor_count != 1)
                     {
                         return Err(Report::new(MaterializedRestoreError::Identities));
                     }
@@ -438,7 +438,7 @@ impl<'a> ArchivedMaterializedUnit<'a> {
             let Some(node) = partitions.divided(&reference) else {
                 continue;
             };
-            if descriptor.schema != node.schema_fingerprint {
+            if descriptor.schema != node.node.schema_fingerprint {
                 continue;
             }
             relays
@@ -480,8 +480,8 @@ struct ScannedIdentities {
 
 /// The restored placement against which one archived group's concrete keys are selected.
 struct RestoredRowSelection<'a> {
-    declarations: &'a RestoredBranchDeclarations,
-    node: &'a ScheduledNode,
+    declarations: &'a RestoredParametrizations,
+    node: PlacedNode<'a>,
     unit: Unit,
     archived_unit: Unit,
     owners: Option<&'a RestoredRowOwners>,
@@ -505,13 +505,14 @@ async fn inherited_row_owners(
     executor: &Executor,
     archive: &VerifiedArchive,
     archived: &[ArchivedMaterializedUnit<'_>],
-    node: &ScheduledNode,
-    declarations: &Arc<RestoredBranchDeclarations>,
+    node: PlacedNode<'_>,
+    declarations: &Arc<RestoredParametrizations>,
 ) -> Result<Option<Arc<RestoredRowOwners>>, Report<MaterializedRestoreError>> {
     if !node
-        .resolved_branching
+        .node
+        .resolved_parametrization
         .as_ref()
-        .and_then(|branching| branching.partitions())
+        .and_then(|parametrization| parametrization.partitions())
         .is_some_and(|partitions| partitions.is_inherited())
     {
         return Ok(None);
@@ -541,7 +542,7 @@ async fn inherited_row_owners(
                 )
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
-            let node = node.clone();
+            let node = node.cloned();
             let declarations = declarations.clone();
             let path = group.identities.path.clone();
             let unit = source.descriptor.unit;
@@ -565,8 +566,12 @@ async fn inherited_row_owners(
                             .ok_or_else(|| Report::new(MaterializedRestoreError::Identities))?;
                         let fingerprint = key.fingerprint();
                         let origin = key.inherited_origin();
-                        let rank =
-                            super::partitions::holder_rank(&node, unit, &fingerprint, origin);
+                        let rank = super::partitions::holder_rank(
+                            node.placed(),
+                            unit,
+                            &fingerprint,
+                            origin,
+                        );
                         match owners.holders.get_mut(&fingerprint) {
                             Some(present) if present.rank > rank => {}
                             Some(present) if present.rank == rank => {
@@ -608,9 +613,9 @@ pub(super) async fn regroup_materialized_checkpoint(
     archive: &VerifiedArchive,
     archived: &[ArchivedMaterializedUnit<'_>],
     unit: Unit,
-    node: &ScheduledNode,
+    node: PlacedNode<'_>,
     schema: StdArc<arrow_schema::Schema>,
-    declarations: Arc<RestoredBranchDeclarations>,
+    declarations: Arc<RestoredParametrizations>,
 ) -> Result<Option<StagedArtifact>, Report<MaterializedRestoreError>> {
     let executor = runtime.executor();
     // The census of inherited owners keeps every identity group it read, about four times its
@@ -666,7 +671,7 @@ pub(super) async fn regroup_materialized_checkpoint(
 #[derive(Clone, Copy)]
 struct RegroupTarget<'a> {
     unit: Unit,
-    node: &'a ScheduledNode,
+    node: PlacedNode<'a>,
 }
 
 /// One attempt to regroup archived materialized units into the native sealed checkpoint of one
@@ -679,7 +684,7 @@ async fn prepare_regrouped_materialized_checkpoint(
     archived: &[ArchivedMaterializedUnit<'_>],
     target: RegroupTarget<'_>,
     schema: &StdArc<arrow_schema::Schema>,
-    declarations: &Arc<RestoredBranchDeclarations>,
+    declarations: &Arc<RestoredParametrizations>,
 ) -> Result<Option<StagedArtifact>, Report<MaterializedRestoreError>> {
     let RegroupTarget { unit, node } = target;
     let owners = inherited_row_owners(executor, archive, archived, node, declarations).await?;
@@ -724,7 +729,7 @@ async fn prepare_regrouped_materialized_checkpoint(
                 .await
                 .change_context(MaterializedRestoreError::Admission)?;
             let declarations = Arc::clone(declarations);
-            let node = node.clone();
+            let node = node.cloned();
             let owners = owners.clone();
             let archived_unit = source.descriptor.unit;
             let scan = ScannedIdentities {
@@ -742,7 +747,7 @@ async fn prepare_regrouped_materialized_checkpoint(
                         &section,
                         RestoredRowSelection {
                             declarations: &declarations,
-                            node: &node,
+                            node: node.placed(),
                             unit,
                             archived_unit,
                             owners: owners.as_deref(),
@@ -878,8 +883,9 @@ impl ScannedIdentities {
             let selected_unit = node
                 .unit_of_key(Some(&fingerprint), key.inherited_origin())
                 .or_else(|| {
-                    (key.inherited_origin().is_none() && node.units.contains_key(&archived_unit))
-                        .then_some(archived_unit)
+                    (key.inherited_origin().is_none()
+                        && node.placement.unit(archived_unit).is_some())
+                    .then_some(archived_unit)
                 });
             if selected_unit != Some(unit) {
                 continue;

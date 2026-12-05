@@ -148,6 +148,8 @@ pub enum LicenseDecisionError {
     AlreadyActivated,
     #[error("the cluster has no activation")]
     NotActivated,
+    #[error("the admitted license activation execution is unavailable")]
+    ActivationExecutionMissing,
     #[error("the licensing decision proposal is stale")]
     StaleDecision,
     #[error("the prepared licensing request does not verify")]

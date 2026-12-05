@@ -16,11 +16,11 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DomainSchedule, DynamicModelUpdate, FlushPolicy,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
+    ClusterNodeName, ClusterSchedule, DomainName, DynamicModelUpdate, EntityGateTargets,
+    FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
     OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
-    ParametrizerPartitionEpoch, ResolvedBranching, ScheduledNode, SchemaFingerprint, StatePurge,
-    Unit, WasmStateGenerations, WasmStateReset,
+    ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -28,9 +28,10 @@ use thiserror::Error;
 #[cfg(test)]
 use super::ActiveGraph;
 use super::{
-    DomainActivationPlan, EntrypointPlans, MessageErrorRouteSpecs, ResourceExecutionPlans,
+    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, OwnedModels, ResourceExecutionPlans,
     ScheduleDelta, SwapStopOrder, entity_pause_relays_for_schedule,
-    processor_plan::{BranchedNodeSpecs, branched_node_specs_from_scheduled_nodes},
+    ownership_fingerprint::{UnitOwnership, owns_units_together},
+    processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
 use crate::emitter_execution_plan::EmitterExecutionPlans;
 
@@ -102,7 +103,7 @@ impl ExecutionUnit {
 pub(crate) struct ExecutionNode {
     pub(crate) identifier: ModelName,
     pub(crate) identity: NodeRef,
-    pub(crate) resolved_branching: Option<ResolvedBranching>,
+    pub(crate) resolved_parametrization: Option<ResolvedParametrization>,
     pub(crate) schema_fingerprint: SchemaFingerprint,
     pub(crate) inferencer_model: Option<nervix_models::InferencerModelFingerprint>,
     pub(crate) units: IndexMap<Unit, ExecutionUnit>,
@@ -128,18 +129,18 @@ pub(crate) struct NodePartitionTransition {
 }
 
 impl NodePartitionTransition {
-    fn of(node: &ScheduledNode, schedule: &DomainSchedule) -> Option<Self> {
-        if !node.keeps_state_per_key() {
+    fn of(placed: PlacedNode<'_>, scheduled: &ScheduledDomain) -> Option<Self> {
+        if !placed.node.keeps_state_per_key() {
             return None;
         }
-        let parametrizer = node.partition_parametrizer()?;
-        let epoch = schedule.partition_epochs.get(parametrizer)?;
+        let parametrizer = placed.node.partition_parametrizer()?;
+        let epoch = scheduled.schedule.partition_epochs.get(parametrizer)?;
         let transition = epoch.transition.as_ref()?;
         Some(Self {
             parametrizer: parametrizer.clone(),
             epoch: epoch.number,
             previous: transition.previous,
-            holding: schedule.holding_units_of(node),
+            holding: scheduled.holding_units_of(placed),
         })
     }
 
@@ -173,7 +174,8 @@ pub(crate) fn inferencer_model_fingerprint(
 }
 
 impl ExecutionNode {
-    pub(crate) fn from_scheduled(node: &ScheduledNode, schedule: &DomainSchedule) -> Self {
+    pub(crate) fn from_scheduled(placed: PlacedNode<'_>, scheduled: &ScheduledDomain) -> Self {
+        let PlacedNode { node, placement } = placed;
         let identity = node.identity();
         let materialized_relay = match node.config.as_ref() {
             nervix_models::Model::Relay(relay) => relay.materialized_state.is_some(),
@@ -182,21 +184,21 @@ impl ExecutionNode {
         Self {
             identifier: node.identifier.clone(),
             identity,
-            resolved_branching: node.resolved_branching.clone(),
+            resolved_parametrization: node.resolved_parametrization.clone(),
             schema_fingerprint: node.schema_fingerprint,
             inferencer_model: inferencer_model_fingerprint(node),
-            units: node
+            units: placement
                 .units
                 .iter()
-                .map(|(unit, scheduled)| {
+                .map(|(unit, placed)| {
                     (
                         *unit,
                         ExecutionUnit {
-                            primary_node: scheduled.primary_node.clone(),
-                            assigned_nodes: scheduled.assigned_nodes.clone(),
-                            ownership_transition: scheduled.ownership_transition.clone(),
-                            wasm_state_generations: scheduled.wasm_state_generations.clone(),
-                            wasm_state_reset: scheduled.wasm_state_reset.clone(),
+                            primary_node: placed.primary_node.clone(),
+                            assigned_nodes: placed.assigned_nodes.clone(),
+                            ownership_transition: placed.ownership_transition.clone(),
+                            wasm_state_generations: placed.wasm_state_generations.clone(),
+                            wasm_state_reset: placed.wasm_state_reset.clone(),
                         },
                     )
                 })
@@ -204,11 +206,11 @@ impl ExecutionNode {
             materialized_relay,
             ownership_state_components: node.ownership_state_components(),
             gate_relays: entity_pause_relays_for_schedule(
-                schedule,
+                &scheduled.schedule,
                 std::slice::from_ref(&node.identity()),
             ),
-            executes_on_every_cluster_node: node.config.executes_on_every_cluster_node(),
-            partition_transition: NodePartitionTransition::of(node, schedule),
+            executes_on_every_cluster_node: node.executes_on_every_cluster_node(),
+            partition_transition: NodePartitionTransition::of(placed, scheduled),
         }
     }
 
@@ -257,6 +259,14 @@ impl ExecutionNode {
             .copied()
             .filter(|unit| self.unit_executes_on(*unit, node))
             .collect()
+    }
+
+    /// Whether `node` places the state of `unit`: it executes the unit or keeps a replica of it.
+    pub(crate) fn unit_is_placed_on(&self, unit: Unit, node: &ClusterNodeName) -> bool {
+        let Some(scheduled) = self.units.get(&unit) else {
+            return false;
+        };
+        scheduled.is_assigned_to(node) || self.unit_executes_on(unit, node)
     }
 
     /// Where each unit's owner executes, for every unit a cluster node owns.
@@ -333,9 +343,9 @@ pub(crate) struct ExecutionRevision {
     pub(crate) resources: ResourceExecutionPlans,
     pub(crate) entrypoints: EntrypointPlans,
     pub(crate) emitters: EmitterExecutionPlans,
-    pub(crate) processors: BranchedNodeSpecs,
-    pub(crate) message_errors: MessageErrorRouteSpecs,
-    pub(crate) ownership_handoff_fingerprint: [u8; 32],
+    pub(crate) processors: ParametrizedNodeSpecs,
+    pub(crate) message_errors: ErrorArmsSpecs,
+    owned_models: OwnedModels,
     /// The partition epoch of every branch whose count changed since it was created; a branch
     /// absent here is in its first epoch, with every key in its partition.
     pub(crate) partition_epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
@@ -343,25 +353,65 @@ pub(crate) struct ExecutionRevision {
 }
 
 impl ExecutionRevision {
+    /// Where this revision runs the owner of each unit `targets` name that it executes, if it names
+    /// one owner.
+    pub(crate) fn unit_owners(
+        &self,
+        targets: &EntityGateTargets,
+    ) -> BTreeMap<NodeUnitRef, Option<ClusterNodeName>> {
+        let mut owners = BTreeMap::new();
+        match targets {
+            EntityGateTargets::Entities(entities) => {
+                for entity in entities {
+                    let Some(node) = self.nodes.get(entity) else {
+                        continue;
+                    };
+                    for (unit, placement) in &node.units {
+                        owners.insert(
+                            NodeUnitRef::new(entity.clone(), *unit),
+                            placement.execution_node().cloned(),
+                        );
+                    }
+                }
+            }
+            EntityGateTargets::Units(units) => {
+                for member in units {
+                    let Some(node) = self.nodes.get(&member.node) else {
+                        continue;
+                    };
+                    if let Some(placement) = node.units.get(&member.unit) {
+                        owners.insert(member.clone(), placement.execution_node().cloned());
+                    }
+                }
+            }
+        }
+        owners
+    }
+
     #[cfg(test)]
     pub(crate) fn from_graph(
         domain: &DomainName,
         graph: &ActiveGraph,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
-        let schedule =
-            DomainSchedule::new(domain.clone(), graph.unplaced_schedule_nodes(), Vec::new());
-        Self::from_schedule(&schedule)
+        let scheduled =
+            ScheduledDomain::new(domain.clone(), graph.unplaced_schedule_nodes(), Vec::new());
+        Self::from_scheduled(&scheduled)
     }
 
-    pub(crate) fn from_schedule(
-        schedule: &DomainSchedule,
+    /// Plans the domain's Models with each of its units where its committed record places it.
+    pub(crate) fn from_scheduled(
+        scheduled: &ScheduledDomain,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = scheduled;
         let domain = &schedule.domain;
-        for node in schedule.nodes.values() {
-            if !node.units_match_declaration(&schedule.holding_units_of(node)) {
+        for placed in scheduled.nodes() {
+            if !placed.units_match_declaration(&scheduled.holding_units_of(placed)) {
                 return Err(Report::new(ExecutionRevisionError::UnitDeclaration {
                     domain: domain.clone(),
-                    node: node.identity(),
+                    node: placed.identity(),
                 }));
             }
         }
@@ -369,14 +419,19 @@ impl ExecutionRevision {
             .change_context_lazy(|| ExecutionRevisionError::Activation {
                 domain: domain.clone(),
             })?;
-        let resources =
-            ResourceExecutionPlans::from_scheduled_nodes(domain, &schedule.nodes, &activation)
-                .change_context_lazy(|| ExecutionRevisionError::Resources {
-                    domain: domain.clone(),
-                })?;
+        let resources = ResourceExecutionPlans::from_scheduled_nodes(
+            domain,
+            &schedule.nodes,
+            placement,
+            &activation,
+        )
+        .change_context_lazy(|| ExecutionRevisionError::Resources {
+            domain: domain.clone(),
+        })?;
         let entrypoints = EntrypointPlans::from_scheduled_nodes(
             domain,
             &schedule.nodes,
+            placement,
             &activation,
             &schedule.partition_topology,
             &schedule.partition_epochs,
@@ -384,25 +439,25 @@ impl ExecutionRevision {
         .change_context_lazy(|| ExecutionRevisionError::Entrypoints {
             domain: domain.clone(),
         })?;
-        let emitters = EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, &activation)
-            .change_context_lazy(|| ExecutionRevisionError::Emitters {
-                domain: domain.clone(),
-            })?;
-        let processors = branched_node_specs_from_scheduled_nodes(&schedule.nodes);
+        let emitters =
+            EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, placement, &activation)
+                .change_context_lazy(|| ExecutionRevisionError::Emitters {
+                    domain: domain.clone(),
+                })?;
+        let processors = parametrized_node_specs_from_scheduled_nodes(&schedule.nodes);
         let message_errors =
-            MessageErrorRouteSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
+            ErrorArmsSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;
-        let ownership_handoff_fingerprint = Self::ownership_fingerprint(schedule)?;
-        let source_digest = Self::source_digest(schedule)?;
-        let nodes = schedule
-            .nodes
-            .iter()
-            .map(|(identity, node)| {
+        let owned_models = OwnedModels::of(schedule)?;
+        let source_digest = Self::source_digest(scheduled)?;
+        let nodes = scheduled
+            .nodes()
+            .map(|placed| {
                 (
-                    identity.clone(),
-                    ExecutionNode::from_scheduled(node, schedule),
+                    placed.identity(),
+                    ExecutionNode::from_scheduled(placed, scheduled),
                 )
             })
             .collect();
@@ -416,85 +471,41 @@ impl ExecutionRevision {
             emitters,
             processors,
             message_errors,
-            ownership_handoff_fingerprint,
+            owned_models,
             partition_epochs: schedule.partition_epochs.clone(),
             partition_topology: schedule.partition_topology.clone(),
         }))
     }
 
-    /// Fingerprint the committed placement and guest-state lifetime of every unit.
-    /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
-    pub(crate) fn ownership_fingerprint(
-        schedule: &DomainSchedule,
-    ) -> error_stack::Result<[u8; 32], ExecutionRevisionError> {
-        #[derive(serde::Serialize)]
-        struct ScheduledUnitFingerprint<'a> {
-            unit: Unit,
-            primary_node: &'a Option<ClusterNodeName>,
-            assigned_nodes: &'a [ClusterNodeName],
-            wasm_state_generations: Option<&'a WasmStateGenerations>,
-            wasm_state_reset: Option<&'a WasmStateReset>,
-        }
+    /// What a handoff of `unit` is planned against while this revision is committed: the domain's
+    /// Models with the placement and guest-state lifetime of the unit, or of every unit of its
+    /// ingestor.
+    pub(crate) fn ownership_base(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.owned_models.base(&unit.node, &self.owned_units(unit))
+    }
 
-        #[derive(serde::Serialize)]
-        struct ScheduledNodeFingerprint<'a> {
-            identifier: &'a ModelName,
-            config: std::borrow::Cow<'a, nervix_models::Model>,
-            resolved_branching: &'a Option<ResolvedBranching>,
-            schema_fingerprint: SchemaFingerprint,
-            units: Vec<ScheduledUnitFingerprint<'a>>,
-        }
+    /// What a handoff of `unit` that commits this revision leaves committed: the definition of the
+    /// unit's node with what [`Self::ownership_base`] covers of its units.
+    pub(crate) fn ownership_target(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.owned_models
+            .target(&unit.node, &self.owned_units(unit))
+    }
 
-        #[derive(serde::Serialize)]
-        struct DomainScheduleFingerprint<'a> {
-            domain: &'a DomainName,
-            nodes: Vec<ScheduledNodeFingerprint<'a>>,
-            placement_groups: &'a [nervix_models::PlacementGroupSchedule],
-            partition_topology: &'a nervix_models::PartitionTopology,
+    fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
+        let mut owned = Vec::new();
+        if let Some(node) = self.nodes.get(&unit.node) {
+            for (identity, revised) in &node.units {
+                if owns_units_together(&unit.node) || *identity == unit.unit {
+                    owned.push(UnitOwnership::revised((identity, revised)));
+                }
+            }
         }
-
-        let nodes = schedule
-            .nodes
-            .values()
-            .map(|node| ScheduledNodeFingerprint {
-                identifier: &node.identifier,
-                config: node.config.execution_configuration(),
-                resolved_branching: &node.resolved_branching,
-                schema_fingerprint: node.schema_fingerprint,
-                units: node
-                    .units
-                    .iter()
-                    .map(|(unit, scheduled)| ScheduledUnitFingerprint {
-                        unit: *unit,
-                        primary_node: &scheduled.primary_node,
-                        assigned_nodes: &scheduled.assigned_nodes,
-                        wasm_state_generations: scheduled.wasm_state_generations.as_ref(),
-                        wasm_state_reset: scheduled.wasm_state_reset.as_ref(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let fingerprint = DomainScheduleFingerprint {
-            domain: &schedule.domain,
-            nodes,
-            placement_groups: &schedule.placement_groups,
-            partition_topology: &schedule.partition_topology,
-        };
-        let encoded = serde_json::to_vec(&fingerprint).map_err(|error| {
-            Report::new(ExecutionRevisionError::Fingerprint {
-                domain: schedule.domain.clone(),
-            })
-            .attach_printable(error)
-        })?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"nervix/ownership-handoff/domain-schedule");
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        owned
     }
 
     /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision.
     fn source_digest(
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> error_stack::Result<[u8; 32], ExecutionRevisionError> {
         // JSON object keys cannot encode NodeRef or numbered Unit values. Preserve the complete
         // ordered schedule as pairs at both map boundaries.
@@ -503,10 +514,11 @@ impl ExecutionRevision {
             identity: &'a NodeRef,
             identifier: &'a ModelName,
             config: std::borrow::Cow<'a, nervix_models::Model>,
-            resolved_branching: &'a Option<ResolvedBranching>,
+            resolved_parametrization: &'a Option<ResolvedParametrization>,
             schema_fingerprint: SchemaFingerprint,
             units: Vec<(&'a Unit, &'a nervix_models::ScheduledUnit)>,
         }
+        let schedule = &scheduled.schedule;
         let nodes = schedule
             .nodes
             .iter()
@@ -514,9 +526,9 @@ impl ExecutionRevision {
                 identity,
                 identifier: &node.identifier,
                 config: node.config.execution_configuration(),
-                resolved_branching: &node.resolved_branching,
+                resolved_parametrization: &node.resolved_parametrization,
                 schema_fingerprint: node.schema_fingerprint,
-                units: node.units.iter().collect(),
+                units: scheduled.placement.of(identity).units.iter().collect(),
             })
             .collect::<Vec<_>>();
         // Partition epochs are part of the source: a retirement may end a transition without
@@ -558,11 +570,11 @@ impl PlannedClusterRevision {
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
         let mut domains = BTreeMap::new();
-        for (domain, schedule) in &desired.domains {
+        for (domain, scheduled) in &desired.domains {
             let previous = existing.and_then(|schedule| schedule.domain(domain));
-            let revision = ExecutionRevision::from_schedule(schedule)?;
+            let revision = ExecutionRevision::from_scheduled(scheduled)?;
             let predecessor_digest = previous.map(ExecutionRevision::source_digest).transpose()?;
-            let delta = ExecutionDelta::between(previous, Some(schedule));
+            let delta = ExecutionDelta::between(previous, Some(scheduled));
             domains.insert(
                 domain.clone(),
                 PlannedDomainChange {
@@ -721,8 +733,8 @@ impl From<DynamicModelUpdate> for DynamicExecutionUpdate {
 
 impl ExecutionDelta {
     pub(crate) fn between(
-        existing: Option<&DomainSchedule>,
-        desired: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
+        desired: Option<&ScheduledDomain>,
     ) -> Self {
         match ScheduleDelta::between(existing, desired) {
             ScheduleDelta::Unchanged => Self::Unchanged,
@@ -737,9 +749,10 @@ impl ExecutionDelta {
                 let mut state_purges = BTreeMap::new();
                 if let (Some(existing), Some(desired)) = (existing, desired) {
                     for entity in &entities {
-                        if let (Some(before), Some(after)) =
-                            (existing.nodes.get(entity), desired.nodes.get(entity))
-                        {
+                        if let (Some(before), Some(after)) = (
+                            existing.schedule.nodes.get(entity),
+                            desired.schedule.nodes.get(entity),
+                        ) {
                             state_purges.insert(
                                 entity.clone(),
                                 before
@@ -751,23 +764,17 @@ impl ExecutionDelta {
                     }
                 }
                 let mut forced_recovery_relays = Vec::new();
-                let gate_relays = if let Some(schedule) = desired {
+                let gate_relays = if let Some(desired) = desired {
                     let mut gated = entities.clone();
                     gated.extend(reassignments.iter().map(|unit| unit.node.clone()));
                     let mut forced = Vec::new();
                     for reassigned in &reassignments {
-                        let Some(node) = schedule.nodes.get(&reassigned.node) else {
-                            continue;
-                        };
                         let Some(previous) = existing else {
                             continue;
                         };
-                        let Some(before) = previous.nodes.get(&reassigned.node) else {
-                            continue;
-                        };
                         let (Some(before_unit), Some(after_unit)) = (
-                            before.units.get(&reassigned.unit),
-                            node.units.get(&reassigned.unit),
+                            previous.placement.unit(reassigned),
+                            desired.placement.unit(reassigned),
                         ) else {
                             continue;
                         };
@@ -786,8 +793,9 @@ impl ExecutionDelta {
                             forced.push(reassigned.node.clone());
                         }
                     }
-                    forced_recovery_relays = entity_pause_relays_for_schedule(schedule, &forced);
-                    entity_pause_relays_for_schedule(schedule, &gated)
+                    forced_recovery_relays =
+                        entity_pause_relays_for_schedule(&desired.schedule, &forced);
+                    entity_pause_relays_for_schedule(&desired.schedule, &gated)
                 } else {
                     Vec::new()
                 };
@@ -797,9 +805,9 @@ impl ExecutionDelta {
                         gated.extend(reassignments.iter().map(|unit| unit.node.clone()));
                         // The swap holds the input relays every replaced or moved node had and
                         // the ones it has now, as the runtime engages them.
-                        let mut held = entity_pause_relays_for_schedule(previous, &gated);
+                        let mut held = entity_pause_relays_for_schedule(&previous.schedule, &gated);
                         held.extend(gate_relays.iter().cloned());
-                        SwapStopOrder::plan(previous, &gated, &held)
+                        SwapStopOrder::plan(&previous.schedule, &gated, &held)
                     }
                     None => SwapStopOrder::default(),
                 };
@@ -835,20 +843,40 @@ mod tests {
 
     use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::{CreateRelay, CreateSchema, Model, RelayBranching, SchemaField};
+    use nervix_models::{
+        CreateRelay, CreateSchema, Model, NodePlacement, NodeSchedule, RelayParametrization,
+        SchemaField,
+    };
     use nonzero_ext::nonzero;
 
     use super::*;
-    use crate::registry::test_fixtures::named;
+    use crate::registry::{OwnershipFingerprints, test_fixtures::named};
 
-    fn schedule(capacity: std::num::NonZeroUsize) -> DomainSchedule {
+    fn relay() -> NodeRef {
+        NodeRef::new(ModelKind::Relay, named::<ModelName>("events"))
+    }
+
+    /// Where the units of the fixture's relay run, to place them elsewhere.
+    fn relay_placement(scheduled: &mut ScheduledDomain) -> &mut NodePlacement {
+        scheduled
+            .placement
+            .of_mut(&relay())
+            .assured("the fixture schedules its relay")
+    }
+
+    /// Places the fixture's relay on `owner` alone.
+    fn place_relay(scheduled: &mut ScheduledDomain, owner: &ClusterNodeName) {
+        relay_placement(scheduled).place_every_unit(Some(owner.clone()), vec![owner.clone()]);
+    }
+
+    fn schedule(capacity: std::num::NonZeroUsize) -> ScheduledDomain {
         domain_schedule("testing", capacity)
     }
 
     /// A relay of `capacity` and its schema in `domain`.
-    fn domain_schedule(domain: &str, capacity: std::num::NonZeroUsize) -> DomainSchedule {
+    fn domain_schedule(domain: &str, capacity: std::num::NonZeroUsize) -> ScheduledDomain {
         let fingerprint = SchemaFingerprint::from_digest([7; 32]);
-        let schema = ScheduledNode::new(
+        let schema = NodeSchedule::new(
             Model::Schema(CreateSchema {
                 labels: Default::default(),
                 name: named("event"),
@@ -861,28 +889,28 @@ mod tests {
             }),
             fingerprint,
         );
-        let relay = ScheduledNode::new(
+        let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("events"),
                 schema: named("event"),
                 buffer: capacity,
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             fingerprint,
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()));
-        DomainSchedule::new(named(domain), vec![schema, relay], Vec::new())
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()));
+        ScheduledDomain::new(named(domain), vec![schema, relay], Vec::new())
     }
 
     #[test]
     fn inferencer_model_identity_covers_every_pinned_model_and_state_field() {
         use nervix_models::{
-            AckMode, BranchSelection, CreateInferencer, InferencerStateBinding,
-            InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
-            InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
-            InferencerTensorSchema, ProcessorInputs, ProcessorOutputs,
+            AckMode, CreateInferencer, InferencerStateBinding, InferencerStateInitial,
+            InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
+            InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
+            NodeParametrization, ProcessorInputs, ProcessorOutputs,
         };
         let schema = |size| InferencerTensorSchema {
             representation: InferencerTensorRepresentation::Dense,
@@ -896,7 +924,7 @@ mod tests {
             name: named("running"),
             from: ProcessorInputs::single(named("features")),
             output_routes: ProcessorOutputs::single(named("scored")),
-            branched_by: BranchSelection::Unbranched,
+            parametrized_by: NodeParametrization::Unparametrized,
             resource: named("inference"),
             resource_version: 17,
             file: "models/running_sum.onnx".into(),
@@ -974,15 +1002,10 @@ mod tests {
     fn complete_revision_keeps_plans_placement_and_handoff_identity_together() {
         let mut schedule = schedule(nonzero!(2usize));
         let owner = named::<ClusterNodeName>("node-1");
-        let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
-        let node = schedule
-            .nodes
-            .get_mut(&relay)
-            .assured("the fixture schedules its relay");
-        node.single_unit_mut().primary_node = Some(owner.clone());
-        node.single_unit_mut().assigned_nodes = vec![owner.clone()];
+        let relay = relay();
+        place_relay(&mut schedule, &owner);
 
-        let revision = ExecutionRevision::from_schedule(&schedule)
+        let revision = ExecutionRevision::from_scheduled(&schedule)
             .assured("a schema and its relay form one complete execution revision");
         let placed = revision
             .nodes
@@ -1000,11 +1023,162 @@ mod tests {
                 .relays
                 .contains_key(&named::<nervix_models::RelayName>("events"))
         );
+        let unit = NodeUnitRef::new(relay, Unit::SINGLE);
+        let committed = OwnershipFingerprints::of(&schedule)
+            .assured("the committed schedule has stable ownership fingerprints");
+        assert_eq!(revision.ownership_base(&unit), committed.base(&unit));
+        assert_eq!(revision.ownership_target(&unit), committed.target(&unit));
+    }
+
+    /// A node ends the hold of a planned move once it runs what is committed, which it judges by
+    /// comparing the owners its running revision names with the owners the committed placement
+    /// names. Both name the same owners, for the units and the entities a gate holds alike, so the
+    /// comparison holds exactly once the node runs the committed schedule.
+    #[test]
+    fn a_revision_names_the_owner_of_each_held_unit_as_its_placement_does() {
+        let relay = relay();
+        let unit = NodeUnitRef::new(relay.clone(), Unit::SINGLE);
+        let unscheduled = NodeRef::new(ModelKind::Relay, named::<ModelName>("unscheduled"));
+        let held = [
+            EntityGateTargets::Units(vec![
+                unit.clone(),
+                NodeUnitRef::new(unscheduled.clone(), Unit::SINGLE),
+            ]),
+            EntityGateTargets::Entities(vec![relay, unscheduled]),
+        ];
+        let source = named::<ClusterNodeName>("node-1");
+        let destination = named::<ClusterNodeName>("node-2");
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &source);
+        let mut committed = before.clone();
+        place_relay(&mut committed, &destination);
+        let running = ExecutionRevision::from_scheduled(&before)
+            .assured("a schema and its relay form one complete execution revision");
+        let installed = ExecutionRevision::from_scheduled(&committed)
+            .assured("a schema and its relay form one complete execution revision");
+
+        for targets in &held {
+            let at_destination = BTreeMap::from([(unit.clone(), Some(destination.clone()))]);
+            assert_eq!(committed.placement.unit_owners(targets), at_destination);
+            assert_eq!(installed.unit_owners(targets), at_destination);
+            assert_eq!(
+                running.unit_owners(targets),
+                BTreeMap::from([(unit.clone(), Some(source.clone()))]),
+                "a node that still runs the previous schedule names the source"
+            );
+        }
+    }
+
+    /// A preparation of one unit is fenced by that unit, so whatever else a schedule does to
+    /// another unit leaves the preparation good. Models that change are another base for every
+    /// unit, and another target only for the units of a node they define otherwise.
+    #[test]
+    fn a_handoff_is_fenced_by_its_base_models_and_by_its_target_node() {
+        let owner = named::<ClusterNodeName>("node-1");
+        let destination = named::<ClusterNodeName>("node-2");
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &owner);
+        let other = NodeRef::new(ModelKind::Relay, named::<ModelName>("other"));
+        let mut scheduled_other = before
+            .node(&relay())
+            .assured("the fixture schedules its relay")
+            .cloned();
+        let Model::Relay(config) = scheduled_other.node.config.as_mut() else {
+            unreachable!("the scheduled relay carries a relay model");
+        };
+        config.name = named("other");
+        let scheduled_other = NodeSchedule::new(
+            *scheduled_other.node.config,
+            scheduled_other.node.schema_fingerprint,
+        )
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+        .placed_on(Some(owner.clone()), vec![owner.clone()]);
+        before
+            .placement
+            .place(other.clone(), scheduled_other.placement);
+        before
+            .schedule
+            .nodes
+            .insert(other.clone(), scheduled_other.node);
+        let moving = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let staying = NodeUnitRef::new(other, Unit::SINGLE);
+        let base = |scheduled: &ScheduledDomain, unit: &NodeUnitRef| {
+            OwnershipFingerprints::of(scheduled)
+                .assured("the fixture schedule fingerprints")
+                .base(unit)
+        };
+        let target = |scheduled: &ScheduledDomain, unit: &NodeUnitRef| {
+            OwnershipFingerprints::of(scheduled)
+                .assured("the fixture schedule fingerprints")
+                .target(unit)
+        };
+
+        let mut moved = before.clone();
+        place_relay(&mut moved, &destination);
+        for fingerprint in [base, target] {
+            assert_ne!(fingerprint(&moved, &moving), fingerprint(&before, &moving));
+            assert_eq!(
+                fingerprint(&moved, &staying),
+                fingerprint(&before, &staying),
+                "a move of another unit leaves this one's preparation good"
+            );
+        }
+        assert_ne!(base(&before, &moving), target(&before, &moving));
+
+        let mut recorded = before.clone();
+        relay_placement(&mut recorded)
+            .single_unit_mut()
+            .ownership_transition = Some(OwnershipTransition {
+            id: "recorded".into(),
+            source: owner,
+            destination,
+            state_recovery: OwnershipStateRecoveryOutcome::Complete,
+            resets: Vec::new(),
+        });
+        for fingerprint in [base, target] {
+            assert_eq!(
+                fingerprint(&recorded, &moving),
+                fingerprint(&before, &moving),
+                "the recorded transition describes a handoff rather than what it is fenced by"
+            );
+        }
+
+        let mut observed = before.clone();
+        observed.schedule = observed.schedule.with_partition_topology({
+            let mut topology = nervix_models::PartitionTopology::default();
+            topology.suspended.insert(named("intake"));
+            topology
+        });
+        let mut redefined = before.clone();
+        let Model::Relay(config) = redefined
+            .schedule
+            .nodes
+            .get_mut(&staying.node)
+            .assured("the fixture schedules the other relay")
+            .config
+            .as_mut()
+        else {
+            unreachable!("the scheduled relay carries a relay model");
+        };
+        config.buffer = nonzero!(9usize);
+        for changed in [&observed, &redefined] {
+            for unit in [&moving, &staying] {
+                assert_ne!(
+                    base(changed, unit),
+                    base(&before, unit),
+                    "a move commits only against the Models it was planned from"
+                );
+            }
+        }
+        for unit in [&moving, &staying] {
+            assert_eq!(target(&observed, unit), target(&before, unit));
+        }
         assert_eq!(
-            revision.ownership_handoff_fingerprint,
-            ExecutionRevision::ownership_fingerprint(&schedule)
-                .assured("the committed schedule has a stable handoff fingerprint")
+            target(&redefined, &moving),
+            target(&before, &moving),
+            "what a later change defines of another node leaves a committed move good"
         );
+        assert_ne!(target(&redefined, &staying), target(&before, &staying));
     }
 
     #[test]
@@ -1014,7 +1188,7 @@ mod tests {
             .with_max_len(128)
             .for_each(|bytes: &[u8]| {
                 let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
-                let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
+                let relay = relay();
                 let partition_count = u16::from(2 + arbitrary.entropy().byte() % 7);
                 let partitions = nervix_models::ResolvedParametrizerPartitions::Direct(
                     std::num::NonZeroU16::new(partition_count)
@@ -1027,6 +1201,7 @@ mod tests {
                 let destination = named::<ClusterNodeName>("node-2");
                 let mut before = schedule(nonzero!(2usize));
                 let key_schema = before
+                    .schedule
                     .configured::<CreateSchema>(named::<ModelName>("event"))
                     .assured("the schedule declares its key schema")
                     .clone();
@@ -1037,32 +1212,38 @@ mod tests {
                 };
                 parametrizer.partitions =
                     nervix_models::ParametrizerPartitions::Direct(partitions.count());
-                let branching =
-                    ResolvedBranching::branched(parametrizer.name.clone(), key_schema, partitions);
+                let parametrization = ResolvedParametrization::parametrized(
+                    parametrizer.name.clone(),
+                    key_schema,
+                    partitions,
+                );
                 let parametrizer = ScheduledNode::new(
                     Model::Parametrizer(parametrizer),
                     SchemaFingerprint::from_digest([7; 32]),
                 );
-                before.nodes.insert(parametrizer.identity(), parametrizer);
-                let node = before
+                before
+                    .schedule
                     .nodes
-                    .get_mut(&relay)
+                    .insert(parametrizer.identity(), parametrizer);
+                let node = before
+                    .take_node(&relay)
                     .assured("the fixture schedules its relay");
-                let Model::Relay(mut config) = *node.config.clone() else {
+                let Model::Relay(mut config) = *node.node.config else {
                     unreachable!("the scheduled relay carries a relay model");
                 };
-                config.branching = RelayBranching::branched_by(named("by_value"));
-                *node = ScheduledNode::new(Model::Relay(config), node.schema_fingerprint)
-                    .with_resolved_branching(Some(branching))
+                config.parametrization = RelayParametrization::parametrized_by(named("by_value"));
+                let node = NodeSchedule::new(Model::Relay(config), node.node.schema_fingerprint)
+                    .with_resolved_parametrization(Some(parametrization))
                     .placed_on(Some(owner.clone()), vec![owner.clone()]);
-                let partition = node
-                    .units
-                    .get_mut(&unit)
-                    .assured("the selected partition belongs to its declaration");
-                partition.primary_node = Some(destination.clone());
-                partition.assigned_nodes = vec![destination.clone()];
+                before.placement.place(relay.clone(), node.placement);
+                before.schedule.nodes.insert(relay.clone(), node.node);
+                assert!(relay_placement(&mut before).place_unit(
+                    unit,
+                    Some(destination.clone()),
+                    vec![destination.clone()],
+                ));
 
-                let revision = ExecutionRevision::from_schedule(&before)
+                let revision = ExecutionRevision::from_scheduled(&before)
                     .assured("the unit-keyed schedule plans");
                 let planned = &revision.nodes[&relay];
                 assert_eq!(planned.units.len(), usize::from(partition_count));
@@ -1071,42 +1252,38 @@ mod tests {
                     assert_eq!(placement.primary_node.as_ref(), Some(expected));
                     assert_eq!(placement.assigned_nodes, vec![expected.clone()]);
                 }
-                assert_eq!(
-                    revision.ownership_handoff_fingerprint,
-                    ExecutionRevision::ownership_fingerprint(&before)
-                        .assured("the schedule fingerprints"),
-                );
 
                 let mut after = before.clone();
-                let moved = after
-                    .nodes
-                    .get_mut(&relay)
-                    .assured("the relay remains scheduled");
-                moved
-                    .units
-                    .get_mut(&unit)
-                    .assured("the partition remains scheduled")
-                    .primary_node = Some(owner.clone());
-                moved
-                    .units
-                    .get_mut(&unit)
-                    .assured("the partition remains scheduled")
-                    .assigned_nodes = vec![owner.clone()];
+                assert!(relay_placement(&mut after).place_unit(
+                    unit,
+                    Some(owner.clone()),
+                    vec![owner.clone()],
+                ));
                 assert!(matches!(
                     ScheduleDelta::between(Some(&before), Some(&after)),
                     ScheduleDelta::EntitySwap { reassignments, .. }
                         if reassignments == vec![NodeUnitRef::new(relay.clone(), unit)]
                 ));
-                for (key, assignment) in &before.nodes[&relay].units {
-                    if *key != unit {
-                        assert_eq!(after.nodes[&relay].units[key], *assignment);
+                let committed =
+                    OwnershipFingerprints::of(&before).assured("the schedule fingerprints");
+                let moved =
+                    OwnershipFingerprints::of(&after).assured("the moved schedule fingerprints");
+                for (key, assignment) in &before.placement.of(&relay).units {
+                    let member = NodeUnitRef::new(relay.clone(), *key);
+                    assert_eq!(revision.ownership_base(&member), committed.base(&member));
+                    assert_eq!(
+                        revision.ownership_target(&member),
+                        committed.target(&member)
+                    );
+                    if *key == unit {
+                        assert_ne!(committed.base(&member), moved.base(&member));
+                        assert_ne!(committed.target(&member), moved.target(&member));
+                    } else {
+                        assert_eq!(after.placement.of(&relay).units[key], *assignment);
+                        assert_eq!(committed.base(&member), moved.base(&member));
+                        assert_eq!(committed.target(&member), moved.target(&member));
                     }
                 }
-                assert_ne!(
-                    revision.ownership_handoff_fingerprint,
-                    ExecutionRevision::ownership_fingerprint(&after)
-                        .assured("the moved unit fingerprints"),
-                );
             });
     }
 
@@ -1328,26 +1505,13 @@ mod tests {
     #[test]
     fn relay_reassignment_is_a_typed_entity_swap() {
         let mut before = schedule(nonzero!(2usize));
-        let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
-        let source = named::<ClusterNodeName>("node-1");
-        let destination = named::<ClusterNodeName>("node-2");
-        let node = before
-            .nodes
-            .get_mut(&relay)
-            .assured("the fixture schedules its relay");
-        node.single_unit_mut().primary_node = Some(source.clone());
-        node.single_unit_mut().assigned_nodes = vec![source];
+        place_relay(&mut before, &named::<ClusterNodeName>("node-1"));
         let mut after = before.clone();
-        let node = after
-            .nodes
-            .get_mut(&relay)
-            .assured("the fixture schedules its relay");
-        node.single_unit_mut().primary_node = Some(destination.clone());
-        node.single_unit_mut().assigned_nodes = vec![destination];
+        place_relay(&mut after, &named::<ClusterNodeName>("node-2"));
 
         assert!(
             matches!(ExecutionDelta::between(Some(&before), Some(&after)),
-            ExecutionDelta::EntitySwap(change) if change.reassignments == vec![NodeUnitRef::new(relay, Unit::SINGLE)])
+            ExecutionDelta::EntitySwap(change) if change.reassignments == vec![NodeUnitRef::new(relay(), Unit::SINGLE)])
         );
     }
 
@@ -1361,24 +1525,15 @@ mod tests {
         #[case] forced: bool,
     ) {
         let mut before = schedule(nonzero!(2usize));
-        let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
         let source = named::<ClusterNodeName>("node-1");
         let destination = named::<ClusterNodeName>("node-2");
-        let node = before
-            .nodes
-            .get_mut(&relay)
-            .assured("the fixture contains its relay");
-        node.single_unit_mut().primary_node = Some(source.clone());
-        node.single_unit_mut().assigned_nodes = vec![source.clone()];
+        place_relay(&mut before, &source);
         let mut after = before.clone();
-        let node = after
-            .nodes
-            .get_mut(&relay)
-            .assured("the target contains the same relay");
-        node.single_unit_mut().primary_node = Some(destination.clone());
-        node.single_unit_mut().assigned_nodes = vec![destination.clone()];
+        place_relay(&mut after, &destination);
         if let Some(state_recovery) = recovery {
-            node.single_unit_mut().ownership_transition = Some(OwnershipTransition {
+            relay_placement(&mut after)
+                .single_unit_mut()
+                .ownership_transition = Some(OwnershipTransition {
                 id: "forced-routing-test".into(),
                 source,
                 destination,
@@ -1399,7 +1554,7 @@ mod tests {
         assert_eq!(change.forced_recovery_relays, expected);
         assert_eq!(
             change.reassignments,
-            vec![NodeUnitRef::new(relay, Unit::SINGLE)]
+            vec![NodeUnitRef::new(relay(), Unit::SINGLE)]
         );
         assert!(matches!(
             ExecutionDelta::between(Some(&after), Some(&after)),
@@ -1411,13 +1566,11 @@ mod tests {
     fn a_missing_schema_fails_before_runtime_installation() {
         let complete = schedule(nonzero!(2usize));
         let relay = complete
-            .nodes
-            .values()
-            .find(|node| node.kind() == ModelKind::Relay)
-            .cloned()
-            .assured("the fixture schedules its relay");
-        let incomplete = DomainSchedule::new(complete.domain, vec![relay], Vec::new());
-        let error = ExecutionRevision::from_schedule(&incomplete)
+            .node(&relay())
+            .assured("the fixture schedules its relay")
+            .cloned();
+        let incomplete = ScheduledDomain::new(complete.schedule.domain, vec![relay], Vec::new());
+        let error = ExecutionRevision::from_scheduled(&incomplete)
             .err()
             .assured("an incomplete domain cannot become an execution revision");
         assert!(matches!(
@@ -1429,15 +1582,11 @@ mod tests {
     #[test]
     fn replica_assignment_change_uses_ordinary_quiescence() {
         let mut before = schedule(nonzero!(2usize));
-        let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
         let owner = named::<ClusterNodeName>("node-1");
-        let node = before
-            .nodes
-            .get_mut(&relay)
-            .assured("the fixture contains its relay");
-        node.single_unit_mut().primary_node = Some(owner.clone());
-        node.single_unit_mut().assigned_nodes = vec![owner.clone()];
-        node.single_unit_mut().ownership_transition = Some(OwnershipTransition {
+        place_relay(&mut before, &owner);
+        relay_placement(&mut before)
+            .single_unit_mut()
+            .ownership_transition = Some(OwnershipTransition {
             id: "retained-routing-transition".into(),
             source: named("node-3"),
             destination: owner,
@@ -1445,10 +1594,7 @@ mod tests {
             resets: Vec::new(),
         });
         let mut after = before.clone();
-        after
-            .nodes
-            .get_mut(&relay)
-            .assured("the target contains the relay")
+        relay_placement(&mut after)
             .single_unit_mut()
             .assigned_nodes
             .push(named("node-2"));
@@ -1463,7 +1609,7 @@ mod tests {
         );
         assert_eq!(
             change.reassignments,
-            vec![NodeUnitRef::new(relay, Unit::SINGLE)]
+            vec![NodeUnitRef::new(relay(), Unit::SINGLE)]
         );
     }
 }

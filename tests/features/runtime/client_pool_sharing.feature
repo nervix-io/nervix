@@ -20,14 +20,14 @@ Feature: Shared database client pools
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT postgres_shared
         POOL SIZE MIN 1 MAX 2
         CONFIG {
@@ -36,15 +36,15 @@ Feature: Shared database client pools
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_shared TABLE 'shared_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER writer_two FROM notifications
         TO postgres_shared TABLE 'shared_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER writer_three FROM notifications
         TO postgres_shared TABLE 'shared_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/ingest"
@@ -61,7 +61,7 @@ Feature: Shared database client pools
       """
     And Postgres never reports more than 2 connections for application "nervix_shared_{{test_id}}"
 
-  @retained_task_handles @emitter_outcomes
+  @retained_task_handles @emitter_outcomes @postgres_pool_wait
   Scenario: A borrower waiting on a full pool reports the wait and recovers
     Given Postgres table "contended_pool_out_{{test_id}}" exists
     When these Plexus commands are executed
@@ -70,14 +70,14 @@ Feature: Shared database client pools
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT postgres_contended
         POOL SIZE MIN 1 MAX 1
         CONFIG {
@@ -86,11 +86,11 @@ Feature: Shared database client pools
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_contended TABLE 'contended_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER writer_two FROM notifications
         TO postgres_contended TABLE 'contended_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/ingest"
@@ -131,14 +131,14 @@ Feature: Shared database client pools
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT postgres_retired
         POOL SIZE MIN 1 MAX 2
         CONFIG {
@@ -147,11 +147,11 @@ Feature: Shared database client pools
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO postgres_retired TABLE 'retired_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER writer_two FROM notifications
         TO postgres_retired TABLE 'retired_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/ingest"

@@ -61,7 +61,7 @@ impl SubscriptionHandle {
 
 /// Writes one batch of a subscription's rows straight into a server frame.
 ///
-/// Every row of a batch belongs to one concrete branch, chosen when the encoder is created. Rows
+/// Every row of a batch belongs to one branch, chosen when the encoder is created. Rows
 /// are checked against the frame limit as they are written, with room kept for the rest of the
 /// frame, so a batch whose rows were accepted always finishes. A refused row leaves unreferenced
 /// bytes behind that still fit the frame: finish the rows accepted before it, or discard the
@@ -73,8 +73,8 @@ pub struct SubscriptionRowsEncoder {
 }
 
 impl SubscriptionRowsEncoder {
-    /// A batch of an unbranched relay.
-    pub fn unbranched(
+    /// A batch of an unparametrized relay.
+    pub fn unparametrized(
         subscription: SubscriptionHandle,
         limits: &SessionLimits,
     ) -> Result<Self, Report<WireEncodeError>> {
@@ -87,13 +87,13 @@ impl SubscriptionRowsEncoder {
         })
     }
 
-    /// A batch of one concrete branch, whose key cells `write_key` writes in key order.
-    pub fn branched(
+    /// A batch of one branch, whose key cells `write_key` writes in key order.
+    pub fn parametrized(
         subscription: SubscriptionHandle,
         limits: &SessionLimits,
         write_key: impl FnOnce(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>,
     ) -> Result<Self, Report<WireEncodeError>> {
-        let mut batch = Self::unbranched(subscription, limits)?;
+        let mut batch = Self::unparametrized(subscription, limits)?;
         batch.batch.branch_key(write_key)?;
         Ok(batch)
     }
@@ -137,7 +137,7 @@ impl fmt::Debug for SubscriptionRowsEncoder {
         formatter
             .debug_struct("SubscriptionRowsEncoder")
             .field("subscription", &self.subscription)
-            .field("branched", &self.batch.is_branched())
+            .field("parametrized", &self.batch.is_parametrized())
             .field("rows", &self.batch.rows())
             .field("encoded_bytes", &self.batch.encoded_bytes())
             .finish()

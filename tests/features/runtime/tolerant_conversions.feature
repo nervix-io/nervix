@@ -36,10 +36,10 @@ Feature: Tolerant conversions
       CREATE JAQ JSON CODEC raw_reading_batch_codec
         TO SCHEMA raw_reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_readings SCHEMA raw_reading UNBRANCHED;
-      CREATE RELAY tolerant_readings SCHEMA tolerant_reading UNBRANCHED;
-      CREATE RELAY strict_readings SCHEMA strict_reading UNBRANCHED;
-      CREATE RELAY reading_errors SCHEMA reading_error UNBRANCHED;
+      CREATE RELAY raw_readings SCHEMA raw_reading UNPARAMETRIZED;
+      CREATE RELAY tolerant_readings SCHEMA tolerant_reading UNPARAMETRIZED;
+      CREATE RELAY strict_readings SCHEMA strict_reading UNPARAMETRIZED;
+      CREATE RELAY reading_errors SCHEMA reading_error UNPARAMETRIZED;
       CREATE VHOST edge tolerant-conversions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -47,13 +47,12 @@ Feature: Tolerant conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_reading_batch_codec
         TO raw_readings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert_readings
         FROM raw_readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO tolerant_readings
           SET id = input.id,
               amount = TRY_CAST(input.amount AS I64),
@@ -68,13 +67,12 @@ Feature: Tolerant conversions
               observed_at = TRY_CAST(input.observed AS DATETIME),
               observed_converted = NOT is_null(TRY_CAST(input.observed AS DATETIME))
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO strict_readings
           SET id = input.id,
               route = 'strict',
               strict_amount = input.amount AS I64
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION tolerant_readings_subscription TO tolerant_readings;
@@ -142,9 +140,9 @@ Feature: Tolerant conversions
       CREATE JAQ JSON CODEC conversion_input_batch_codec
         TO SCHEMA conversion_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY conversion_inputs SCHEMA conversion_input UNBRANCHED;
-      CREATE RELAY conversion_outputs SCHEMA conversion_output UNBRANCHED;
-      CREATE RELAY conversion_errors SCHEMA conversion_error UNBRANCHED;
+      CREATE RELAY conversion_inputs SCHEMA conversion_input UNPARAMETRIZED;
+      CREATE RELAY conversion_outputs SCHEMA conversion_output UNPARAMETRIZED;
+      CREATE RELAY conversion_errors SCHEMA conversion_error UNPARAMETRIZED;
       CREATE VHOST edge owned-conversion-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT conversion_ingress ON edge PATH '/conversions';
       CREATE HTTP ENDPOINT INGESTOR conversion_ingestor
@@ -152,13 +150,12 @@ Feature: Tolerant conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING conversion_input_batch_codec
         TO conversion_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert
         FROM conversion_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO conversion_outputs
           SET id = input.id,
               quotient = TRY_CAST(100 / input.divisor AS STRING),
@@ -166,7 +163,7 @@ Feature: Tolerant conversions
               narrowed = TRY_CAST(input.raw AS I64) AS U8,
               incremented = TRY_CAST(udf::add_one(input.value) AS STRING)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO conversion_errors
+          ON ANY ERROR SEND TO conversion_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION conversion_outputs_subscription TO conversion_outputs;
@@ -218,9 +215,9 @@ Feature: Tolerant conversions
       CREATE JAQ JSON CODEC routed_value_batch_codec
         TO SCHEMA routed_value
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY routed_values SCHEMA routed_value UNBRANCHED;
-      CREATE RELAY routed_numbers SCHEMA routed_number UNBRANCHED;
-      CREATE RELAY routed_errors SCHEMA routed_error UNBRANCHED;
+      CREATE RELAY routed_values SCHEMA routed_value UNPARAMETRIZED;
+      CREATE RELAY routed_numbers SCHEMA routed_number UNPARAMETRIZED;
+      CREATE RELAY routed_errors SCHEMA routed_error UNPARAMETRIZED;
       CREATE VHOST edge conversion-arms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routed_ingress ON edge PATH '/routed-values';
       CREATE HTTP ENDPOINT INGESTOR routed_value_ingestor
@@ -228,13 +225,12 @@ Feature: Tolerant conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_value_batch_codec
         TO routed_values
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_values
         FROM routed_values
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed_numbers
           SET id = input.id,
               number = CASE
@@ -244,7 +240,7 @@ Feature: Tolerant conversions
               END,
               converted = NOT is_null(output.number)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_errors
+          ON ANY ERROR SEND TO routed_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION routed_numbers_subscription TO routed_numbers;
@@ -283,16 +279,15 @@ Feature: Tolerant conversions
         id STRING,
         amount <amount_type>
       );
-      CREATE RELAY raw_amounts SCHEMA raw_amount UNBRANCHED;
-      CREATE RELAY parsed_amounts SCHEMA parsed_amount UNBRANCHED;
+      CREATE RELAY raw_amounts SCHEMA raw_amount UNPARAMETRIZED;
+      CREATE RELAY parsed_amounts SCHEMA parsed_amount UNPARAMETRIZED;
       CREATE JUNCTION parse_amounts
         FROM raw_amounts
-        UNBRANCHED
+        UNPARAMETRIZED
         TO parsed_amounts
           SET id = input.id,
               amount = TRY_CAST(input.raw AS I64)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -329,8 +324,8 @@ Feature: Tolerant conversions
       CREATE JAQ JSON CODEC raw_measurement_batch_codec
         TO SCHEMA raw_measurement
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_measurements SCHEMA raw_measurement UNBRANCHED;
-      CREATE RELAY inferred_measurements SCHEMA inferred_measurement UNBRANCHED;
+      CREATE RELAY raw_measurements SCHEMA raw_measurement UNPARAMETRIZED;
+      CREATE RELAY inferred_measurements SCHEMA inferred_measurement UNPARAMETRIZED;
       CREATE VHOST edge infer-tolerant-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/measurements';
       CREATE HTTP ENDPOINT INGESTOR raw_measurement_ingestor
@@ -338,9 +333,8 @@ Feature: Tolerant conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_measurement_batch_codec
         TO raw_measurements
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER convert_measurements FROM raw_measurements
         USING RESOURCE inference VERSION 1
@@ -349,11 +343,10 @@ Feature: Tolerant conversions
           "value" <tensor_type>[] = coalesce(TRY_CAST(input.raw AS F32), -1.0 AS F32)
         }
         OUTPUT SCHEMA { "result" <tensor_type>[] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO inferred_measurements
           SET result = result
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inferred_measurements_subscription TO inferred_measurements;
       START;
       """
@@ -385,12 +378,12 @@ Feature: Tolerant conversions
         id STRING,
         amount I64 OPTIONAL
       );
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY latest_readings SCHEMA reading UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY enriched_readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY latest_readings SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY enriched_readings SCHEMA reading UNPARAMETRIZED;
       CREATE JUNCTION constant_default
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE latest_readings DEFAULT {
           id = 'none',
           amount = TRY_CAST('42' AS I64)
@@ -398,14 +391,13 @@ Feature: Tolerant conversions
         TO enriched_readings
           SET id = input.id,
               amount = relay_state.latest_readings.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_readings' must use deterministic side-effect-free expressions"
       """
       CREATE JUNCTION generated_default
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE latest_readings DEFAULT {
           id = 'none',
           amount = TRY_CAST(uuid_v4() AS I64)
@@ -413,8 +405,7 @@ Feature: Tolerant conversions
         TO enriched_readings
           SET id = input.id,
               amount = relay_state.latest_readings.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

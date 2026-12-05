@@ -11,7 +11,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -28,7 +28,7 @@ Feature: SQS queue declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -43,7 +43,7 @@ Feature: SQS queue declarations
         ENCODE USING event_codec <envelope> INHERIT ALL
         INVOKE write_header('tenant', input.tenant), write_header('size', length(input.value))
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -85,7 +85,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -98,7 +98,7 @@ Feature: SQS queue declarations
       CREATE SQS QUEUE INGESTOR refused
         FROM sqs_main QUEUE 'orders' MODE <mode>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -125,7 +125,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -139,7 +139,7 @@ Feature: SQS queue declarations
         FROM sqs_main QUEUE 'orders' INSTANCES 2
         MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR parallel;
       """
@@ -163,7 +163,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -175,7 +175,7 @@ Feature: SQS queue declarations
       """
       CREATE SQS QUEUE EMITTER refused FROM events TO sqs_main QUEUE 'orders'
         <publishing> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -201,7 +201,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -214,7 +214,7 @@ Feature: SQS queue declarations
       CREATE SQS QUEUE EMITTER refused FROM events TO sqs_main QUEUE '<queue>' <fifo_group>
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec <envelope> INHERIT ALL <invoke>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -242,7 +242,7 @@ Feature: SQS queue declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -256,7 +256,7 @@ Feature: SQS queue declarations
         FROM sqs_main QUEUE '<queue>'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -269,7 +269,7 @@ Feature: SQS queue declarations
         TO sqs_main QUEUE '<queue>'
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

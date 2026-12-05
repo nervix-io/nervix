@@ -41,15 +41,15 @@ use nervix_vm::{
 };
 
 use crate::{
-    emitter_execution_plan::EmitterExecutionPlan,
+    emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan},
     registry::{
         error::{
             ConnectorDeclarationIssue, ConnectorDurationSetting, EnvelopeValueSite,
             IngestorPayloadReadSite, OtelMappingIssue, OtelMappingSection, OtelMappingSignal,
             RateLimitMeasureIssue, RegistryError,
         },
+        ingestor_delivery::IngestorDelivery,
         validation::{
-            branching::relay_declared_branch_schema,
             expression::{
                 LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
                 program_uses_header_reads, rewrite_lookup_hash_map_program,
@@ -58,6 +58,7 @@ use crate::{
                 expression_contains_nondeterministic_or_side_effect_call,
                 referenced_materialized_stream_bindings,
             },
+            parametrization::relay_branch_schema,
             processor::{ModelValidationContext, validate_where_program_for_internal_schemas},
             schema::{
                 arrow_schema_for_internal_schema, readonly_binding_for_internal_schema,
@@ -188,86 +189,11 @@ pub(in crate::registry) fn validate_ingestor_source(
         validate_client_ingest_mode(&source.mode, invalid)?;
     }
     if let Some(acknowledgement) = ingestor.input.transport_acknowledgement() {
-        validate_transport_delivery(domain, identifier, acknowledgement)?;
-    }
-    Ok(())
-}
-
-impl ConnectorDurationSetting {
-    /// Checks a duration without reading a clock: the shared deadline bound fits every
-    /// monotonic timer Nervix schedules, including the first batch's gather deadline.
-    fn parse(
-        self,
-        value: &str,
-        domain: &DomainName,
-        node: &nervix_models::NodeRef,
-    ) -> error_stack::Result<std::time::Duration, RegistryError> {
-        let invalid = |issue| RegistryError::InvalidConnectorDeclaration {
-            domain: domain.clone(),
-            node: node.clone(),
-            issue,
-        };
-        let duration = parse_duration_text(value).change_context_lazy(|| {
-            invalid(ConnectorDeclarationIssue::InvalidDuration {
-                setting: self,
-                value: value.to_string(),
-            })
-        })?;
-        if duration.is_zero() && self != Self::BatchTimeout {
-            return Err(Report::new(invalid(
-                ConnectorDeclarationIssue::ZeroDuration { setting: self },
-            )));
+        IngestorDelivery {
+            domain,
+            name: &ingestor.name,
         }
-        if duration > ClientDeadline::LONGEST {
-            return Err(Report::new(invalid(
-                ConnectorDeclarationIssue::UnschedulableDuration { setting: self },
-            )));
-        }
-        Ok(duration)
-    }
-}
-
-/// The acknowledgement view is shared by every transport entity, so no connector-specific
-/// mode table or duration parser is needed at the registry boundary.
-fn validate_transport_delivery(
-    domain: &DomainName,
-    identifier: &ModelName,
-    acknowledgement: nervix_models::IngestAcknowledgement<'_>,
-) -> error_stack::Result<(), RegistryError> {
-    use nervix_models::IngestAcknowledgement;
-
-    let node = nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, identifier.clone());
-
-    let retry = match acknowledgement {
-        IngestAcknowledgement::Unacknowledged => return Ok(()),
-        IngestAcknowledgement::Request { timeout, .. } => {
-            ConnectorDurationSetting::AckTimeout.parse(timeout, domain, &node)?;
-            return Ok(());
-        }
-        IngestAcknowledgement::Sequential { timeout, retry } => {
-            ConnectorDurationSetting::AckTimeout.parse(timeout, domain, &node)?;
-            retry
-        }
-        IngestAcknowledgement::Parallel {
-            batch_timeout,
-            timeout,
-            retry,
-            ..
-        } => {
-            ConnectorDurationSetting::BatchTimeout.parse(batch_timeout, domain, &node)?;
-            ConnectorDurationSetting::AckTimeout.parse(timeout, domain, &node)?;
-            retry
-        }
-    };
-    let backoff = ConnectorDurationSetting::RetryBackoff.parse(&retry.backoff, domain, &node)?;
-    let maximum =
-        ConnectorDurationSetting::RetryMaximum.parse(&retry.max_backoff, domain, &node)?;
-    if maximum < backoff {
-        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
-            domain: domain.clone(),
-            node: node.clone(),
-            issue: ConnectorDeclarationIssue::InvertedRetry,
-        }));
+        .validate(acknowledgement)?;
     }
     Ok(())
 }
@@ -852,7 +778,7 @@ pub(in crate::registry) fn validate_sqs_fifo_group_expression(
         );
     }
     for relay in emitter.from.relays() {
-        let branch = relay_declared_branch_schema(domain, identifier, models, relay)?;
+        let branch = relay_branch_schema(domain, identifier, models, relay)?;
         validate_sqs_fifo_group_value(
             domain,
             identifier,
@@ -873,7 +799,7 @@ fn validate_sqs_fifo_group_value(
     input_schema: &CreateSchema,
     branch: Option<&CreateSchema>,
 ) -> Result<(), Report<RegistryError>> {
-    let target = FieldName::parse("fifo_group").map_err(|error| {
+    let target = FieldName::parse(EmitterOrderingGroupPlan::FIELD).map_err(|error| {
         Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
             identifier: identifier.as_str().to_string(),
@@ -882,7 +808,7 @@ fn validate_sqs_fifo_group_value(
     })?;
     let output_schema = CreateSchema {
         labels: Default::default(),
-        name: SchemaName::parse("fifo_group").map_err(|error| {
+        name: SchemaName::parse(EmitterOrderingGroupPlan::FIELD).map_err(|error| {
             Report::new(RegistryError::InvalidModel {
                 domain: domain.as_str().to_string(),
                 identifier: identifier.as_str().to_string(),
@@ -1246,7 +1172,7 @@ pub(in crate::registry) fn validate_emitter_envelope_expressions(
     }
 
     for relay in emitter.from.relays() {
-        let branch = relay_declared_branch_schema(domain, identifier, models, relay)?;
+        let branch = relay_branch_schema(domain, identifier, models, relay)?;
         if emitter.envelope.partition_from_branch && branch.is_none() {
             return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
                 domain: domain.clone(),

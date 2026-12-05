@@ -24,7 +24,7 @@ Feature: Sensitive data
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -37,9 +37,8 @@ Feature: Sensitive data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -97,8 +96,8 @@ Feature: Sensitive data
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY public_notifications SCHEMA public_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY public_notifications SCHEMA public_notification UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -111,20 +110,18 @@ Feature: Sensitive data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR reveal_notifications FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO public_notifications
         INHERIT user_id, action
         SET secret = leak_sensitive(input.secret)
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION public_notifications_subscription TO public_notifications;
       START;
@@ -164,17 +161,16 @@ Feature: Sensitive data
         secret STRING
       );
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY public_notifications SCHEMA public_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY public_notifications SCHEMA public_notification UNPARAMETRIZED;
 
       CREATE DEDUPLICATOR leak_notifications FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO public_notifications
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -219,7 +215,7 @@ Feature: Sensitive data
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA emitted_notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -232,9 +228,8 @@ Feature: Sensitive data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ CLIENT zeromq_main
@@ -252,7 +247,6 @@ Feature: Sensitive data
         SET secret = input.secret
         <batch_clause>
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands are executed
@@ -264,7 +258,6 @@ Feature: Sensitive data
         SET secret = leak_sensitive(input.secret)
         <batch_clause>
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -24,7 +24,7 @@ fn quotient_branch_program(schema: &Arc<CompiledSchema>) -> CompiledBranchProgra
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )

@@ -1,8 +1,8 @@
-//! Ingestor branch lifecycle and concrete branch execution lanes.
+//! Ingestor branch lifecycle and branch execution lanes.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Route batching, concrete branch instantiation, branch-local FIFO dispatch, and
+//! - **Owns.** Route batching, branch instantiation, branch-local FIFO dispatch, and
 //!   branch TTL and capacity eviction.
 //! - **Depends on.** Validated branch templates, relay boundaries, processors, execution
 //!   admission, domain force-flush generations, node quiesce accounting, and runtime state
@@ -35,7 +35,7 @@ use super::*;
 )]
 const BRANCH_HANDOFF_CAPACITY: usize = 1;
 
-/// How a branched route of an ingestor or a reingestor ends when its owner stops it.
+/// How a parametrized route of an ingestor or a reingestor ends when its owner stops it.
 ///
 /// A route has no time limit of its own: only the operation that stops it does. A planned stop
 /// finishes the work in the route's hands however long that takes, and only an enforced operation
@@ -51,11 +51,11 @@ pub(in crate::runtime) enum RouteStop {
     Now,
 }
 
-/// Why an enforced stop refuses a batch its branched route held or had not taken yet.
+/// Why an enforced stop refuses a batch its parametrized route held or had not taken yet.
 pub(super) const ENFORCED_ROUTE_STOP: &str =
-    "an enforced stop ended the branched route before it delivered this batch";
+    "an enforced stop ended the parametrized route before it delivered this batch";
 
-/// Every way a branched entrypoint fails to take one input into the concrete branch it belongs to,
+/// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
 /// before the input's routes buffer it. The ingestor or reingestor names itself when it reports
 /// the failure, and the acknowledgements of the input fail with it.
 #[derive(Debug, thiserror::Error)]
@@ -76,8 +76,8 @@ pub(super) enum BranchEntrypointError {
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "branch lanes retain the concrete branch while consuming admitted input and \
-                  scheduled ticks"
+        reason = "branch lanes retain the branch while consuming admitted input and scheduled \
+                  ticks"
     )
 )]
 pub(super) struct BranchRuntime {
@@ -89,7 +89,7 @@ pub(super) struct BranchRuntime {
     pub(super) domain_clock: DomainClock,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
@@ -196,25 +196,18 @@ impl Drop for PendingMaterializedBatch {
     }
 }
 
-pub(super) fn internal_processor_error_policies(general: GeneralErrorPolicy) -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Log,
-        general,
-    }
-}
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "branch lanes retain the concrete branch while consuming admitted input and \
-                  scheduled ticks"
+        reason = "branch lanes retain the branch while consuming admitted input and scheduled \
+                  ticks"
     )
 )]
 pub(super) struct BranchExecutionRuntime {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) sender: mpsc::Sender<EntrypointInput>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
     /// How the branch lifecycle task is asked to end; `None` while it runs.
@@ -223,7 +216,7 @@ pub(super) struct BranchExecutionRuntime {
 }
 
 pub(super) struct IngestorRouteRuntime {
-    pub(super) sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) sender: mpsc::Sender<EntrypointInput>,
     /// How the route task is asked to end; `None` while it runs.
     stop: watch::Sender<Option<RouteStop>>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
@@ -241,7 +234,7 @@ pub(super) struct IngestorRouteTask {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
-    pub(super) branch_sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) branch_sender: mpsc::Sender<EntrypointInput>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -263,7 +256,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
     pub(super) runtime_handle: &'a Runtime,
     pub(super) domain: &'a DomainName,
     pub(super) ingestor: &'a IngestorName,
-    pub(super) template: &'a BranchInstanceTemplate,
+    pub(super) template: &'a BranchTemplate,
     pub(super) domain_clock: &'a DomainClock,
 }
 
@@ -276,7 +269,7 @@ struct BranchDispatchCompletion {
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
 
 struct QueuedBranchDispatch {
-    batch: BranchedEntrypointInput,
+    batch: EntrypointInput,
 }
 
 #[derive(Default)]
@@ -284,8 +277,8 @@ struct QueuedBranchDispatch {
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "branch lanes retain the concrete branch while consuming admitted input and \
-                  scheduled ticks"
+        reason = "branch lanes retain the branch while consuming admitted input and scheduled \
+                  ticks"
     )
 )]
 struct BranchDispatchLanes {
@@ -504,8 +497,8 @@ impl BranchRuntime {
             };
             if let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "first installation of this concrete branch restores its materialized placement \
-                 before publishing the retained state",
+                "first installation of this branch restores its materialized placement before \
+                 publishing the retained state",
                 self.runtime
                     .prepare_materialized_stream_restore(&placement, &schema)
             )
@@ -521,8 +514,8 @@ impl BranchRuntime {
             }
             let mut assignment = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "first installation of this concrete branch binds its materialized placement and \
-                 retains the resulting state",
+                "first installation of this branch binds its materialized placement and retains \
+                 the resulting state",
                 self.runtime.replicated_materialized_stream_state(
                     placement,
                     schema,
@@ -740,7 +733,7 @@ impl BranchRuntime {
                 self.runtime.handle_general_error_for_acks(
                     &self.domain,
                     &self.owner.node,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     batch.acks.iter(),
                     // The entrypoint's own route machinery failed, as a processor's internal error.
                     MessageErrorClass::INTERNAL,
@@ -751,7 +744,7 @@ impl BranchRuntime {
                     &self.domain,
                     self.owner.node.kind,
                     &self.owner.node.identifier,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -809,7 +802,7 @@ impl BranchRuntime {
                     &self.domain,
                     processor.kind,
                     &processor.processor,
-                    &processor.error_policies,
+                    &processor.general_error_policy,
                     batch.acks.iter(),
                     &error.change_context(RelayProcessorError::ExecutionTime),
                 );
@@ -948,7 +941,7 @@ impl IngestorRouteTask {
             self.runtime_handle.handle_general_error_for_acks(
                 &self.domain,
                 &NodeRef::new(self.template.branch.owner.node.kind, &self.ingestor),
-                &self.template.branch.error_policies,
+                &self.template.branch.general_error_policy,
                 acks.iter(),
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -960,18 +953,15 @@ impl IngestorRouteTask {
                     &self.domain,
                     self.template.branch.owner.node.kind,
                     &self.ingestor,
-                    &self.template.branch.error_policies,
+                    &self.template.branch.general_error_policy,
                     acks.iter(),
                     error,
                 );
         }
     }
 
-    pub(super) async fn prepare_input(
-        &self,
-        input: BranchedEntrypointInput,
-    ) -> Vec<RelayRecordBatch> {
-        let branches = match prepare_branched_entrypoint_input(
+    pub(super) async fn prepare_input(&self, input: EntrypointInput) -> Vec<RelayRecordBatch> {
+        let branches = match prepare_parametrized_entrypoint_input(
             self.runtime_handle.executor(),
             &self.remote_ack_timing,
             input,
@@ -1039,11 +1029,7 @@ impl IngestorRouteTask {
         }
     }
 
-    pub(super) async fn accept(
-        &mut self,
-        input: BranchedEntrypointInput,
-        domain_clock: &DomainClock,
-    ) {
+    pub(super) async fn accept(&mut self, input: EntrypointInput, domain_clock: &DomainClock) {
         for batch in self.prepare_input(input).await {
             nervix_primitives::task::consume_budget().await;
             let key = batch.key.clone();
@@ -1161,7 +1147,7 @@ impl IngestorRouteTask {
     /// flush indefinitely.
     async fn force_flush(
         &mut self,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         let ready = input.len();
@@ -1182,7 +1168,7 @@ impl IngestorRouteTask {
     /// adding to a buffer that nothing will publish.
     async fn drain_and_flush(
         &mut self,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         input.close();
@@ -1195,7 +1181,7 @@ impl IngestorRouteTask {
 
     /// Refuses, for an enforced stop, every batch this route buffered and every one it has not
     /// taken yet, so nothing it held reaches a branch.
-    async fn refuse_held(&mut self, input: &mut mpsc::Receiver<BranchedEntrypointInput>) {
+    async fn refuse_held(&mut self, input: &mut mpsc::Receiver<EntrypointInput>) {
         input.close();
         while let Some(message) = input.recv().await {
             nervix_primitives::task::consume_budget().await;
@@ -1218,7 +1204,7 @@ impl IngestorRouteTask {
     async fn end(
         &mut self,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         match stop {
@@ -1244,7 +1230,7 @@ impl IngestorRouteTask {
 
     pub(super) async fn run(
         mut self,
-        mut input: mpsc::Receiver<BranchedEntrypointInput>,
+        mut input: mpsc::Receiver<EntrypointInput>,
         mut stop_rx: watch::Receiver<Option<RouteStop>>,
         mut force_flush: DomainForceFlushParticipant,
     ) {
@@ -1395,7 +1381,7 @@ impl IngestorRouteRuntime {
         runtime
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchedEntrypointInput> {
+    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
         self.sender.clone()
     }
 
@@ -1424,7 +1410,7 @@ impl BranchExecutionRuntime {
         nervix::context(
             bounded,
             reason = "the branch lane serializes its own state while consuming admitted input",
-            key = "one concrete branch instance",
+            key = "one branch",
             bound = "one admitted batch, expiry, eviction or tick is processed by its retained \
                      branch owner"
         )
@@ -1432,7 +1418,7 @@ impl BranchExecutionRuntime {
     async fn enqueue_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
         lanes: &mut BranchDispatchLanes,
     ) {
         let BranchExecutionDispatchContext {
@@ -1481,7 +1467,7 @@ impl BranchExecutionRuntime {
                 instances.replace_key(key.clone());
             }
             let instance = if let Some(state) = instances.touch(&key, accepted_at) {
-                GetOrCreateBranchInstance {
+                GetOrCreateBranch {
                     state,
                     created: false,
                 }
@@ -1489,8 +1475,8 @@ impl BranchExecutionRuntime {
                 let incarnation = instances.next_incarnation();
                 let state = match nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "the missing concrete branch is installed once under its branch key and \
-                     incarnation before batch dispatch",
+                    "the missing branch is installed once under its branch key and incarnation \
+                     before batch dispatch",
                     template.instantiate(
                         runtime_handle,
                         domain,
@@ -1517,7 +1503,7 @@ impl BranchExecutionRuntime {
                     }
                 };
                 let state = instances.insert_changed(key.clone(), accepted_at, state);
-                GetOrCreateBranchInstance {
+                GetOrCreateBranch {
                     state,
                     created: true,
                 }
@@ -1525,8 +1511,8 @@ impl BranchExecutionRuntime {
             if instance.created {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "the concrete branch creation transition registers its one metric identity",
-                    runtime_handle.observe_branch_instance_created(
+                    "the branch creation transition registers its one metric identity",
+                    runtime_handle.observe_branch_created(
                         domain,
                         template.parametrizer.as_ref(),
                         &key,
@@ -1539,13 +1525,13 @@ impl BranchExecutionRuntime {
                     "created branch runtime"
                 );
             }
-            if let Some(max_instances) = template.branch_max_instances {
+            if let Some(max_branches) = template.branch_max_branches {
                 let evicted = evict_branch_instance_instances_to_capacity(
                     runtime_handle,
                     domain,
                     ingestor,
                     template,
-                    max_instances,
+                    max_branches,
                     instances,
                 )
                 .await;
@@ -1638,7 +1624,7 @@ impl BranchExecutionRuntime {
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         instances: &mut EntrypointBranches,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
@@ -1658,7 +1644,7 @@ impl BranchExecutionRuntime {
                         ack.no_ack(ENFORCED_ROUTE_STOP.to_string());
                     }
                 }
-                for (_, branch) in instances.instances() {
+                for (_, branch) in instances.branches() {
                     branch.delivery_lifetime.cancel();
                 }
                 lanes.reject_all_queued(ENFORCED_ROUTE_STOP);
@@ -1680,7 +1666,7 @@ impl BranchExecutionRuntime {
         runtime_handle: &Runtime,
         domain: &DomainName,
         ingestor: &IngestorName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         acks: impl IntoIterator<Item = &'a AckSet>,
         error: &Report<C>,
     ) {
@@ -1688,7 +1674,7 @@ impl BranchExecutionRuntime {
             runtime_handle.handle_general_error_for_acks(
                 domain,
                 &NodeRef::new(template.owner.node.kind, ingestor),
-                &template.error_policies,
+                &template.general_error_policy,
                 acks,
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -1699,7 +1685,7 @@ impl BranchExecutionRuntime {
                 domain,
                 template.owner.node.kind,
                 ingestor,
-                &template.error_policies,
+                &template.general_error_policy,
                 acks,
                 error,
             );
@@ -1710,20 +1696,20 @@ impl BranchExecutionRuntime {
         runtime_handle: &Runtime,
         domain: &DomainName,
         ingestor: &IngestorName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         next_deadline: &mut Option<Timestamp>,
         completion: BranchDispatchCompletion,
     ) {
         match completion.result {
             Ok(deadline) => {
-                record_next_branch_instance_branch_deadline(next_deadline, deadline);
+                record_next_entrypoint_branch_deadline(next_deadline, deadline);
             }
             Err(error) => {
                 runtime_handle.handle_internal_processor_error_for_acks(
                     domain,
                     template.owner.node.kind,
                     ingestor,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     completion.acks.iter(),
                     &Report::new(error).change_context(BranchEntrypointError::DispatchTask {
                         branch: BranchScope::from(&completion.key),
@@ -1737,7 +1723,7 @@ impl BranchExecutionRuntime {
     pub(super) async fn dispatch_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
     ) -> Option<Timestamp> {
         let BranchExecutionDispatchContext {
             runtime_handle,
@@ -1792,7 +1778,7 @@ impl BranchExecutionRuntime {
         runtime_handle: Runtime,
         domain: DomainName,
         ingestor: IngestorName,
-        template: BranchInstanceTemplate,
+        template: BranchTemplate,
         expiration_scan_interval: Duration,
     ) -> Arc<Self> {
         // input from ingestor/re-ingestor
@@ -1820,8 +1806,8 @@ impl BranchExecutionRuntime {
         let task = nervix_primitives::task::spawn(async move {
             let domain_clock = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "this task or concrete branch transition attaches its retained domain clock \
-                 before executing in the selected lifetime",
+                "this task or branch transition attaches its retained domain clock before \
+                 executing in the selected lifetime",
                 runtime_handle.bind_domain_clock(&domain)
             ) {
                 Ok(clock) => clock,
@@ -1846,12 +1832,7 @@ impl BranchExecutionRuntime {
             let mut last_persisted_lru_lsm = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "task startup restores one branch lifecycle generation before accepting batches",
-                restore_branch_instance_lru_snapshot(
-                    &runtime_handle,
-                    &domain,
-                    &template,
-                    &mut instances,
-                )
+                restore_branch_lru_snapshot(&runtime_handle, &domain, &template, &mut instances,)
             )
             .await
             {
@@ -1866,14 +1847,14 @@ impl BranchExecutionRuntime {
                     0
                 }
             };
-            if let Some(max_instances) = template.branch_max_instances {
+            if let Some(max_branches) = template.branch_max_branches {
                 drop(
                     evict_branch_instance_instances_to_capacity(
                         &runtime_handle,
                         &domain,
                         &ingestor,
                         &template,
-                        max_instances,
+                        max_branches,
                         &mut instances,
                     )
                     .await,
@@ -1898,7 +1879,7 @@ impl BranchExecutionRuntime {
                 }
             };
             let mut next_branch_deadline =
-                tick_due_branch_instance_branches(&restored_snapshot, &instances).await;
+                tick_due_entrypoint_branches(&restored_snapshot, &instances).await;
             let ownership_entity = DomainNodeRef::node_in(
                 domain.clone(),
                 template.owner.node.kind,
@@ -1965,7 +1946,7 @@ impl BranchExecutionRuntime {
                         nervix::lifecycle_call,
                         "explicit checkpoint cadence or terminal teardown captures one branch \
                          lifecycle generation; the record path does not invoke it",
-                        persist_branch_instance_lru_snapshot(
+                        persist_branch_lru_snapshot(
                             &runtime_handle,
                             &domain,
                             &template,
@@ -1988,7 +1969,7 @@ impl BranchExecutionRuntime {
                     && next_branch_deadline.is_some_and(|deadline| deadline <= now)
                 {
                     next_branch_deadline =
-                        tick_due_branch_instance_branches(&snapshot, &instances).await;
+                        tick_due_entrypoint_branches(&snapshot, &instances).await;
                     did_scheduled_work = true;
                 }
                 if did_scheduled_work {
@@ -2021,7 +2002,7 @@ impl BranchExecutionRuntime {
                             checkpoint_requests_open = false;
                             continue;
                         };
-                        let result = nervix_primitives::expect_lint!(nervix::lifecycle_call, "the admitted checkpoint command captures one branch lifecycle generation", checkpoint_branch_instance_lru_snapshot(
+                        let result = nervix_primitives::expect_lint!(nervix::lifecycle_call, "the admitted checkpoint command captures one branch lifecycle generation", checkpoint_branch_lru_snapshot(
                             &runtime_handle,
                             &domain,
                             &template,
@@ -2138,7 +2119,7 @@ impl BranchExecutionRuntime {
                 nervix::lifecycle_call,
                 "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
                  generation; the record path does not invoke it",
-                persist_branch_instance_lru_snapshot(
+                persist_branch_lru_snapshot(
                     &runtime_handle,
                     &domain,
                     &template,
@@ -2155,8 +2136,8 @@ impl BranchExecutionRuntime {
             }
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "terminal source teardown ends the exact retained concrete branch lifetimes",
-                shutdown_all_branch_instance_instances(
+                "terminal source teardown ends the exact retained branch lifetimes",
+                shutdown_all_entrypoint_branches(
                     &runtime_handle,
                     &domain,
                     &ingestor,
@@ -2188,7 +2169,7 @@ impl BranchExecutionRuntime {
         })?
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchedEntrypointInput> {
+    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
         self.sender.clone()
     }
 
@@ -2220,7 +2201,7 @@ impl BranchExecutionRuntime {
                 warn!(
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
-                    "branched ingestor task was cancelled"
+                    "parametrized ingestor task was cancelled"
                 );
             }
             Err(error) => {
@@ -2228,7 +2209,7 @@ impl BranchExecutionRuntime {
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
                     error = %error,
-                    "branched ingestor task join failed"
+                    "parametrized ingestor task join failed"
                 );
             }
         }
@@ -2236,18 +2217,18 @@ impl BranchExecutionRuntime {
 }
 
 /// The branch lane can end delivery before it waits to take the branch's state lock.
-pub(super) struct BranchInstanceRuntime {
+pub(super) struct BranchLaneRuntime {
     pub(super) delivery_lifetime: CancellationToken,
     pub(super) state: Mutex<BranchRuntime>,
 }
 
-impl BranchInstanceRuntime {
+impl BranchLaneRuntime {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
             reason = "the retained branch serializes access to its own execution state",
-            key = "one concrete branch instance",
+            key = "one branch",
             bound = "one admitted dispatch, tick, checkpoint or retirement holds the branch state"
         )
     )]
@@ -2260,14 +2241,14 @@ impl BranchInstanceRuntime {
     }
 }
 
-type EntrypointBranches = BranchInstanceRegistry<Option<BranchKey>, BranchInstanceRuntime>;
+type EntrypointBranches = BranchRegistry<Option<BranchKey>, BranchLaneRuntime>;
 
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         bounded,
         reason = "the branch lane serializes its own state while consuming admitted input",
-        key = "one concrete branch instance",
+        key = "one branch",
         bound = "one admitted batch, expiry, eviction or tick is processed by its retained branch \
                  owner"
     )
@@ -2276,7 +2257,7 @@ pub(super) async fn expire_branch_instance_instances(
     runtime: &Runtime,
     domain: &DomainName,
     ingestor: &IngestorName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     now: Timestamp,
     expiration_after: Duration,
     instances: &mut EntrypointBranches,
@@ -2292,8 +2273,8 @@ pub(super) async fn expire_branch_instance_instances(
     for (key, state) in instances.expire(now, expiration_after) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the concrete branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_instance_removed(
+            "the branch ending or detach transition withdraws its exact metric identity",
+            runtime.observe_branch_removed(
                 domain,
                 template.parametrizer.as_ref(),
                 &key,
@@ -2307,7 +2288,7 @@ pub(super) async fn expire_branch_instance_instances(
             domain = domain.as_str(),
             ingestor = ingestor.as_str(),
             scope = %BranchScope::from(&key),
-            "expired branched processor root"
+            "expired parametrized processor root"
         );
         expired_keys.push(key);
     }
@@ -2319,7 +2300,7 @@ pub(super) async fn expire_branch_instance_instances(
     nervix::context(
         bounded,
         reason = "the branch lane serializes its own state while consuming admitted input",
-        key = "one concrete branch instance",
+        key = "one branch",
         bound = "one admitted batch, expiry, eviction or tick is processed by its retained branch \
                  owner"
     )
@@ -2328,8 +2309,8 @@ pub(super) async fn evict_branch_instance_instances_to_capacity(
     runtime: &Runtime,
     domain: &DomainName,
     ingestor: &IngestorName,
-    template: &BranchInstanceTemplate,
-    max_instances: NonZeroUsize,
+    template: &BranchTemplate,
+    max_branches: NonZeroUsize,
     instances: &mut EntrypointBranches,
 ) -> Vec<Option<BranchKey>> {
     #[cfg_attr(
@@ -2340,11 +2321,11 @@ pub(super) async fn evict_branch_instance_instances_to_capacity(
         )
     )]
     let mut evicted_keys = Vec::new();
-    for (key, state) in instances.evict_lru_to_capacity(max_instances) {
+    for (key, state) in instances.evict_lru_to_capacity(max_branches) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the concrete branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_instance_removed(
+            "the branch ending or detach transition withdraws its exact metric identity",
+            runtime.observe_branch_removed(
                 domain,
                 template.parametrizer.as_ref(),
                 &key,
@@ -2358,7 +2339,7 @@ pub(super) async fn evict_branch_instance_instances_to_capacity(
             domain = domain.as_str(),
             ingestor = ingestor.as_str(),
             scope = %BranchScope::from(&key),
-            max_instances,
+            max_branches,
             "evicted branch runtime by lru"
         );
         evicted_keys.push(key);
@@ -2374,7 +2355,7 @@ pub(super) async fn evict_branch_instance_instances_to_capacity(
                   explicit lifetime boundary"
     )
 )]
-pub(super) async fn shutdown_all_branch_instance_instances(
+pub(super) async fn shutdown_all_entrypoint_branches(
     runtime: &Runtime,
     domain: &DomainName,
     ingestor: &IngestorName,
@@ -2382,7 +2363,7 @@ pub(super) async fn shutdown_all_branch_instance_instances(
     instances: &mut EntrypointBranches,
 ) {
     for (key, state) in instances.drain() {
-        runtime.observe_branch_instance_removed(domain, parametrizer, &key, None);
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
         drop(state);
         debug!(
             domain = domain.as_str(),
@@ -2396,7 +2377,7 @@ pub(super) async fn shutdown_all_branch_instance_instances(
 pub(super) fn branch_lru_placement(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
 ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
     runtime.state_placement_for_unit(
         domain,
@@ -2416,16 +2397,16 @@ pub(super) fn branch_lru_placement(
                   explicit lifetime boundary"
     )
 )]
-pub(super) async fn restore_branch_instance_lru_snapshot(
+pub(super) async fn restore_branch_lru_snapshot(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut EntrypointBranches,
 ) -> error_stack::Result<u64, BranchLruSnapshotError> {
     /// One branch the lifecycle names, built and not installed yet.
     struct RestoredBranch {
-        lifetime: BranchInstanceSnapshotEntry<Option<BranchKey>>,
-        state: BranchInstanceRuntime,
+        lifetime: BranchSnapshotEntry<Option<BranchKey>>,
+        state: BranchLaneRuntime,
     }
 
     let placement = branch_lru_placement(runtime, domain, template)
@@ -2456,11 +2437,7 @@ pub(super) async fn restore_branch_instance_lru_snapshot(
     }
     for branch in restored {
         let lifetime = branch.lifetime;
-        runtime.observe_branch_instance_created(
-            domain,
-            template.parametrizer.as_ref(),
-            &lifetime.key,
-        );
+        runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &lifetime.key);
         instances.insert_restored(
             lifetime.key,
             lifetime.last_ingestion,
@@ -2484,11 +2461,11 @@ pub(super) async fn restore_branch_instance_lru_snapshot(
                   explicit lifetime boundary"
     )
 )]
-fn checkpoint_branch_instance_lru_snapshot<V>(
+fn checkpoint_branch_lru_snapshot<V>(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
-    instances: &BranchInstanceRegistry<Option<BranchKey>, V>,
+    template: &BranchTemplate,
+    instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
     let placement = branch_lru_placement(runtime, domain, template).change_context_lazy(|| {
         OwnershipHandoffError::StatePlacement {
@@ -2517,11 +2494,11 @@ fn checkpoint_branch_instance_lru_snapshot<V>(
                   explicit lifetime boundary"
     )
 )]
-pub(super) fn persist_branch_instance_lru_snapshot<V>(
+pub(super) fn persist_branch_lru_snapshot<V>(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
-    instances: &BranchInstanceRegistry<Option<BranchKey>, V>,
+    template: &BranchTemplate,
+    instances: &BranchRegistry<Option<BranchKey>, V>,
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
@@ -2552,11 +2529,11 @@ pub(super) fn persist_branch_instance_lru_snapshot<V>(
                   one branch lifetime begins"
     )
 )]
-pub(super) fn publish_branch_instance_lru_snapshot<V>(
+pub(super) fn publish_branch_lru_snapshot<V>(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
-    instances: &BranchInstanceRegistry<Option<BranchKey>, V>,
+    template: &BranchTemplate,
+    instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
@@ -2575,12 +2552,12 @@ pub(super) fn publish_branch_instance_lru_snapshot<V>(
     nervix::context(
         bounded,
         reason = "the branch lane serializes its own state while consuming admitted input",
-        key = "one concrete branch instance",
+        key = "one branch",
         bound = "one admitted batch, expiry, eviction or tick is processed by its retained branch \
                  owner"
     )
 )]
-pub(super) async fn tick_due_branch_instance_branches(
+pub(super) async fn tick_due_entrypoint_branches(
     snapshot: &DomainExecutionSnapshot,
     instances: &EntrypointBranches,
 ) -> Option<Timestamp> {
@@ -2593,7 +2570,7 @@ pub(super) async fn tick_due_branch_instance_branches(
         {
             branch.tick(snapshot).await;
         }
-        record_next_branch_instance_branch_deadline(&mut next, branch.next_deadline());
+        record_next_entrypoint_branch_deadline(&mut next, branch.next_deadline());
     }
     next
 }
@@ -2602,11 +2579,11 @@ pub(super) async fn tick_due_branch_instance_branches(
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "branch lanes retain the concrete branch while consuming admitted input and \
-                  scheduled ticks"
+        reason = "branch lanes retain the branch while consuming admitted input and scheduled \
+                  ticks"
     )
 )]
-pub(super) fn record_next_branch_instance_branch_deadline(
+pub(super) fn record_next_entrypoint_branch_deadline(
     next: &mut Option<Timestamp>,
     candidate: Option<Timestamp>,
 ) {
@@ -2626,7 +2603,7 @@ pub(super) async fn flush_branch_junction(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         output_routes,
         materialized_values,
         execution_now,
@@ -2637,7 +2614,7 @@ pub(super) async fn flush_branch_junction(
             node_kind,
             entity_kind: ModelKind::Junction,
             processor,
-            error_policies,
+            general_error_policy,
             materialized_state: ProcessorMaterializedState::Admitted(materialized_values),
             execution_now,
         },

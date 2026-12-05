@@ -85,6 +85,8 @@ class ObservationTests(unittest.TestCase):
             {"kind": "NervixCluster", "spec": {
                 "image": "ghcr.io/nervix-io/nervix:debian-latest", "replicas": 3,
                 "initialClusterParameters": {"replicaCount": 2},
+                "nodeTags": {"pool": "general", "zone": "local"},
+                "nodes": [{"name": "node-2", "tags": {"pool": "analytics", "role": "data jobs"}}],
                 "storage": "20Gi", "resources": {"memoryLimit": "3Gi"},
                 "localAccess": {"enabled": True, "bootstrapGrpcNodePort": 31390},
             }},
@@ -98,6 +100,50 @@ class ObservationTests(unittest.TestCase):
             with self.subTest(items=items):
                 with self.assertRaisesRegex(ValueError, "exactly one NervixCluster"):
                     deployment.with_server_image("\n".join(json.dumps(item) for item in items), IMAGE)
+
+    def test_expected_tags_follow_the_shipped_example_and_preserve_other_common_tags(self) -> None:
+        cluster = {"kind": "NervixCluster", "spec": {
+            "replicas": 3, "initialClusterParameters": {"replicaCount": 2},
+            "nodeTags": {"pool": "general", "zone": "local"},
+            "nodes": [{"name": "node-2", "tags": {"pool": "analytics", "role": "data jobs"}}],
+        }}
+        manifest = deployment.with_server_image(json.dumps(cluster), IMAGE)
+        self.assertEqual(deployment.example_node_tags(manifest), {
+            "node-1": {"pool": "general", "zone": "local"},
+            "node-2": {"pool": "analytics", "role": "data jobs", "zone": "local"},
+            "node-3": {"pool": "general", "zone": "local"},
+        })
+        cluster["spec"]["nodes"] = []
+        manifest = deployment.with_server_image(json.dumps(cluster), IMAGE)
+        with self.assertRaisesRegex(ValueError, "override"):
+            deployment.example_node_tags(manifest)
+
+    def test_node_tags_require_exact_committed_values_on_every_live_node(self) -> None:
+        expected = {
+            "node-1": {"pool": "general"},
+            "node-2": {"pool": "analytics", "role": "data jobs"},
+            "node-3": {"pool": "general"},
+        }
+        nodes = [
+            {"name": node, "live": True, "record": {"tags": tags.copy()}}
+            for node, tags in expected.items()
+        ]
+        self.assertTrue(deployment.node_tags_match(json.dumps({"nodes": nodes[::-1]}), expected))
+        changes = [
+            lambda rows: rows.pop(),
+            lambda rows: rows.append(copy.deepcopy(rows[0])),
+            lambda rows: rows[1].update(live=False),
+            lambda rows: rows[1].update(name="node-4"),
+            lambda rows: rows[1].update(record=None),
+            lambda rows: rows[1]["record"]["tags"].pop("role"),
+            lambda rows: rows[1]["record"]["tags"].update(pool="general"),
+            lambda rows: rows[2]["record"]["tags"].update(role="data jobs"),
+        ]
+        for change in changes:
+            changed = copy.deepcopy(nodes)
+            change(changed)
+            self.assertFalse(deployment.node_tags_match(json.dumps({"nodes": changed}), expected), changed)
+        self.assertFalse(deployment.node_tags_match("command failed", expected))
 
     def test_the_shipped_example_must_request_two_state_replicas(self) -> None:
         for parameters in ({}, {"replicaCount": 0}, {"replicaCount": True}, {"replicaCount": "2"}):
@@ -171,6 +217,21 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_public_tag_observation_uses_show_nodes_and_keeps_the_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
+            expected = {"node-1": {"pool": "general"}}
+            document = {"nodes": [{"name": "node-1", "live": True, "record": {"tags": expected["node-1"]}}]}
+            output = json.dumps(document)
+            with mock.patch.object(check, "command", side_effect=[
+                subprocess.CompletedProcess([], 1, output, "remote command failed"),
+                subprocess.CompletedProcess([], 0, output, ""),
+            ]) as command:
+                self.assertFalse(check.public_node_tags(IMAGE, "http://nervix:31390", "before-restart", expected))
+                self.assertTrue(check.public_node_tags(IMAGE, "http://nervix:31390", "after-restart", expected))
+            self.assertEqual(command.call_args.args[-2:], ("--command", "SHOW NODES FORMAT JSON;"))
+            self.assertEqual((check.output / "node-tags-after-restart.json").read_text(), output)
+
     def test_policy_observations_pin_the_first_complete_revision_and_keep_failures(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
@@ -214,6 +275,13 @@ class ControllerTests(unittest.TestCase):
             check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", Path(directory), Path(directory) / "report")
             calls = []
             replaced = False
+            common_tags = {"pool": "general", "zone": "local"}
+            second_node_tags = {"pool": "analytics", "role": "data jobs"}
+            expected_tags = {
+                "node-1": common_tags,
+                "node-2": common_tags | second_node_tags,
+                "node-3": common_tags,
+            }
 
             def command(*args, **_kwargs):
                 nonlocal replaced
@@ -236,7 +304,9 @@ class ControllerTests(unittest.TestCase):
                     output = "c" * 40
                 elif "--dry-run=client" in args:
                     output = json.dumps({"kind": "NervixCluster", "spec": {
-                        "image": "server:current", "initialClusterParameters": {"replicaCount": 2}}})
+                        "image": "server:current", "replicas": 3, "initialClusterParameters": {"replicaCount": 2},
+                        "nodeTags": common_tags, "nodes": [{"name": "node-2", "tags": second_node_tags}],
+                    }})
                 elif "nervixcluster/nervix" in args:
                     output = json.dumps({"status": {"initializationPhase": "initialized"}})
                 elif "pods" in args and args[-1] == "json":
@@ -257,6 +327,11 @@ class ControllerTests(unittest.TestCase):
                 elif args[:2] == ("docker", "run"):
                     if args[-1] == "DESCRIBE CLUSTER;":
                         output = policy_description()
+                    elif args[-1] == "SHOW NODES FORMAT JSON;":
+                        output = json.dumps({"nodes": [
+                            {"name": node, "live": True, "record": {"tags": tags}}
+                            for node, tags in expected_tags.items()
+                        ]})
                     else:
                         output = "[raft]\nraft.current_leader: node-1\n"
                         output += "\n".join(f"- node-{i} [voter] endpoint-{i}" for i in range(1, 4))
@@ -276,8 +351,10 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(identity["server"], IMAGE)
             self.assertEqual(identity["operator"], OPERATOR_IMAGE)
             commands = [args for args in calls if args[:2] == ("docker", "run")]
-            self.assertEqual([args[-1] for args in commands], ["SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;",
-                                                            "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;"])
+            self.assertEqual([args[-1] for args in commands], [
+                "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",
+                "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",
+            ])
             for cli in commands:
                 self.assertIn(IMAGE, cli)
                 self.assertIn("/usr/local/bin/nervix-cli", cli)
@@ -286,6 +363,7 @@ class ControllerTests(unittest.TestCase):
             policy = json.loads((check.output / "replica-policy.json").read_text())
             self.assertEqual(policy, {"replica_count": 2, "revision": 7,
                                       "bootstrap_pod_uid": "before-0", "volume_claim_uid": "claim"})
+            self.assertEqual(json.loads((check.output / "expected-node-tags.json").read_text()), expected_tags)
             self.assertEqual(calls[-1], ("minikube", "delete", "-p", check.profile))
             helm, = [args for args in calls if args[0] == "helm"]
             self.assertIn("image.tag=latest@sha256:" + "b" * 64, helm)

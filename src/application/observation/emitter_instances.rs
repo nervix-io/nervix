@@ -25,8 +25,8 @@ use nervix_interconnect::{
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse, RemoteOperationFailure,
 };
 use nervix_models::{
-    ClusterNodeName, CreateEmitter, DomainName, DomainSchedule, EmitterName, ModelKind, ModelName,
-    NodeRef, ResolvedParametrizerPartitions, ScheduledNode, Unit, UnitKind,
+    ClusterNodeName, CreateEmitter, DomainName, EmitterName, ModelKind, ModelName, NodeRef,
+    NodeSchedule, ResolvedParametrizerPartitions, ScheduledDomain, Unit, UnitKind,
 };
 
 use super::super::{
@@ -50,21 +50,22 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         emitter: &CreateEmitter,
-        scheduled_domain: &DomainSchedule,
-        node: &ScheduledNode,
+        scheduled_domain: &ScheduledDomain,
+        node: &NodeSchedule,
     ) -> Vec<EmitterInstanceSummary> {
         let partitions = Self::emitter_input_partitions(emitter, scheduled_domain);
-        let unit_count: u64 = node.units.len().arch_into();
+        let units = &node.placement.units;
+        let unit_count: u64 = units.len().arch_into();
         let Some(count) = NonZeroU64::new(unit_count) else {
             return Vec::new();
         };
-        let mut summaries = Vec::with_capacity(node.units.len());
-        for unit in node.units.keys() {
+        let mut summaries = Vec::with_capacity(units.len());
+        for unit in units.keys() {
             nervix_primitives::task::consume_budget().await;
             let UnitKind::Instance(index) = unit.kind() else {
                 continue;
             };
-            let owner = node.unit_execution_node(*unit).cloned();
+            let owner = node.placed().unit_execution_node(*unit).cloned();
             let served = match partitions {
                 Some(partitions) => partitions.units_served_by(index, count),
                 None => Vec::new(),
@@ -84,25 +85,26 @@ impl SessionServiceImpl {
     /// inputs that share one branch, so the first input's partitions are every input's.
     fn emitter_input_partitions(
         emitter: &CreateEmitter,
-        scheduled_domain: &DomainSchedule,
+        scheduled_domain: &ScheduledDomain,
     ) -> Option<ResolvedParametrizerPartitions> {
         let Some(relay) = emitter.from.relays().first() else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
         let Some(relay) = scheduled_domain
+            .schedule
             .nodes
             .get(&NodeRef::new(ModelKind::Relay, relay))
         else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        let Some(branching) = &relay.resolved_branching else {
+        let Some(parametrization) = &relay.resolved_parametrization else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        if branching.is_awaiting_topology() {
+        if parametrization.is_awaiting_topology() {
             None
         } else {
             Some(
-                branching
+                parametrization
                     .partitions()
                     .unwrap_or(ResolvedParametrizerPartitions::ONE),
             )

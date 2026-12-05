@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use cucumber::{given, when};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::CpuClass;
+use nervix_execution::CpuSemaphore;
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     net::TcpListener,
@@ -45,8 +45,8 @@ async fn responsive_handoff_peer(world: &mut ScenarioWorld, idle: String) {
     world.websocket_handoff_peer = Some(HandoffPeer::start(listener));
 }
 
-/// Releasing in Drop keeps a failed observation from leaving the cluster's extension workers
-/// parked during teardown. Each node belongs to this one scenario.
+/// Releasing in Drop keeps a failed observation from leaving the cluster's data-path permits held
+/// during teardown. Each node belongs to this one scenario.
 struct HeldDecoders {
     faults: FaultInjection,
     nodes: Vec<ClusterNodeName>,
@@ -75,10 +75,10 @@ async fn hold_payload_handoff(world: &mut ScenarioWorld) {
     for node in &held.nodes {
         timeout(
             Duration::from_secs(60),
-            held.faults.occupy_execution(node, CpuClass::Extension),
+            held.faults.occupy_semaphore(node, CpuSemaphore::DataPath),
         )
         .await
-        .assured("the decoder's extension workers are occupied within the fixture budget");
+        .assured("the decoder's data-path permits are held within the fixture budget");
     }
     let peer = world
         .websocket_handoff_peer
@@ -96,7 +96,7 @@ async fn hold_payload_handoff(world: &mut ScenarioWorld) {
             held.faults
                 .executor_on(node)
                 .snapshot()
-                .cpu_class(CpuClass::Extension)
+                .semaphore(CpuSemaphore::DataPath)
                 .waiting
                 > 0
         });

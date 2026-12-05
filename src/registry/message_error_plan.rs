@@ -1,8 +1,10 @@
-//! Message-error route decisions for one installed domain revision.
+//! Error arm decisions for one installed domain revision.
 //!
 //! Layer: decisions.
-//! - **Owns.** Selecting error routes, resolving their source, partial-output, destination, branch
-//!   and flush contracts, and lowering ordered SET assignments from validated scheduled Models.
+//! - **Owns.** The arms of every route and emitter in the order an error is offered to them, the
+//!   scopes their programs read, the destination, branch and flush contracts of what they send, and
+//!   the lowering of their `WHERE` conditions and ordered `SET` assignments from validated
+//!   scheduled Models.
 //! - **Depends on.** Vocabulary Models, the domain activation plan and the VM frontend.
 //! - **Must not know.** Runtime delivery tasks, node-local VM bindings or relay services.
 
@@ -14,12 +16,13 @@
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CodecName, DomainName, FlushPolicy, IngestorInput, MessageErrorPolicy, Model, NodeRef,
-    ProcessorOutputs, RelayName, ResolvedBranching, RouteConstruction, ScheduledNodes, SchemaName,
+    Assignment, CodecName, DomainName, ErrorArm, ErrorArmAction, ErrorArmPosition, ErrorArms,
+    ErrorClassSelector, Expression, FlushPolicy, IngestorInput, Model, NodeRef, ProcessorOutputs,
+    RelayName, ResolvedParametrization, RouteConstruction, ScheduledNodes, SchemaName,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
-    SemanticScopePolicy, lower_route_construction,
+    FrontendResult, SemanticScopePolicy, lower_route_construction,
     program::{Program, SpannedNode},
 };
 use thiserror::Error;
@@ -27,11 +30,24 @@ use thiserror::Error;
 use super::DomainActivationPlan;
 use crate::runtime_schema::CompiledSchema;
 
+/// The list of error arms an error is offered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ErrorArmsSite {
+    /// The arms of one of the node's routes, by its index among those the node declares.
+    Route(usize),
+    /// The arms an emitter writes, which has no routes.
+    Emitter,
+}
+
+/// One `SEND TO` an error arm writes: the list the arm stands in, its position there, and where
+/// the action stands among the arm's, counted from zero.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MessageErrorRouteKey {
     pub(crate) domain: DomainName,
     pub(crate) node: NodeRef,
-    pub(crate) source_route: Option<RelayName>,
+    pub(crate) site: ErrorArmsSite,
+    pub(crate) arm: ErrorArmPosition,
+    pub(crate) action: usize,
     pub(crate) error_relay: RelayName,
 }
 
@@ -41,7 +57,7 @@ pub(crate) struct MessageErrorCompileSchemas {
     pub(crate) left: Option<Arc<CompiledSchema>>,
     pub(crate) right: Option<Arc<CompiledSchema>>,
     pub(crate) partial_output: Option<Arc<CompiledSchema>>,
-    pub(crate) current_branching: ResolvedBranching,
+    pub(crate) current_parametrization: ResolvedParametrization,
     pub(crate) allow_header_reads: bool,
 }
 
@@ -52,45 +68,91 @@ impl Default for MessageErrorCompileSchemas {
             left: None,
             right: None,
             partial_output: None,
-            current_branching: ResolvedBranching::unbranched(),
+            current_parametrization: ResolvedParametrization::unparametrized(),
             allow_header_reads: false,
         }
     }
 }
 
+/// What one `SEND TO` constructs and where it delivers it.
 #[derive(Debug, Clone)]
 pub(crate) struct MessageErrorRouteSpec {
     pub(crate) key: MessageErrorRouteKey,
     pub(crate) program: SpannedNode<Program>,
     pub(crate) output_schema: Arc<CompiledSchema>,
-    pub(crate) target_branching: ResolvedBranching,
-    pub(crate) compile_schemas: MessageErrorCompileSchemas,
+    pub(crate) target_parametrization: ResolvedParametrization,
     pub(crate) flush_policy: Option<FlushPolicy>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ErrorArmActionSpec {
+    /// Boxed because the route's compiled program would otherwise size every action like one.
+    SendTo(Box<MessageErrorRouteSpec>),
+    Log,
+    Drop,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ErrorArmSpec {
+    pub(crate) class: ErrorClassSelector,
+    pub(crate) condition: Option<SpannedNode<Program>>,
+    /// What the arm does, in the order it does it.
+    pub(crate) actions: Vec<ErrorArmActionSpec>,
+    /// Whether the row counts as failed after the arm ran.
+    pub(crate) rethrows: bool,
+}
+
+/// The arms of one route or emitter, in the order an error is offered to them.
+#[derive(Debug, Clone)]
+pub(crate) struct ErrorArmsSpec {
+    pub(crate) node: NodeRef,
+    pub(crate) site: ErrorArmsSite,
+    /// The scopes every program of the list reads.
+    pub(crate) scopes: MessageErrorCompileSchemas,
+    pub(crate) arms: Vec<ErrorArmSpec>,
+}
+
+/// Every list of a domain revision that holds an arm.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MessageErrorRouteSpecs {
-    pub(crate) routes: Vec<MessageErrorRouteSpec>,
+pub(crate) struct ErrorArmsSpecs {
+    pub(crate) lists: Vec<ErrorArmsSpec>,
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum MessageErrorPlanError {
-    #[error("{node:?} message-error route reads missing relay '{relay}'")]
+    #[error("{node:?} error arms read missing relay '{relay}'")]
     RelayNotFound { node: NodeRef, relay: RelayName },
-    #[error("{node:?} message-error route reads missing codec '{codec}'")]
+    #[error("{node:?} error arms read missing codec '{codec}'")]
     CodecNotFound { node: NodeRef, codec: CodecName },
-    #[error("{node:?} message-error route reads missing client input schema '{schema}'")]
+    #[error("{node:?} error arms read missing client input schema '{schema}'")]
     ClientSchemaNotFound { node: NodeRef, schema: SchemaName },
-    #[error("{node:?} message-error route has no {scope} input relay")]
+    #[error("{node:?} error arms have no {scope} input relay")]
     InputNotDeclared { node: NodeRef, scope: &'static str },
-    #[error("{node:?} message-error SET to relay '{relay}' is invalid")]
-    InvalidSet { node: NodeRef, relay: RelayName },
+    #[error("the SET of {node:?} error arm {arm} to relay '{relay}' is invalid")]
+    InvalidSet {
+        node: NodeRef,
+        arm: ErrorArmPosition,
+        relay: RelayName,
+    },
+    #[error("the WHERE of {node:?} error arm {arm} is invalid")]
+    InvalidWhere {
+        node: NodeRef,
+        arm: ErrorArmPosition,
+    },
 }
 
 struct MessageErrorPlanContext<'a> {
     domain: &'a DomainName,
     activation: &'a DomainActivationPlan,
-    routes: Vec<MessageErrorRouteSpec>,
+    lists: Vec<ErrorArmsSpec>,
+}
+
+/// One list of arms of a node, and the flush contract its sends inherit.
+#[derive(Clone, Copy)]
+struct PlannedArms<'a> {
+    node: &'a NodeRef,
+    site: ErrorArmsSite,
+    flush_policy: Option<&'a FlushPolicy>,
 }
 
 impl MessageErrorPlanContext<'_> {
@@ -121,7 +183,7 @@ impl MessageErrorPlanContext<'_> {
         Ok(codec_plan.schema.clone())
     }
 
-    /// The schema an emitter's error route reads as `partial_output`: the record its route builds,
+    /// The schema an emitter's error arms read as `partial_output`: the record its route builds,
     /// which is its codec's for a codec body and its output schema for a client consumer emitter.
     /// An emitter whose route builds no record offers none.
     fn emitter_partial_output_schema(
@@ -184,48 +246,110 @@ impl MessageErrorPlanContext<'_> {
         &self,
         node: &NodeRef,
         relay: Option<&RelayName>,
-    ) -> Result<ResolvedBranching, Report<MessageErrorPlanError>> {
+    ) -> Result<ResolvedParametrization, Report<MessageErrorPlanError>> {
         match relay {
-            Some(relay) => Ok(self.relay(node, relay)?.branching.clone()),
-            None => Ok(ResolvedBranching::unbranched()),
+            Some(relay) => Ok(self.relay(node, relay)?.parametrization.clone()),
+            None => Ok(ResolvedParametrization::unparametrized()),
         }
     }
 
-    fn add_route(
-        &mut self,
-        node: &NodeRef,
-        source_route: Option<&RelayName>,
-        policy: &MessageErrorPolicy,
-        schemas: MessageErrorCompileSchemas,
-        flush_policy: Option<&FlushPolicy>,
-    ) -> Result<(), Report<MessageErrorPlanError>> {
-        let MessageErrorPolicy::Dlq { relay, assignments } = policy else {
-            return Ok(());
-        };
+    /// What one `SEND TO` of the arm at `position` constructs, as its action `action`.
+    fn send_to(
+        &self,
+        list: PlannedArms<'_>,
+        position: ErrorArmPosition,
+        action: usize,
+        relay: &RelayName,
+        assignments: &[Assignment],
+    ) -> Result<MessageErrorRouteSpec, Report<MessageErrorPlanError>> {
+        let PlannedArms {
+            node,
+            site,
+            flush_policy,
+        } = list;
         let target = self.relay(node, relay)?;
         let program = lower_route_construction(
             &RouteConstruction {
-                assignments: assignments.clone(),
+                assignments: assignments.to_vec(),
                 ..RouteConstruction::default()
             },
             SemanticScopePolicy::read_write("error_output", "error_output"),
         )
-        .change_context(MessageErrorPlanError::InvalidSet {
+        .change_context_lazy(|| MessageErrorPlanError::InvalidSet {
             node: node.clone(),
+            arm: position,
             relay: relay.clone(),
         })?;
-        self.routes.push(MessageErrorRouteSpec {
+        Ok(MessageErrorRouteSpec {
             key: MessageErrorRouteKey {
                 domain: self.domain.clone(),
                 node: node.clone(),
-                source_route: source_route.cloned(),
+                site,
+                arm: position,
+                action,
                 error_relay: relay.clone(),
             },
             program,
             output_schema: target.schema.clone(),
-            target_branching: target.branching.clone(),
-            compile_schemas: schemas,
+            target_parametrization: target.parametrization.clone(),
             flush_policy: flush_policy.cloned(),
+        })
+    }
+
+    fn arm(
+        &self,
+        list: PlannedArms<'_>,
+        position: ErrorArmPosition,
+        arm: &ErrorArm,
+    ) -> Result<ErrorArmSpec, Report<MessageErrorPlanError>> {
+        let condition = match &arm.where_clause {
+            Some(condition) => {
+                Some(lower_error_condition(condition).change_context_lazy(|| {
+                    MessageErrorPlanError::InvalidWhere {
+                        node: list.node.clone(),
+                        arm: position,
+                    }
+                })?)
+            }
+            None => None,
+        };
+        let mut actions = Vec::new();
+        for (index, action) in arm.actions().enumerate() {
+            actions.push(match action {
+                ErrorArmAction::SendTo { relay, assignments } => {
+                    let route = self.send_to(list, position, index, relay, assignments)?;
+                    ErrorArmActionSpec::SendTo(Box::new(route))
+                }
+                ErrorArmAction::Log => ErrorArmActionSpec::Log,
+                ErrorArmAction::Drop => ErrorArmActionSpec::Drop,
+            });
+        }
+        Ok(ErrorArmSpec {
+            class: arm.class,
+            condition,
+            actions,
+            rethrows: arm.body.rethrows(),
+        })
+    }
+
+    fn add_arms(
+        &mut self,
+        list: PlannedArms<'_>,
+        arms: &ErrorArms,
+        scopes: MessageErrorCompileSchemas,
+    ) -> Result<(), Report<MessageErrorPlanError>> {
+        if arms.is_empty() {
+            return Ok(());
+        }
+        let mut planned = Vec::with_capacity(arms.len());
+        for (position, arm) in arms.numbered() {
+            planned.push(self.arm(list, position, arm)?);
+        }
+        self.lists.push(ErrorArmsSpec {
+            node: list.node.clone(),
+            site: list.site,
+            scopes,
+            arms: planned,
         });
         Ok(())
     }
@@ -236,22 +360,38 @@ impl MessageErrorPlanContext<'_> {
         outputs: &ProcessorOutputs,
         schemas: MessageErrorCompileSchemas,
     ) -> Result<(), Report<MessageErrorPlanError>> {
-        for output in outputs.outputs() {
+        for (index, output) in outputs.outputs().enumerate() {
             let mut route_schemas = schemas.clone();
             route_schemas.partial_output = Some(self.relay(node, &output.relay)?.schema.clone());
-            self.add_route(
-                node,
-                Some(&output.relay),
-                &output.message_error_policy,
+            self.add_arms(
+                PlannedArms {
+                    node,
+                    site: ErrorArmsSite::Route(index),
+                    flush_policy: output.flush_policy.as_ref(),
+                },
+                &output.error_arms,
                 route_schemas,
-                output.flush_policy.as_ref(),
             )?;
         }
         Ok(())
     }
 }
 
-impl MessageErrorRouteSpecs {
+/// Lowers the `WHERE` of an error arm, which names every scope it reads: no field is readable
+/// without its scope, because an error has no default one.
+pub(in crate::registry) fn lower_error_condition(
+    condition: &Expression,
+) -> FrontendResult<SpannedNode<Program>> {
+    lower_route_construction(
+        &RouteConstruction {
+            where_clause: Some(condition.clone()),
+            ..RouteConstruction::default()
+        },
+        SemanticScopePolicy::unavailable(),
+    )
+}
+
+impl ErrorArmsSpecs {
     pub(crate) fn from_scheduled_nodes(
         domain: &DomainName,
         nodes: &ScheduledNodes,
@@ -260,7 +400,7 @@ impl MessageErrorRouteSpecs {
         let mut context = MessageErrorPlanContext {
             domain,
             activation,
-            routes: Vec::new(),
+            lists: Vec::new(),
         };
         for (node, scheduled) in nodes {
             let mut schemas = MessageErrorCompileSchemas::default();
@@ -272,66 +412,77 @@ impl MessageErrorRouteSpecs {
                 }
                 Model::Reingestor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Junction(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Deduplicator(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Reorderer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WindowProcessor(model) => {
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Generator(model) => {
-                    schemas.current_branching =
+                    schemas.current_parametrization =
                         context.branch_from(node, Some(&model.materialized_relay))?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Inferencer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WasmProcessor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Correlator(model) => {
                     schemas.left = Some(context.input(node, model.left.first(), "left")?);
                     schemas.right = Some(context.input(node, model.right.first(), "right")?);
-                    schemas.current_branching = context.branch_from(node, model.left.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.left.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Emitter(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     schemas.partial_output = context.emitter_partial_output_schema(node, model)?;
-                    context.add_route(
-                        node,
-                        None,
-                        &model.error_policies.message,
+                    context.add_arms(
+                        PlannedArms {
+                            node,
+                            site: ErrorArmsSite::Emitter,
+                            flush_policy: Some(&model.flush_policy),
+                        },
+                        &model.error_arms,
                         schemas,
-                        Some(&model.flush_policy),
                     )?;
                 }
                 _ => {}
             }
         }
         Ok(Self {
-            routes: context.routes,
+            lists: context.lists,
         })
     }
 }
@@ -346,8 +497,9 @@ mod tests {
 
     use super::*;
     use crate::registry::test_fixtures::{
-        codec, deduplicator, emitter, ingestor, junction, reingestor, relay, schema,
-        unbranched_correlator, unplaced_schedule, wasm_processor, window_processor, wire_schema,
+        codec, deduplicator, emitter, error_arms, ingestor, junction, reingestor, relay, schema,
+        unparametrized_correlator, unplaced_schedule, wasm_processor, window_processor,
+        wire_schema,
     };
 
     fn named<N>(raw: &str) -> N
@@ -373,15 +525,13 @@ mod tests {
             .expect("test sources name explicit resource versions")
     }
 
-    fn with_dlq(mut model: Model) -> Model {
-        let policy = MessageErrorPolicy::Dlq {
-            relay: named("errors"),
-            assignments: nervix_plexus::parse_route_construction(
-                "SET value = error.class, operation = error.operation",
-            )
-            .expect("error assignments should parse")
-            .assignments,
-        };
+    /// Two arms: one that logs the limits its condition holds for and rethrows, and one that sends
+    /// every other error to `errors`.
+    fn with_error_arms(mut model: Model) -> Model {
+        let arms = error_arms(
+            "ON LIMIT ERROR WHERE error.node = 'other' LOG RETHROW ON ANY ERROR DROP SEND TO \
+             errors SET value = error.class, operation = error.operation",
+        );
         let outputs = match &mut model {
             Model::Ingestor(node) => &mut node.output_routes,
             Model::Reingestor(node) => &mut node.output_routes,
@@ -394,12 +544,12 @@ mod tests {
             Model::WasmProcessor(node) => &mut node.output_routes,
             Model::Correlator(node) => &mut node.output_routes,
             Model::Emitter(node) => {
-                node.error_policies.message = policy;
+                node.error_arms = arms;
                 return model;
             }
-            _ => panic!("test model must own message errors"),
+            _ => panic!("test model must write error arms"),
         };
-        outputs.routes[0].message_error_policy = policy;
+        outputs.routes[0].error_arms = arms;
         model
     }
 
@@ -423,89 +573,126 @@ mod tests {
             relay("events", "payload"),
             relay("out", "payload"),
             relay("errors", "error_payload"),
-            with_dlq(ingestor("source", "out", "json", "broker")),
-            with_dlq(reingestor("repeat", "events", "out", &[])),
-            with_dlq(junction("join", &["events"], "out")),
-            with_dlq(deduplicator("dedup", "events", "out", "input.value", "10m")),
-            with_dlq(window_processor(
+            with_error_arms(ingestor("source", "out", "json", "broker")),
+            with_error_arms(reingestor("repeat", "events", "out", &[])),
+            with_error_arms(junction("join", &["events"], "out")),
+            with_error_arms(deduplicator("dedup", "events", "out", "input.value", "10m")),
+            with_error_arms(window_processor(
                 "window",
                 "events",
                 "out",
                 "SET value = FIRST(input.value)",
             )),
-            with_dlq(wasm_processor("wasm", "events", "out")),
-            with_dlq(unbranched_correlator(
+            with_error_arms(wasm_processor("wasm", "events", "out")),
+            with_error_arms(unparametrized_correlator(
                 "correlate",
                 "events",
                 "events",
                 "out",
             )),
-            with_dlq(emitter("emitter", "events", "json", "broker")),
-            with_dlq(parsed_model(
+            with_error_arms(emitter("emitter", "events", "json", "broker")),
+            with_error_arms(parsed_model(
                 "CREATE CLIENT CONSUMER EMITTER app_output FROM events TO SCHEMA payload MODE ACK \
                  SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT ALL BATCH \
-                 MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL \
-                 ERROR LOG;",
+                 MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
             )),
-            with_dlq(parsed_model(
-                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s UNBRANCHED \
-                 TO out INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            with_error_arms(parsed_model(
+                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s \
+                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE;",
             )),
-            with_dlq(parsed_model(
-                "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms UNBRANCHED \
-                 TO out SET value = relay_state.events.value FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            with_error_arms(parsed_model(
+                "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms \
+                 UNPARAMETRIZED TO out SET value = relay_state.events.value FLUSH IMMEDIATE;",
             )),
-            with_dlq(parsed_model(
+            with_error_arms(parsed_model(
                 "CREATE INFERENCER infer FROM events USING RESOURCE model VERSION 1 FILE \
                  'model.onnx' WORKING MEMORY RELEASED INPUTS { \"features\" DENSE TENSOR<F32>[1] \
-                 = input.value } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } UNBRANCHED TO \
-                 out SET value = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                 = input.value } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } UNPARAMETRIZED \
+                 TO out SET value = score FLUSH IMMEDIATE;",
             )),
         ];
-        // The planner only needs the route declarations and activation surfaces of these current
-        // Models; external clients and processor resources are bound by their own owners.
-        let nodes = unplaced_schedule(models);
+        // The planner only needs the arms, route declarations and activation surfaces of these
+        // current Models; external clients and processor resources are bound by their own owners.
+        let nodes = unplaced_schedule(models).schedule.nodes;
         let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
             .expect("the fixture surfaces resolve");
         (domain, nodes, activation)
     }
 
+    /// The one record the second arm of the fixture's lists sends.
+    fn sent(list: &ErrorArmsSpec) -> &MessageErrorRouteSpec {
+        assert_eq!(list.arms.len(), 2);
+        let [ErrorArmActionSpec::Drop, ErrorArmActionSpec::SendTo(route)] =
+            list.arms[1].actions.as_slice()
+        else {
+            panic!("the second arm drops and then sends");
+        };
+        route
+    }
+
     #[test]
-    fn plans_every_error_route_owner_with_ordered_assignments_and_scopes() {
+    fn plans_the_arms_of_every_owner_in_order_with_their_scopes() {
         let (domain, nodes, activation) = fixture();
-        let plans = MessageErrorRouteSpecs::from_scheduled_nodes(&domain, &nodes, &activation)
-            .expect("every owner should have a route plan");
-        assert_eq!(plans.routes.len(), 12);
-        for route in &plans.routes {
+        let plans = ErrorArmsSpecs::from_scheduled_nodes(&domain, &nodes, &activation)
+            .expect("every owner's arms should be planned");
+        assert_eq!(plans.lists.len(), 12);
+        for list in &plans.lists {
+            assert!(list.scopes.partial_output.is_some());
+            let [limits, _] = list.arms.as_slice() else {
+                panic!("both arms should be planned");
+            };
+            assert_eq!(
+                limits.class,
+                ErrorClassSelector::Class(nervix_models::MessageErrorClass::LIMIT)
+            );
+            let condition = limits
+                .condition
+                .as_ref()
+                .expect("the first arm has a condition");
+            assert!(condition.inner.filter.is_some());
+            assert!(condition.inner.set.is_empty());
+            assert!(matches!(
+                limits.actions.as_slice(),
+                [ErrorArmActionSpec::Log]
+            ));
+            assert!(limits.rethrows);
+
+            assert_eq!(list.arms[1].class, ErrorClassSelector::Any);
+            assert!(list.arms[1].condition.is_none());
+            assert!(!list.arms[1].rethrows);
+            let route = sent(list);
             assert_eq!(route.program.inner.set.len(), 2);
+            assert_eq!(route.key.node, list.node);
+            assert_eq!(route.key.site, list.site);
+            assert_eq!(route.key.arm, ErrorArmPosition::of_index(1));
+            assert_eq!(route.key.action, 1);
             assert_eq!(route.key.error_relay, named::<RelayName>("errors"));
-            assert!(route.compile_schemas.partial_output.is_some());
-            match route.key.node.kind {
+            match list.node.kind {
                 ModelKind::Ingestor => {
-                    assert!(route.compile_schemas.input.is_some());
-                    assert!(route.key.source_route.is_some());
+                    assert!(list.scopes.input.is_some());
+                    assert_eq!(list.site, ErrorArmsSite::Route(0));
                 }
                 ModelKind::Correlator => {
-                    assert!(route.compile_schemas.left.is_some());
-                    assert!(route.compile_schemas.right.is_some());
-                    assert!(route.compile_schemas.input.is_none());
+                    assert!(list.scopes.left.is_some());
+                    assert!(list.scopes.right.is_some());
+                    assert!(list.scopes.input.is_none());
                 }
                 ModelKind::Emitter => {
-                    assert!(route.compile_schemas.input.is_some());
-                    assert!(route.key.source_route.is_none());
+                    assert!(list.scopes.input.is_some());
+                    assert_eq!(list.site, ErrorArmsSite::Emitter);
                 }
                 ModelKind::WindowProcessor | ModelKind::Generator => {
-                    assert!(route.compile_schemas.input.is_none());
+                    assert!(list.scopes.input.is_none());
                 }
-                _ => assert!(route.compile_schemas.input.is_some()),
+                _ => assert!(list.scopes.input.is_some()),
             }
         }
         let source = plans
-            .routes
+            .lists
             .iter()
-            .find(|route| route.key.node.identifier == named::<ModelName>("source"))
-            .expect("the ingestor route is planned");
-        let targets = source
+            .find(|list| list.node.identifier == named::<ModelName>("source"))
+            .expect("the ingestor's arms are planned");
+        let targets = sent(source)
             .program
             .inner
             .set
@@ -514,14 +701,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(targets, ["value", "operation"]);
         // A client consumer emitter's route builds its output schema's record, which its error
-        // route reads as partial_output, as a codec emitter's reads its codec's record.
+        // arms read as partial_output, as a codec emitter's read its codec's record.
         let consumer = plans
-            .routes
+            .lists
             .iter()
-            .find(|route| route.key.node.identifier == named::<ModelName>("app_output"))
-            .expect("the client consumer emitter's route is planned");
+            .find(|list| list.node.identifier == named::<ModelName>("app_output"))
+            .expect("the client consumer emitter's arms are planned");
         let partial_output = consumer
-            .compile_schemas
+            .scopes
             .partial_output
             .as_ref()
             .expect("a client consumer emitter offers its output record");
@@ -533,6 +720,46 @@ mod tests {
                 .expect("the output schema is active")
                 .arrow_schema()
         );
+    }
+
+    #[test]
+    fn two_routes_to_one_relay_keep_their_own_arms() {
+        let (domain, mut nodes, activation) = fixture();
+        let node = nodes
+            .get_mut(&NodeRef::new(
+                ModelKind::Junction,
+                named::<ModelName>("join"),
+            ))
+            .expect("the junction is scheduled");
+        let Model::Junction(junction) = node.config.as_mut() else {
+            panic!("the scheduled node is a junction");
+        };
+        let repeated = junction.output_routes.routes[0].clone();
+        junction.output_routes.routes.push(repeated);
+        let mut unhandled = junction.output_routes.routes[0].clone();
+        unhandled.error_arms = ErrorArms::NONE;
+        junction.output_routes.routes.insert(1, unhandled);
+        let plans = ErrorArmsSpecs::from_scheduled_nodes(&domain, &nodes, &activation)
+            .expect("every owner's arms should be planned");
+        let mut sites = Vec::new();
+        let mut keys = Vec::new();
+        for list in &plans.lists {
+            if list.node.identifier == named::<ModelName>("join") {
+                sites.push(list.site);
+                keys.push(sent(list).key.clone());
+            }
+        }
+        assert_eq!(sites, [ErrorArmsSite::Route(0), ErrorArmsSite::Route(2)]);
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn a_condition_reads_no_field_without_its_scope() {
+        let condition =
+            |text: &str| nervix_plexus::parse_expression(text).expect("the test condition parses");
+        assert!(lower_error_condition(&condition("error.class = 'limit'")).is_ok());
+        assert!(lower_error_condition(&condition("input.value = 'a'")).is_ok());
+        assert!(lower_error_condition(&condition("value = 'a'")).is_err());
     }
 
     #[test]
@@ -549,9 +776,8 @@ mod tests {
             panic!("the scheduled node is a junction");
         };
         junction.from.from.clear();
-        let error =
-            MessageErrorRouteSpecs::from_scheduled_nodes(&domain, &missing_input, &activation)
-                .expect_err("a missing input must fail planning");
+        let error = ErrorArmsSpecs::from_scheduled_nodes(&domain, &missing_input, &activation)
+            .expect_err("a missing input must fail planning");
         assert!(matches!(
             error.current_context(),
             MessageErrorPlanError::InputNotDeclared { .. }
@@ -571,9 +797,8 @@ mod tests {
             panic!("the fixture ingestor reads a transport");
         };
         transport.codec = named("unknown_codec");
-        let error =
-            MessageErrorRouteSpecs::from_scheduled_nodes(&domain, &missing_codec, &activation)
-                .expect_err("a missing codec must fail planning");
+        let error = ErrorArmsSpecs::from_scheduled_nodes(&domain, &missing_codec, &activation)
+            .expect_err("a missing codec must fail planning");
         assert!(matches!(
             error.current_context(),
             MessageErrorPlanError::CodecNotFound { .. }

@@ -50,9 +50,9 @@ CREATE SCHEMA sensor_branch (
 
 CREATE PARAMETRIZER by_sensor SCHEMA sensor_branch TTL 10m;
 
-CREATE RELAY readings SCHEMA observed_reading BRANCHED BY by_sensor CAPACITY 1;
+CREATE RELAY readings SCHEMA observed_reading PARAMETRIZED BY by_sensor CAPACITY 1;
 
-CREATE RELAY rejected_readings SCHEMA rejected_reading UNBRANCHED CAPACITY 1;
+CREATE RELAY rejected_readings SCHEMA rejected_reading UNPARAMETRIZED CAPACITY 1;
 
 CREATE CLIENT PRODUCER INGESTOR simulated_readings
   FROM SCHEMA reading MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s ON QUIESCE SUSPEND
@@ -61,9 +61,9 @@ CREATE CLIENT PRODUCER INGESTOR simulated_readings
     INHERIT ALL
     SET admitted_at = now(),
         timestamp_source = 'at'
-    BRANCHED BY by_sensor SET sensor = message.sensor
+    PARAMETRIZED BY by_sensor SET sensor = message.sensor
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
+    ON ANY ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   ON GENERAL ERROR LOG;
 
 CREATE CLIENT PRODUCER INGESTOR live_readings
@@ -73,9 +73,9 @@ CREATE CLIENT PRODUCER INGESTOR live_readings
     INHERIT ALL
     SET admitted_at = now(),
         timestamp_source = 'now'
-    BRANCHED BY by_sensor SET sensor = message.sensor
+    PARAMETRIZED BY by_sensor SET sensor = message.sensor
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
+    ON ANY ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   ON GENERAL ERROR LOG;
 
 CREATE CLIENT CONSUMER EMITTER observed_readings
@@ -86,7 +86,6 @@ CREATE CLIENT CONSUMER EMITTER observed_readings
   INHERIT ALL
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE CLIENT CONSUMER EMITTER rejection_notices
@@ -97,7 +96,6 @@ CREATE CLIENT CONSUMER EMITTER rejection_notices
   INHERIT ALL
   BATCH MAX MESSAGES 64 MAX SIZE 64KiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

@@ -72,7 +72,7 @@ pub(super) enum InferencerAdmissionError {
 pub(super) struct InferencerAdmission<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,
     pub(super) resource_version: u64,
@@ -85,7 +85,7 @@ pub(super) struct InferencerAdmission<'a> {
 }
 
 /// Messages of the admitted batch that a route-independent step refused, each with the error its
-/// routes' message-error policies receive.
+/// routes' error arms receive.
 struct RejectedRow {
     row: usize,
     error: RaisedMessageError,
@@ -125,7 +125,7 @@ impl processor_output::ProcessorOutputErrorSource for AdmittedInputRows<'_> {
 
 impl inferencer::MessageRefusal {
     /// The value-free error a message the model run refused alone carries to its routes'
-    /// message-error policies. No native diagnostic and no tensor value is copied into it.
+    /// error arms. No native diagnostic and no tensor value is copied into it.
     fn message_error(self, execution_now: Timestamp) -> RaisedMessageError {
         let (class, message) = match self {
             Self::Input => (
@@ -425,7 +425,7 @@ impl<'a> InferencerAdmission<'a> {
                 node_kind: ModelKind::Inferencer,
                 entity_kind: ModelKind::Inferencer,
                 processor: self.processor,
-                error_policies: self.error_policies,
+                general_error_policy: self.general_error_policy,
                 materialized_state: ProcessorMaterializedState::Admitted(self.materialized_values),
                 execution_now: self.execution_now,
             },
@@ -446,8 +446,8 @@ impl<'a> InferencerAdmission<'a> {
         }
     }
 
-    /// Hand a message one step refused to every route's message-error policy, each with its own
-    /// share of the message's acknowledgement. Without routes the message is complete.
+    /// Offer a message one step refused to every route's error arms, each with its own share of the
+    /// message's acknowledgement. Without routes the message is complete.
     async fn reject(
         &self,
         batch: &RelayRecordBatch,
@@ -475,7 +475,7 @@ impl<'a> InferencerAdmission<'a> {
             shares.push(acks.attached());
         }
         shares.push(acks);
-        for (output, share) in self.output_routes.routes.iter().zip(shares) {
+        for (route, share) in shares.into_iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             self.branch
                 .runtime
@@ -484,8 +484,7 @@ impl<'a> InferencerAdmission<'a> {
                     domain: &self.branch.domain,
                     node_kind: ModelKind::Inferencer,
                     node: self.processor,
-                    source_route: Some(&output.relay),
-                    policy: &output.message_error_policy,
+                    arms: Some(ErrorArmsSite::Route(route)),
                     message: RelayMessage {
                         key: batch.key.clone(),
                         record: record.clone(),
@@ -513,7 +512,7 @@ impl<'a> InferencerAdmission<'a> {
                 &self.branch.domain,
                 ModelKind::Inferencer,
                 self.processor,
-                self.error_policies,
+                self.general_error_policy,
                 acks,
                 error,
             );

@@ -29,7 +29,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
     Envelope, InterconnectRequest, JoinProgress, JoinRefusal, JoinTerms, PoolClass,
-    RelayAdmissionStatus, RelayDelivery, RelayPayload, RelayPayloadKind, Transport, TransportError,
+    RelayAdmissionStatus, RelayDelivery, RelayPayload, Transport, TransportError,
     TransportIdentity, TransportOptions,
     observation::ConnectionDirection,
     tests::{
@@ -280,11 +280,11 @@ fn routed_delivery(channel: u8, registrar: &ClusterNodeName) -> RelayPayload {
             channel_incarnation: [channel; 16],
             sequence: 0,
         },
-        kind: RelayPayloadKind::Routed,
+        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unbranched,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
             .expect("the test relay body should fit its budget"),

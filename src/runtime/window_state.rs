@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The immutable window snapshot codec, bounded Arrow and typed snapshot sections,
-//!   and restoration against a concrete branch lifetime.
+//!   and restoration against a branch lifetime.
 //! - **Depends on.** The shared replicated branch-state owner, window accumulator plans, Arrow
 //!   row views, and the bulk executor.
 //! - **Must not know.** Plexus text, connector protocols, control-plane transactions, or ACK state.
@@ -19,7 +19,9 @@ use std::io::Write as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{
+    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
+};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -29,8 +31,8 @@ use super::{
     RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore, WindowAccumulatorPlan,
     WindowProcessorError, WindowProcessorState,
     materialized_snapshot::{
-        MaterializedGeneration, MaterializedGenerationRecord, RestoredMaterializedSnapshot,
-        RestoredRows, SealedContainerPieces, SealedSource, decode_aligned_rkyv,
+        ContainerOpening, MaterializedGeneration, MaterializedGenerationRecord,
+        RestoredMaterializedSnapshot, RestoredRows, SealedContainerPieces, decode_aligned_rkyv,
     },
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
@@ -118,7 +120,7 @@ pub(super) enum WindowSnapshotError {
     Decode { section: WindowSnapshotSection },
     #[error("window snapshot is invalid: {issue}")]
     Invalid { issue: WindowSnapshotIssue },
-    #[error("window snapshot exceeded the bulk memory allowance")]
+    #[error("the window snapshot's memory was not admitted")]
     Admission,
     #[error("window snapshot bulk execution failed")]
     Execution,
@@ -449,7 +451,7 @@ async fn encode_window_processor_snapshot_within(
     revision: u64,
     executor: &Executor,
 ) -> Result<Vec<u8>, Report<WindowSnapshotError>> {
-    // An empty forced-recovery checkpoint has no concrete branch lifetime. The nested Arrow
+    // An empty forced-recovery checkpoint has no branch lifetime. The nested Arrow
     // container requires a numeric generation, but the outer `None` makes restore return before
     // those empty sections are opened; only the outer typed incarnation selects behavior.
     let branch_generation = snapshot.incarnation.unwrap_or_default();
@@ -784,7 +786,7 @@ impl WindowCheckpointPieces {
                 .change_context(WindowSnapshotError::Execution)?;
         }
         pieces
-            .concatenate()
+            .concatenate(executor)
             .await
             .change_context(WindowSnapshotError::Execution)
     }
@@ -851,6 +853,67 @@ pub(super) async fn decode_window_processor_snapshot(
     Ok(Some(decoded.snapshot))
 }
 
+/// What the rows of a stored window's two Arrow sections keep of the state-read class once they are
+/// open, read in place from the sections' frames.
+struct WindowOpening {
+    input: ContainerOpening,
+    arguments: ContainerOpening,
+}
+
+/// The state-read memory a window reopens within: what the rows of each of its sections keep.
+struct WindowShares {
+    input: Reservation,
+    arguments: Reservation,
+}
+
+impl WindowOpening {
+    fn of_sections(
+        executor: &Executor,
+        input: &[u8],
+        arguments: &[u8],
+    ) -> Result<Self, Report<WindowSnapshotError>> {
+        let input = ContainerOpening::of_container(executor, input, RestoredRows::Window)
+            .change_context(WindowSnapshotError::Decode {
+                section: WindowSnapshotSection::Input,
+            })?;
+        let arguments = ContainerOpening::of_container(executor, arguments, RestoredRows::Window)
+            .change_context(WindowSnapshotError::Decode {
+            section: WindowSnapshotSection::Arguments,
+        })?;
+        Ok(Self { input, arguments })
+    }
+
+    /// Wait for what both sections keep as one charge, while the window holds nothing of the class.
+    ///
+    /// A window that took one section's share and then waited for the other's would hold the room
+    /// other windows wait for while it waits behind them, and none of them would ever reopen. A
+    /// window the whole class could not hold is refused at once, since no wait could grant it.
+    async fn admit(
+        &self,
+        executor: &Executor,
+    ) -> Result<WindowShares, Report<WindowSnapshotError>> {
+        let input = self
+            .input
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let arguments = self
+            .arguments
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let window = input
+            .checked_add(arguments)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        let share = executor
+            .reserve(MemoryClass::StateRead, window)
+            .await
+            .change_context(WindowSnapshotError::Admission)?;
+        let (input, arguments) = share
+            .split(input)
+            .change_context(WindowSnapshotError::Admission)?;
+        Ok(WindowShares { input, arguments })
+    }
+}
+
 /// Retains decoded input and argument admission while an observer holds their Arrow views.
 pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) snapshot: WindowProcessorStateSnapshot,
@@ -862,8 +925,13 @@ pub(in crate::runtime) struct AdmittedWindowSnapshot {
 /// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs waiting for
 /// places on the bulk workers.
 ///
+/// The rows of both sections keep their state-read memory until the window is dropped, and the
+/// opening takes it as one share before it opens either section. So any number of windows reopen
+/// beside each other in a class that holds one of them. An operation within an allowance of the
+/// class draws that share from the allowance.
+///
 /// A processor task's restore decodes through an executor handle that tells the task while it
-/// waits, and the task answers its commands meanwhile.
+/// waits, for memory or for a worker, and the task answers its commands meanwhile.
 pub(in crate::runtime) async fn decode_window_processor_layout(
     payload: &[u8],
     executor: &Executor,
@@ -874,21 +942,25 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
     let header = &layout.header;
     let input = &payload[layout.input.clone()];
     let arguments = &payload[layout.arguments.clone()];
-    let mut input = RestoredMaterializedSnapshot::open(
+    let opening = WindowOpening::of_sections(executor, input, arguments)?;
+    let shares = opening.admit(executor).await?;
+    let mut input = RestoredMaterializedSnapshot::open_window(
         executor,
         schemas.input,
-        SealedSource::borrowed(executor, input),
-        RestoredRows::Window,
+        input,
+        opening.input,
+        shares.input,
     )
     .await
     .change_context(WindowSnapshotError::Decode {
         section: WindowSnapshotSection::Input,
     })?;
-    let mut arguments = RestoredMaterializedSnapshot::open(
+    let mut arguments = RestoredMaterializedSnapshot::open_window(
         executor,
         schemas.arguments,
-        SealedSource::borrowed(executor, arguments),
-        RestoredRows::Window,
+        arguments,
+        opening.arguments,
+        shares.arguments,
     )
     .await
     .change_context(WindowSnapshotError::Decode {
@@ -964,7 +1036,8 @@ impl ReplicatedWindowProcessorState {
     }
 
     /// Build the live window a branch task owns from the window published last, opening a sealed
-    /// window on `executor`, whose decoding jobs wait for places on the bulk workers.
+    /// window on `executor`, whose decoding jobs wait for places on the bulk workers. The rows of a
+    /// window reopened this way give their state-read memory back once they are the live window's.
     pub(super) async fn restore_state(
         &self,
         plan: &WindowAccumulatorPlan,
@@ -990,9 +1063,7 @@ impl ReplicatedWindowProcessorState {
                     WindowSnapshotLifetime::Branch(incarnation),
                 )
                 .await
-                .map_err(|error| {
-                    Report::new(WindowProcessorError::RestoreSnapshotEntry).attach_printable(error)
-                })?;
+                .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
                 let Some(decoded) = decoded else {
                     self.generations.mark_live_dirty();
                     return Ok(WindowProcessorState::new(plan, incarnation));
@@ -1145,6 +1216,13 @@ impl BranchSnapshotCodec for WindowSnapshotCodec {
         Ok(Some(revision))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod restore_tests;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -1448,7 +1526,7 @@ mod tests {
                 .assured("the generated row has its declared schema")
         }
 
-        /// A window of `rows` unbranched rows sharing one input and one argument batch, admitted at
+        /// A window of `rows` unparametrized rows sharing one input and one argument batch, admitted at
         /// consecutive sequences from 100 in branch lifetime `incarnation`.
         fn window_of(&self, rows: usize, incarnation: u64) -> WindowProcessorStateSnapshot {
             use meticulous::ResultExt as _;
@@ -1702,11 +1780,14 @@ mod tests {
                 Ok(Some(restored)) => restored,
                 Ok(None) => return,
                 Err(report) => {
+                    // A damaged header can declare more rows than the node's state-read memory
+                    // could ever hold, which is refused before either section is opened.
                     assert!(
                         matches!(
                             report.current_context(),
                             WindowSnapshotError::Decode { .. }
                                 | WindowSnapshotError::Invalid { .. }
+                                | WindowSnapshotError::Admission
                         ),
                         "{report:?}"
                     );
@@ -1918,7 +1999,7 @@ mod tests {
         use nervix_arbitrary::{Arbitrary, Domain};
 
         let fixture = WindowSnapshotFixture::checkpoint();
-        for branched in [false, true] {
+        for parametrized in [false, true] {
             nervix_primitives::task::consume_budget().await;
             let mut identity_groups = None;
             let mut column_groups = None;
@@ -1932,7 +2013,7 @@ mod tests {
                     192,
                     96,
                     u8::from(padded),
-                    u8::from(branched),
+                    u8::from(parametrized),
                 ];
                 let mut arbitrary = Arbitrary::new(&seed, Domain::Vocabulary);
                 let case = WindowCheckpointCase::generated(arbitrary.entropy());

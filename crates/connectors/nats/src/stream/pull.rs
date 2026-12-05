@@ -1,13 +1,18 @@
 //! The pull a NATS STREAM ingestor instance reads its durable consumer's deliveries through.
 //!
 //! Layer: engines and infrastructure.
+//!
 //! - **Owns.** One instance's connection, the inbox its pull requests deliver to, the pull request
-//!   outstanding on it, gathering a requested batch with its physical deadline and cancellation
-//!   handover, a transport failure deferred until every gathered delivery has reached the host,
-//!   the acknowledgement and negative acknowledgement of a delivery, and returning what is in
-//!   transit when the instance lets its pull go.
-//! - **Depends on.** The connector read contract, the primitive clock and channels, and the
-//!   `async-nats` core client, pull consumer and acknowledgement encoding.
+//!   outstanding on it within the consumer's `MaxRequestBatch` and `MaxRequestExpires`, gathering a
+//!   requested batch with its physical deadline and cancellation handover, a transport failure
+//!   deferred until every gathered delivery has reached the host, the acknowledgement and negative
+//!   acknowledgement of a delivery as requests the server answers, the end of a wait on the
+//!   server's refusal of a step, and returning what is in transit when the instance lets its pull
+//!   go, within the client's `timeout_ms` or until its connection is lost.
+//! - **Depends on.** The connector contract's read and deadline types, the stream ingestor's
+//!   messages, positions and errors, the crate's reading of its server's refusals, the recovery
+//!   classes, `error-stack`, the primitives boundary's clock and channels, and the `async-nats`
+//!   core client, pull consumer and acknowledgement encoding.
 //! - **Must not know.** Graphs, acknowledgement trees, placement, or Plexus Models.
 
 #![cfg_attr(
@@ -24,12 +29,14 @@ use async_nats::{
         consumer::{Config as ConsumerConfig, PullConsumer, pull::BatchConfig},
     },
 };
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use futures_util::StreamExt as _;
-use nervix_connector::{IngestorBatch, IngestorBatchRequest, IngestorReadCancellation};
+use nervix_connector::{
+    ConfiguredDeadline, IngestorBatch, IngestorBatchRequest, IngestorReadCancellation,
+};
 use nervix_primitives::{
     sync::mpsc,
-    time::{Instant, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use nervix_recovery::Reported as _;
 
@@ -37,6 +44,7 @@ use super::ingestor::{
     NatsPullRefusal, NatsStreamIngestorError, NatsStreamIngestorMessage,
     NatsStreamIngestorPosition, NatsStreamIngestorResult,
 };
+use crate::answer::{NatsAnswer, NatsRefusalWatch};
 
 /// What the consumer an instance pulls from lets one pull request ask for, as its operator
 /// configured it.
@@ -134,6 +142,10 @@ pub(super) struct NatsStreamPull {
     /// Receives a signal when the client loses its connection to the server, and ends once the
     /// client's connection task has ended.
     connection_lost: mpsc::Receiver<()>,
+    /// The server's refusal of a pull request, an acknowledgement or the inbox subscription, each
+    /// of which it states only in a notice of its own: a refused pull brings no delivery, and a
+    /// refused acknowledgement gets no answer.
+    refusals: NatsRefusalWatch,
     limits: NatsPullLimits,
     /// The deliveries the outstanding pull request may still bring, zero when none is outstanding.
     outstanding: usize,
@@ -149,6 +161,7 @@ impl NatsStreamPull {
         deliveries: Subscriber,
         inbox: Subject,
         connection_lost: mpsc::Receiver<()>,
+        refusals: NatsRefusalWatch,
         limits: NatsPullLimits,
     ) -> Self {
         Self {
@@ -157,6 +170,7 @@ impl NatsStreamPull {
             inbox,
             deliveries,
             connection_lost,
+            refusals,
             limits,
             outstanding: 0,
             failure: None,
@@ -258,16 +272,21 @@ impl NatsStreamPull {
         Ok(())
     }
 
-    /// Waits for what the inbox carries next that the read acts on, or for the connection to end.
+    /// Waits for what the inbox carries next that the read acts on, for the connection to end, or
+    /// for the server's refusal of a step of the pull.
     ///
-    /// A delivery the client already received is taken before a lost connection ends the pull, so
-    /// a loss never discards what reached the client before it.
+    /// A delivery the client already received is taken before a lost connection or a refusal ends
+    /// the pull, so neither discards what reached the client before it.
     async fn next_receipt(&mut self) -> NatsStreamIngestorResult<PullReceipt> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let received = nervix_primitives::select! {
                 biased;
                 message = self.deliveries.next() => message,
+                refusal = self.refusals.next() => {
+                    self.outstanding = 0;
+                    return Err(Self::refused(refusal));
+                }
                 _ = self.connection_lost.recv() => None,
             };
             // The client ends a subscription's stream only when its connection task ended, which
@@ -309,80 +328,108 @@ impl NatsStreamPull {
     /// server's no-responders status included, so it could return without the confirmation the
     /// consumer recorded the acknowledgement.
     pub(super) async fn acknowledge(
-        &self,
+        &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
-        self.client
-            .request(position.acknowledgement_subject(), AckKind::Ack.into())
-            .await
-            .map_err(|source| {
-                Report::new(source).change_context(NatsStreamIngestorError::Acknowledge)
-            })?;
+        let answered = nervix_primitives::select! {
+            biased;
+            answered = self.client.request(position.acknowledgement_subject(), AckKind::Ack.into()) => answered,
+            refusal = self.refusals.next() => return Err(Self::refused(refusal)),
+        };
+        answered.map_err(|source| {
+            Report::new(source).change_context(NatsStreamIngestorError::Acknowledge)
+        })?;
         Ok(())
+    }
+
+    /// The failure of a step the server refused in `refusal`.
+    fn refused(refusal: NatsAnswer) -> Report<NatsStreamIngestorError> {
+        Report::new(refusal).change_context(NatsStreamIngestorError::Refused)
     }
 
     /// Negatively acknowledges the delivery at `position`, so the consumer delivers it again at
     /// once, and returns once the server answered, as [`Self::acknowledge`] does.
     pub(super) async fn reject(
-        &self,
+        &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
-        self.client
-            .request(
+        let answered = nervix_primitives::select! {
+            biased;
+            answered = self.client.request(
                 position.acknowledgement_subject(),
                 AckKind::Nak(None).into(),
-            )
-            .await
-            .map_err(|source| {
-                Report::new(source).change_context(NatsStreamIngestorError::NegativelyAcknowledge)
-            })?;
+            ) => answered,
+            refusal = self.refusals.next() => return Err(Self::refused(refusal)),
+        };
+        answered.map_err(|source| {
+            Report::new(source).change_context(NatsStreamIngestorError::NegativelyAcknowledge)
+        })?;
         Ok(())
     }
 
-    /// Lets the pull go when the instance suspends or closes, returning to the consumer every
-    /// delivery the client already received for it.
+    /// Releases an outstanding pull when the instance suspends or closes.
     ///
-    /// While a pull request is outstanding a delivery may wait in the inbox or travel toward it.
-    /// Draining the inbox unsubscribes it, so the server delivers nothing more to it, and the client
-    /// hands over every delivery it had received before it ended the subscription. Each is
-    /// negatively acknowledged, so the consumer delivers it again at once rather than once its
-    /// `AckWait` passes. The client ends the subscription as soon as it has written the
-    /// unsubscription, so a delivery still travelling then is dropped by the client and delivered
-    /// again once that `AckWait` passes.
-    pub(super) async fn release(mut self) {
+    /// The original connection's loss ends every wait, even during driver reconnect. An operator
+    /// who sets a timeout gives the entire release one budget. A delivery the server did not
+    /// receive a negative acknowledgement for remains eligible for redelivery at its `AckWait`
+    /// within the consumer's delivery and the stream's retention limits.
+    pub(super) async fn release(
+        mut self,
+        deadline: Option<ConfiguredDeadline>,
+    ) -> NatsStreamIngestorResult<()> {
         if self.outstanding == 0 {
-            return;
+            return Ok(());
         }
-        if self.deliveries.drain().await.is_err() {
-            // The client's connection task has ended: the server delivers again what it sent once
-            // the consumer's AckWait passes, and nothing more reaches this inbox.
-            return;
-        }
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let received = nervix_primitives::select! {
+
+        let release = async {
+            nervix_primitives::select! {
                 biased;
-                message = self.deliveries.next() => message,
-                _ = self.connection_lost.recv() => None,
-            };
-            let Some(message) = received else {
-                break;
-            };
+                result = Self::return_received(&self.client, &mut self.deliveries) => result,
+                _ = self.connection_lost.recv() => {
+                    Err(Report::new(NatsStreamIngestorError::ConnectionLost))
+                }
+            }
+        };
+        let Some(deadline) = deadline else {
+            return release.await;
+        };
+        match timeout(deadline.bound(), release).await {
+            Ok(result) => result,
+            Err(_) => {
+                let elapsed = deadline.elapsed("releasing the NATS JetStream pull");
+                Err(Report::new(elapsed).change_context(NatsStreamIngestorError::Release))
+            }
+        }
+    }
+
+    /// Queues unsubscription, returns deliveries the driver handed to the inbox, and flushes the
+    /// resulting writes to the socket. A received `-NAK` makes a delivery eligible immediately.
+    async fn return_received(
+        client: &NatsClient,
+        deliveries: &mut Subscriber,
+    ) -> NatsStreamIngestorResult<()> {
+        deliveries
+            .drain()
+            .await
+            .change_context(NatsStreamIngestorError::DrainInbox)?;
+        while let Some(message) = deliveries.next().await {
+            nervix_primitives::task::consume_budget().await;
             if PullStatus::of(&message) != PullStatus::Delivery {
                 continue;
             }
             let Some(reply) = message.reply else {
                 continue;
             };
-            self.client
+            client
                 .publish(reply, AckKind::Nak(None).into())
                 .await
+                .change_context(NatsStreamIngestorError::NegativelyAcknowledge)
                 .reported("returning a received NATS JetStream delivery to its consumer");
         }
-        self.client
+        client
             .flush()
             .await
-            .reported("writing the negative acknowledgements of a released NATS JetStream pull");
+            .change_context(NatsStreamIngestorError::FlushRelease)
     }
 }
 

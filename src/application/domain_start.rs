@@ -27,7 +27,8 @@ use nervix_consensus::{
     DomainStartClock, DomainStartControl,
 };
 use nervix_models::{
-    CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason, StartDomain,
+    ClusterNodeIdentity, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
+    StartDomain,
 };
 use nervix_primitives::time::sleep;
 use thiserror::Error;
@@ -150,7 +151,7 @@ impl SessionServiceImpl {
     }
 
     /// Checks, places and commits the start of `domain` for the `START` command `reference`, and
-    /// returns the revision of that start. A start whose planning inputs changed before it
+    /// returns the revision of that start. A start that read something that changed before it
     /// committed goes back to the checks and places again.
     async fn commit_start(
         &self,
@@ -204,6 +205,8 @@ impl SessionServiceImpl {
                     return Err(Box::new(DomainStartError::answer(&report)));
                 }
             };
+            let clock_owner = authority.as_ref().map(ClusterNodeIdentity::node_id);
+            let reads = inputs.start_reads(clock_owner);
             let clock = match authority {
                 Some(authority) => DomainStartClock::Paced {
                     mapping: resolved.clock,
@@ -216,7 +219,7 @@ impl SessionServiceImpl {
                 .consensus
                 .start_domain(
                     reference.clone(),
-                    inputs,
+                    reads,
                     DomainStart {
                         start: resolved.concrete_start,
                         clock,
@@ -224,13 +227,13 @@ impl SessionServiceImpl {
                 )
                 .await;
             if let Err(error) = committed {
-                if let ConsensusError::Conflict(ConsensusConflict::DomainPlanningInputs { cause }) =
+                if let ConsensusError::Conflict(ConsensusConflict::DomainReads { cause }) =
                     error.current_context()
                 {
                     tracing::debug!(
                         domain = domain.as_str(),
                         %cause,
-                        "START planning inputs changed before its commit; placing again"
+                        "what START read changed before its commit; placing again"
                     );
                     continue;
                 }

@@ -148,6 +148,8 @@ final class Native {
     static native Object[] outcomeDiagnostics(long handle);
     static native Object outcomeBackup(long handle);
     static native Object outcomeRestore(long handle);
+    static native Object[] outcomeDropReport(long handle);
+    static native Object[] outcomeStopReport(long handle);
     static native long outcomeEntityLabels(long handle);
     static native String entityLabelsDomain(long handle);
     static native String entityLabelsEntityKind(long handle);

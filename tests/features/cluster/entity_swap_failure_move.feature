@@ -38,8 +38,8 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
         TO SCHEMA move_event;
       CREATE SCHEMA move_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_move_tenant SCHEMA move_tenant TTL 1h;
-      CREATE RELAY move_events SCHEMA move_event BRANCHED BY by_move_tenant;
-      CREATE RELAY move_unique_events SCHEMA move_event BRANCHED BY by_move_tenant;
+      CREATE RELAY move_events SCHEMA move_event PARAMETRIZED BY by_move_tenant;
+      CREATE RELAY move_unique_events SCHEMA move_event PARAMETRIZED BY by_move_tenant;
       CREATE KAFKA CLIENT move_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -51,10 +51,9 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
         ON QUIESCE SUSPEND DECODE USING move_event_codec
         TO move_events
           INHERIT ALL
-          BRANCHED BY by_move_tenant
+          PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR move_unacked
         FROM move_kafka TOPIC 'move_unacked_{{test_id}}'
@@ -63,16 +62,15 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
         ON QUIESCE SUSPEND DECODE USING move_event_codec
         TO move_events
           INHERIT ALL
-          BRANCHED BY by_move_tenant
+          PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR move_dedup FROM move_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_move_tenant
-        TO move_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_move_tenant
+        TO move_unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER move_output
         FROM move_unique_events
         ATTACHED
@@ -82,7 +80,6 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           ENCODE USING move_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

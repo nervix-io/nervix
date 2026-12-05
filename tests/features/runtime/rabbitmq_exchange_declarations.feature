@@ -12,7 +12,7 @@ Feature: RabbitMQ exchange declarations
       CREATE SCHEMA event (seq I64, category STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements are executed on the leader node
@@ -24,7 +24,7 @@ Feature: RabbitMQ exchange declarations
         <envelope>
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -66,7 +66,7 @@ Feature: RabbitMQ exchange declarations
       CREATE SCHEMA event (seq I64, category STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements are executed on the leader node
@@ -77,7 +77,7 @@ Feature: RabbitMQ exchange declarations
         ENCODE USING event_codec
         MANDATORY
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -107,7 +107,7 @@ Feature: RabbitMQ exchange declarations
       CREATE SCHEMA published (seq I64, category STRING);
       CREATE WIRE JSON SCHEMA published_wire MODE STRICT (seq integer, category string);
       CREATE WIRE JSON CODEC published_codec FROM WIRE SCHEMA published_wire TO SCHEMA published;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
       """
     When these Plexus statements fail with "ROUTING KEY requires an exact, non-null, non-sensitive STRING value"
@@ -116,7 +116,7 @@ Feature: RabbitMQ exchange declarations
         TO broker EXCHANGE 'events' ROUTING KEY <routing_key>
         MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING published_codec
         INHERIT ALL EXCEPT note, token
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -139,7 +139,7 @@ Feature: RabbitMQ exchange declarations
       CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE '<exchange>'
         ROUTING KEY input.category
         MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

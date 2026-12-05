@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use nervix_models::ConnectorKind;
+
 use super::*;
 
 /// One step of building or changing a domain's execution on this node that failed. It sits beneath
@@ -68,9 +70,15 @@ pub(crate) enum ExecutionBuildError {
          handoff snapshot"
     )]
     PromotedReplicaInstaller { relay: RelayName },
-    #[error("Kafka ingestor '{ingestor}' lacks authoritative offset access")]
+    #[error(
+        "{connector} ingestor '{ingestor}' lacks authoritative offset access",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaOffsetAuthority { ingestor: IngestorName },
-    #[error("Kafka ingestor '{ingestor}' lacks replica installation access")]
+    #[error(
+        "{connector} ingestor '{ingestor}' lacks replica installation access",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaOffsetInstaller { ingestor: IngestorName },
     #[error("the local cluster node is not known while transitioning relay '{relay}'")]
     LocalNodeUnknown { relay: RelayName },
@@ -213,6 +221,24 @@ impl fmt::Display for DrainDescription<'_> {
 mod tests {
     use super::*;
     use crate::runtime::test_fixtures::{domain, named};
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_offset_owner() {
+        assert_eq!(
+            ExecutionBuildError::KafkaOffsetAuthority {
+                ingestor: named("source"),
+            }
+            .to_string(),
+            "KAFKA ingestor 'source' lacks authoritative offset access"
+        );
+        assert_eq!(
+            ExecutionBuildError::KafkaOffsetInstaller {
+                ingestor: named("source"),
+            }
+            .to_string(),
+            "KAFKA ingestor 'source' lacks replica installation access"
+        );
+    }
 
     #[test]
     fn a_failed_emitter_stop_ends_with_the_drain_description_it_carries() {

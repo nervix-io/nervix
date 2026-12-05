@@ -16,7 +16,7 @@ Feature: SQS message metadata
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (marker string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA observed UNBRANCHED;
+      CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
@@ -33,7 +33,7 @@ Feature: SQS message metadata
             sent_time_present = NOT is_null(metadata.sent_at),
             first_receive_present = NOT is_null(metadata.first_received_at),
             sender_present = NOT is_null(metadata.sender_id), group_absent = is_null(metadata.group_id)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -85,8 +85,8 @@ Feature: SQS message metadata
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA timed_event BRANCHED BY tenants;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA timed_event PARAMETRIZED BY tenants;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY tenants;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
@@ -96,13 +96,12 @@ Feature: SQS message metadata
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.sent_at
         TO events INHERIT ALL SET sent_at = metadata.sent_at
-          BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR totals FROM events WIDTH 1s DURATION STEP 1s DURATION
-        BRANCHED BY tenants
+        PARAMETRIZED BY tenants
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
-          total = SUM(input.value), sent_at = FIRST(input.sent_at)
-        ON MESSAGE ERROR LOG;
+          total = SUM(input.value), sent_at = FIRST(input.sent_at);
       CREATE SUBSCRIPTION observed TO summaries;
       """
     When a redelivered SQS FIFO message with group "windows" and deduplication id "window-{{test_id}}" is ready in queue "windows_{{test_id}}.fifo"
@@ -140,8 +139,8 @@ Feature: SQS message metadata
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (marker string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY ordinary SCHEMA event UNBRANCHED;
-      CREATE RELAY retries SCHEMA retried UNBRANCHED;
+      CREATE RELAY ordinary SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY retries SCHEMA retried UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret',
@@ -151,14 +150,14 @@ Feature: SQS message metadata
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO ordinary INHERIT ALL WHERE metadata.receive_count = (1 AS U32)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         TO retries INHERIT ALL
           SET message_id = metadata.message_id, sent_at = metadata.sent_at,
             receive_count = metadata.receive_count, first_received_at = metadata.first_received_at,
             group_id = metadata.group_id, deduplication_id = metadata.deduplication_id,
             sequence_number = metadata.sequence_number, sender_id = metadata.sender_id
           WHERE metadata.receive_count >= (2 AS U32)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retried TO retries;
       """

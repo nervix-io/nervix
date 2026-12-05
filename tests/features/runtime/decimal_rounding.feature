@@ -25,26 +25,24 @@ Feature: Exact decimal rounding in Plexus
       CREATE JAQ JSON CODEC rounding_codec
         TO SCHEMA rounding_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY rounding_inputs SCHEMA rounding_input UNBRANCHED;
-      CREATE RELAY rounding_results SCHEMA rounding_result UNBRANCHED;
+      CREATE RELAY rounding_inputs SCHEMA rounding_input UNPARAMETRIZED;
+      CREATE RELAY rounding_results SCHEMA rounding_result UNPARAMETRIZED;
       CREATE VHOST edge decimal-rounding-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT rounding_ingress ON edge PATH '/round';
       CREATE HTTP ENDPOINT INGESTOR rounding_ingestor
         FROM rounding_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rounding_codec
         TO rounding_inputs
-          INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
+          INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE JUNCTION round_values
-        FROM rounding_inputs UNBRANCHED
+        FROM rounding_inputs UNPARAMETRIZED
         TO rounding_results
           SET id = input.id,
               wide_matches = round(input.wide AS F64, input.wide_digits) = (input.wide_expected AS F64),
               narrow_matches = round(input.narrow AS F32, input.narrow_digits) = (input.narrow_expected AS F32),
               constant_matches = round('5.0321474762477604e-234' AS F64, 249) = ('5.03214747624776e-234' AS F64)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION rounded_values TO rounding_results;
       START;
       """

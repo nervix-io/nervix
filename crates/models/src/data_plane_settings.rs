@@ -172,9 +172,6 @@ macro_rules! setting_name {
     (unacknowledged_poll_batch) => {
         "runtime-unacknowledged-poll-batch"
     };
-    (ingestor_error_retry) => {
-        "runtime-ingestor-error-retry"
-    };
     (reconnect_initial) => {
         "runtime-reconnect-initial"
     };
@@ -186,6 +183,15 @@ macro_rules! setting_name {
     };
     (replication_poll) => {
         "runtime-replication-poll"
+    };
+    (relay_memory_recheck) => {
+        "runtime-relay-memory-recheck"
+    };
+    (checkpoint_announcement_retry) => {
+        "runtime-checkpoint-announcement-retry"
+    };
+    (replica_confirmation_recheck) => {
+        "runtime-replica-confirmation-recheck"
     };
     (catch_up_concurrency) => {
         "runtime-catch-up-concurrency"
@@ -237,8 +243,6 @@ runtime_capabilities! {
     ingest_group_idle_flush: RuntimeIngestGroupIdleFlush(Duration) = Duration::from_millis(5) => duration,
     /// Messages requested per unacknowledged broker poll.
     unacknowledged_poll_batch: RuntimeUnacknowledgedPollBatch(u64) = 1 => count,
-    /// Delay after a transient ingestor error.
-    ingestor_error_retry: RuntimeIngestorErrorRetry(Duration) = Duration::from_millis(100) => duration,
     /// Initial reconnect delay for host-owned retry.
     reconnect_initial: RuntimeReconnectInitial(Duration) = Duration::from_millis(250) => duration,
     /// Maximum reconnect delay for host-owned retry.
@@ -247,6 +251,12 @@ runtime_capabilities! {
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of state replication polls.
     replication_poll: RuntimeReplicationPoll(Duration) = Duration::from_secs(1) => duration,
+    /// Delay before a held relay delivery checks for room again.
+    relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
+    /// Delay before a checkpoint owner repeats an offer to lagging replicas.
+    checkpoint_announcement_retry: RuntimeCheckpointAnnouncementRetry(Duration) = Duration::from_millis(100) => duration,
+    /// Delay before a WASM checkpoint or reset checks its replica assignment again.
+    replica_confirmation_recheck: RuntimeReplicaConfirmationRecheck(Duration) = Duration::from_millis(100) => duration,
     /// Checkpoint fetches admitted in one catch-up round.
     catch_up_concurrency: RuntimeCatchUpConcurrency(u64) = 16 => count,
     /// Catalog pages visited in one catch-up round.
@@ -337,6 +347,42 @@ impl DataPlaneSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_cadences_refuse_zero_and_out_of_range_durations() {
+        for value in [Duration::ZERO, Duration::from_secs(u64::from(u32::MAX) + 1)] {
+            for (overrides, name) in [
+                (
+                    DataPlaneSettingOverrides {
+                        relay_memory_recheck: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeRelayMemoryRecheck::NAME,
+                ),
+                (
+                    DataPlaneSettingOverrides {
+                        checkpoint_announcement_retry: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeCheckpointAnnouncementRetry::NAME,
+                ),
+                (
+                    DataPlaneSettingOverrides {
+                        replica_confirmation_recheck: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeReplicaConfirmationRecheck::NAME,
+                ),
+            ] {
+                let refusal = DataPlaneSettings::resolve(overrides)
+                    .expect_err("each cadence has the runtime duration bound");
+                assert_eq!(
+                    refusal.current_context(),
+                    &DataPlaneSettingsError::Duration { setting: name }
+                );
+            }
+        }
+    }
 
     #[test]
     fn related_local_capacities_refuse_an_incoherent_group() {

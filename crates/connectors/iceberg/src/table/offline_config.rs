@@ -1,9 +1,14 @@
 //! Network-free inspection of Iceberg storage properties before a client is committed.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Refusals from the same storage-configuration readers that initialize file I/O.
-//! - **Depends on.** Resolved configuration entries, the connector contract and Iceberg storage.
-//! - **Must not know.** Models, resource resolution, transaction admission or runtime execution.
+//! - **Owns.** The check of a storage client's file I/O properties, and of the storage properties a
+//!   catalog client delegates for every backend, through the same readers that configure the object
+//!   store's operator, and the refusals those readers return, naming the key.
+//! - **Depends on.** The `storage` module's property readers, the vocabulary's client entries and
+//!   storage backends, the connector contract's offline refusal, the `iceberg` crate's property
+//!   names, `ahash` and `error-stack`.
+//! - **Must not know.** Configuration Models, a table location, an operator, credentials or a
+//!   connection, resource resolution, transaction admission or runtime execution.
 
 #![cfg_attr(
     nervix_lint,

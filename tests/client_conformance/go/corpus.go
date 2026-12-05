@@ -158,7 +158,7 @@ func schemaLines(frame []byte) (*session.SubscriptionOpened, []field, []field, [
 }
 
 // rowSchemaLines renders a row schema: a FIELD line per field, then the branch and a KEY line per
-// branch key field when the relay is branched.
+// branch key field when the relay is parametrized.
 func rowSchemaLines(schema *session.RowSchema) ([]field, []field, []string, error) {
 	var fields, keys []field
 	var lines []string
@@ -250,6 +250,20 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 			return nil, err
 		}
 		lines = append(lines, restore...)
+	}
+	if report := outcome.DropReport(nil); report != nil {
+		dropped, err := dropReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, dropped...)
+	}
+	if report := outcome.StopReport(nil); report != nil {
+		stopped, err := stopReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, stopped...)
 	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
@@ -368,6 +382,113 @@ func restoreReportLines(report *session.RestoreReport) ([]string, error) {
 		lines = append(lines, fmt.Sprintf("RESTORE_STEP kind=%s domain=%s outcome=%s",
 			session.EnumNamesRestoreStepKind[*kind], orNone(domain),
 			session.EnumNamesRestoreStepOutcome[*outcome]))
+	}
+	return lines, nil
+}
+
+// entityText renders a reference to one entity as its kind and its name.
+func entityText(entity *session.NodeRef) (string, error) {
+	if entity == nil || entity.Kind() == nil {
+		return "", errors.New("an entity reference lacks its kind")
+	}
+	return fmt.Sprintf("%s/%s", session.EnumNamesModelKind[*entity.Kind()], entity.Name()), nil
+}
+
+// dropReportLines renders what dropping entities discarded, by entity and kind.
+func dropReportLines(report *session.DropReport) ([]string, error) {
+	unreported := "none"
+	if report.UnreportedLength() > 0 {
+		nodes := make([]string, 0, report.UnreportedLength())
+		for index := 0; index < report.UnreportedLength(); index++ {
+			nodes = append(nodes, string(report.Unreported(index)))
+		}
+		unreported = strings.Join(nodes, ",")
+	}
+	lines := []string{"DROP unreported=" + unreported}
+	for index := 0; index < report.EntitiesLength(); index++ {
+		dropped := new(session.DroppedEntity)
+		if !report.Entities(dropped, index) {
+			return nil, errors.New("a dropped entity is missing")
+		}
+		entity, err := entityText(dropped.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, "DROPPED entity="+entity)
+		for work := 0; work < dropped.DiscardedLength(); work++ {
+			discarded := new(session.DiscardedWork)
+			if !dropped.Discarded(discarded, work) || discarded.Kind() == nil {
+				return nil, errors.New("discarded work lacks its kind")
+			}
+			lines = append(lines, fmt.Sprintf("DISCARDED kind=%s items=%d",
+				session.EnumNamesDiscardedWorkKind[*discarded.Kind()], discarded.Items()))
+		}
+	}
+	return lines, nil
+}
+
+// stopEndingText renders how a stop ended and the request that enforced it.
+func stopEndingText(report *session.StopReport) (string, error) {
+	if report.EndingType() == session.StopEndingStopCompleted {
+		return "completed", nil
+	}
+	if report.EndingType() != session.StopEndingStopEnforced {
+		return "", fmt.Errorf("undeclared stop ending %d", report.EndingType())
+	}
+	enforced := new(session.StopEnforced)
+	if err := union(report.Ending, enforced); err != nil {
+		return "", err
+	}
+	switch enforced.ByType() {
+	case session.StopRequestLicensingStopRequest:
+		return "enforced by=licensing", nil
+	case session.StopRequestOperatorStopRequest:
+		operator := new(session.OperatorStopRequest)
+		if err := union(enforced.By, operator); err != nil {
+			return "", err
+		}
+		return "enforced by=operator:" + string(operator.ExecutionReference()), nil
+	default:
+		return "", fmt.Errorf("undeclared stop request %d", enforced.ByType())
+	}
+}
+
+// stopReportLines renders how a stop ended and what each node's teardown cut.
+func stopReportLines(report *session.StopReport) ([]string, error) {
+	ending, err := stopEndingText(report)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("STOP domain=%s ending=%s", report.Domain(), ending)}
+	for index := 0; index < report.NodesLength(); index++ {
+		node := new(session.NodeStopReport)
+		if !report.Nodes(node, index) {
+			return nil, errors.New("a stop report lacks a node")
+		}
+		if node.CutsType() == session.NodeStopCutsUnreportedStopCuts {
+			lines = append(lines, fmt.Sprintf("STOP_NODE name=%s cuts=unreported", node.Node()))
+			continue
+		}
+		if node.CutsType() != session.NodeStopCutsReportedStopCuts {
+			return nil, fmt.Errorf("undeclared stop cuts %d", node.CutsType())
+		}
+		reported := new(session.ReportedStopCuts)
+		if err := union(node.Cuts, reported); err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("STOP_NODE name=%s cuts=%d", node.Node(), reported.CutsLength()))
+		for position := 0; position < reported.CutsLength(); position++ {
+			cut := new(session.StopCut)
+			if !reported.Cuts(cut, position) || cut.Kind() == nil {
+				return nil, errors.New("a stop cut lacks its kind")
+			}
+			entity, err := entityText(cut.Entity(nil))
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, fmt.Sprintf("STOP_CUT entity=%s kind=%s items=%d",
+				entity, session.EnumNamesStopCutKind[*cut.Kind()], cut.Items()))
+		}
 	}
 	return lines, nil
 }
@@ -699,6 +820,12 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				return nil, err
 			}
 			return commandLines(fmt.Sprintf("REPLY %d COMMAND", id), outcome)
+		case session.ReplyBodyWasmStateRecord:
+			record := new(session.WasmStateRecord)
+			if err := union(value.Body, record); err != nil {
+				return nil, err
+			}
+			return wasmStateRecordLines(id, record)
 		case session.ReplyBodyRequestRejected:
 			rejected := new(session.RequestRejected)
 			if err := union(value.Body, rejected); err != nil {
@@ -1024,7 +1151,22 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 			return []string{fmt.Sprintf("REPLY %d EMITTER_CLOSE disposition=%s message=%s", id,
 				session.EnumNamesEmitterCloseDisposition[*disposition], text(outcome.Message()))}, nil
 		case session.ReplyBodyRequestProgress:
-			return []string{fmt.Sprintf("REPLY %d PROGRESS", id)}, nil
+			progress := new(session.RequestProgress)
+			if err := union(value.Body, progress); err != nil {
+				return nil, err
+			}
+			waiting := progress.Waiting(nil)
+			if waiting == nil {
+				return []string{fmt.Sprintf("REPLY %d PROGRESS", id)}, nil
+			}
+			if waiting.Kind() == nil {
+				return nil, errors.New("waiting operation lacks its kind")
+			}
+			operation := "none"
+			if waiting.Id() != nil {
+				operation = string(waiting.Id())
+			}
+			return []string{fmt.Sprintf("REPLY %d PROGRESS WAITING id=%s kind=%s since=%d", id, operation, session.EnumNamesWaitingOperationKind[*waiting.Kind()], waiting.SinceUnixNanos())}, nil
 		}
 		return nil, fmt.Errorf("the corpus holds no %s reply", value.BodyType())
 	case session.ServerBodySubscriptionRows:
@@ -1404,8 +1546,121 @@ func wasmFingerprint(fingerprint *session.Fingerprint) (string, error) {
 	return hex.EncodeToString(fingerprint.BytesBytes()), nil
 }
 
-// wasmUnitLines renders one unit's WASM guest-state facts: its counts, its latest reset and every
-// returned branch entry's checkpoint and recovery.
+func statePlacement(kind session.PlacementUnit, read func(*flatbuffers.Table) bool) (string, error) {
+	placement := "single"
+	switch kind {
+	case session.PlacementUnitSingleUnit:
+	case session.PlacementUnitPartitionUnit:
+		value := new(session.PartitionUnit)
+		if err := union(read, value); err != nil {
+			return "", err
+		}
+		placement = fmt.Sprintf("partition:%d", value.Partition())
+	case session.PlacementUnitInstanceUnit:
+		value := new(session.InstanceUnit)
+		if err := union(read, value); err != nil {
+			return "", err
+		}
+		placement = fmt.Sprintf("instance:%d", value.Instance())
+	default:
+		return "", errors.New("unknown inspection placement")
+	}
+	return placement, nil
+}
+
+func stateUnitLines(unit *session.StateInspectionUnit) ([]string, error) {
+	placement, err := statePlacement(unit.UnitType(), unit.Unit)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{"STATE_PLACEMENT " + placement}
+	origin := unit.Origin(nil)
+	counts := unit.Counts(nil)
+	if origin == nil || counts == nil || origin.Stage() == nil {
+		return nil, errors.New("inspection lacks origin or counts")
+	}
+	replicas := []string{}
+	for r := 0; r < unit.ReplicasLength(); r++ {
+		replicas = append(replicas, string(unit.Replicas(r)))
+	}
+	lines = append(lines, fmt.Sprintf("STATE_UNIT owner=%s replicas=%s node=%s incarnation=%d fingerprint=%s generation=%d revision=%d stage=%s branches=%d rows=%d bytes=%d", unit.Owner(), strings.Join(replicas, ","), origin.Node(), origin.Incarnation(), hex.EncodeToString(origin.FingerprintBytes()), origin.Generation(), origin.Revision(), session.EnumNamesStateInspectionStage[*origin.Stage()], counts.Branches(), counts.Rows(), counts.Bytes()))
+	return lines, nil
+}
+
+func wasmStateRecordLines(id uint64, record *session.WasmStateRecord) ([]string, error) {
+	switch record.BodyType() {
+	case session.WasmStateRecordBodyWasmStateReadStarted:
+		start := new(session.WasmStateReadStarted)
+		if err := union(record.Body, start); err != nil {
+			return nil, err
+		}
+		entity, binding, format := start.Entity(nil), start.Binding(nil), start.Format()
+		if entity == nil || binding == nil || format == nil {
+			return nil, errors.New("a WASM read lacks its entity, binding or format")
+		}
+		node := entity.Node(nil)
+		if node == nil || node.Kind() == nil {
+			return nil, errors.New("a WASM read lacks its node identity")
+		}
+		return []string{
+			fmt.Sprintf("REPLY %d WASM_STATE_STARTED statement=%d format=%s units=%d", id, start.Statement(), session.EnumNamesWasmInspectionFormat[*format], start.UnitCount()),
+			fmt.Sprintf("STATE domain=%s kind=%s name=%s", entity.Domain(), session.EnumNamesModelKind[*node.Kind()], node.Name()),
+			fmt.Sprintf("STATE_WASM_BINDING resource=%s version=%d file=%s", binding.Resource(), binding.Version(), binding.File()),
+		}, nil
+	case session.WasmStateRecordBodyWasmStateUnitRecord:
+		value := new(session.WasmStateUnitRecord)
+		if err := union(record.Body, value); err != nil {
+			return nil, err
+		}
+		unit, state := value.Unit(nil), value.State(nil)
+		if unit == nil || state == nil {
+			return nil, errors.New("a WASM unit record lacks its unit facts")
+		}
+		header, err := stateUnitLines(unit)
+		if err != nil {
+			return nil, err
+		}
+		facts, err := wasmUnitLines(state)
+		if err != nil {
+			return nil, err
+		}
+		lines := append([]string{fmt.Sprintf("REPLY %d WASM_STATE_UNIT", id)}, header...)
+		return append(lines, facts...), nil
+	case session.WasmStateRecordBodyWasmStateBranchRecord:
+		branch := new(session.WasmStateBranchRecord)
+		if err := union(record.Body, branch); err != nil {
+			return nil, err
+		}
+		placement, err := statePlacement(branch.UnitType(), branch.Unit)
+		if err != nil {
+			return nil, err
+		}
+		entry := branch.Entry(nil)
+		if entry == nil {
+			return nil, errors.New("a WASM branch record lacks its entry")
+		}
+		facts, err := wasmBranchLines(entry)
+		if err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("REPLY %d WASM_STATE_BRANCH placement=%s continuation=%s", id, placement, branch.Continuation())}
+		return append(lines, facts...), nil
+	case session.WasmStateRecordBodyWasmStateReadCompleted:
+		value := new(session.WasmStateReadCompleted)
+		if err := union(record.Body, value); err != nil {
+			return nil, err
+		}
+		counts := value.Counts(nil)
+		if counts == nil {
+			return nil, errors.New("a completed WASM read lacks its counts")
+		}
+		return []string{fmt.Sprintf("REPLY %d WASM_STATE_COMPLETED branches=%d rows=%d bytes=%d continuation=%s", id, counts.Branches(), counts.Rows(), counts.Bytes(), orNone(value.Continuation()))}, nil
+	default:
+		return nil, fmt.Errorf("unknown WASM state record %d", record.BodyType())
+	}
+}
+
+// wasmUnitLines renders one unit's WASM guest-state counts and its latest reset.
 func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 	checkpoints := state.Checkpoints(nil)
 	recoveries := state.Recoveries(nil)
@@ -1416,8 +1671,8 @@ func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 	if reset := state.Reset(nil); reset != nil {
 		scope := ""
 		switch reset.ScopeType() {
-		case session.WasmStateScopeWasmUnbranchedScope:
-			scope = "unbranched"
+		case session.WasmStateScopeWasmUnparametrizedScope:
+			scope = "unparametrized"
 		case session.WasmStateScopeWasmBranchScope:
 			value := new(session.WasmBranchScope)
 			if err := union(reset.Scope, value); err != nil {
@@ -1439,41 +1694,42 @@ func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 		}
 		lines = append(lines, fmt.Sprintf("STATE_WASM_RESET request=%s scope=%s phase=%s reason=%s generation=%d readiness=%s", reset.Request(), scope, session.EnumNamesWasmResetPhase[*phase], session.EnumNamesWasmResetReason[*reason], reset.Generation(), session.EnumNamesWasmResetReadiness[*readiness]))
 	}
-	for i := 0; i < state.BranchesLength(); i++ {
-		entry := new(session.WasmBranchStateFacts)
-		state.Branches(entry, i)
-		branch := "unbranched"
-		if fingerprint := entry.Branch(nil); fingerprint != nil {
-			rendered, err := wasmFingerprint(fingerprint)
-			if err != nil {
-				return nil, err
-			}
-			branch = rendered
+	return lines, nil
+}
+
+func wasmBranchLines(entry *session.WasmBranchStateFacts) ([]string, error) {
+	var lines []string
+	branch := "unparametrized"
+	if fingerprint := entry.Branch(nil); fingerprint != nil {
+		rendered, err := wasmFingerprint(fingerprint)
+		if err != nil {
+			return nil, err
 		}
-		if checkpoint := entry.Checkpoint(nil); checkpoint != nil {
-			stage := checkpoint.Stage()
-			if stage == nil {
-				return nil, errors.New("a WASM checkpoint lacks its stage")
-			}
-			lines = append(lines, fmt.Sprintf("STATE_WASM_CHECKPOINT branch=%s generation=%d committed=%s latest=%s stage=%s required=%s confirmed=%s", branch, checkpoint.Generation(), optionalNumber(checkpoint.CommittedRevision()), optionalNumber(checkpoint.LatestRevision()), session.EnumNamesWasmCheckpointStage[*stage], optionalNumber(checkpoint.RequiredReplicas()), optionalNumber(checkpoint.ConfirmedReplicas())))
+		branch = rendered
+	}
+	if checkpoint := entry.Checkpoint(nil); checkpoint != nil {
+		stage := checkpoint.Stage()
+		if stage == nil {
+			return nil, errors.New("a WASM checkpoint lacks its stage")
 		}
-		if recovery := entry.Recovery(nil); recovery != nil {
-			rejection, outcome := recovery.Rejection(), recovery.Outcome()
-			if rejection == nil || outcome == nil {
-				return nil, errors.New("a WASM recovery lacks its rejection or outcome")
-			}
-			lines = append(lines, fmt.Sprintf("STATE_WASM_RECOVERY branch=%s generation=%d rejection=%s request=%s outcome=%s", branch, recovery.Generation(), session.EnumNamesWasmSavedStateRejection[*rejection], recovery.Request(), session.EnumNamesWasmRecoveryOutcome[*outcome]))
+		lines = append(lines, fmt.Sprintf("STATE_WASM_CHECKPOINT branch=%s generation=%d committed=%s latest=%s stage=%s required=%s confirmed=%s", branch, checkpoint.Generation(), optionalNumber(checkpoint.CommittedRevision()), optionalNumber(checkpoint.LatestRevision()), session.EnumNamesWasmCheckpointStage[*stage], optionalNumber(checkpoint.RequiredReplicas()), optionalNumber(checkpoint.ConfirmedReplicas())))
+	}
+	if recovery := entry.Recovery(nil); recovery != nil {
+		rejection, outcome := recovery.Rejection(), recovery.Outcome()
+		if rejection == nil || outcome == nil {
+			return nil, errors.New("a WASM recovery lacks its rejection or outcome")
 		}
-		if description := entry.Description(nil); description != nil {
-			if entry.Checkpoint(nil) == nil {
-				return nil, errors.New("a WASM guest-state description has no checkpoint beside it")
-			}
-			described, err := wasmDescriptionLines(branch, description)
-			if err != nil {
-				return nil, err
-			}
-			lines = append(lines, described...)
+		lines = append(lines, fmt.Sprintf("STATE_WASM_RECOVERY branch=%s generation=%d rejection=%s request=%s outcome=%s", branch, recovery.Generation(), session.EnumNamesWasmSavedStateRejection[*rejection], recovery.Request(), session.EnumNamesWasmRecoveryOutcome[*outcome]))
+	}
+	if description := entry.Description(nil); description != nil {
+		if entry.Checkpoint(nil) == nil {
+			return nil, errors.New("a WASM guest-state description has no checkpoint beside it")
 		}
+		described, err := wasmDescriptionLines(branch, description)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, described...)
 	}
 	return lines, nil
 }
@@ -1541,6 +1797,8 @@ func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 		lines = []string{fmt.Sprintf("STATE domain=%s kind=%s name=%s", scope.Domain(), session.EnumNamesModelKind[*entity.Kind()], entity.Name())}
 	case session.StateInspectionEntityClusterLicenseInspectionEntity:
 		lines = []string{"STATE scope=cluster_license kind=LICENSE"}
+	case session.StateInspectionEntityClusterOperationsInspectionEntity:
+		lines = []string{"STATE scope=cluster_operations kind=OPERATIONS"}
 	default:
 		return nil, errors.New("inspection has unknown entity scope")
 	}
@@ -1566,48 +1824,14 @@ func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 		return nil, errors.New("inspection lacks counts")
 	}
 	lines = append(lines, fmt.Sprintf("STATE_PAGE branches=%d rows=%d bytes=%d units=%d continuation=%s", counts.Branches(), counts.Rows(), counts.Bytes(), page.UnitCount(), orNone(page.Continuation())))
-	if binding := page.WasmBinding(nil); binding != nil {
-		lines = append(lines, fmt.Sprintf("STATE_WASM_BINDING resource=%s version=%d file=%s", binding.Resource(), binding.Version(), binding.File()))
-	}
 	for i := 0; i < page.UnitsLength(); i++ {
 		unit := new(session.StateInspectionUnit)
 		page.Units(unit, i)
-		placement := "single"
-		switch unit.UnitType() {
-		case session.PlacementUnitSingleUnit:
-		case session.PlacementUnitPartitionUnit:
-			value := new(session.PartitionUnit)
-			if err := union(unit.Unit, value); err != nil {
-				return nil, err
-			}
-			placement = fmt.Sprintf("partition:%d", value.Partition())
-		case session.PlacementUnitInstanceUnit:
-			value := new(session.InstanceUnit)
-			if err := union(unit.Unit, value); err != nil {
-				return nil, err
-			}
-			placement = fmt.Sprintf("instance:%d", value.Instance())
-		default:
-			return nil, errors.New("unknown inspection placement")
+		header, err := stateUnitLines(unit)
+		if err != nil {
+			return nil, err
 		}
-		lines = append(lines, "STATE_PLACEMENT "+placement)
-		origin := unit.Origin(nil)
-		counts := unit.Counts(nil)
-		if origin == nil || counts == nil || origin.Stage() == nil {
-			return nil, errors.New("inspection lacks origin or counts")
-		}
-		replicas := []string{}
-		for r := 0; r < unit.ReplicasLength(); r++ {
-			replicas = append(replicas, string(unit.Replicas(r)))
-		}
-		lines = append(lines, fmt.Sprintf("STATE_UNIT owner=%s replicas=%s node=%s incarnation=%d fingerprint=%s generation=%d revision=%d stage=%s branches=%d rows=%d bytes=%d", unit.Owner(), strings.Join(replicas, ","), origin.Node(), origin.Incarnation(), hex.EncodeToString(origin.FingerprintBytes()), origin.Generation(), origin.Revision(), session.EnumNamesStateInspectionStage[*origin.Stage()], counts.Branches(), counts.Rows(), counts.Bytes()))
-		if wasm := unit.Wasm(nil); wasm != nil {
-			rendered, err := wasmUnitLines(wasm)
-			if err != nil {
-				return nil, err
-			}
-			lines = append(lines, rendered...)
-		}
+		lines = append(lines, header...)
 		for j := 0; j < unit.SectionsLength(); j++ {
 			section := new(session.StateInspectionSection)
 			unit.Sections(section, j)
@@ -1756,6 +1980,13 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 		}
 		lines = append(lines, fmt.Sprintf("NODE name=%s live=%t voter=%t cordoned=%t terminating=%t",
 			row.Name(), *live, *voter, *cordoned, *terminating))
+		if lost := row.Lost(nil); lost != nil {
+			incarnation, since, term := lost.Incarnation(), lost.Since(), lost.Term()
+			if incarnation == nil || since == nil || term == nil {
+				return nil, errors.New("node loss lacks its run, time or term")
+			}
+			lines = append(lines, fmt.Sprintf("NODE_LOSS incarnation=%d since=%d term=%d", *incarnation, *since, *term))
+		}
 		record := row.Record(nil)
 		if record == nil {
 			lines = append(lines, "NODE_RECORD none")

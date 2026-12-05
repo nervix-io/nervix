@@ -232,7 +232,9 @@ pub(super) struct PlacementSwap {
     stopped_state_tasks: Vec<StoppedStateTask>,
     installed: Vec<Unit>,
     started_state_tasks: Vec<StartedStateTask>,
-    reissued_kafka_units: Vec<Unit>,
+    /// The swap went on to bind the domain offsets of a unit that keeps running here to the roles
+    /// of its replacement placement.
+    rebound_kept_offsets: bool,
 }
 
 /// A state task of a materialized relay unit a swap stopped.
@@ -477,7 +479,7 @@ impl PlacementSwap {
             stopped_state_tasks: Vec::new(),
             installed: Vec::new(),
             started_state_tasks: Vec::new(),
-            reissued_kafka_units: Vec::new(),
+            rebound_kept_offsets: false,
         }
     }
 
@@ -503,15 +505,13 @@ impl PlacementSwap {
             .push(StartedStateTask { unit, registered });
     }
 
-    pub(super) fn record_reissued_kafka(&mut self, unit: Unit) {
-        self.reissued_kafka_units.push(unit);
+    pub(super) fn record_kept_offsets_rebound(&mut self) {
+        self.rebound_kept_offsets = true;
     }
 
     /// Whether the swap took apart anything of the previous placement.
     fn replaced_previous(&self) -> bool {
-        self.aborted
-            || !self.stopped_state_tasks.is_empty()
-            || !self.reissued_kafka_units.is_empty()
+        self.aborted || !self.stopped_state_tasks.is_empty() || self.rebound_kept_offsets
     }
 }
 
@@ -833,7 +833,7 @@ impl Runtime {
             plan.template.as_ref().clone(),
             inputs,
             handoffs,
-            self.inner.branch_instance_expiration_scan_interval,
+            self.inner.branch_expiration_scan_interval,
         );
         self.install_restored_node_task(restore, owner, task, failures)
             .await;
@@ -1048,18 +1048,18 @@ impl Runtime {
             return;
         };
         let policy = plan.flush_policy.clone();
-        let mut instance_commands = Vec::new();
+        let mut instance_policies = Vec::new();
         if let Some(execution) = self.inner.executions.get(restore.domain) {
             for (owner, task) in &execution.emitter_tasks {
                 if owner.node == node {
-                    instance_commands.push(task.commands.clone());
+                    instance_policies.push(task.flush_policy.clone());
                 }
             }
         }
-        for commands in instance_commands {
+        for flush_policy in instance_policies {
             nervix_primitives::task::consume_budget().await;
             if let Err(error) =
-                ScheduledEmitterTask::reconfigure_via(&commands, policy.clone()).await
+                ScheduledEmitterTask::publish_flush_policy(&flush_policy, policy.clone())
             {
                 self.restore_failed(
                     restore,
@@ -1092,7 +1092,7 @@ impl Runtime {
                         .remove(&entity)
                         .unwrap_or_default(),
                     execution
-                        .branched_entrypoints
+                        .parametrized_entrypoints
                         .remove(&entity.identifier)
                         .unwrap_or_default(),
                 ),
@@ -1176,8 +1176,8 @@ impl Runtime {
             return Err(Report::new(EntitySwapRestoreError::ExecutionUnavailable));
         };
         execution
-            .branched_entrypoints
-            .extend(runtimes.branched_entrypoints);
+            .parametrized_entrypoints
+            .extend(runtimes.parametrized_entrypoints);
         execution.reingestor_tasks.extend(runtimes.tasks);
         Ok(())
     }
@@ -1299,7 +1299,7 @@ impl Runtime {
                 restore.domain,
                 &relay,
                 plan.capacity,
-                RelaySubscriptionDefinition::new(plan.schema.clone(), plan.branching.clone()),
+                RelaySubscriptionDefinition::new(plan.schema.clone(), plan.parametrization.clone()),
             ))
             .await;
         }
@@ -1468,6 +1468,8 @@ impl Runtime {
         let Some(previous_node) = restore.previous.nodes.get(&step.entity) else {
             return Err(Report::new(EntitySwapRestoreError::MissingPreviousPlan));
         };
+        // Binding a unit's domain offsets to their previous roles hands a unit that kept running
+        // here the originator of that binding, as the swap's own binding did.
         let mut placement = self
             .build_scheduled_node_placement(
                 restore.domain,
@@ -1478,16 +1480,6 @@ impl Runtime {
                 step.units.as_ref(),
             )
             .change_context(EntitySwapRestoreError::BuildPlacement)?;
-        for unit in &step.reissued_kafka_units {
-            if let Some(originator) = placement.kafka_offset_states.remove(unit) {
-                self.reissue_kafka_offset_originator(
-                    restore.domain,
-                    &step.entity,
-                    *unit,
-                    originator,
-                );
-            }
-        }
         let relay = RelayName::from(&step.entity.identifier);
         let mut state_tasks = Vec::with_capacity(step.stopped_state_tasks.len());
         for stopped in &step.stopped_state_tasks {

@@ -1,6 +1,7 @@
 //! Harness checks for cluster topology and application-health observation.
 //! Layer: harness.
-//! Owns: tests of gossip errors, discovery and exact peer-health lifetimes.
+//! Owns: tests of gossip errors, discovery, how gossip judges a peer and exact peer-health
+//! lifetimes.
 //! Depends on: the cluster owner, interconnect contracts and primitive test adapters.
 //! Must not know: domain scheduling or runtime graph execution.
 
@@ -684,7 +685,7 @@ fn established_health_target_survives_gossip_loss_until_continuous_failure() {
         unavailable_at,
         timeout,
     );
-    assert!(still_live.scheduling_revision() > unavailable.scheduling_revision());
+    assert!(still_live.availability_revision() > unavailable.availability_revision());
     health.replace_endpoints([], &BTreeSet::new(), unavailable_at, timeout);
     let retired = health.effective_snapshot(unavailable_at, timeout);
     let mut after_retirement = gossip_miss();
@@ -692,8 +693,8 @@ fn established_health_target_survives_gossip_loss_until_continuous_failure() {
     assert_eq!(after_retirement, failed);
     assert!(retired.revision() > unavailable.revision());
     assert_eq!(
-        retired.scheduling_revision(),
-        unavailable.scheduling_revision()
+        retired.availability_revision(),
+        unavailable.availability_revision()
     );
 }
 
@@ -1060,7 +1061,7 @@ fn peer_health_ignores_results_superseded_by_an_endpoint_change() {
         state
             .effective_snapshot(started_at, timeout)
             .status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Unobserved)
+        Some(ProbeStanding::Unobserved)
     );
 
     assert!(matches!(
@@ -1076,7 +1077,7 @@ fn peer_health_ignores_results_superseded_by_an_endpoint_change() {
     ));
     let healthy = state.effective_snapshot(started_at, timeout);
     let node = ClusterNodeName::parse("node-2").assured("the test node name is valid");
-    assert_eq!(healthy.status(&node), Some(PeerHealthStatus::Healthy));
+    assert_eq!(healthy.status(&node), Some(ProbeStanding::Healthy));
     assert_eq!(healthy.observed_at(&node), Some(started_at));
 }
 
@@ -1119,8 +1120,8 @@ fn repeated_equivalent_observations_do_not_invalidate_scheduling() {
 
     assert!(repeated.revision() > first.revision());
     assert_eq!(
-        repeated.scheduling_revision(),
-        first.scheduling_revision(),
+        repeated.availability_revision(),
+        first.availability_revision(),
         "a fresher observation with the same effective availability cannot stale a schedule"
     );
 }
@@ -1165,14 +1166,14 @@ fn only_fresh_continuous_failures_become_unavailable() {
     let failed = state.effective_snapshot(second_observation_at, timeout);
     assert_eq!(
         failed.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Failure)
+        Some(ProbeStanding::Failure)
     );
     let revision_before_deadline = failed.revision();
     let unavailable = state.effective_snapshot(unavailable_at, timeout);
     assert_eq!(
         unavailable
             .status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Unavailable)
+        Some(ProbeStanding::Unavailable)
     );
     assert!(unavailable.revision() > revision_before_deadline);
     assert!(
@@ -1184,7 +1185,7 @@ fn only_fresh_continuous_failures_become_unavailable() {
     let stale = state.effective_snapshot(stale_at, timeout);
     assert_eq!(
         stale.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Stale)
+        Some(ProbeStanding::Stale)
     );
     assert!(stale.unavailable_nodes().is_empty());
 }
@@ -1225,7 +1226,7 @@ fn capacity_results_break_a_failure_run_without_marking_the_peer_dead() {
     let capacity = state.effective_snapshot(original_failure_deadline, timeout);
     assert_eq!(
         capacity.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Inconclusive)
+        Some(ProbeStanding::Inconclusive)
     );
     assert_eq!(
         capacity.latest_outcome(
@@ -1247,12 +1248,14 @@ async fn a_live_set_subscription_waits_for_a_change_made_after_it() {
     let (_peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let observation_freshness = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: ClusterHandle::live_node_changes_after(chitchat_receiver.clone()),
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &observation_freshness,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &observation_freshness),
     };
     let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
 
@@ -1275,12 +1278,14 @@ async fn cluster_state_watcher_observes_a_health_target_change_before_wait_prepa
     let (peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let freshness_policy = ArcSwap::from_pointee(observation_freshness);
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: live_state_receiver,
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &freshness_policy,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
     };
     peer_health_state.send_modify(|snapshot| {
         snapshot.replace_endpoints(
@@ -1309,12 +1314,14 @@ async fn cluster_state_watcher_observes_a_health_target_change_after_wait_prepar
     let (peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let freshness_policy = ArcSwap::from_pointee(observation_freshness);
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: live_state_receiver,
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &freshness_policy,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
     };
     let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
     peer_health_state.send_modify(|snapshot| {
@@ -1331,6 +1338,146 @@ async fn cluster_state_watcher_observes_a_health_target_change_after_wait_prepar
         _ = &mut waiting => {}
         () = nervix_primitives::task::yield_now() => {
             panic!("a health target update after wait preparation must wake the waiter")
+        }
+    }
+}
+
+/// The probes of a node that follows run 7 of node-3, and what they came back with from it.
+fn probes_of_node_3(answers: &[nervix_interconnect::HealthProbeAnswer]) -> RunProbes {
+    let node = health_identity("node-3", 7).node_id().clone();
+    let recorded = Some(ClusterNodeIncarnation::new(7));
+    let mut probes = RunProbes::default();
+    probes.follow(&BTreeMap::from([(node.clone(), recorded)]));
+    let mut observed_at = Instant::now();
+    for answer in answers {
+        observed_at += Duration::from_millis(1);
+        probes.record(
+            &node,
+            recorded,
+            answer,
+            observed_at,
+            Duration::from_secs(10),
+        );
+    }
+    probes
+}
+
+fn answered_by_run_7() -> nervix_interconnect::HealthProbeAnswer {
+    nervix_interconnect::HealthProbeAnswer::Answered(health_identity("node-3", 7))
+}
+
+/// A member gossip does not list, or lists only by an earlier run, takes part in runtime
+/// coordination while its recorded run answers this node.
+#[test]
+fn availability_lists_the_recorded_runs_that_answer_and_gossip_does_not() {
+    let present = || BTreeSet::from([health_identity("node-3", 7)]);
+    let node_2 = GossipNode::undiscovered(&health_identity("node-2", 5));
+    let unlisted = GossipState {
+        live_nodes: vec![node_2.clone()],
+        dead_node_ids: BTreeSet::from([health_identity("node-3", 7).node_id().clone()]),
+        dead_node_identities: BTreeSet::from([health_identity("node-3", 7)]),
+    };
+
+    let mut availability = unlisted.clone();
+    run_probes::list_present_runs(&mut availability, BTreeSet::new(), &BTreeMap::new());
+    assert_eq!(availability, unlisted, "no run answers");
+
+    run_probes::list_present_runs(&mut availability, present(), &BTreeMap::new());
+    assert_eq!(
+        availability.live_identities(),
+        BTreeSet::from([health_identity("node-2", 5), health_identity("node-3", 7)])
+    );
+    assert!(availability.dead_node_ids.is_empty());
+
+    let mut known = GossipNode::undiscovered(&health_identity("node-3", 7));
+    known.terminating = true;
+    let known_nodes = BTreeMap::from([(known.node_id.clone(), known)]);
+    let mut availability = unlisted.clone();
+    run_probes::list_present_runs(&mut availability, present(), &known_nodes);
+    assert_eq!(
+        availability.staying_node_ids(),
+        BTreeSet::from([node_2.node_id.clone()]),
+        "a run gossip knows keeps what it advertised"
+    );
+    assert!(
+        availability
+            .live_identities()
+            .contains(&health_identity("node-3", 7))
+    );
+
+    for (listed, newest) in [(6, 7), (7, 7), (8, 8)] {
+        let mut availability = GossipState {
+            live_nodes: vec![GossipNode::undiscovered(&health_identity("node-3", listed))],
+            ..GossipState::default()
+        };
+        run_probes::list_present_runs(&mut availability, present(), &BTreeMap::new());
+        assert_eq!(
+            availability.live_identities(),
+            BTreeSet::from([health_identity("node-3", newest)]),
+            "gossip lists run {listed}"
+        );
+    }
+}
+
+/// A wait on the runs that answer ends when another set of them does, whether the change came
+/// before or after the wait was prepared, and by time alone when the probes of one have failed for
+/// the whole interval.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_wait_on_present_runs_ends_when_another_set_of_them_answers() {
+    let interval = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (probes, receiver) = watch::channel(probes_of_node_3(&[]));
+    let mut watcher = PresentRunsWatcher::new(receiver, &interval);
+    probes.send_replace(probes_of_node_3(&[answered_by_run_7()]));
+    watcher.wait_for_change().await;
+
+    let mut waiting = std::pin::pin!(watcher.wait_for_change());
+    probes.send_replace(probes_of_node_3(&[
+        answered_by_run_7(),
+        answered_by_run_7(),
+    ]));
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("the same run answered again"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    nervix_primitives::time::advance(Duration::from_secs(9)).await;
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("the run answered within the interval"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    nervix_primitives::time::advance(Duration::from_secs(2)).await;
+    waiting.await;
+}
+
+#[nervix_primitives::test]
+async fn cluster_state_watcher_observes_a_run_that_begins_to_answer() {
+    let (_live_state, live_state_receiver) =
+        nervix_primitives::unmodeled::sync::watch::channel(BTreeMap::new());
+    let (_peer_health_state, peer_health_state_receiver) =
+        watch::channel(PeerHealthStateSnapshot::default());
+    let freshness_policy = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (probes, run_probes_receiver) = watch::channel(probes_of_node_3(&[]));
+    let mut watcher = ClusterStateWatcher {
+        live_node_states: live_state_receiver,
+        peer_health_state: PeerHealthStateWatcher::new(
+            peer_health_state_receiver,
+            &freshness_policy,
+        ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
+    };
+    let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("nothing changed yet"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    probes.send_replace(probes_of_node_3(&[answered_by_run_7()]));
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => {}
+        () = nervix_primitives::task::yield_now() => {
+            panic!("a run that begins to answer must wake the waiter")
         }
     }
 }
@@ -1354,4 +1501,310 @@ async fn a_terminating_advertisement_is_held_only_until_its_propagation_has_pass
 
     nervix_primitives::time::advance(Duration::from_millis(600)).await;
     assert_eq!(advertisement.propagation_remaining(propagation), None);
+}
+
+/// A member's own failure to run its gossip server must not go unnoticed: the task that died without
+/// telling how it ended is reported as it is.
+#[nervix_primitives::test]
+async fn the_end_of_the_gossip_server_is_reported_with_how_it_ended() {
+    let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let interconnect = crate::application::test_fixtures::test_interconnect("test", &node).await;
+    let cluster = start_cluster(loopback_member_settings(&node, &interconnect, None))
+        .await
+        .assured("the member starts on its loopback interconnect");
+
+    let end = cluster.gossip_server_end();
+    tokio::pin!(end);
+    assert!(
+        nervix_primitives::time::timeout(Duration::from_millis(200), &mut end)
+            .await
+            .is_err(),
+        "a running gossip server has not ended"
+    );
+
+    cluster
+        .chitchat_server
+        .lock()
+        .as_ref()
+        .assured("the gossip server runs")
+        .abort();
+    let end = nervix_primitives::time::timeout(Duration::from_secs(10), &mut end)
+        .await
+        .assured("the aborted gossip server's end is observed");
+    assert_eq!(
+        end,
+        GossipServerEnd::Failed("Chitchat server panicked".to_string())
+    );
+
+    interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
+async fn the_end_of_a_gossip_server_that_is_stopped_is_reported_too() {
+    let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let interconnect = crate::application::test_fixtures::test_interconnect("test", &node).await;
+    let cluster = start_cluster(loopback_member_settings(&node, &interconnect, None))
+        .await
+        .assured("the member starts on its loopback interconnect");
+    let end = nervix_primitives::task::spawn(cluster.gossip_server_end());
+
+    let _ = cluster.shutdown().await;
+    let ended = nervix_primitives::time::timeout(Duration::from_secs(10), end)
+        .await
+        .assured("the stopped gossip server's end is observed");
+    assert!(ended.is_ok(), "the observing task ran to its end");
+
+    interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A gossip network on which a member hears its peers' rounds but never their answers to its own,
+/// so it hears a peer's newest heartbeat once in each of that peer's rounds.
+struct RoundsOnlyNetwork(chitchat::transport::ChannelTransport);
+
+struct RoundsOnlySocket(Box<dyn GossipSocket>);
+
+#[async_trait]
+impl GossipTransport for RoundsOnlyNetwork {
+    async fn open(&self, listen_addr: SocketAddr) -> anyhow::Result<Box<dyn GossipSocket>> {
+        Ok(Box::new(RoundsOnlySocket(
+            GossipTransport::open(&self.0, listen_addr).await?,
+        )))
+    }
+}
+
+#[async_trait]
+impl GossipSocket for RoundsOnlySocket {
+    async fn send(&mut self, to: SocketAddr, message: ChitchatMessage) -> anyhow::Result<()> {
+        self.0.send(to, message).await
+    }
+
+    async fn recv(&mut self) -> anyhow::Result<(SocketAddr, ChitchatMessage)> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let (from, message) = self.0.recv().await?;
+            if let ChitchatMessage::Syn { .. } = message {
+                return Ok((from, message));
+            }
+        }
+    }
+}
+
+/// A gossip server of the member `node`, judging its peers as a node does. It joins through `seed`
+/// when that names a member.
+async fn gossip_server(
+    transport: &dyn GossipTransport,
+    membership: &MembershipSettings,
+    node: &str,
+    address: SocketAddr,
+    seed: Option<SocketAddr>,
+) -> ChitchatHandle {
+    let config = chitchat::ChitchatConfig {
+        chitchat_id: ChitchatId::new(node.to_owned(), 1, address),
+        cluster_id: "test".to_owned(),
+        gossip_interval: membership.gossip_interval(),
+        listen_addr: address,
+        seed_nodes: seed.into_iter().map(|seed| seed.to_string()).collect(),
+        failure_detector_config: membership.failure_detector_config(),
+        marked_for_deletion_grace_period: membership.gossip_tombstone_grace_period(),
+        catchup_callback: None,
+        extra_liveness_predicate: None,
+    };
+    spawn_chitchat(config, Vec::new(), transport)
+        .await
+        .assured("the in-process network opens each address once")
+}
+
+/// Whether `server` lists the run of the member `node` live.
+async fn lists_live(server: &ChitchatHandle, node: &str) -> bool {
+    let chitchat = server.chitchat();
+    let chitchat = chitchat.lock().await;
+    chitchat.live_nodes().any(|run| run.node_id == node)
+}
+
+/// How many gossip rounds of silence pass before a member that heard a peer once in each of
+/// `heard_rounds` rounds stops listing it live. The clock is the caller's, paused, so every round
+/// falls exactly one gossip interval after the last.
+async fn rounds_of_silence_until_dead(heard_rounds: u32) -> u32 {
+    let membership = MembershipSettings::default();
+    let round = membership.gossip_interval();
+    let observer_address = SocketAddr::from(([127, 0, 0, 1], 7001));
+    let peer_address = SocketAddr::from(([127, 0, 0, 1], 7002));
+    let network = chitchat::transport::ChannelTransport::default();
+    let hears_rounds = RoundsOnlyNetwork(network.clone());
+    let observer = gossip_server(
+        &hears_rounds,
+        &membership,
+        "node-1",
+        observer_address,
+        Some(peer_address),
+    )
+    .await;
+    let peer = gossip_server(&network, &membership, "node-2", peer_address, None).await;
+
+    // Half a round after a round, the observer has judged it, and the newest heartbeat it heard is
+    // that round's.
+    let half_a_round = round.checked_div(2).assured("two is not zero");
+    let heard_for = round
+        .checked_mul(heard_rounds)
+        .assured("these rounds fit a duration")
+        .checked_add(half_a_round)
+        .assured("these rounds and half of one fit a duration");
+    nervix_primitives::time::sleep(heard_for).await;
+    assert!(
+        lists_live(&observer, "node-2").await,
+        "a peer heard once in each of {heard_rounds} rounds is live"
+    );
+    network.remove_link(observer_address, peer_address).await;
+
+    let mut silent_rounds = 0_u32;
+    while lists_live(&observer, "node-2").await {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::time::sleep(round).await;
+        silent_rounds = silent_rounds
+            .checked_add(1)
+            .assured("the peer leaves the live set in far fewer rounds");
+        assert!(
+            silent_rounds <= 161,
+            "the peer stayed live for more than 161 gossip intervals of silence"
+        );
+    }
+    for server in [observer, peer] {
+        server.shutdown().await.assured("the gossip server stops");
+    }
+    silent_rounds
+}
+
+/// The documented rule, on the failure detector a node runs with: a peer stays live while its
+/// silence is at most eight of its usual intervals and is dead beyond them. A peer heard once in a
+/// round measures one interval a round, to which the smoothing adds five assumed ones of ten gossip
+/// intervals, and the sampling window keeps the newest 1,000. Heard for 300 rounds, its usual
+/// interval is 349 gossip intervals over 304, and eight of it are 9.18 rounds; heard for 1,200, it
+/// is 1,050 over 1,005, and eight of it are 8.36.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_peer_is_dead_once_it_is_silent_for_more_than_eight_of_its_usual_intervals() {
+    assert_eq!(rounds_of_silence_until_dead(300).await, 10);
+    assert_eq!(rounds_of_silence_until_dead(1_200).await, 9);
+}
+
+/// A digest lists the runs a member knows, and one that outgrew a message ended the gossip server.
+/// A member that knows far more runs than one digest describes keeps its gossip, sends every message
+/// within the gossip bound and still passes on what it serves.
+#[nervix_primitives::test]
+async fn members_that_know_more_runs_than_a_digest_describes_keep_gossiping() {
+    const DOMAIN: &str = "gossip";
+    const RELAY: &str = "orders";
+    /// Ten restarts of a hundred members within the time a dead run stays in every digest.
+    const PHANTOM_RUNS: usize = 1_000;
+    const MEMBERSHIP_BOUND: Duration = Duration::from_secs(30);
+
+    let first = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let second = ClusterNodeName::parse("node-2").assured("the fixture node name is valid");
+    let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+    let first_interconnect = authority.interconnect("test", &first).await;
+    let second_interconnect = authority.interconnect("test", &second).await;
+    let first_cluster = start_cluster(loopback_member_settings(&first, &first_interconnect, None))
+        .await
+        .assured("the first member starts on its loopback interconnect");
+    let second_cluster = start_cluster(loopback_member_settings(
+        &second,
+        &second_interconnect,
+        Some(first_interconnect.local_addr()),
+    ))
+    .await
+    .assured("the second member starts with the first as its bootstrap host");
+    wait_until_live(&second_cluster, &first, MEMBERSHIP_BOUND).await;
+    wait_until_live(&first_cluster, &second, MEMBERSHIP_BOUND).await;
+
+    // Runs that ended, as a member learns them from its peers, named and addressed as widely as a
+    // member's run can be.
+    let phantom_runs = (0..PHANTOM_RUNS).map(|run| {
+        ChitchatId::new(
+            format!("node{run:0>124}"),
+            run.try_into().assured("a run's number is a generation"),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 1)),
+        )
+    });
+    {
+        let mut chitchat = first_cluster.chitchat.lock().await;
+        for run in phantom_runs {
+            chitchat.reset_node_state_if_update(
+                &run,
+                std::iter::once((
+                    "key".to_string(),
+                    chitchat::VersionedValue {
+                        value: "value".to_string(),
+                        version: 1,
+                        status: chitchat::DeletionStatus::Set,
+                    },
+                )),
+                1,
+                0,
+            );
+        }
+    }
+
+    first_cluster
+        .reconcile_local_subscription_interest(DOMAIN, RELAY, || true)
+        .await;
+    let first_identity = first_cluster.local_node_identity().await;
+    let version = first_cluster
+        .local_subscription_interest_version(DOMAIN, RELAY)
+        .await
+        .assured("the first member advertises the interest it reconciled above");
+    let learned = nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        second_cluster.wait_for_subscription_interest(&first_identity, DOMAIN, RELAY, version),
+    )
+    .await;
+    assert!(
+        learned.is_ok(),
+        "node-2 never learned what node-1 serves while node-1 knows {PHANTOM_RUNS} runs"
+    );
+    for (name, cluster) in [("node-1", &first_cluster), ("node-2", &second_cluster)] {
+        assert!(
+            nervix_primitives::time::timeout(
+                Duration::from_millis(200),
+                cluster.gossip_server_end()
+            )
+            .await
+            .is_err(),
+            "{name}'s gossip server ended"
+        );
+    }
+
+    let _ = second_cluster.shutdown().await;
+    let _ = first_cluster.shutdown().await;
+    second_interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+    first_interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// The largest membership is a number the documentation states, derived from how many of the widest
+/// entries one digest describes.
+#[test]
+fn the_largest_membership_is_the_number_of_widest_entries_one_digest_describes() {
+    assert_eq!(LARGEST_MEMBERSHIP, 316);
+    assert_eq!(
+        chitchat::digest_entry_len(MAX_NAME_LEN, true),
+        181,
+        "a digest entry of a node with a 128-byte name and an IPv6 gossip address"
+    );
+}
+
+#[test]
+fn a_scenario_lowers_the_largest_membership_a_node_starts_with() {
+    let faults = crate::ConfiguredFaultInjection::default();
+    assert_eq!(largest_membership(&faults), LARGEST_MEMBERSHIP);
+    #[cfg(feature = "testing")]
+    {
+        faults.lower_largest_membership(3);
+        assert_eq!(largest_membership(&faults), 3);
+    }
 }

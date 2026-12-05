@@ -3,9 +3,12 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Generated batches of every supported column type, sliced and nested, with every
-//!   null policy and number and bytes encoding, and the reference rendering of their logical values.
-//! - **Depends on.** The writer under test, Arrow arrays, `serde_json` for strings and numbers, and
-//!   `chrono` for RFC 3339 text.
+//!   null policy, number and bytes encoding and duration form, and the reference rendering of their
+//!   logical values.
+//! - **Depends on.** The writer under test, Arrow arrays, `serde_json` for strings and numbers,
+//!   `chrono` for RFC 3339 text, and 128-bit integers and the standard library's exact decimal
+//!   parsing and printing of floats for durations. Of `nervix-duration-interchange` it names the
+//!   forms and the refusals and calls no conversion.
 //! - **Must not know.** Codecs, connector plans or emitters.
 
 #![cfg_attr(
@@ -13,15 +16,20 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::{cmp::Ordering, collections::BTreeSet, fmt::Write as _};
+
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray,
+    RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{Field, Schema};
 use chrono::{DateTime, SecondsFormat};
-use meticulous::ResultExt as _;
+use error_stack::Report;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_duration_interchange::{Form, Rounding, Unit, UnitCount, WriteRefusal};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -53,6 +61,37 @@ enum ScalarKind {
     Text,
     Bytes,
     Timestamp,
+    Duration(FormCase),
+}
+
+/// The form a codec rule gives a duration column: ISO 8601 text, or a number of a unit as an
+/// integer, as a float, or as the one of the two that fits where the wire states no number type.
+#[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
+enum FormCase {
+    Text,
+    Whole(CountCase),
+    Float(CountCase),
+    Fitting(CountCase),
+}
+
+/// The unit a codec rule counts, which carries a rounding word when it is coarser than a
+/// nanosecond.
+#[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
+enum CountCase {
+    Nanos,
+    Micros(RoundingCase),
+    Millis(RoundingCase),
+    Seconds(RoundingCase),
+}
+
+/// The direction a rule's rounding word names, or no word: a duration that is not a whole number
+/// of the rule's unit then keeps its fraction or is refused.
+#[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
+enum RoundingCase {
+    Exact,
+    Round,
+    Ceil,
+    Floor,
 }
 
 /// The shape of a generated column.
@@ -64,7 +103,8 @@ enum ColumnKind {
     NestedList(ScalarKind),
 }
 
-/// One generated value: numbers, booleans and instants read `raw`, and text and bytes read `text`.
+/// One generated value: numbers, booleans, instants and durations read `raw`, and text and bytes
+/// read `text`.
 #[derive(Debug, Clone, bolero::TypeGenerator)]
 struct Scalar {
     raw: u64,
@@ -141,6 +181,9 @@ fn text(bytes: &[u8]) -> String {
 }
 
 impl Scalar {
+    /// The ways `nanoseconds` draws a duration.
+    const DURATION_DRAWS: u8 = 6;
+
     fn narrow_bits(&self) -> u32 {
         u32::try_from(self.raw & u64::from(u32::MAX)).assured("the low half of a u64 fits u32")
     }
@@ -151,6 +194,30 @@ impl Scalar {
 
     fn text(&self) -> String {
         text(&self.text)
+    }
+
+    /// The duration this value is in a column of `form`, drawn where the forms part. A 32-bit count
+    /// of any unit, and what is added to it here, stay far inside 64 bits of nanoseconds.
+    fn nanoseconds(&self, form: FormCase) -> i64 {
+        let [draw, offset, unit, _, count @ ..] = self.raw.to_le_bytes();
+        let offset = i64::from(offset.cast_signed());
+        let count = i64::from(i32::from_le_bytes(count));
+        let per_unit = form.nanoseconds_per_unit();
+        match draw % Self::DURATION_DRAWS {
+            // A whole number of the form's unit.
+            0 => count * per_unit,
+            // A whole number of any unit, which is a fraction of a coarser one.
+            1 => count * [1, 1_000, 1_000_000, 1_000_000_000][usize::from(unit % 4)],
+            // A few nanoseconds from a whole number of the form's unit.
+            2 => count * per_unit + offset,
+            // Halfway between two of them, where a rounding word decides, or a nanosecond away.
+            3 => count * per_unit + per_unit / 2 + offset % 2,
+            // An end of the 64-bit range, or a few nanoseconds inside it.
+            4 if offset < 0 => i64::MIN - offset - 1,
+            4 => i64::MAX - offset,
+            // Any 64 bits.
+            _ => self.raw.cast_signed(),
+        }
     }
 }
 
@@ -378,13 +445,23 @@ impl ScalarKind {
                 values,
                 |value| value.raw.cast_signed(),
             )),
+            Self::Duration(form) => StdArc::new(typed_column::<_, DurationNanosecondArray>(
+                values,
+                |value| value.nanoseconds(form),
+            )),
         }
     }
 
     /// The JSON text of a present value, written without the writer: numbers as JSON numbers
     /// that read back as their exact bits, non-finite floats as null, text escaped by
-    /// `serde_json`, bytes as padded base64 or as escaped octets, and instants as RFC 3339 in UTC.
-    fn reference(self, value: &Scalar, spec: &FieldCase, rendering: &mut Rendering) {
+    /// `serde_json`, bytes as padded base64 or as escaped octets, instants as RFC 3339 in UTC, and
+    /// durations as their form's reference, or the refusal of one the form cannot write.
+    fn reference(
+        self,
+        value: &Scalar,
+        spec: &FieldCase,
+        rendering: &mut Rendering,
+    ) -> Result<(), WriteRefusal> {
         macro_rules! integer {
             ($native:ty) => {{
                 let integer = low_bytes!($native, value.raw);
@@ -437,8 +514,248 @@ impl ScalarKind {
                 let text = serde_json::to_vec(&text).assured("a string serializes");
                 rendering.bytes(&text);
             }
+            Self::Duration(form) => match form.reference(value.nanoseconds(form))? {
+                DurationReference::Text(text) => {
+                    let text = serde_json::to_vec(&text).assured("a string serializes");
+                    rendering.bytes(&text);
+                }
+                DurationReference::Whole(whole) => rendering.bytes(whole.to_string().as_bytes()),
+                DurationReference::Float(float) => rendering.wide(float),
+            },
+        }
+        Ok(())
+    }
+}
+
+/// A duration as an independent reading of its form writes it.
+#[derive(Debug)]
+enum DurationReference {
+    Text(String),
+    Whole(i128),
+    Float(f64),
+}
+
+impl FormCase {
+    /// Every form a rule gives a column.
+    fn all() -> Vec<Self> {
+        let mut forms = vec![Self::Text];
+        for count in CountCase::all() {
+            forms.extend([Self::Whole(count), Self::Float(count), Self::Fitting(count)]);
+        }
+        forms
+    }
+
+    /// The form as the writer takes it.
+    fn form(self) -> Form {
+        match self {
+            Self::Text => Form::Text,
+            Self::Whole(count) => Form::Whole(count.unit_count()),
+            Self::Float(count) => Form::Float(count.unit_count()),
+            Self::Fitting(count) => Form::Fitting(count.unit_count()),
         }
     }
+
+    /// The nanoseconds in the unit the form counts; text counts seconds and their fraction.
+    fn nanoseconds_per_unit(self) -> i64 {
+        match self {
+            Self::Text => 1_000_000_000,
+            Self::Whole(count) | Self::Float(count) | Self::Fitting(count) => {
+                count.nanoseconds_per_unit()
+            }
+        }
+    }
+
+    /// What the form writes for `nanoseconds`, or why it cannot, without the writer's conversions.
+    fn reference(self, nanoseconds: i64) -> Result<DurationReference, WriteRefusal> {
+        match self {
+            Self::Text => Ok(DurationReference::Text(reference_iso8601(nanoseconds))),
+            Self::Whole(count) => match count.reference_whole(nanoseconds) {
+                Some(whole) => Ok(DurationReference::Whole(whole)),
+                None => Err(WriteRefusal::NotWhole { unit: count.unit() }),
+            },
+            Self::Float(count) => {
+                let float = count.reference_float(nanoseconds)?;
+                Ok(DurationReference::Float(float))
+            }
+            Self::Fitting(count) => match count.reference_whole(nanoseconds) {
+                Some(whole) => Ok(DurationReference::Whole(whole)),
+                None => {
+                    let float = count.reference_float(nanoseconds)?;
+                    Ok(DurationReference::Float(float))
+                }
+            },
+        }
+    }
+}
+
+impl CountCase {
+    /// Every count a rule writes: a rounding word only beside a unit coarser than a nanosecond.
+    fn all() -> Vec<Self> {
+        let mut counts = vec![Self::Nanos];
+        for rounding in RoundingCase::ALL {
+            counts.extend([
+                Self::Micros(rounding),
+                Self::Millis(rounding),
+                Self::Seconds(rounding),
+            ]);
+        }
+        counts
+    }
+
+    fn unit(self) -> Unit {
+        match self {
+            Self::Nanos => Unit::Nanoseconds,
+            Self::Micros(_) => Unit::Microseconds,
+            Self::Millis(_) => Unit::Milliseconds,
+            Self::Seconds(_) => Unit::Seconds,
+        }
+    }
+
+    fn rounding(self) -> RoundingCase {
+        match self {
+            Self::Nanos => RoundingCase::Exact,
+            Self::Micros(rounding) | Self::Millis(rounding) | Self::Seconds(rounding) => rounding,
+        }
+    }
+
+    /// The count as the writer's form holds it.
+    fn unit_count(self) -> UnitCount {
+        let rounding = match self.rounding() {
+            RoundingCase::Exact => None,
+            RoundingCase::Round => Some(Rounding::HalfAwayFromZero),
+            RoundingCase::Ceil => Some(Rounding::Ceiling),
+            RoundingCase::Floor => Some(Rounding::Floor),
+        };
+        UnitCount {
+            unit: self.unit(),
+            rounding,
+        }
+    }
+
+    /// Nanoseconds in one of the unit, stated here rather than taken from the unit under test.
+    fn nanoseconds_per_unit(self) -> i64 {
+        match self {
+            Self::Nanos => 1,
+            Self::Micros(_) => 1_000,
+            Self::Millis(_) => 1_000_000,
+            Self::Seconds(_) => 1_000_000_000,
+        }
+    }
+
+    /// Decimal places between a nanosecond and one of the unit.
+    fn decimal_places(self) -> usize {
+        match self {
+            Self::Nanos => 0,
+            Self::Micros(_) => 3,
+            Self::Millis(_) => 6,
+            Self::Seconds(_) => 9,
+        }
+    }
+
+    /// The whole number of the unit `nanoseconds` is, or becomes in the direction of the rounding
+    /// word, in 128-bit integers; `None` when it is not whole and the rule writes no word.
+    fn reference_whole(self, nanoseconds: i64) -> Option<i128> {
+        let nanoseconds = i128::from(nanoseconds);
+        let per_unit = i128::from(self.nanoseconds_per_unit());
+        let below = nanoseconds.div_euclid(per_unit);
+        let past_below = nanoseconds.rem_euclid(per_unit);
+        if past_below == 0 {
+            return Some(below);
+        }
+        let rounds_up = match self.rounding() {
+            RoundingCase::Exact => return None,
+            RoundingCase::Floor => false,
+            RoundingCase::Ceil => true,
+            RoundingCase::Round => match (past_below * 2).cmp(&per_unit) {
+                Ordering::Less => false,
+                // Away from zero is up above it and down below it.
+                Ordering::Equal => nanoseconds > 0,
+                Ordering::Greater => true,
+            },
+        };
+        Some(below + i128::from(rounds_up))
+    }
+
+    /// The float nearest to `nanoseconds` in the unit, or to the whole number of the unit a
+    /// rounding word makes of it, refused unless the whole number nearest to that float is the one
+    /// it was made from.
+    fn reference_float(self, nanoseconds: i64) -> Result<f64, WriteRefusal> {
+        let (number, places) = match self.rounding() {
+            RoundingCase::Exact => (i128::from(nanoseconds), self.decimal_places()),
+            RoundingCase::Round | RoundingCase::Ceil | RoundingCase::Floor => {
+                let whole = self
+                    .reference_whole(nanoseconds)
+                    .assured("a rounding word makes every duration a whole number of its unit");
+                (whole, 0)
+            }
+        };
+        let float = format!("{number}e-{places}")
+            .parse::<f64>()
+            .assured("a decimal in scientific notation parses");
+        if nearest_whole(float, places) != number {
+            return Err(WriteRefusal::NoExactFloat { unit: self.unit() });
+        }
+        Ok(float)
+    }
+}
+
+impl RoundingCase {
+    const ALL: [Self; 4] = [Self::Exact, Self::Round, Self::Ceil, Self::Floor];
+}
+
+/// The whole number nearest to `float × 10^places`, a tie going to the even one, read from the
+/// float's decimal expansion.
+///
+/// A float made from a duration is zero or at least a nanosecond in seconds, so its 53 significant
+/// bits end above 2^-83 and the 100 digits printed here hold its expansion exactly.
+fn nearest_whole(float: f64, places: usize) -> i128 {
+    let expansion = format!("{:.100}", float.abs());
+    let (integer, fraction) = expansion
+        .split_once('.')
+        .assured("a fixed precision prints a decimal point");
+    let (kept, dropped) = fraction.split_at(places);
+    let below = format!("{integer}{kept}")
+        .parse::<i128>()
+        .assured("the digits of a duration in any unit fit 128 bits");
+    // As many digits as were dropped, so the texts compare as the fractions they spell.
+    let half = format!("{:0<width$}", '5', width = dropped.len());
+    let rounds_up = match dropped.cmp(half.as_str()) {
+        Ordering::Less => false,
+        Ordering::Equal => below % 2 == 1,
+        Ordering::Greater => true,
+    };
+    let magnitude = below + i128::from(rounds_up);
+    if float.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// The ISO 8601 text of a duration, built from its parts: hours as the largest unit, only the
+/// units it has, and only the fraction digits it needs.
+fn reference_iso8601(nanoseconds: i64) -> String {
+    let magnitude = nanoseconds.unsigned_abs();
+    let fraction = magnitude % 1_000_000_000;
+    let whole_seconds = magnitude / 1_000_000_000;
+    let hours = whole_seconds / 3_600;
+    let minutes = whole_seconds / 60 % 60;
+    let seconds = whole_seconds % 60;
+    let mut text = String::from(if nanoseconds < 0 { "-PT" } else { "PT" });
+    if hours != 0 {
+        write!(text, "{hours}H").assured("a String takes every write");
+    }
+    if minutes != 0 {
+        write!(text, "{minutes}M").assured("a String takes every write");
+    }
+    if fraction != 0 {
+        let digits = format!("{fraction:09}");
+        let digits = digits.trim_end_matches('0');
+        write!(text, "{seconds}.{digits}S").assured("a String takes every write");
+    } else if seconds != 0 || magnitude == 0 {
+        write!(text, "{seconds}S").assured("a String takes every write");
+    }
+    text
 }
 
 /// Padded standard base64, one group of three octets at a time.
@@ -474,11 +791,56 @@ fn escaped_octets(octets: &[u8], written: &mut Vec<u8>) {
     }
 }
 
-/// A null the writer must refuse: which field held it, and for a top-level null the row.
+/// What a row is refused for: the first value the writer cannot write, named by its field and its
+/// row, whether it is the cell itself or an element of the cell's lists.
 #[derive(Debug, PartialEq)]
-struct RequiredNull {
+struct Refusal {
+    cause: RefusalCause,
     field: String,
-    row: Option<usize>,
+    row: usize,
+}
+
+/// Why a value refuses its row.
+#[derive(Debug, PartialEq)]
+enum RefusalCause {
+    /// A null its policy does not allow.
+    Null,
+    /// A duration its form cannot write, for the reason beneath the writer's failure.
+    Duration(WriteRefusal),
+}
+
+impl Refusal {
+    /// The refusal `report` names, or `None` when the writer failed for anything else.
+    fn reported(report: &Report<JsonWriteError>) -> Option<Self> {
+        match report.current_context() {
+            JsonWriteError::RequiredNull { field, row } => Some(Self {
+                cause: RefusalCause::Null,
+                field: field.clone(),
+                row: *row,
+            }),
+            JsonWriteError::Duration { field, row } => {
+                let reason = report.downcast_ref::<WriteRefusal>()?;
+                Some(Self {
+                    cause: RefusalCause::Duration(*reason),
+                    field: field.clone(),
+                    row: *row,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ColumnKind {
+    /// The scalar type of the column, or of its innermost elements.
+    fn scalar(self) -> ScalarKind {
+        match self {
+            Self::Scalar(kind)
+            | Self::List(kind)
+            | Self::FixedList { kind, .. }
+            | Self::NestedList(kind) => kind,
+        }
+    }
 }
 
 impl FieldCase {
@@ -505,13 +867,26 @@ impl FieldCase {
         } else {
             BytesEncoding::Base64
         };
-        JsonColumnSpec::new(&self.name(), self.nulls())
+        let spec = JsonColumnSpec::new(&self.name(), self.nulls())
             .with_float32_encoding(float32)
-            .with_bytes_encoding(bytes)
+            .with_bytes_encoding(bytes);
+        match self.kind.scalar() {
+            ScalarKind::Duration(form) => spec.with_duration_form(form.form()),
+            _ => spec,
+        }
     }
 
     fn fixed_size(size: u8) -> usize {
         usize::from(size % 4)
+    }
+
+    /// The refusal of `row` for a value of this column.
+    fn refusal(&self, row: usize, cause: RefusalCause) -> Refusal {
+        Refusal {
+            cause,
+            field: self.name(),
+            row,
+        }
     }
 
     /// The column of `cells`, sliced past this field's leading cells.
@@ -541,22 +916,27 @@ impl FieldCase {
         array.slice(self.before.len(), cells.len())
     }
 
-    /// The JSON of a present cell, or the null the writer refuses inside it.
+    /// The JSON of the cell present in `row`, or what the writer refuses the cell for.
     fn reference_value(
         &self,
+        row: usize,
         cell: &Cell,
         nested_nulls: NestedNulls,
-    ) -> Result<Rendering, RequiredNull> {
+    ) -> Result<Rendering, Refusal> {
         let mut rendering = Rendering::default();
         match self.kind {
-            ColumnKind::Scalar(kind) => kind.reference(&cell.scalar, self, &mut rendering),
+            ColumnKind::Scalar(kind) => {
+                if let Err(reason) = kind.reference(&cell.scalar, self, &mut rendering) {
+                    return Err(self.refusal(row, RefusalCause::Duration(reason)));
+                }
+            }
             ColumnKind::List(kind) => {
                 let elements = cell.elements.iter().map(Mostly::get);
-                self.reference_list(kind, elements, nested_nulls, &mut rendering)?;
+                self.reference_list(row, kind, elements, nested_nulls, &mut rendering)?;
             }
             ColumnKind::FixedList { kind, size } => {
                 let elements = fixed_elements(cell, Self::fixed_size(size));
-                self.reference_list(kind, elements, nested_nulls, &mut rendering)?;
+                self.reference_list(row, kind, elements, nested_nulls, &mut rendering)?;
             }
             ColumnKind::NestedList(kind) => {
                 rendering.bytes(b"[");
@@ -567,9 +947,9 @@ impl FieldCase {
                     match inner.get() {
                         Some(inner) => {
                             let elements = inner.iter().map(Mostly::get);
-                            self.reference_list(kind, elements, nested_nulls, &mut rendering)?;
+                            self.reference_list(row, kind, elements, nested_nulls, &mut rendering)?;
                         }
-                        None => self.nested_null(nested_nulls, &mut rendering)?,
+                        None => self.nested_null(row, nested_nulls, &mut rendering)?,
                     }
                 }
                 rendering.bytes(b"]");
@@ -580,19 +960,24 @@ impl FieldCase {
 
     fn reference_list<'a>(
         &self,
+        row: usize,
         kind: ScalarKind,
         elements: impl IntoIterator<Item = Option<&'a Scalar>>,
         nested_nulls: NestedNulls,
         rendering: &mut Rendering,
-    ) -> Result<(), RequiredNull> {
+    ) -> Result<(), Refusal> {
         rendering.bytes(b"[");
         for (index, element) in elements.into_iter().enumerate() {
             if index != 0 {
                 rendering.bytes(b",");
             }
             match element {
-                Some(element) => kind.reference(element, self, rendering),
-                None => self.nested_null(nested_nulls, rendering)?,
+                Some(element) => {
+                    if let Err(reason) = kind.reference(element, self, rendering) {
+                        return Err(self.refusal(row, RefusalCause::Duration(reason)));
+                    }
+                }
+                None => self.nested_null(row, nested_nulls, rendering)?,
             }
         }
         rendering.bytes(b"]");
@@ -601,18 +986,16 @@ impl FieldCase {
 
     fn nested_null(
         &self,
+        row: usize,
         nested_nulls: NestedNulls,
         rendering: &mut Rendering,
-    ) -> Result<(), RequiredNull> {
+    ) -> Result<(), Refusal> {
         match nested_nulls {
             NestedNulls::Write => {
                 rendering.bytes(b"null");
                 Ok(())
             }
-            NestedNulls::Reject => Err(RequiredNull {
-                field: self.name(),
-                row: None,
-            }),
+            NestedNulls::Reject => Err(self.refusal(row, RefusalCause::Null)),
         }
     }
 }
@@ -761,22 +1144,17 @@ impl BatchCase {
             .assured("every generated column has one cell per row")
     }
 
-    /// The object one row writes, or the first null the writer refuses in it.
-    fn reference_row(&self, row: usize) -> Result<Rendering, RequiredNull> {
+    /// The object one row writes, or the first value the writer refuses in it.
+    fn reference_row(&self, row: usize) -> Result<Rendering, Refusal> {
         let mut rendering = Rendering::default();
         rendering.bytes(b"{");
         let mut first = true;
         for (index, field) in self.fields.iter().enumerate() {
             let value = match self.cell(row, index) {
-                Some(cell) => field.reference_value(cell, self.nested_nulls())?,
+                Some(cell) => field.reference_value(row, cell, self.nested_nulls())?,
                 None => match field.nulls() {
                     FieldNulls::Omit => continue,
-                    FieldNulls::Reject => {
-                        return Err(RequiredNull {
-                            field: field.name(),
-                            row: Some(row),
-                        });
-                    }
+                    FieldNulls::Reject => return Err(field.refusal(row, RefusalCause::Null)),
                     FieldNulls::Write => {
                         let mut null = Rendering::default();
                         null.bytes(b"null");
@@ -796,6 +1174,41 @@ impl BatchCase {
         rendering.bytes(b"}");
         Ok(rendering)
     }
+
+    /// Checks that the writer writes or refuses every row as its reference does, and that a row
+    /// past the last is out of bounds.
+    fn assert_rows_match_their_references(&self) {
+        let batch = self.batch();
+        let specs = self.fields.iter().map(FieldCase::spec).collect::<Vec<_>>();
+        let columns = JsonColumns::new(&batch, &specs, self.nested_nulls())
+            .assured("every generated column type is supported");
+        for row in 0..self.rows() {
+            let mut written = Vec::new();
+            let outcome = columns.write_row(row, &mut written);
+            match (outcome, self.reference_row(row)) {
+                (Ok(()), Ok(expected)) => expected.assert_matches(&written, row),
+                (Err(report), Err(expected)) => {
+                    assert_eq!(Refusal::reported(&report), Some(expected), "{report:?}");
+                }
+                (outcome, expected) => {
+                    panic!("row {row} wrote {outcome:?}, expected {expected:?}")
+                }
+            }
+        }
+        let rows = self.rows();
+        let Err(outside) = columns.write_row(rows, &mut Vec::new()) else {
+            panic!("the row past the last of {rows} was written");
+        };
+        let JsonWriteError::RowOutOfBounds {
+            row,
+            rows: batch_rows,
+        } = outside.current_context()
+        else {
+            panic!("the row past the last failed with {outside:?}");
+        };
+        assert_eq!(*row, rows);
+        assert_eq!(*batch_rows, rows);
+    }
 }
 
 #[test]
@@ -804,44 +1217,130 @@ fn bolero_rows_match_an_independent_json_rendering_of_their_values() {
         .with_iterations(256)
         .with_max_len(8192)
         .with_type::<BatchCase>()
-        .for_each(|case| {
-            let batch = case.batch();
-            let specs = case.fields.iter().map(FieldCase::spec).collect::<Vec<_>>();
-            let columns = JsonColumns::new(&batch, &specs, case.nested_nulls())
-                .assured("every generated column type is supported");
-            for row in 0..case.rows() {
-                let mut written = Vec::new();
-                let outcome = columns.write_row(row, &mut written);
-                match (outcome, case.reference_row(row)) {
-                    (Ok(()), Ok(expected)) => expected.assert_matches(&written, row),
-                    (Err(report), Err(expected)) => {
-                        let JsonWriteError::RequiredNull { field, row: at } =
-                            report.current_context()
-                        else {
-                            panic!("row {row} failed with {report:?}, expected {expected:?}");
-                        };
-                        assert_eq!(field, &expected.field, "row {row}");
-                        if let Some(expected_row) = expected.row {
-                            assert_eq!(*at, expected_row);
-                        }
-                    }
-                    (outcome, expected) => {
-                        panic!("row {row} wrote {outcome:?}, expected {expected:?}")
-                    }
+        .for_each(BatchCase::assert_rows_match_their_references);
+}
+
+/// What a form makes of a duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DurationOutcome {
+    Text,
+    Whole,
+    Float,
+    NotWhole,
+    NoExactFloat,
+}
+
+impl DurationOutcome {
+    const ALL: [Self; 5] = [
+        Self::Text,
+        Self::Whole,
+        Self::Float,
+        Self::NotWhole,
+        Self::NoExactFloat,
+    ];
+
+    /// The outcome of the reference.
+    fn of(reference: &Result<DurationReference, WriteRefusal>) -> Self {
+        match reference {
+            Ok(DurationReference::Text(_)) => Self::Text,
+            Ok(DurationReference::Whole(_)) => Self::Whole,
+            Ok(DurationReference::Float(_)) => Self::Float,
+            Err(WriteRefusal::NotWhole { .. }) => Self::NotWhole,
+            Err(WriteRefusal::NoExactFloat { .. }) => Self::NoExactFloat,
+        }
+    }
+}
+
+/// Values that reach every way a duration is drawn, with counts at zero, on either side of it and at
+/// both ends of theirs.
+fn swept_scalars() -> Vec<Scalar> {
+    let mut scalars = Vec::new();
+    for draw in 0..Scalar::DURATION_DRAWS {
+        for (offset, unit) in [(0_i8, 0_u8), (1, 1), (-1, 2), (100, 3), (-128, 0)] {
+            for count in [0_i32, 1, -1, 1_500, i32::MIN, i32::MAX] {
+                let [first, second, third, fourth] = count.to_le_bytes();
+                let offset = offset.cast_unsigned();
+                let raw = [draw, offset, unit, 0, first, second, third, fourth];
+                scalars.push(Scalar {
+                    raw: u64::from_le_bytes(raw),
+                    text: Vec::new(),
+                });
+            }
+        }
+    }
+    scalars
+}
+
+impl Cell {
+    /// A cell that holds `scalar` alone, and on both sides of a null in each of its lists.
+    fn holding(scalar: &Scalar) -> Self {
+        let elements = vec![
+            Mostly(Some(scalar.clone())),
+            Mostly(None),
+            Mostly(Some(scalar.clone())),
+        ];
+        Self {
+            scalar: scalar.clone(),
+            elements: elements.clone(),
+            nested: vec![Mostly(Some(elements)), Mostly(None)],
+        }
+    }
+}
+
+impl FieldCase {
+    /// A column of `kind` whose rows hold `scalars` and then a null, sliced past a row that holds
+    /// the last of them.
+    fn holding(name: u8, kind: ColumnKind, scalars: &[Scalar]) -> Self {
+        let mut cells = Vec::with_capacity(scalars.len() + 1);
+        for scalar in scalars {
+            cells.push(Mostly(Some(Cell::holding(scalar))));
+        }
+        let before = cells.last().cloned();
+        cells.push(Mostly(None));
+        Self {
+            name: vec![name],
+            kind,
+            nulls: 2,
+            widened: false,
+            octets: false,
+            before: before.into_iter().collect(),
+            cells,
+        }
+    }
+}
+
+/// Every form of a duration column, alone and in every list, sliced and between other columns,
+/// writes or refuses durations of every draw as its reference does. The rows of each column shape
+/// reach every outcome between them, so none passes by holding nothing a form writes or refuses.
+#[test]
+fn durations_of_every_form_match_their_references_in_every_column_shape() {
+    let shapes: [fn(ScalarKind) -> ColumnKind; 4] = [
+        ColumnKind::Scalar,
+        ColumnKind::List,
+        |kind| ColumnKind::FixedList { kind, size: 3 },
+        ColumnKind::NestedList,
+    ];
+    let scalars = swept_scalars();
+    for shape in shapes {
+        let mut reached = BTreeSet::new();
+        for form in FormCase::all() {
+            for rows in scalars.chunks(3) {
+                let case = BatchCase {
+                    rows: u8::try_from(rows.len() + 1).assured("three values and a null"),
+                    write_nested_nulls: true,
+                    fields: vec![
+                        FieldCase::holding(0, ColumnKind::Scalar(ScalarKind::Text), rows),
+                        FieldCase::holding(1, shape(ScalarKind::Duration(form)), rows),
+                        FieldCase::holding(2, ColumnKind::Scalar(ScalarKind::I64), rows),
+                    ],
+                };
+                case.assert_rows_match_their_references();
+                for scalar in rows {
+                    let reference = form.reference(scalar.nanoseconds(form));
+                    reached.insert(DurationOutcome::of(&reference));
                 }
             }
-            let rows = case.rows();
-            let Err(outside) = columns.write_row(rows, &mut Vec::new()) else {
-                panic!("the row past the last of {rows} was written");
-            };
-            let JsonWriteError::RowOutOfBounds {
-                row,
-                rows: batch_rows,
-            } = outside.current_context()
-            else {
-                panic!("the row past the last failed with {outside:?}");
-            };
-            assert_eq!(*row, rows);
-            assert_eq!(*batch_rows, rows);
-        });
+        }
+        assert_eq!(reached, BTreeSet::from(DurationOutcome::ALL));
+    }
 }

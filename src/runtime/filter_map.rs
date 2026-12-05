@@ -340,15 +340,57 @@ pub(super) async fn plan_filter_map_messages(
     processor: impl Into<ModelName>,
     operation: MessageErrorOperation,
     program: &CompiledProgramWithMaterializedInterest,
-    mut batch: RelayRecordBatch,
+    batch: RelayRecordBatch,
     side_inputs: &HashMap<String, RuntimeValue>,
 ) -> Result<FilterMapPlan, PlannedGeneralFailure> {
-    let processor = processor.into();
-    let program_name = ProgramName::of(&operation);
-    let lookup_columns = match run
+    let execution =
+        match execute_filter_map_plan(run, operation, program, &batch, side_inputs).await {
+            Ok(execution) => execution,
+            Err(error) => return Err(PlannedGeneralFailure::new(error, batch.acks)),
+        };
+    settle_filter_map_plan(
+        FilterMapSettlement {
+            now: run.now,
+            processor_kind,
+            processor: processor.into(),
+            operation,
+            program,
+            side_inputs,
+        },
+        batch,
+        execution,
+    )
+}
+
+/// What a filter-map program decided for a batch, before any of the batch's acknowledgements is
+/// resolved: the rows it selected and what it built for each.
+pub(super) struct FilterMapExecution {
+    result: nervix_vm::ExecutionResult,
+}
+
+/// Runs `program` over `batch`, which it only borrows: computes the program's lookups and executes
+/// it, keeping the batch's acknowledgements alive while either waits for a worker or for memory.
+///
+/// It resolves none of the batch's acknowledgements, so an owner that ends the run at any of its
+/// waits still holds every share of the batch, exactly as it handed it over.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow access and the admitted expression executor own their generic \
+                  effects"
+    )
+)]
+pub(super) async fn execute_filter_map_plan(
+    run: ProgramRun<'_>,
+    operation: MessageErrorOperation,
+    program: &CompiledProgramWithMaterializedInterest,
+    batch: &RelayRecordBatch,
+    side_inputs: &HashMap<String, RuntimeValue>,
+) -> error_stack::Result<FilterMapExecution, PlannedGeneralError> {
+    let lookup_columns = run
         .ack_timing
         .keep_alive_while_pending(
-            &batch,
+            batch,
             compute_lookup_hash_map_columns(
                 run.executor,
                 program,
@@ -364,13 +406,7 @@ pub(super) async fn plan_filter_map_messages(
             ),
         )
         .await
-    {
-        Ok(columns) => columns,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareLookups { operation });
-            return Err(PlannedGeneralFailure::new(error, batch.acks));
-        }
-    };
+        .change_context(PlannedGeneralError::PrepareLookups { operation })?;
     let uninitialized = VmUninitializedInput {
         fields: program
             .compiled
@@ -381,7 +417,7 @@ pub(super) async fn plan_filter_map_messages(
             .map(|field| field.name().clone())
             .collect(),
     };
-    let vm_batch = match project_vm_input_batch(
+    let vm_batch = project_vm_input_batch(
         &program.compiled.input_schema,
         &VmInputProjectionSources {
             carrier: &batch.batch,
@@ -394,22 +430,12 @@ pub(super) async fn plan_filter_map_messages(
             uninitialized: Some(&uninitialized),
         },
         None,
-    ) {
-        Ok(vm_batch) => vm_batch,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareInput { operation });
-            return Err(PlannedGeneralFailure::new(error, batch.acks));
-        }
-    };
-    let key = batch.key.clone();
-    let keys = batch.keys.clone();
-    let metadata = batch.metadata.clone();
-    let mut acks = std::mem::take(&mut batch.acks);
-    let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
-    let result = match run
+    )
+    .change_context(PlannedGeneralError::PrepareInput { operation })?;
+    let result = run
         .ack_timing
         .keep_alive_while_pending(
-            acks.as_slice(),
+            batch,
             execute_program_with_selection_in_context(
                 run.executor,
                 &program.compiled,
@@ -421,13 +447,43 @@ pub(super) async fn plan_filter_map_messages(
             ),
         )
         .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::Execute { operation });
-            return Err(PlannedGeneralFailure::new(error, acks));
-        }
-    };
+        .change_context(PlannedGeneralError::Execute { operation })?;
+    Ok(FilterMapExecution { result })
+}
+
+/// Who settles a filter-map program's decision for a batch, and with which inputs.
+pub(super) struct FilterMapSettlement<'a> {
+    pub(super) now: Timestamp,
+    pub(super) processor_kind: &'a str,
+    pub(super) processor: ModelName,
+    pub(super) operation: MessageErrorOperation,
+    pub(super) program: &'a CompiledProgramWithMaterializedInterest,
+    pub(super) side_inputs: &'a HashMap<String, RuntimeValue>,
+}
+
+/// Resolves what `execution` decided for `batch`: acknowledges the rows its program dropped, and
+/// splits the rest into the batch of the rows it kept and the message errors of the rows it
+/// rejected, each holding its row's acknowledgement.
+pub(super) fn settle_filter_map_plan(
+    settlement: FilterMapSettlement<'_>,
+    mut batch: RelayRecordBatch,
+    execution: FilterMapExecution,
+) -> Result<FilterMapPlan, PlannedGeneralFailure> {
+    let FilterMapSettlement {
+        now,
+        processor_kind,
+        processor,
+        operation,
+        program,
+        side_inputs,
+    } = settlement;
+    let FilterMapExecution { result } = execution;
+    let program_name = ProgramName::of(&operation);
+    let key = batch.key.clone();
+    let keys = batch.keys.clone();
+    let metadata = batch.metadata.clone();
+    let mut acks = std::mem::take(&mut batch.acks);
+    let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
 
     acknowledge_dropped_rows(&result.selected_rows, &mut acks);
 
@@ -478,10 +534,10 @@ pub(super) async fn plan_filter_map_messages(
                     record,
                     acks: std::mem::take(&mut acks[input_row]),
                 },
-                program.structured_side_error(run.now, reason, side_error.span, operation),
+                program.structured_side_error(now, reason, side_error.span, operation),
                 partial_output.and_then(Result::ok),
                 state_snapshot.clone(),
-                run.now,
+                now,
             ));
             continue;
         }
@@ -504,7 +560,7 @@ pub(super) async fn plan_filter_map_messages(
                     acks: std::mem::take(&mut acks[input_row]),
                 },
                 raised_message_error(
-                    run.now,
+                    now,
                     MessageErrorClass::EVALUATION,
                     format!(
                         "{} '{}' failed to materialize {} output row: {}",
@@ -519,7 +575,7 @@ pub(super) async fn plan_filter_map_messages(
                 ),
                 None,
                 state_snapshot.clone(),
-                run.now,
+                now,
             ));
             continue;
         }
@@ -1089,7 +1145,7 @@ pub(super) async fn evaluate_output_branch_program(
     Ok(outcomes)
 }
 
-/// Why branch construction gave one row no concrete branch key.
+/// Why branch construction gave one row no branch key.
 ///
 /// Every failed row keeps this typed value, and its text is formatted only where the row's failure
 /// is reported, so a batch whose rows fail builds no report or message for any of them.
@@ -1138,7 +1194,7 @@ impl BranchKeyColumns {
         Ok(Self { fields })
     }
 
-    /// The concrete branch key output row `row` wrote.
+    /// The branch key output row `row` wrote.
     fn key(
         &self,
         row: usize,

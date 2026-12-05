@@ -20,12 +20,12 @@ PHYSICAL_TIME_OWNER = Path("crates/connector/src/physical_time.rs")
 PHYSICAL_DEADLINE_CONSTRUCTION = "PhysicalDeadlineCapability::operational"
 ACTUAL_UTC_READ = "actual_utc_now"
 
-# The data plane the physical-time rules govern: the server's runtime, the branch instance lifetimes
+# The data plane the physical-time rules govern: the server's runtime, the branch lifetimes
 # its tasks own, the checkpoint replication its replicated states own, the connector contract crate,
 # and every integration crate under `crates/connectors`.
 PHYSICAL_TIME_ROOTS = (
     "src/runtime",
-    "crates/branch-instances/src",
+    "crates/branches/src",
     "crates/checkpoint-replication/src",
     "crates/connector/src",
     "crates/connectors/*/src",
@@ -158,6 +158,7 @@ def main() -> int:
         runtime_root / "domain_clock.rs",
         runtime_root / "emitter_branch_retention.rs",
         runtime_root / "emitter_retry.rs",
+        runtime_root / "internal_batch.rs",
         actual_utc_owner,
     }
     ownership_contract_sources = {

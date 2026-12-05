@@ -40,7 +40,7 @@ use meticulous::OptionExt as _;
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
     EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter,
+    EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -101,6 +101,24 @@ enum SyslogPayloadError {
     NonTransparentLf,
 }
 
+impl SyslogPayloadError {
+    /// The rejection of `record`, whose payload `error` refuses before it is written: a frame
+    /// larger than its transport carries is over the destination's limit, and an LF that
+    /// non-transparent framing would read as the frame's end is a value the frame cannot hold.
+    fn rejected(
+        error: &Report<Self>,
+        record: &EmitterRecord,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = format!("{error:#}");
+        match error.current_context() {
+            Self::OversizedUdp { .. } | Self::OversizedOctetCount { .. } => {
+                record.over_destination_limit(message, None)
+            }
+            Self::NonTransparentLf => record.unrepresentable(message),
+        }
+    }
+}
+
 impl SyslogCollectorEmitter {
     async fn prepare(
         config: SyslogCollectorEmitterConfig,
@@ -148,20 +166,6 @@ impl SyslogCollectorEmitter {
             tls,
             write_timeout,
         })
-    }
-
-    /// Checks that `config` declares a usable Syslog transport and deadlines, loading its TLS
-    /// material when the transport is TLS, so an unusable configuration fails the emitter's start
-    /// instead of every connection attempt.
-    pub fn check_client_config(config: &[ClientConfigEntry]) -> EmitterStartResult<()> {
-        let client = Self::client_config(config)?;
-        Self::connect_timeout(config)?;
-        Self::write_timeout(config)?;
-        if client.transport == SyslogCollectorTransport::Tls {
-            tls_client_config(config, &nervix_connector::OutwardTlsPolicy::default())
-                .map_err(Self::config_error)?;
-        }
-        Ok(())
     }
 
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
@@ -511,7 +515,7 @@ impl RecordEmitter for SyslogCollectorEmitter {
             // The emitter refused the payload itself; a syslog collector answers no record, so no
             // record carries a code.
             if let Err(reason) = self.validate_payload(&record.payload) {
-                outcome.reject(record.rejected(reason.to_string(), None));
+                outcome.reject(SyslogPayloadError::rejected(&reason, &record));
                 continue;
             }
             match self.publish_payload(&record.payload).await {
@@ -1040,8 +1044,21 @@ mod tests {
         silent.abort();
     }
 
-    #[test]
-    fn an_invalid_deadline_fails_the_client_check() {
+    /// Opens a collector for `config` as its host does, on a node with a resolver.
+    async fn opened(config: Vec<ClientConfigEntry>) -> EmitterStartResult<SyslogCollectorEmitter> {
+        let fixture = DnsFixture::start("").await;
+        let host = nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.resolver.clone())
+            .host();
+        <SyslogCollectorEmitter as nervix_connector::EmitterConnector>::open(
+            SyslogCollectorEmitterConfig { config },
+            host,
+        )
+        .await
+    }
+
+    #[nervix_primitives::test]
+    async fn an_invalid_deadline_fails_the_open() {
         for key in ["connect_timeout_ms", "timeout_ms"] {
             for value in ["0", "1s", ""] {
                 let entries = [
@@ -1058,9 +1075,10 @@ mod tests {
                         value: value.to_string(),
                     },
                 ];
-                let failure = SyslogCollectorEmitter::check_client_config(&entries)
+                let failure = opened(entries.to_vec())
+                    .await
                     .err()
-                    .assured("an invalid deadline fails the check");
+                    .assured("an invalid deadline fails the open");
                 assert!(
                     matches!(
                         failure.current_context(),
@@ -1087,19 +1105,23 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn a_tls_collector_check_loads_the_trust_root_it_names() {
+    /// Opening prepares the TLS material and dials nothing, so an unusable file is the open's
+    /// failure and a usable one leaves a collector that still has to resume.
+    #[nervix_primitives::test]
+    async fn opening_a_tls_collector_loads_the_trust_root_it_names() {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .assured("a self-signed identity for a fixed name can be generated");
         let root = TempDir::new().assured("a temporary directory opens");
         let authority = root.path().join("authority.pem");
         std::fs::write(&authority, identity.cert.pem()).assured("the authority is writable");
-        SyslogCollectorEmitter::check_client_config(&tls_collector(&authority.to_string_lossy()))
-            .assured("a readable trust root passes the check");
-        let failure =
-            SyslogCollectorEmitter::check_client_config(&tls_collector("/definitely/missing.pem"))
-                .err()
-                .assured("an unreadable trust root fails the check");
+        let mut collector = opened(tls_collector(&authority.to_string_lossy()))
+            .await
+            .assured("a readable trust root opens");
+        assert!(collector.needs_resume());
+        let failure = opened(tls_collector("/definitely/missing.pem"))
+            .await
+            .err()
+            .assured("an unreadable trust root fails the open");
         assert_eq!(
             failure.current_context(),
             &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
@@ -1296,6 +1318,68 @@ mod tests {
         let (tcp, _listener) = tcp_connector(SyslogFraming::NonTransparent).await;
         assert!(tcp.validate_payload(b"line one\nline two").is_err());
         assert!(tcp.validate_payload(b"one line").is_ok());
+    }
+
+    /// A frame larger than its transport carries is over the destination's limit; an LF that
+    /// non-transparent framing would end the frame at is a value the frame cannot hold. Neither
+    /// reached a collector, so neither carries a code.
+    #[nervix_primitives::test]
+    async fn an_oversized_frame_is_over_the_destination_limit_and_an_lf_is_unrepresentable() {
+        let udp = udp_connector().await;
+        let datagram_payload = usize::try_from(SYSLOG_FRAME_LIMITS.datagram_payload())
+            .assured("a datagram payload fits a 64-bit usize");
+        let oversized = EmitterRecord::new(
+            EmitterRecordId::new(0),
+            None,
+            vec![
+                0_u8;
+                datagram_payload
+                    .checked_add(1)
+                    .assured("a datagram payload is far below usize::MAX")
+            ],
+            Vec::new(),
+            nervix_models::Timestamp::from_unix_nanos(0),
+        );
+        let refusal = udp
+            .validate_payload(&oversized.payload)
+            .err()
+            .assured("a payload above the datagram limit is refused");
+        let rejected = SyslogPayloadError::rejected(&refusal, &oversized);
+        assert_eq!(
+            rejected.error.class,
+            nervix_models::RejectedErrorClass::DestinationLimit
+        );
+        assert_eq!(
+            rejected.error.operation,
+            nervix_models::MessageErrorOperation::Publish
+        );
+        assert_eq!(rejected.error.external_code, None);
+        assert_eq!(
+            rejected.error.message,
+            format!(
+                "encoded Syslog UDP payload is {} bytes; maximum is {datagram_payload}",
+                oversized.payload.len()
+            )
+        );
+
+        let (tcp, _listener) = tcp_connector(SyslogFraming::NonTransparent).await;
+        let framed = EmitterRecord::new(
+            EmitterRecordId::new(1),
+            None,
+            b"line one\nline two".to_vec(),
+            Vec::new(),
+            nervix_models::Timestamp::from_unix_nanos(0),
+        );
+        let refusal = tcp
+            .validate_payload(&framed.payload)
+            .err()
+            .assured("an LF is refused under non-transparent framing");
+        let rejected = SyslogPayloadError::rejected(&refusal, &framed);
+        assert_eq!(
+            rejected.error.class,
+            nervix_models::RejectedErrorClass::Validation
+        );
+        assert_eq!(rejected.error.external_code, None);
     }
 
     #[nervix_primitives::test]

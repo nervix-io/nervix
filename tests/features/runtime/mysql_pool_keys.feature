@@ -43,7 +43,7 @@ Feature: MySQL client pool keys
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{mysql_counted}}',
         'pool_max_lifetime_ms' = '1000',
@@ -53,8 +53,7 @@ Feature: MySQL client pool keys
         TO db TABLE 'nervix.Pool_age_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_action' = input.action }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the stallable endpoint "mysql_counted" eventually accepts 2 connections
@@ -95,13 +94,12 @@ Feature: MySQL client pool keys
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'pool_acquire_timeout_ms' = '1000'
       };
@@ -112,18 +110,15 @@ Feature: MySQL client pool keys
           'mysql_now' = NOW() AS STRING,
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL TABLE EMITTER second FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL TABLE EMITTER third FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE PLACEMENT first_local FROM notifications TO outgoing REQUIRE COLOCATION;
       CREATE PLACEMENT second_local FROM notifications TO second REQUIRE COLOCATION;
       CREATE PLACEMENT third_local FROM notifications TO third REQUIRE COLOCATION;

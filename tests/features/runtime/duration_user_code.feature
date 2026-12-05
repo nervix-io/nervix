@@ -27,8 +27,8 @@ Feature: DURATION values in user code
       CREATE SCHEMA timed_total (value I32, tenant STRING, wait DURATION, total_wait DURATION);
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY timed_metrics SCHEMA timed_metric BRANCHED BY by_tenant;
-      CREATE RELAY wait_totals SCHEMA timed_total BRANCHED BY by_tenant;
+      CREATE RELAY timed_metrics SCHEMA timed_metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY wait_totals SCHEMA timed_total PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -43,10 +43,9 @@ Feature: DURATION values in user code
             WHEN 12 AS I32 THEN 500ms
             ELSE 0s
           END
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR total_waits FROM timed_metrics
         USING RESOURCE wasm_wait_totals VERSION 1
@@ -54,10 +53,9 @@ Feature: DURATION values in user code
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO wait_totals
         SET value = value, tenant = tenant, wait = wait, total_wait = total_wait
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION wait_totals_subscription TO wait_totals;
       START;
@@ -180,17 +178,16 @@ Feature: DURATION values in user code
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY jobs SCHEMA job BRANCHED BY by_tenant;
-      CREATE RELAY job_waits SCHEMA job_wait BRANCHED BY by_tenant;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY job_waits SCHEMA job_wait PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-udf-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
       CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
-        TO jobs INHERIT ALL BRANCHED BY by_tenant
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION time_jobs FROM jobs BRANCHED BY by_tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION time_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_waits
           SET tenant = input.tenant,
               id = input.id,
@@ -200,8 +197,7 @@ Feature: DURATION values in user code
               is_long = udf::is_long(output.wait),
               nanos = udf::wait_nanos(output.wait),
               steps = udf::kept_steps(vec(output.wait, 2m))
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION job_waits_subscription TO job_waits;
       START;
       """

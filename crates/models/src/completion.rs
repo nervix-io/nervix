@@ -14,8 +14,8 @@
 
 use crate::{
     BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, IngestorEntityKind,
-    IngestorReferenceKind, ModelKind, ParametrizerName, RelayBranching, RelayName, SchemaName,
-    WindowBound, WindowStateLimit, WireSchemaName,
+    IngestorReferenceKind, ModelKind, ParametrizerName, RelayName, RelayParametrization,
+    SchemaName, WindowBound, WindowStateLimit, WireSchemaName,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,7 +88,7 @@ impl CodecDirection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RelayQuestion {
     /// A processor's further input beside its `first` input: the same schema on exactly the same
-    /// branching. A correlator's form also asks it for a side's timeout relay beside that side's
+    /// parametrization. A correlator's form also asks it for a side's timeout relay beside that side's
     /// `first` input, although validation accepts any timeout relay whose schema provides the
     /// side's fields.
     ProcessorInput { first: RelayName },
@@ -96,26 +96,26 @@ pub enum RelayQuestion {
     /// or a generator's materialized relay; a correlator's first right input, whose `source` is its
     /// first left input because a correlator's branch covers both sides; and, where text completion
     /// leaves the schema to validation, a correlator side's timeout relay beside that side's first
-    /// input: exactly that branching.
+    /// input: exactly that parametrization.
     ProcessorBranch { source: RelayName },
     /// Materialized state a processor reads beside its `first` input: a relay with materialized
-    /// state on exactly that input's branching.
+    /// state on exactly that input's parametrization.
     ProcessorState { first: RelayName },
-    /// An emitter's further input beside its `first` input: the same schema on any branching.
+    /// An emitter's further input beside its `first` input: the same schema on any parametrization.
     EmitterInput { first: RelayName },
-    /// Materialized state an emitter reads: a relay with materialized state on the one branching
+    /// Materialized state an emitter reads: a relay with materialized state on the one parametrization
     /// all its `inputs` share.
     EmitterState { inputs: Vec<RelayName> },
-    /// An emitter's error relay: the one branching all its `inputs` share.
+    /// An emitter's error relay: the one parametrization all its `inputs` share.
     EmitterError { inputs: Vec<RelayName> },
-    /// A relay on exactly `branch`, or an unbranched one for `None`: the relay of an ingestor
-    /// route on a chosen branch, and an ingestor's error relay, which is never branched.
+    /// A relay on exactly `branch`, or an unparametrized one for `None`: the relay of an ingestor
+    /// route on a chosen branch, and an ingestor's error relay, which is never parametrized.
     OnBranch(Option<ParametrizerName>),
     /// A generator's materialized relay once the generator's branch is chosen: a relay with
-    /// materialized state on exactly `branch`, or an unbranched one for `None`.
+    /// materialized state on exactly `branch`, or an unparametrized one for `None`.
     MaterializedOnBranch(Option<ParametrizerName>),
-    /// A generator's materialized relay where its statement names it, before the branch clause that
-    /// the relay must then match: a relay with materialized state on any branching.
+    /// A generator's materialized relay where its statement names it, before the parametrization clause that
+    /// the relay must then match: a relay with materialized state on any parametrization.
     GeneratorState,
 }
 
@@ -194,24 +194,26 @@ impl<'a> RelayRule<'a> {
     pub fn admits(&self, candidate: &CreateRelay) -> bool {
         match self {
             Self::ProcessorInput { first } => {
-                first.schema == candidate.schema && first.branching == candidate.branching
+                first.schema == candidate.schema
+                    && first.parametrization == candidate.parametrization
             }
-            Self::ProcessorBranch { source } => source.branching == candidate.branching,
+            Self::ProcessorBranch { source } => source.parametrization == candidate.parametrization,
             Self::ProcessorState { first } => {
-                candidate.materialized_state.is_some() && first.branching == candidate.branching
+                candidate.materialized_state.is_some()
+                    && first.parametrization == candidate.parametrization
             }
             Self::EmitterInput { first } => first.schema == candidate.schema,
             Self::EmitterState { inputs } => {
                 candidate.materialized_state.is_some()
-                    && Self::shared_branching(inputs) == Some(&candidate.branching)
+                    && Self::shared_parametrization(inputs) == Some(&candidate.parametrization)
             }
             Self::EmitterError { inputs } => {
-                Self::shared_branching(inputs) == Some(&candidate.branching)
+                Self::shared_parametrization(inputs) == Some(&candidate.parametrization)
             }
-            Self::OnBranch(branch) => candidate.branching.parametrizer() == *branch,
+            Self::OnBranch(branch) => candidate.parametrization.parametrizer() == *branch,
             Self::MaterializedOnBranch(branch) => {
                 candidate.materialized_state.is_some()
-                    && candidate.branching.parametrizer() == *branch
+                    && candidate.parametrization.parametrizer() == *branch
             }
             Self::GeneratorState => candidate.materialized_state.is_some(),
         }
@@ -230,15 +232,15 @@ impl<'a> RelayRule<'a> {
         }
     }
 
-    /// The branching every relay of `inputs` shares, when they share one.
-    fn shared_branching(inputs: &[&'a CreateRelay]) -> Option<&'a RelayBranching> {
+    /// The parametrization every relay of `inputs` shares, when they share one.
+    fn shared_parametrization(inputs: &[&'a CreateRelay]) -> Option<&'a RelayParametrization> {
         let (first, rest) = inputs.split_first()?;
         for input in rest {
-            if input.branching != first.branching {
+            if input.parametrization != first.parametrization {
                 return None;
             }
         }
-        Some(&first.branching)
+        Some(&first.parametrization)
     }
 }
 

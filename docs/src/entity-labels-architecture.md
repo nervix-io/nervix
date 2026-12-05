@@ -269,9 +269,10 @@ The run is validated once, on its final Models, and is committed as one step. An
 therefore name a Model created earlier in the same run, and a `DROP` followed by a `CREATE` in one
 run ends with the labels of the new Model only.
 
-Commit publishes the Models and the schedule together. The committed schedule carries each
+Commit publishes the Models. The committed schedule carries each
 Model's complete configuration, labels included, and it is the copy every node reads a Model's
-committed labels from.
+committed labels from. The record of a unit holds no label, so a label edit writes the domain's
+Models and [no record of a unit](./consensus-storage-and-replication.md#domain-schedule-records).
 
 Like every model mutation, a Model label edit is refused while its domain is paused by an
 alteration or is stopping, because another execution owns the domain's Models then.
@@ -381,8 +382,8 @@ schedule that differs only in labels has the digest the node already runs, and t
 no change at all.
 
 **Placement.** A run whose every change is label-only does not place the domain again. It takes
-the current schedule, replaces the changed Models' definitions in it, and keeps every unit on the
-node the schedule already names. This holds even while that node is down or cordoned, so a label
+the current schedule, replaces the changed Models' definitions in it, and writes the record of no
+unit, so every unit stays on the node its record already names. This holds even while that node is down or cordoned, so a label
 edit needs no ownership handoff and commits while a unit's owner is unavailable. Placement moves
 only through configuration changes, relocation, drain and failover.
 
@@ -401,7 +402,7 @@ on a node.
 Labels are stored wherever their entity is stored, in the same record, so there is no separate
 label state to snapshot, replay or repair.
 
-- **The replicated state** holds the committed schedule with every Model, the domain records, the
+- **The replicated state** holds each domain's committed Models, the domain records, the
   user records and the resource catalog. Snapshots and log replay carry them as part of that
   state. Loading the state validates every set against the parameters stored with it, and a state
   that holds labels but no committed parameters is refused.

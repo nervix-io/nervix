@@ -1,6 +1,14 @@
 //! How a RabbitMQ client reaches its broker, observed against local DNS authorities and TCP
 //! listeners that stand in for the broker's addresses.
 //!
+//! Layer: test harness.
+//! - **Owns.** The listeners that stand in for a broker's addresses, the authority its name resolves
+//!   through, and the budgets and endings each connection must meet.
+//! - **Depends on.** The connection owner, the node's resolver with the DNS test authority, the
+//!   crate's stand-in broker, Lapin's AMQP error types, and the primitives boundary's sockets,
+//!   channels, tasks and timers.
+//! - **Must not know.** A real broker, queues or the host's retry policy.
+//!
 //! A listener reads the AMQP protocol header Lapin sends over the transport it was handed, and
 //! answers with bytes that are not AMQP, so each connection ends in the AMQP handshake once the
 //! path to the broker has been proven. The real broker is the Cucumber suite's.
@@ -10,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+use error_stack::{AttachmentKind, FrameKind};
+use lapin::protocol::{AMQPError, AMQPErrorKind, AMQPSoftError};
 use meticulous::ResultExt as _;
 use nervix_connector::DeadlineElapsed;
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, DnsResolver, NameServers};
@@ -25,6 +35,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
+use crate::stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step};
 
 /// The fixture name every check resolves.
 const BROKER: &str = "rabbitmq.nervix.test";
@@ -338,18 +349,29 @@ async fn no_answer_that_accepts_ends_within_the_budget() {
         Some((DeadlineKey::ConnectTimeout, budget)),
         "the silent answer ran the connection out of its deadline: {report:?}"
     );
-    let attempts: Vec<&String> = report
+    // Every answer is reported with why it took no connection, typed.
+    let attempts: Vec<&AddressAttemptFailure> = report
         .frames()
-        .filter_map(|frame| frame.downcast_ref::<String>())
+        .filter_map(|frame| frame.downcast_ref::<AddressAttemptFailure>())
         .collect();
     assert_eq!(attempts.len(), 2, "every answer is reported: {report:?}");
-    for address in [loopback(5), loopback(6)] {
-        let dialled = format!("{}: ", SocketAddr::new(address, port));
-        assert!(
-            attempts.iter().any(|attempt| attempt.starts_with(&dialled)),
-            "{dialled} is reported: {report:?}"
-        );
-    }
+    let refusing = SocketAddr::new(loopback(5), port);
+    let silent = SocketAddr::new(loopback(6), port);
+    assert!(
+        attempts.iter().any(|attempt| matches!(
+            attempt,
+            AddressAttemptFailure::Failed { address, failure }
+                if *address == refusing && failure.kind() == io::ErrorKind::ConnectionRefused
+        )),
+        "{refusing} is reported refusing: {report:?}"
+    );
+    assert!(
+        attempts.iter().any(|attempt| matches!(
+            attempt,
+            AddressAttemptFailure::Silent { address, .. } if *address == silent
+        )),
+        "{silent} is reported silent: {report:?}"
+    );
     assert!(started.elapsed() < GENEROUS_BUDGET);
 }
 
@@ -511,21 +533,100 @@ fn an_opening_step_failure_leads_its_report_beneath_its_owners_context() {
         Some("opening the test channel did not finish within connect_timeout_ms 1s")
     );
 
-    let refused = OpeningStepFailure::Failed(lapin::Error::from(io::Error::other(
+    let lost = OpeningStepFailure::Failed(lapin::Error::from(io::Error::other(
         "the broker closed the connection",
-    )))
-    .beneath(context());
-    assert!(refused.downcast_ref::<DeadlineElapsed>().is_none());
+    )));
+    assert!(lost.answer().is_none());
+    let lost = lost.beneath(context());
+    assert!(lost.downcast_ref::<DeadlineElapsed>().is_none());
+    assert!(BrokerAnswer::beneath(&lost).is_none());
+    // No broker answered: Lapin's failure stays typed and leads the report, as an emitter shows it,
+    // while the step's own context stays the only one, as an ingestor shows it.
+    let Some(driver) = lost.downcast_ref::<lapin::Error>() else {
+        panic!("Lapin's failure stays typed: {lost:?}");
+    };
+    assert!(
+        driver
+            .to_string()
+            .contains("the broker closed the connection"),
+        "{lost:?}"
+    );
+    let leading = lost.frames().find_map(|frame| match frame.kind() {
+        FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
+            Some(attachment.to_string())
+        }
+        FrameKind::Context(_) | FrameKind::Attachment(_) => None,
+    });
+    assert_eq!(leading, Some(driver.to_string()));
+    let contexts = lost
+        .frames()
+        .filter(|frame| matches!(frame.kind(), FrameKind::Context(_)))
+        .count();
+    assert_eq!(contexts, 1, "{lost:?}");
+
+    let refused = OpeningStepFailure::Failed(lapin::Error::from(lapin::ErrorKind::ProtocolError(
+        AMQPError::new(
+            AMQPErrorKind::Soft(AMQPSoftError::ACCESSREFUSED),
+            "ACCESS_REFUSED - Login was refused".into(),
+        ),
+    )));
+    let answer = refused.answer();
+    assert!(answer.is_some());
+    let refused = refused.beneath(context());
+    assert!(matches!(
+        refused.current_context(),
+        RabbitMqConnectError::AmqpHandshake { host } if host == BROKER
+    ));
+    assert_eq!(BrokerAnswer::beneath(&refused), answer);
     let leading = refused
         .frames()
         .find_map(|frame| frame.downcast_ref::<String>());
-    let Some(leading) = leading else {
-        panic!("Lapin's failure leads the report: {refused:?}");
-    };
-    assert!(
-        leading.contains("the broker closed the connection"),
-        "{refused:?}"
+    assert_eq!(
+        leading.map(String::as_str),
+        Some("RABBITMQ answered 403: ACCESS_REFUSED - Login was refused")
     );
+    // The answer is named once, beneath the step it ended.
+    assert_eq!(
+        format!("{refused:#}"),
+        format!(
+            "the AMQP handshake with RABBITMQ host '{BROKER}' failed: RABBITMQ answered 403: \
+             ACCESS_REFUSED - Login was refused"
+        )
+    );
+}
+
+/// A broker that refuses the login answers the AMQP handshake, and its answer stays the typed cause
+/// of the handshake that failed.
+#[nervix_primitives::test]
+async fn a_login_the_broker_refuses_keeps_its_answer_beneath_the_failed_handshake() {
+    let resolver = LiteralAddressResolver::load().await;
+    for (code, text) in [
+        (
+            403,
+            "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN",
+        ),
+        (530, "NOT_ALLOWED - vhost orders not found"),
+    ] {
+        let script = Script::login(Step::Refuse { code, text });
+        let stand_in = StandInBroker::start(vec![script]).await;
+        let broker = RabbitMqBroker::from_config(&stand_in.client(), resolver.dns.clone())
+            .assured("the stand-in's address is a valid AMQP URI");
+        let Err(report) = broker.connect().await else {
+            panic!("a broker that refuses the login completes no handshake");
+        };
+        assert!(
+            matches!(
+                report.current_context(),
+                RabbitMqConnectError::AmqpHandshake { host } if host == "127.0.0.1"
+            ),
+            "{report:?}"
+        );
+        assert!(!report.current_context().is_configuration());
+        let answer = BrokerAnswer::beneath(&report)
+            .assured("the broker's answer stays the typed cause of the failed handshake");
+        assert_eq!((answer.code(), answer.text()), (code, text));
+        stand_in.every_connection_ended().await;
+    }
 }
 
 #[nervix_primitives::test]

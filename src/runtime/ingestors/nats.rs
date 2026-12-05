@@ -1,22 +1,20 @@
-//! NATS ingestor runtime composition.
+//! NATS ingestor composition from its typed start plans.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the NATS connector plans with host-owned intake: a subject's, whose
-//!   quiesce buffers or drops what the queue subscription keeps receiving, and a stream's, whose
-//!   quiesce suspends its pull or buffers or drops what it keeps pulling.
-//! - **Depends on.** The connector ingestor contract, the NATS connector, and pre-resolved runtime
-//!   execution handles.
-//! - **Must not know.** The NATS driver, subscription lifecycle, Plexus parsing, registry
-//!   validation, or placement computation.
+//! - **Owns.** Converting the decided NATS subject and stream plans to their connectors' plans.
+//! - **Depends on.** The composition path, the NATS connectors and the decided start plans.
+//! - **Must not know.** The NATS driver, subscription lifecycle, how the host takes in what a
+//!   subscription keeps receiving, Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{
+    IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
+};
 use nervix_connector_nats::{
     NatsStreamIngestor, NatsStreamIngestorPlan, NatsSubjectIngestor, NatsSubjectIngestorPlan,
 };
@@ -24,8 +22,7 @@ use nervix_connector_nats::{
 use super::{
     super::*,
     IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
-    connector_host::IngestorEntityServices,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition},
 };
 
 const _: () = assert!(matches!(
@@ -38,63 +35,48 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Nats(nervix_models::NatsIngestorEntity::Stream)
 ));
 
-impl NatsSubjectIngestorStartPlan {
-    pub(super) async fn compose(
+impl IngestorComposition for NatsSubjectIngestorStartPlan {
+    type Connector = NatsSubjectIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
+    }
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let NatsSubjectIngestorStartPlan {
-            client,
-            subject,
-            queue_group,
-            instances,
-            mode,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector: NatsSubjectIngestorPlan::new(resolved.entries, subject, queue_group),
-            host: runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default()),
-            instances,
-            acknowledgement: mode.acknowledgement(),
-            buffered_intake: true,
-            flush_each_intake: false,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<NatsSubjectIngestor>(runtime, ingestor)
-        .await
+        _unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<NatsSubjectIngestorPlan, IngestorStartError> {
+        Ok(NatsSubjectIngestorPlan::new(
+            client.entries,
+            self.subject,
+            self.queue_group,
+        ))
     }
 }
 
-impl NatsStreamIngestorStartPlan {
-    pub(super) async fn compose(
+impl IngestorComposition for NatsStreamIngestorStartPlan {
+    type Connector = NatsStreamIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        self.acknowledgement.host_policy()
+    }
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let NatsStreamIngestorStartPlan {
-            client,
-            stream,
-            consumer,
-            mode,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector: NatsStreamIngestorPlan::new(resolved.entries, stream, consumer),
-            host: runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default()),
-            instances: NonZeroU64::MIN,
-            acknowledgement: mode.acknowledgement(),
-            // Under BUFFER and DROP the pull keeps running while the ingestor is quiesced, and the
-            // host decides on what it brings.
-            buffered_intake: true,
-            flush_each_intake: false,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<NatsStreamIngestor>(runtime, ingestor)
-        .await
+        _unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<NatsStreamIngestorPlan, IngestorStartError> {
+        Ok(NatsStreamIngestorPlan::new(
+            client.entries,
+            self.stream,
+            self.consumer,
+        ))
     }
 }

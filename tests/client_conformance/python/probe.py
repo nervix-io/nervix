@@ -1026,7 +1026,7 @@ class Endpoints:
         del retained, retained_batch, view
         report(f"OUTCOME {self.outcome(producer, first)}")
 
-        # An application rejection finishes the batch through the emitter's message error policy.
+        # An application rejection finishes the batch through the emitter's error arms.
         second = producer.submit(build(input_schema, [plain_row(10, "beta")]))
         report("SUBMITTED second")
         rejected = self.next(consumer)
@@ -1156,13 +1156,16 @@ def run_inspection(session, report):
     license_outcome = execute(session, "DESCRIBE LICENSE;")
     license = license_outcome.state_inspection
     assert license is not None and license.domain is None and license.entity_name is None
-    assert license.entity_kind == "LICENSE" and license.counts.rows == 2 and license.counts.branches == 0
+    assert license.entity_kind == "LICENSE" and license.counts.rows == 3 and license.counts.branches == 0
     assert len(license.units) == 1
     assert [part.name for part in license.units[0].sections] == ["summary", "capabilities", "transitions"]
     transitions = license.units[0].sections[2]
     assert transitions.frames == [] and transitions.omitted_rows == 0
-    report("INSPECTION license rows=2")
-    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;")
+    report("INSPECTION license rows=3")
+    for section in license.units[0].sections:
+        for field in described(section.schema.fields):
+            report(field_line(f"INSPECTION license {section.name}", field))
+    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert inspection is not None
     assert inspection.domain == os.environ["NERVIX_PROBE_DOMAIN"]
@@ -1202,7 +1205,7 @@ def run_inspection(session, report):
     assert second.units[0].sections[0].frames[0].row_count == 1
     assert first.json != second.json
     assert "alpha-private" not in first.json and "first-private" not in first.json
-    report("INSPECTION branched rows=2 pages=2")
+    report("INSPECTION parametrized rows=2 pages=2")
     session.__exit__(None, None, None)
     del outcome, refused_outcome, first, second, unit, section, frame
     gc.collect()

@@ -1,7 +1,8 @@
 //! Kafka startup through the production runtime coordinator and native durable state.
 //!
 //! Layer: test harness.
-//! - **Owns.** A delayed unit's canonical positions, competing offers and generation resumption.
+//! - **Owns.** A delayed unit's canonical positions, competing offers and generation resumption, and
+//!   the offsets a layout change or a failed swap leaves the units it keeps.
 //! - **Depends on.** Current Plexus fixtures, installed plans, a loopback node and native storage.
 //! - **Must not know.** Kafka driver internals or a copied startup algorithm.
 
@@ -11,8 +12,8 @@
 )]
 
 use nervix_models::{
-    DomainSchedule, DomainStartPoint, DomainStatus, DomainTimeRate, IngestorEntity, IngestorInput,
-    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, Statement,
+    DomainStartPoint, DomainStatus, DomainTimeRate, IngestorEntity, IngestorInput,
+    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain, Statement,
 };
 
 use super::{entity_swap_restore::EntitySwapJournal, *};
@@ -20,11 +21,39 @@ use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
 };
 
+#[test]
+fn connector_diagnostics_name_kafka_start_failures() {
+    for (error, expected) in [
+        (
+            KafkaStartError::Frozen,
+            "the KAFKA intake unit is frozen for ownership capture",
+        ),
+        (
+            KafkaStartError::IdentityExhausted,
+            "the KAFKA start candidate identity space is exhausted",
+        ),
+        (
+            KafkaStartError::Bounds,
+            "the KAFKA start candidate exceeds the admitted allocation range",
+        ),
+        (
+            KafkaStartError::OfferEnded,
+            "the selected KAFKA start candidate is no longer offered",
+        ),
+        (
+            KafkaStartError::Reply,
+            "the KAFKA start reply does not identify a current canonical cut",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 struct Fixture {
     runtime: Runtime,
     states: Vec<KafkaOffsetStateOriginator>,
     domain: DomainName,
-    schedule: DomainSchedule,
+    schedule: ScheduledDomain,
     _directory: tempfile::TempDir,
 }
 
@@ -62,14 +91,13 @@ impl Fixture {
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-             events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR \
-             LOG"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
         );
         for source in [
             "CREATE SCHEMA event (value I64)",
             "CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer)",
             "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event",
-            "CREATE RELAY events SCHEMA event UNBRANCHED",
+            "CREATE RELAY events SCHEMA event UNPARAMETRIZED",
             "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
             &source_statement,
         ] {
@@ -85,7 +113,7 @@ impl Fixture {
                 .assured("models without resource references need no resolution");
             nodes.push(scheduled_model(model));
         }
-        let schedule = DomainSchedule::new(domain.clone(), nodes, Vec::new());
+        let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         runtime
             .rebuild_domain_from_schedule(&node, &domain, Some(schedule.clone()), false)
             .await
@@ -158,11 +186,10 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     let retired = &fixture.states[2];
     let retired_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), retired.placement().unit);
     let mut desired = fixture.schedule.clone();
-    let scheduled_source = desired
-        .nodes
-        .get_mut(&unit_ref.entity.node)
+    let mut scheduled_source = desired
+        .take_node(&unit_ref.entity.node)
         .assured("the fixture schedules the source");
-    let Model::Ingestor(ingestor) = scheduled_source.config.as_mut() else {
+    let Model::Ingestor(ingestor) = scheduled_source.node.config.as_mut() else {
         panic!("the source is an ingestor");
     };
     let IngestorInput::Transport(input) = &mut ingestor.input else {
@@ -173,13 +200,22 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     };
     kafka.instances = IngestorInstances::Count(nonzero_ext::nonzero!(2u64));
     let units = scheduled_source
+        .placement
         .units
         .keys()
         .copied()
         .filter(|unit| *unit != retired_unit.unit)
         .collect::<Vec<_>>();
-    *scheduled_source = scheduled_source.clone().with_units(&units);
-    let revision = ExecutionRevision::from_schedule(&desired)
+    let scheduled_source = scheduled_source.with_units(&units);
+    desired
+        .placement
+        .place(scheduled_source.identity(), scheduled_source.placement);
+    desired
+        .schedule
+        .nodes
+        .insert(scheduled_source.node.identity(), scheduled_source.node);
+    let source_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), unit_ref.unit);
+    let revision = ExecutionRevision::from_scheduled(&desired)
         .assured("the smaller layout has a complete execution plan");
     // The fixture starts with a passive graph, so give the removed unit its live checkpoint task.
     let retired_writer = runtime
@@ -197,14 +233,14 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             .or_default()
             .checkpoints
             .push(retired_writer);
-        execution.revision.ownership_handoff_fingerprint
+        execution.revision.ownership_base(&source_unit)
     };
 
     // This retained unit still owns partition 0 after the regroup. The prepared checkpoint
     // carries its committed next offset into the new layout.
     runtime
         .commit_domain_kafka_offset(
-            source,
+            &UnitOffsetOriginator::new(source.clone()),
             DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 0,
@@ -228,7 +264,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         entity: &unit_ref.entity,
         unit: unit_ref.unit,
         base_schedule_fingerprint: base,
-        target_schedule_fingerprint: revision.ownership_handoff_fingerprint,
+        target_schedule_fingerprint: revision.ownership_target(&source_unit),
     };
     let checkpoints = vec![(placement.clone(), snapshot)];
     runtime
@@ -249,7 +285,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             destination_incarnation: incarnation,
             unit: unit_ref.unit,
             base_schedule_fingerprint: base,
-            target_schedule_fingerprint: revision.ownership_handoff_fingerprint,
+            target_schedule_fingerprint: revision.ownership_target(&source_unit),
             activation_authorization:
                 OwnershipHandoffActivationAuthorization::AuthorizedByPreparation,
             activation: watch::channel(OwnershipHandoffActivation::Prepared).0,
@@ -286,6 +322,114 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             .placement_tasks
             .contains_key(&retired_unit)
     );
+    runtime.shutdown().await;
+}
+
+/// A swap replaces the replicas of both units and fails while it places the second one, whose
+/// stored offsets do not read. It had bound the first unit's offsets to their new replica by then,
+/// and the restore binds them back. The first unit keeps running throughout, so both bindings hand
+/// it the originator they issue and refuse none of its commits.
+#[nervix_primitives::test]
+async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
+    let fixture = Fixture::new(2).await;
+    let runtime = &fixture.runtime;
+    let dispatcher = runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("the fixture has a loopback dispatcher");
+    let node = dispatcher.local_node_id();
+    let kept = StdArc::new(UnitOffsetOriginator::new(fixture.states[0].clone()));
+    let unit_ref = kept.placement().unit_ref();
+    let (shutdown, _) = watch::channel(false);
+    runtime.inner.ingestors.insert(
+        unit_ref.clone(),
+        IngestorRuntime {
+            shutdown,
+            parametrized: Vec::new(),
+            tasks: Vec::new(),
+            domain_offsets: Some(kept.clone()),
+        },
+    );
+    let next_offset = |offset| DomainOffsetPosition {
+        topic: "events".to_owned(),
+        partition: 0,
+        offset,
+    };
+    kept.apply_committed_offset(&next_offset(1))
+        .assured("the unit commits under the binding it started with");
+
+    let unreadable = fixture.states[1].placement();
+    runtime
+        .inner
+        .replicated_kafka_offset_states
+        .remove(unreadable);
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the fixture uses native storage")
+        .persist_latest_snapshot(unreadable, 1, b"not an offset checkpoint")
+        .assured("the checkpoint is stored as it is given");
+    let replica = ClusterNodeName::parse("node-2").assured("the replica name is valid");
+    let mut desired = fixture.schedule.clone();
+    let mut source = desired
+        .take_node(&unit_ref.entity.node)
+        .assured("the fixture schedules the source");
+    source
+        .placement
+        .place_every_unit(Some(node.clone()), vec![node.clone(), replica]);
+    desired.placement.place(source.identity(), source.placement);
+    desired
+        .schedule
+        .nodes
+        .insert(source.node.identity(), source.node);
+    let revision = ExecutionRevision::from_scheduled(&desired)
+        .assured("the replicated source has a complete execution plan");
+    let previous = runtime
+        .inner
+        .executions
+        .get(&fixture.domain)
+        .assured("the fixture installed the domain")
+        .revision
+        .clone();
+    let mut journal = EntitySwapJournal::new(Some(previous));
+
+    let started = kept.current();
+    let swapped = runtime
+        .rebind_reassigned_nodes(
+            &fixture.domain,
+            &revision,
+            std::slice::from_ref(&unit_ref.entity.node),
+            Some(node),
+            &BTreeSet::new(),
+            &mut journal,
+        )
+        .await;
+    assert!(
+        swapped.is_err(),
+        "the second unit's stored offsets do not read"
+    );
+    assert!(
+        started.apply_committed_offset(&next_offset(9)).is_err(),
+        "the swap bound the first unit's offsets to their new replica before it failed"
+    );
+    kept.apply_committed_offset(&next_offset(2))
+        .assured("the kept unit commits under the binding of the failed swap");
+
+    let swapped_to = kept.current();
+    assert!(
+        !runtime.restore_entity_swap(&fixture.domain, journal).await,
+        "the second unit's stored offsets still do not read"
+    );
+    assert!(
+        swapped_to.apply_committed_offset(&next_offset(9)).is_err(),
+        "the restore bound the first unit's offsets to their previous roles"
+    );
+    kept.apply_committed_offset(&next_offset(3))
+        .assured("the kept unit commits under the binding of the restore");
+    assert_eq!(fixture.states[0].read().required_replica_acks(), 0);
+    assert_eq!(fixture.states[0].read().next_offset("events", 0), Some(3));
     runtime.shutdown().await;
 }
 
@@ -336,7 +480,7 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
     fixture
         .runtime
         .commit_domain_kafka_offset(
-            &fixture.states[1],
+            &UnitOffsetOriginator::new(fixture.states[1].clone()),
             DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 1,
@@ -412,5 +556,237 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
     assert_eq!(fixture.persisted(2).next_offset("events", 2), Some(9));
     assert_eq!(fixture.persisted(2).applied_start_generation(), Some(7));
     assert_eq!(fixture.states[1].read().next_offset("events", 1), Some(41));
+    fixture.runtime.shutdown().await;
+}
+
+/// How long a test waits for work that nothing it left held can keep from finishing.
+const PROGRESS: Duration = Duration::from_secs(20);
+
+/// Three instances whose explicit start instance one selected, so that instance two has yet to
+/// adopt the seed the first instance keeps for it.
+async fn fixture_with_a_pending_seed() -> Fixture {
+    let fixture = Fixture::new(3).await;
+    let starts = [4, 7, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(partition, offset)| DomainOffsetPosition {
+            topic: "events".to_owned(),
+            partition: i32::try_from(partition).assured("the fixture has three partitions"),
+            offset,
+        })
+        .collect::<Vec<_>>();
+    fixture
+        .runtime
+        .propose_kafka_start(&fixture.states[1], 7, starts)
+        .await
+        .assured("a nonzero instance selects the first cut");
+    fixture
+}
+
+/// The node every instance of the fixture runs on.
+fn local_node() -> ClusterNodeName {
+    ClusterNodeName::parse("node-1").assured("the loopback node has a valid name")
+}
+
+/// A node that fetches a checkpoint it holds itself describes it within the share its caller holds.
+/// A class full but for that share never makes the fetch wait beside it, where what the fetch waits
+/// for can be what another such fetch holds.
+#[nervix_primitives::test]
+async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_holds() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let placement = fixture.states[1].placement().clone();
+    let stored = fixture
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .assured("the native checkpoint reads")
+        .assured("the instance persisted its start");
+    let descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&placement, stored.clone())
+        .await
+        .assured("a small checkpoint is described");
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, descriptor.length)
+        .await
+        .assured("an untouched class grants the fetch its share");
+    let held = executor
+        .try_reserve(class, executor.memory(class).available_bytes())
+        .assured("the test holds the class but the fetch's share");
+
+    let (fetched, charge) = nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture.runtime.fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &placement,
+            &descriptor,
+            StateCheckpointRead::HandoffCapture,
+        ),
+    )
+    .await
+    .expect("the fetch draws the checkpoint from its share instead of waiting beside it")
+    .assured("the stored checkpoint is fetched");
+
+    assert_eq!(fetched.lsm, stored.lsm);
+    assert_eq!(fetched.payload, stored.payload);
+    assert_eq!(charge.bytes(), descriptor.length);
+    drop((charge, share, held));
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// A checkpoint of another length than its descriptor names is refused before it is charged, so the
+/// fetch never asks its caller for a share that holds it.
+#[nervix_primitives::test]
+async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_uncharged() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let placement = fixture.states[1].placement().clone();
+    let stored = fixture
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .assured("the native checkpoint reads")
+        .assured("the instance persisted its start");
+    let mut descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&placement, stored)
+        .await
+        .assured("a small checkpoint is described");
+    descriptor.length = 1;
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, descriptor.length)
+        .await
+        .assured("an untouched class grants the fetch its share");
+
+    let failure = fixture
+        .runtime
+        .fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &placement,
+            &descriptor,
+            StateCheckpointRead::HandoffCapture,
+        )
+        .await
+        .err()
+        .assured("the stored checkpoint is longer than its descriptor names");
+
+    assert!(
+        nervix_execution::Shortfall::beneath(&failure).is_none(),
+        "the checkpoint is refused for its length, not for room: {failure:?}"
+    );
+    drop(share);
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// A seed this node keeps for one of its own instances is captured, like the checkpoint it becomes,
+/// within the share the instance holds for it.
+#[nervix_primitives::test]
+async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let root = fixture.states[0].placement().clone();
+    let selection = IngestorUnitSelection {
+        unit: fixture.states[2].placement().unit,
+        count: std::num::NonZeroU64::new(3).assured("the fixture has three instances"),
+    };
+    let seed = fixture
+        .runtime
+        .kafka_start_seed_checkpoint(&fixture.runtime.inner.executor, &root, 7, selection)
+        .await
+        .assured("the first instance keeps the seed");
+    let descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&root, seed)
+        .await
+        .assured("a small seed is described");
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, 1024 * 1024)
+        .await
+        .assured("an untouched class grants the instance its share");
+    let held = executor
+        .try_reserve(class, executor.memory(class).available_bytes())
+        .assured("the test holds the class but the instance's share");
+
+    let (fetched, charge) = nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture.runtime.fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &root,
+            &descriptor,
+            StateCheckpointRead::KafkaStartSeed {
+                generation: 7,
+                selection,
+            },
+        ),
+    )
+    .await
+    .expect("the seed is captured from the share instead of waiting beside it")
+    .assured("the seed is fetched");
+
+    assert_eq!(
+        u64::try_from(fetched.payload.len()).ok(),
+        Some(descriptor.length)
+    );
+    drop((charge, share, held));
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// An instance that adopts a seed its own node keeps takes the capture, the copy and the decoding
+/// from one share it waits for while it holds nothing. A class with room for the capture alone never
+/// makes it wait for the capture beside a share it already holds.
+#[nervix_primitives::test]
+async fn a_seed_this_node_keeps_is_adopted_with_room_for_its_capture_alone() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let captured = fixture.states[0]
+        .read()
+        .capture_after(None)
+        .assured("an unfiltered capture always retains the table");
+    let (encoded, scratch) = captured
+        .bounds()
+        .assured("the small table's encoding is bounded");
+    let capture = encoded
+        .checked_mul(3)
+        .assured("the small table's encoding fits 64 bits")
+        .checked_add(scratch)
+        .assured("the small table's capture fits 64 bits");
+    drop(captured);
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let available = executor.memory(class).available_bytes();
+    let held = executor
+        .try_reserve(
+            class,
+            available
+                .checked_sub(capture)
+                .assured("the default class holds more than one capture"),
+        )
+        .assured("the test leaves room for one capture");
+
+    nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture
+            .runtime
+            .synchronize_kafka_start(&fixture.states[2], 7),
+    )
+    .await
+    .expect("the instance never waits beside the share it holds")
+    .assured("the instance adopts the seed its node keeps");
+
+    assert_eq!(
+        fixture.states[2].read().applied_start_generation(),
+        Some(7),
+        "the instance applied the selected start"
+    );
+    assert_eq!(fixture.states[2].read().next_offset("events", 2), Some(9));
+    drop(held);
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
     fixture.runtime.shutdown().await;
 }

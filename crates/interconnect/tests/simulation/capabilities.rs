@@ -5,7 +5,10 @@
 //! - **Depends on.** Production TLS transport, receive settings and the production slice cursor.
 //! - **Must not know.** Whole-node Raft application, Arrow row semantics or runtime ACK shares.
 
-use nervix_interconnect::{PeerReceiveSettings, RelaySliceCursor};
+use arch_into::ArchInto as _;
+use nervix_interconnect::{
+    PeerReceiveSettings, RelayMessagePosition, RelayPayloadRoute, RelaySliceCursor,
+};
 use nervix_models::{NodeCapabilities, NodeCapabilityRecord, RemoteAckOutcome, Unit};
 use ubyte::ByteUnit;
 
@@ -146,7 +149,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                     register_peer(&server, "client").await;
                     phase.send_replace(2);
                     let mut observed = Vec::new();
-                    for sequence in 0..2 {
+                    for (sequence, first) in [(0, 0), (1, 4)] {
                         let received =
                             nervix_primitives::time::timeout(HOST_DEADLINE, incoming.recv())
                                 .await
@@ -156,6 +159,10 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                             panic!("relay payload expected");
                         };
                         assert_eq!(payload.delivery.sequence, sequence);
+                        assert_eq!(
+                            payload.route,
+                            RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], first))
+                        );
                         assert_eq!(payload.batch_ipc.len(), 4);
                         observed.extend_from_slice(&payload.batch_ipc);
                         assert_eq!(
@@ -225,18 +232,21 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                     .await
                     .assured("the restarted peer answers within the host bound");
                     trace.record("client", "replacement receiver answered its bound probe");
-                    let make_payload = |sequence, bytes: Vec<u8>| RelayPayload {
+                    let route = RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0));
+                    let make_payload = |sequence, first: usize, bytes: Vec<u8>| RelayPayload {
                         ack_timing: nervix_models::RemoteAckTiming::default(),
                         decoded_bytes: 0,
                         delivery: RelayDelivery {
                             channel_incarnation: [85; 16],
                             sequence,
                         },
-                        kind: RelayPayloadKind::Routed,
+                        route: route
+                            .at_offset(first.arch_into())
+                            .assured("each piece fits in the original relay range"),
                         domain: DomainName::parse("simulated").assured("fixture domain"),
                         relay: RelayName::parse("records").assured("fixture relay"),
                         unit: Unit::SINGLE,
-                        key: nervix_models::RemoteBranchKey::Unbranched,
+                        key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc: Executor::default()
                             .try_charge_owned(MemoryClass::Relay, bytes)
                             .assured("bounded fixture body"),
@@ -247,7 +257,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                     let refused = client
                         .send(
                             &peer,
-                            Envelope::RelayPayload(make_payload(0, (0..8).collect())),
+                            Envelope::RelayPayload(make_payload(0, 0, (0..8).collect())),
                         )
                         .await
                         .expect_err("the stale claim exceeds the restarted receiver");
@@ -276,7 +286,14 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                             .map(|value| u8::try_from(value).assured("eight fixture bytes"))
                             .collect();
                         client
-                            .send(&peer, Envelope::RelayPayload(make_payload(sequence, bytes)))
+                            .send(
+                                &peer,
+                                Envelope::RelayPayload(make_payload(
+                                    sequence,
+                                    cursor.admitted_rows(),
+                                    bytes,
+                                )),
+                            )
                             .await
                             .assured("the unused sequence admits its smaller piece");
                         trace.record("client", format!("piece {sequence} body sent"));

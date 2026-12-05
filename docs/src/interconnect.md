@@ -140,8 +140,10 @@ destinations. A restarted process has a new incarnation and does not inherit the
 
 The failure detector retains dead process identities separately from the live peer view. Explicit
 Raft member removal uses the newest observed live or dead identity to fence the stopped process;
-dead identities alone never make a peer eligible for membership admission. Scheduling can retain an
-already established health target while gossip liveness lapses, as described below.
+dead identities alone never make a peer eligible for membership admission. Runtime availability can
+retain an already established health target while gossip liveness lapses, as described below.
+Placement reads neither: it counts on a member until the leader records its run lost, as
+[Judging A Run Lost](#judging-a-run-lost) describes.
 Explicit member removal is checked against the mutation owner's effective availability, including
 that retained health target. Gossip absence can precede effective unavailability. Removal
 qualification establishes the target on both surviving voters and observes effective unavailability
@@ -308,7 +310,7 @@ not change an existing operation's scope to advance the drain.
 
 A coordinated WASM guest-state reset uses the same authenticated coordination identity and adds its
 typed reset scope to the entity-gate purpose. Engagement publishes a branch-selective relay fence:
-one concrete fingerprint, the explicit unbranched instance, or all concrete branches. A retry must
+one concrete fingerprint, the explicit unparametrized instance, or all branches. A retry must
 match the complete domain, relay and entity set, purpose, and scope. It cannot widen a one-branch
 hold or release another reset's hold.
 
@@ -342,7 +344,7 @@ a reset generation was published.
 One more management request belongs to the same operation. A processor that declares
 `ON REJECTED STATE RESET` raises a refused guest-state lifetime from the node that owns the branch,
 and that node forwards it to the current leader as a typed recovery request naming the domain, the
-processor, the refused branch or the explicit unbranched instance, the generation whose snapshot was
+processor, the refused branch or the explicit unparametrized instance, the generation whose snapshot was
 refused, and which of the two guest verdicts it gave. It carries no reset reference: the leader
 derives one from that identity, so a request that is retried, forwarded again after a leadership
 change, or raised by a new owner drives the very same coordinated reset instead of a second one. A
@@ -377,6 +379,11 @@ A participant's restart or the end of the hold does not remove it, and the coord
 preparations of a move it does not commit. Every other preparation is discarded durably. A second
 pass after the gate deadline reclaims work whose move could still commit during the first pass.
 
+The same reconciliation ends the handoff holds that another process than the leader's own
+coordinated, as if their coordinator had released them at the barrier's position. Only the leader
+coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
+hold has no move left to commit.
+
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
 [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A slow or
@@ -395,19 +402,27 @@ whose force flush waits for a full relay does, costs the engagement latency and 
 transport failure, such as a stream that broke, leaves delivery uncertain, so it retries the same
 identity and complete scope within the original preparation deadline, after a 100-millisecond pause
 that gives the connection time to be replaced. A retry observes
-the existing receiver-owned operation and lease. An engagement of the same identity and scope whose
-deadline is later than the lease's end renews the lease to it: a coordinator keeps a committed
-handoff's hold that way while a participant has not applied the move. A lease that already ended
-is never renewed, so such an engagement fails, and a renewal racing the lease's end either keeps
-the hold or is refused. Other request failures keep their existing classification.
+the existing receiver-owned operation and lease, and fails once that lease ended. Other request
+failures keep their existing classification.
+
+A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
+leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
+follows up, or one that never drains, ends by itself. The drain-status query that finds the receiver
+drained publishes its capture freeze and takes the hold up, after which no deadline ends it: such a
+query racing that deadline either keeps the hold or is refused, never both. A release names the revision at which what became of the move is settled, or none when
+nothing was proposed under the hold. Without one the hold ends at once. With one it ends once the
+receiver has applied that revision and runs every held unit where the committed schedule places it: at
+once when it already does, and otherwise in the background of the receiver, which answers the release
+when it takes it. [The Hold Of A Planned
+Move](./control-plane.md#the-hold-of-a-planned-move) defines when a coordinator releases it.
 
 After a receiver admits a new gate engagement or release, a receiver-owned task finishes that state
 transition even if the requesting connection disappears. Coordinator loss therefore cannot strand
 an operation in a partially engaged state or cancel cleanup after the receiver accepted it. Those
-tasks and each lease's deadline task belong to the receiver's runtime. A receiver that stops ends
-every lease it holds once its domains have stopped and waits for those tasks, so a lease its
-coordinator never released ends with the receiver rather than at a deadline past its stop, and an
-engagement that reaches a receiver whose runtime has stopped fails.
+tasks and the task that waits for each lease's end belong to the receiver's runtime. A receiver that
+stops ends every lease it holds once its domains have stopped and waits for those tasks, so a lease
+its coordinator never released ends with the receiver rather than past its stop, and an engagement
+that reaches a receiver whose runtime has stopped fails.
 
 Each receiver lease is a distinct in-memory instance even when an identical request is re-engaged
 after release. Its deadline task may remove only that exact instance. An earlier deadline can
@@ -426,8 +441,9 @@ force-flush obligations of participants that still take work, and the node's cou
 admissions, which the owner compares across its confirming round. A node that has not applied the
 stopping record still runs its intake and reports its ingestors as admitting. `domain_stop_report`
 names the domain and the start version the stop ended it at; the answer is what the node's teardown
-cut, entity by entity and by kind, that the teardown has not ended the domain's tasks yet, or that
-the node holds no report for that stop because it restarted or never ran the domain.
+cut, with one count of an entity for each kind, work in motion under the state it was in, that the
+teardown has not ended the domain's tasks yet, or that the node holds no report for that stop
+because it restarted or never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -534,7 +550,10 @@ feature, so creation and restore commands capture no domain quota, membership ve
 quota refusal and committed grace periods protect no member names. These shapes advance the same
 fingerprint as every other consensus and prerequisite shape.
 
-The current fingerprint also fences signed licensing activation and decision commands, retained trust documents, committed licensing time and transaction refusals projected without executable Models. These consensus request and snapshot shapes share the contract with emitter instance identities.
+The current fingerprint also fences license activation by admitted execution reference, its
+recorded effect, signed licensing decisions, retained trust documents, committed licensing time
+and transaction refusals projected without executable Models. These consensus request and
+snapshot shapes share the contract with emitter instance identities.
 
 It also fences the licensing stop gate: the stop cause a `StopDomain` command carries and a domain
 record retains, and the typed `LicensingStop` refusal of a change that would run a domain, the start
@@ -542,11 +561,18 @@ of a domain included. It fences the domain start a `START`
 command commits on its own, with the start revision its execution records, and transaction commit
 plans and step effects that carry no lifecycle step.
 
+The fingerprint also covers the `server back-off:` text of an emitter's dataflow node status and of
+an ingestor description: the field an outside system stated its back-off hint in and the wait it
+asked for.
+
+The ingestor description carries the connection failure and its misconfiguration status together.
+Either node renders the same reason and retry interval on the corresponding inspection lines.
+
 The fingerprint also covers the `DURATION` type: the Models that declare it or write a duration
 literal, and the duration values branch keys, relay payloads, materialized records and other
 runtime values carry between nodes as signed nanoseconds.
 
-The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition, node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
+The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
@@ -592,14 +618,23 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
-covers processor state pages whose sections name every one of their bounded bodies, and the drop
-report request and its answers with the kinds of discarded work.
+covers processor state pages whose sections name every one of their bounded bodies, the drop
+report request's revision bounds and its answers with the kinds of discarded work, the recorded
+runtime publication of each transaction drop step, and the drop report and the stop report a
+command's replicated result carries, the stop report with one count of an entity for each kind a
+node's teardown cut, and the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
-`WIRE_CONTRACT` fingerprint identifies that archived Model layout, including the `parametrizer`
-Model kind, an inferencer's required `WORKING MEMORY` policy, a WASM processor's required
-`MAX TABLE ELEMENTS`, the typed `payload` expression scope,
+`WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
+[what it depends on and the Models and unit records it
+writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
+layout, including the `parametrizer`
+Model kind, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
+codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
+typed `payload` expression scope,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -1002,17 +1037,19 @@ do. Only the failed class carries the answering node's own description, because 
 another node's subsystem is opaque to the caller and that text exists for the operator reading it.
 State snapshot exchange, dataflow node status, domain and entity drain status, entity gating, metric
 description, relay, hash map and ingestor description, hash map queries, and subscription-interest
-visibility all answer in these terms. A dataflow node status request names one execution unit of
-its node, so an emitter with several [instances](emitters.md#emitter-instances) is asked about each
-instance at that instance's owner; a node scheduled as one unit is asked about its `Single` unit.
-A domain or entity drain status reports each publishing emitter with the unit that publishes, so
-instances of one emitter are reported apart. An emitter's dataflow node status carries its
-retried failure with whether that failure is a misconfiguration, and the milliseconds that remained
-before the owner gives up its oldest retried unit when the owner answered, so `DESCRIBE EMITTER` on
-any node shows the owner's `misconfigured:` and `give up in:` lines. An ingestor description is the
-execution owner's
-report of the ingestor. Its last decode rejection crosses as a typed record: a reference, an
-instant, a codec name, field paths, an optional Kafka or syslog position and the rendered codec
+visibility all answer in these terms. A dataflow node status request names one execution unit of its
+node, so an emitter with several [instances](emitters.md#emitter-instances) is asked about each
+instance at that instance's owner; a node scheduled as one unit is asked about its `Single` unit. A
+domain or entity drain status reports each publishing emitter with the unit that publishes, so
+instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
+failure with whether that failure is a misconfiguration, the destination's back-off hint it
+honours, and the milliseconds that remained before the owner gives up its oldest retried unit when
+the owner answered, so `DESCRIBE EMITTER` on any node shows the owner's `misconfigured:`,
+`server back-off:` and `give up in:` lines. An ingestor description is the execution owner's report
+of the ingestor, the back-off hint a paced ingestor honours included. Its last decode rejection
+crosses as a typed record: a
+reference, an instant, what refused the payload (a codec name, or the connector kind for a message a
+paced poll could not decode), field paths, an optional Kafka or syslog position and the rendered
 diagnostic. The asking node renders that record; it never parses one.
 
 Each handler registration publishes a complete replacement dispatch table, so an arriving operation
@@ -1034,7 +1071,10 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it.
+is replaced by failover, whose route change ends the deliveries and streams that named it. A
+stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
+stop still waits for ends as it would while the node serves
+([Terminal Teardown](./shutdown.md#terminal-teardown)).
 Connection setup, the one exchange that runs before a connection exists to watch, keeps its
 five-second budget covering DNS, TCP, TLS, HTTP/2 and connection binding; refusing a connection
 during binding is part of setting it up and uses the same budget.
@@ -1073,14 +1113,14 @@ runtime branch on another node. It preserves the Arrow batch as a columnar paylo
 bounded metadata beside it.
 
 A logical outgoing channel is identified by the authenticated destination node, payload role,
-domain, destination relay, and concrete branch. Different channels may run concurrently. Within one
+domain, destination relay, and branch. Different channels may run concurrently. Within one
 channel, the sender preserves FIFO order and permits at most one batch to wait for runtime admission.
 Each sender channel has a unique incarnation and a monotonically increasing sequence number.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
 with one owner, or the partition of a partitioned relay that owns the batch's key, as
 [Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
-when it binds the channel for a concrete branch, and the owner routes of that relay are a table of
+when it binds the channel for a branch, and the owner routes of that relay are a table of
 one owner per unit that a schedule replaces whole. A schedule that moves one partition's owner
 retires only the channels of that partition's branches; the producers of every other partition keep
 delivering on the channels they hold, and each partition has its own routing generation that a
@@ -1093,6 +1133,12 @@ partition owner that fanned it out.
 For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
 destinations and transport retries. Delivery metadata, admission state, and attached record
 acknowledgements remain specific to each destination channel.
+
+Each admitted relay batch occupies a range of message positions under its originating relay
+instance's ID. Runtime fan-out sends the ID and first position to each destination. When a delivery
+splits to fit a peer's receive bounds, each piece keeps its position in that range. The receiver uses
+the number of rows to recover the piece's span. The DROP report collects these spans and counts their
+union, so different copies and different splits of a message contribute once.
 
 A destination receives one consumer delivery for a relay batch even when it runs both consumers of
 that batch's partition and consumers shared by all partitions. Its local fan-out selects both from
@@ -1424,13 +1470,22 @@ forgot below a newer channel of a shorter one. The floors and every retained wat
 peer's bound process epoch.
 
 A receiver that has never opened a channel refuses a nonzero continuation as `channel_unopened`,
-before reserving a body. After a quick owner restart, the runtime keeps that definitely unadmitted
-payload and its ACKs under its existing channel gate, opens a fresh channel at sequence zero and
-retries within the original admission deadline. A prior interrupted send makes its outcome
-uncertain and forbids this retry; a retained channel still requires its exact next position, and a
-forgotten channel still returns `Retired`, unless the continuation captured a longer budget than
-every delivery that channel recorded. No floor covers such a continuation, which was never granted,
-so it is refused as `channel_unopened` and reopened the same way.
+before reserving a body, and answers its status and its cancellation as `Indeterminate`. It holds
+nothing of such a delivery, and no request that still reaches it can open the channel at that
+position, so the answer is final and records nothing. A node that returns as a new run before
+membership removes it answers this way for the channels its earlier run held, and the sender's wait
+for the earlier run's outcome ends there.
+
+The sender then tells two cases apart. A delivery that no run can have admitted, because none of its
+sends handed its body over or because the run that took the body answered that it refused the batch,
+keeps its payload and its ACKs under its existing channel gate, opens a fresh channel at sequence
+zero and is retried within the original admission deadline. A delivery whose body an earlier run
+took without deciding it ends as indeterminate at once, and its channel reopens under a fresh
+incarnation: only the run that ended could have told whether it admitted the batch. A retained
+channel still requires its exact next position, and a forgotten channel still returns `Retired`,
+unless the continuation captured a longer budget than every delivery that channel recorded. No floor
+covers such a continuation, which was never granted, so it is refused as `channel_unopened` and
+reopened the same way.
 
 Lost terminal replies remain reconcilable while their watermark is retained. Every attempt and
 outbound correlation keeps the retention of its own delivery: twice the
@@ -1464,22 +1519,25 @@ A receive-bound refusal creates no receiver attempt. The sender can slice the bo
 same unused channel position. If one row cannot fit, the current delivery's unadmitted suffix
 fails; an admitted prefix retains its acknowledgement owners. A later fitting delivery can reuse
 the unused position. Producer submissions are not route-buffer boundaries: rows from separate
-submissions can be collected into the same concrete branch delivery under `FLUSH EACH`.
+submissions can be collected into the same branch delivery under `FLUSH EACH`.
 
 A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
 decoded batch and decode scratch, when its application queue has no item left, when the capacity it
 keeps for terminal admission outcomes is taken, or when the delivery's channel still has an
-unadmitted batch. The grant request is itself charged to the relay budget while the receiver reads
-and decodes it, and it takes only room the budget has free: a request the budget has no room left to
-read or decode is drained unkept and refused for memory like any other, so a full budget is answered
-at once instead of holding the request, and its admission stream, until room returns. Every other
-refusal is permanent for the grant that asked: its sender epoch, body length or admission
-registration is wrong, its content conflicts with what its delivery identity was first granted with,
-its channel was never opened, its sequence is out of order, or its admission registration is
-already active. The refusal crosses
-the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender decides
-from its class alone. A permanent refusal fails that grant at once; only a definitely unadmitted
-`channel_unopened` continuation can open a fresh channel as described above.
+unadmitted batch. A node whose application no longer takes what its transport receives, as a
+stopping node's does not once its relay intake ended, refuses every new grant the same way: it could
+only take the body and refuse it. Its peers hold their batches back meanwhile, and the run that
+replaces the stopping one takes them when the node returns before membership removes it. The grant
+request is itself charged to the relay budget while the receiver reads and decodes it, and it takes
+only room the budget has free: a request the budget has no room left to read or decode is drained
+unkept and refused for memory like any other, so a full budget is answered at once instead of
+holding the request, and its admission stream, until room returns. Every other refusal is permanent
+for the grant that asked: its sender epoch, body length or admission registration is wrong, its
+content conflicts with what its delivery identity was first granted with, its channel was never
+opened, its sequence is out of order, or its admission registration is already active. The refusal
+crosses the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender
+decides from its class alone. A permanent refusal fails that grant at once; only a definitely
+unadmitted `channel_unopened` continuation can open a fresh channel as described above.
 
 A capacity refusal holds every delivery back, a routed, owner-ingress or subscription fan-out one
 alike, and so does a send that fails in transport while its receiver stays live: neither has a
@@ -1576,13 +1634,19 @@ receiver run its latest exchange addressed: that run holds the delivery's attemp
 anything does. Only the sender's task touches the record, so it takes no lock. When a delivery
 ends without any of its sends having started an exchange, the sender asks the receiver nothing: the
 delivery fails as never having reached that node, and the channel's next delivery takes its unused
-position.
+position. The record also names the run a send hands the delivery's body to, from immediately before
+the body leaves until that run answers that it refused the batch. While it names a run, only that run
+can decide the delivery. While it names none, no run can have admitted it, which is what lets the
+sender open a fresh channel for the batch when a new run refuses the earlier run's channel, as
+[Bounded Correlation And Peer Owners](#bounded-correlation-and-peer-owners) describes.
 
 The [relay reconciliation and receiver-restart simulations](./interconnect-simulation.md#relay-reconciliation-and-cancellation)
 check this boundary through the production authenticated connection. They lose the reply after an
 Arrow batch reaches the receiver, reconnect to the same process or restart it, and require
 reconciliation within this retention contract and an indeterminate result against a new process
-epoch.
+epoch. The three-node `relay_consumer_restart` Cucumber scenario restarts the node that runs a
+relay's consumer while the relay's owner holds a batch for it, and requires that batch and the
+batches of every other branch to arrive exactly once.
 
 Each attempt carries the channel and admission identities it was granted under. Once the receiver
 has delivered an attempt's terminal outcome, it retires that same attempt: it advances the channel
@@ -1710,19 +1774,97 @@ exchange. The gossip bound is the largest message Chitchat builds, 65,510 bytes,
 an exchange's payload to it. The management event is 68 KiB so that the largest exchange, that
 payload with its typed request fields and envelope, travels as one management request; a node
 refuses to start when its management-event bound cannot carry the largest exchange, encoded as a
-send encodes it. Every SynAck and Ack therefore fits one exchange. Chitchat does not budget a Syn,
-which carries only the sender's digest, with an entry for every known node, and the cluster
-identifier; a Syn outgrows the bound only once that digest and identifier no longer fit one message.
-The sender refuses any message above the bound and logs it at `warn`, because Chitchat discards the
-error of a reply it cannot send and builds the same reply again on the next round. A node that
-cannot take an exchange answers with a typed refusal rather than text: the message exceeds the
-gossip bound, the sending node could not be registered as an outbound peer, or its gossip receiver
-has shut down. Chitchat hands each outgoing datagram to a four-message queue for that destination.
-One worker per destination drives its interconnect requests in order, each waiting for its peer
-while liveness keeps the peer and its connection; a slow or unreachable peer therefore holds only its
-own destination's queue, never the gossip loop or its exchanges with healthy peers. A full
-destination queue drops its newest datagram, and the next gossip round retries. Closing the
-transport cancels queued work and exchanges in flight.
+send encodes it. Every SynAck and Ack therefore fits one exchange. A Syn carries the sender's digest
+and the cluster identifier, and fits too, because [The Largest Membership](#the-largest-membership)
+bounds the digest and a cluster identifier has at most 128 bytes. The sender refuses any message
+above the bound and logs it at `warn`, because Chitchat discards the error of a reply it cannot send
+and builds the same reply again on the next round. A node that cannot take an exchange answers with
+a typed refusal rather than text: the message exceeds the gossip bound, the sending node could not
+be registered as an outbound peer, or its gossip receiver has shut down. Chitchat hands each
+outgoing datagram to a four-message queue for that destination. One worker per destination drives
+its interconnect requests in order, each waiting for its peer while liveness keeps the peer and its
+connection; a slow or unreachable peer therefore holds only its own destination's queue, never the
+gossip loop or its exchanges with healthy peers. A full destination queue drops its newest datagram,
+and the next gossip round retries. Closing the transport cancels queued work and exchanges in
+flight.
+
+The gossip server runs for as long as the node does. If it ends while the node is running, the node
+logs `stopping this node` at `error` with why, requests its own stop, runs the ordinary shutdown
+phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
+its peers are live.
+
+### How Gossip Judges A Peer
+
+Each node judges its peers for itself, from the heartbeats that reach it through gossip. A node
+raises its own heartbeat on every gossip round and on every gossip message it handles, and its
+digests carry the newest heartbeat it knows of every run, so a newer heartbeat reaches a peer
+through whichever member has it, usually more often than once a round. A node that learns a newer
+heartbeat of a run measures the time since the run's previous one as one interval, and at the end of
+each of its own gossip rounds it judges every run it knows.
+
+A judgement compares two times. The silence is the time since the run's newest heartbeat. The usual
+interval is the mean of the run's newest intervals, smoothed so that the first few of them do not
+decide it alone: Chitchat adds five assumed intervals to the ones it measured. It divides the
+silence by the usual interval, a ratio it calls phi. The run is live while phi is at most the phi
+threshold, and dead once phi is above it. A run with no measured interval is not live, and a run
+judged dead loses its measured intervals, so it is live again only once new ones are measured.
+
+Nervix sets every value of this detector, so no default of Chitchat's decides how a peer is judged:
+
+| Value | Set to | What it decides |
+| --- | --- | --- |
+| Phi threshold | 8, fixed | How many of its usual intervals a run may be silent before it is dead |
+| Sampling window | 1,000 intervals, fixed | How many of a run's newest intervals its usual interval is the mean of |
+| Assumed interval | Ten gossip intervals, 5 s by default | The interval the smoothing adds five times |
+| Longest interval | Twenty gossip intervals, 10 s by default | A longer gap between two heartbeats is not measured as an interval |
+| Dead-node retention | 24 hours, fixed | How long a dead run stays in gossip |
+
+The threshold and the window are fixed rather than settings. Both count a run's own intervals, never
+time, bytes or anything a host, a network or a workload sets, so they hold at every gossip interval,
+and every node judges the same silence by the same rule. The two intervals derive from the gossip
+interval, as [Node Settings](node-settings.md#the-prerequisite-list-is-closed) describes.
+
+A run that stops therefore leaves a peer's live set after eight of its usual intervals, at the next
+gossip round. A run that was heard at least once every gossip round for some minutes leaves within
+nine gossip rounds of its last heartbeat, 4.5 seconds at the default gossip interval. A run that has
+only just begun leaves later, because the assumed intervals outweigh its own. Every run leaves
+within 161 gossip intervals, about 80 seconds by default, because its usual interval is always below
+the longest interval. A run's window takes 8,000 bytes until the run leaves gossip.
+
+### The Largest Membership
+
+A cluster has at most 316 members. That is how many members one gossip digest describes when each
+has the longest name and the largest gossip address there are, and the leader admits none beyond it,
+as [Prerequisites At Join](node-settings.md#prerequisites-at-join) describes.
+
+A Syn and a SynAck start with the sender's digest: a two-byte count, then an entry for each node it
+describes. An entry names the node by its name, generation and gossip address, and gives its
+heartbeat, last collected version and newest version. It takes 41 bytes plus the name for an IPv4
+address, and 53 plus the name for an IPv6 one, so a node with a 128-byte name and an IPv6 address
+takes the most, 181 bytes.
+
+Chitchat keeps a digest to 57,314 bytes: the 65,507-byte message budget less the message type's byte
+and an 8 KiB reserve that a SynAck's delta and a Syn's cluster identifier share. A SynAck therefore
+always has room for a delta, whatever its digest holds, and building a message never fails for its
+size. When not every node fits, the digest describes the member itself, the nodes it considers live,
+the nodes it has not assessed yet, and then the runs it considers dead, from the latest death, and
+leaves the others out, the oldest dead runs first. When the live nodes alone do not fit, each digest
+describes a random part of them. A node left out of a digest keeps its state; only its presence in
+that message is missing. A delta shares the states of live nodes before those of dead ones, and a
+member whose own digest leaves nodes out shares only the nodes that this digest or the peer's
+describes.
+
+The largest membership is (57,314 − 2) / 181 = 316 members. Shorter names and IPv4 addresses take
+less of a digest, and the room they leave is for the runs that ended: a run stays in digests for half
+of the 24-hour dead-node retention, 12 hours, as does the previous run of every restarted node and
+the run of every newcomer the leader refused. They count against no membership limit, and a digest
+with no room for all of them leaves out the oldest first.
+
+The leader refuses a newcomer, and only a newcomer, once the membership has its largest size: it
+counts the voters and the learners, so a member that returns and a learner that catches up are never
+refused. It reports the refusal once while it holds, at `warn`, and its verdict on that run stays
+until the run leaves gossip, as a verdict on an incompatible run does; the next run of the node is
+judged again.
 
 Incoming exchanges take one bounded queue between the interconnect handler and Chitchat, which
 reads it as its socket. The node capability `--gossip-receive-queue-capacity` sets how many
@@ -1737,9 +1879,10 @@ verdicts or licensing connectivity, stays a tombstone for the node capability
 collects it. A peer whose view of that node is older than its last collected tombstone receives the
 node's whole published state again, in place of the deltas it missed.
 
-Each node's Chitchat live set is its own failure-detector estimate. An isolated peer can remain
-listed live until its missing heartbeats are observed, even after its links stop carrying requests;
-application probes provide the separate signal that eventually makes its work eligible for failover.
+Each node's Chitchat live set is its own [failure-detector estimate](#how-gossip-judges-a-peer). An
+isolated peer can remain listed live until its missing heartbeats are observed, even after its links
+stop carrying requests; application probes provide the separate signal that eventually makes its
+work eligible for failover.
 
 Chitchat wakes the node's membership task whenever any live member's state changes, including every
 key a member publishes. The task republishes subscription interest, prerequisites and routes from
@@ -1764,19 +1907,19 @@ membership, after which application health and Raft reconciliation use the curre
 
 Admission to consensus membership requires an available interconnect endpoint. A discovered node
 without one is not an admission candidate, so it is neither added as a learner nor promoted to
-voter, and it becomes eligible on the round that publishes an endpoint this node accepts. The
-leader also admits a candidate only when its published prerequisite record is one the leader can
-read and is compatible with the record of every live voter whose run it accepted; it logs a
-candidate it leaves out for that reason once while the reason holds, at `warn` for a record that
-cannot run beside a voter and at `debug` for a record not yet published. It publishes its verdicts
-on the live runs it judged under the gossip key `admission_verdicts`, as
-[Prerequisites At Join](node-settings.md#prerequisites-at-join) describes. The
-client and web-console advertisements are independent of admission: a node joins, votes, and leads
-with either of them unavailable. Membership replaces the recorded address of an existing member
-when its advertised endpoint changes. A returning voter remains a voter, while a learner still
-waits to catch up before promotion. The recorded address is a startup contact hint; live Raft
-traffic uses authenticated discovery by node identity. A node removed from membership stays out
-until it returns with a newer incarnation.
+voter, and it becomes eligible on the round that publishes an endpoint this node accepts. The leader
+also admits a candidate only when its published prerequisite record is one the leader can read and
+is compatible with the record of every live voter whose run it accepted, and only while the
+membership is below its [largest size](#the-largest-membership); it logs a candidate it leaves out
+for one of those reasons once while the reason holds, at `warn` for a record that cannot run beside
+a voter or for a full membership and at `debug` for a record not yet published. It publishes its
+verdicts on the live runs it judged under the gossip key `admission_verdicts`, as [Prerequisites At
+Join](node-settings.md#prerequisites-at-join) describes. The client and web-console advertisements
+are independent of admission: a node joins, votes, and leads with either of them unavailable.
+Membership replaces the recorded address of an existing member when its advertised endpoint changes.
+A returning voter remains a voter, while a learner still waits to catch up before promotion. The
+recorded address is a startup contact hint; live Raft traffic uses authenticated discovery by node
+identity. A node removed from membership stays out until it returns with a newer incarnation.
 
 Discovery does not flatten a joint Raft configuration into its voter union. Membership
 reconciliation first finishes the recorded uniform target, including an interrupted removal,
@@ -1976,7 +2119,7 @@ published. The leader admits a replicated installation authority carrying its id
 the restore execution, mutation lease revision and installation generation. Every request carries
 that authority. A receiver waits for its generation to apply and authenticates the sending leader.
 A begin request declares placement, length and digest; chunks are ordered and at most 64 KiB;
-finish verifies the staged file, then reads it directly inside a filesystem storage job that
+finish verifies the staged file, then reads it directly inside an ordinary blocking job that
 reserves 2 MiB and stages bounded checkpoint chunks into an invisible installation namespace.
 It retains the upload's disk-quota owner through that job. There is no full checkpoint buffer or nested
 staged-reader reservation. Incomplete transfers expire under the node's staging quota.
@@ -2026,7 +2169,7 @@ bounded Unicode paths, and capture/drain/inventory success and refusal responses
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
-action and response, with all eight runtime state kinds branched and unbranched. The server's
+action and response, with all eight runtime state kinds parametrized and unparametrized. The server's
 `backup-section-mapping` property checks the total, injective content mapping and distinct validated
 archive paths. These properties supply wire and mapping evidence; the transport simulations and
 public scenarios retain the authentication, fencing and recovery evidence described above. See
@@ -2039,13 +2182,13 @@ toward the owner for as long as its transfer takes, which on a loaded node outla
 opening deadline. A completed fetch releases its stream before the coordinator verifies and stages
 what it received, and every installation action is one request that holds no stream while the
 installer awaits its next snapshot request to that peer.
-Staging and publication run on the admitted filesystem worker class. Authority is checked inside
+Staging and publication run on the blocking runtime. Authority is checked inside
 the storage job after admission, so waiting for a worker cannot preserve an expired installation
 right. Durable synchronization does not run on the async reactor.
 
 A runtime-state placement names exactly the state it addresses: the domain, entity, execution unit,
 state kind, and
-concrete branch; for every kind of state except branch-aggregated metrics and Kafka domain offsets,
+branch; for every kind of state except branch-aggregated metrics and Kafka domain offsets,
 the fingerprint of the schemas the state is laid out by; and for WASM processor guest state the
 generation the committed schedule names for that branch. Branch-aggregated metrics and Kafka domain
 offsets depend on no schema, so their placements carry no fingerprint and stay current across every
@@ -2065,15 +2208,20 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-The schedule fingerprint an ownership handoff or forced recovery is bound to covers those schema
-fingerprints and generations, so a preparation staged against an earlier schema or generation cannot
-activate after a later one is committed. The control plane computes the exact fingerprint of the
-committed schedule before runtime installation and carries it in the complete typed execution
-revision used for activation and reconciliation; a node does not reconstruct it from a second
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
+base fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
+placement and generations, so nothing is prepared against another schedule than the move was planned
+from. The target fingerprint covers the definition of the unit's node with its schema fingerprint,
+and the unit's placement and generations as the move commits them, so a preparation staged against an
+earlier schema or generation cannot activate after a later one is committed, and a committed change
+of another unit or of another node's definition leaves it valid. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. The control plane computes the fingerprints
+of the committed Models before runtime installation and carries them in the complete typed execution
+revision used for activation and reconciliation; a node does not reconstruct them from a second
 schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
 to finish installing within the recovery's budget. It still validates the request's base
-fingerprint and entity against that installed revision. A startup installation wait does not
+ownership fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
 `forced-recovery-budget`; the destination validates it and uses that budget while waiting for
@@ -2150,7 +2298,7 @@ describing the target slice. Receivers fetch the slice through the same bounded 
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
-source's node incarnation, lifecycle generation and complete ownership fingerprint, with a
+source's node incarnation, lifecycle generation and the ingestor's ownership fingerprint, with a
 descriptor for a retained candidate. The handler binds the source node to the authenticated
 connection before admitting any read, proposal or acknowledgement; runtime admission separately
 checks its live membership incarnation. The current local run is checked against its installed
@@ -2196,8 +2344,9 @@ the typed transport cause beneath the target and placement context, so a departe
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
 The owner of a placement offers its newest checkpoint to the replicas the committed schedule
-assigns, and repeats the offer every 100 milliseconds to each replica that has not acknowledged
-that revision, until every one of them has, the node stops being the placement's primary, the
+assigns. It repeats the offer to each replica still missing the revision after the node's
+`--runtime-checkpoint-announcement-retry` (100 milliseconds by default), until every replica has
+acknowledged it, the node stops being the placement's primary, the
 placement's state goes away, or the node stops. A newer checkpoint taken meanwhile raises the
 revision on offer instead of starting a second offer. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
@@ -2222,7 +2371,7 @@ poll interval, so a checkpoint whose announcement was lost reaches the replica w
 
 The owner publishes an empty final window checkpoint when it evicts a concrete window branch. A
 replica that installs that revision replaces the evicted branch's rows and sketch panes with the
-empty state. The branch lifecycle checkpoint records an incarnation for each concrete branch;
+empty state. The branch lifecycle checkpoint records an incarnation for each branch;
 restoring a window checkpoint with a different incarnation starts an empty window. Reusing a branch
 key after eviction therefore cannot attach a prior lifetime's retained rows, even when the earlier
 checkpoint remains on a replica.
@@ -2290,8 +2439,8 @@ the destination's total held bytes still grow with the number and size of the en
 
 The forced-recovery prepare and discard requests use the Replication class. Both carry the
 leader's term and a coordination identity bound to the authenticated peer process. A discard
-also names the exact preparation, including its destination incarnation and target-schedule
-fingerprint. The destination checks the declared term against its observed leadership. An
+also names the exact preparation, including its destination incarnation and the fingerprint of the
+unit's target ownership. The destination checks the declared term against its observed leadership. An
 accepted discard fences delayed prepares from that round before it removes the named staged
 state. See [Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
 for the publication and rejection rules.
@@ -2606,6 +2755,20 @@ run is declared dead, and Chitchat keeps probing the address the earlier run adv
 after that. Neither moves the node's target back to that run: a probe restores a target only for a
 node that has none, and otherwise reaches the node where it runs now.
 
+Every node also probes every member of the committed Raft membership, whether or not discovery lists
+it. A member discovery gives no target is probed at the endpoint gossip last knew for its recorded
+run or a later one, and otherwise at the endpoint the membership records for it. The run a member's
+committed record names is **present** to this node from its first answer until its probes have
+failed for the whole node-unavailability interval, or a later run of the node answered. A member
+whose recorded run is present is live to this node whatever gossip says of it: it keeps an outbound
+target and its connections like a discovered peer. Any other member discovery gives no target has
+one for the probe alone, so a member that answers again is found whether or not discovery finds it
+first. That target stays as it is, with its connections, through every health round, so a probe
+never waits for a connection that is being replaced under it. While it is not connected it is
+dialled on the reconnect ladder, and at once when the node's own gossip reaches this one or when it
+becomes live again. A probe is the one exchange besides discovery's own that does not require its
+target to be live, because its answer is what tells.
+
 Each health round probes every peer together, with one probe for each peer: a peer's management
 connection reserves liveness streams of its own, so a probe never waits behind another peer's. A
 probe's total deadline is the probe timeout, a tenth of the node-unavailability interval: one second
@@ -2619,11 +2782,14 @@ updates must not prevent an unreachable peer's deadline from becoming a failed o
 Every result is bound to the exact certificate node identifier, discovery incarnation, endpoint
 generation, advertised address, and observation time that were targeted. A healthy response must
 return the same application identity. If discovery replaces the incarnation or endpoint while a
-probe is running, its late result is ignored.
+probe is running, its late result is ignored. The same result is bound separately to the run the
+node's committed record named when the probe was sent, and is ignored there once another run is
+recorded.
 
-A failed probe records its exact target and complete typed request-error chain at debug level.
-A response with a different application identity records the target and returned identity at the
-same level. These diagnostics do not change availability classification or the probe deadline.
+A failed probe of a discovered peer records its exact target and complete typed request-error chain
+at debug level. A response with a different application identity records the target and returned
+identity at the same level. These diagnostics do not change availability classification or the probe
+deadline.
 
 Health observations distinguish:
 
@@ -2645,25 +2811,64 @@ observation, so the node-unavailability interval must exceed both together on ev
 [Node Settings](node-settings.md#committed-parameter-changes) describes how a commit, a node
 announcement and a node start refuse a value that does not.
 
-Scheduling and runtime availability retain a previously discovered incarnation that gossip stops
-listing live only while its latest application observation is younger than the node-unavailability
-interval and has not made it unavailable. A healthy, briefly failing, or capacity-refused
-observation from that interval keeps the peer available. A peer with no completed observation in the
-interval falls back to its gossip liveness, even though no failure was recorded. A stopped peer
-therefore leaves scheduling and runtime availability no later than when gossip declares it dead and
-its last observation has aged out, whether or not any probe to it completes.
+Runtime availability retains a previously discovered incarnation that gossip stops listing live only
+while its latest application observation is younger than the node-unavailability interval and has
+not made it unavailable. A healthy, briefly failing, or capacity-refused observation from that
+interval keeps the peer available. A peer with no completed observation in the interval falls back
+to its gossip liveness, even though no failure was recorded. A stopped peer therefore leaves runtime
+availability no later than when gossip declares it dead and its last observation has aged out,
+whether or not any probe to it completes.
 
-During startup, Chitchat's dead set can also contain a voter whose first heartbeat arrived through
-another peer's digest: the failure detector has insufficient heartbeat intervals to establish
-liveness. Automatic scheduling uses a separate process-local live-observation history for its
-first ten seconds, including observations made before acquiring leadership. A voter that has never
-been observed live keeps scheduling in that bounded wait even when Chitchat lists it dead. Once all
-current voters have been observed or the grace expires, ordinary effective availability governs
-automatic failover. See [Whole-Cluster Restart Keeps Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
+Runtime availability also lists a present recorded run that gossip lists neither itself nor by a
+later run of its node. A member that gossip never introduced, or still lists by an earlier run,
+therefore takes part like any other while it answers: a command's completion waits for it, a drain
+and a backup's cut reach it, and it attaches to a domain clock. Command completion, drains, backups,
+domain clocks, resource replication and status read this availability. Placement does not.
 
 `SHOW CLUSTER STATUS` exposes the interconnect address, endpoint generation, observation age,
 observation outcome, and derived availability. Its `connected` status means the latest application
 probe is healthy, rather than merely that a transport pool exists.
+
+### Judging A Run Lost
+
+Whether a member is gone is decided for placement once, by the leader, and recorded: the committed
+verdict that one **run** of the node is lost. The leader judges by two facts and no others, the run
+the member's committed node record names and the answers to its own probes of that run. Gossip
+decides none of it, so a node whose gossip is delayed or dropped while it answers is never lost.
+
+What a node's probes say about a recorded run is one of these standings:
+
+| Standing | When | What the leader rules |
+| --- | --- | --- |
+| Answering | The recorded run answered the latest probe | A verdict about it is withdrawn |
+| Unrecorded | A later run of the node answered, which has not committed its record yet | Nothing: the node is there, and its record ends any verdict |
+| Failing | The latest probe failed, for less than the node-unavailability interval. An earlier run answering is a failure of the recorded one | Nothing yet |
+| Silent | Probes failed without a break for the whole interval | The run is recorded lost |
+| Unknown | No probe within the interval decided anything: none completed, or this node had no capacity to send one | Nothing |
+
+The failures must be continuous and fresh by the rule above: an answer, a probe that decided
+nothing, or a gap as long as the interval starts them over. Every node probes every member and keeps
+its own standings, so a new leader judges from what it already observed. It keeps each verdict it
+finds until its own probes refute it, and records a new one only once its own probes have failed for
+the whole interval. A process that has just started observed nothing yet, so after a whole-cluster
+restart each voter has the whole interval from the new leader's first failed probe to answer, and no
+further grace.
+
+The leader judges again after every probe result, at the moment a standing next changes, and at
+least every `--control-plane-health-probe-interval`, and proposes each change through Raft under the
+leader tenure that judged it. A new leader judges nothing before it [caught
+up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
+so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+the leader's clock when it recorded it and the leader's term. It is refused once another leader
+leads, when the node is no member, or when its committed record names another run. The first verdict
+about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
+that commits its record, or removing the node, ends it with the record of the run it judged.
+
+`raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
+`DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
+node's cordoned and terminating states. [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) describes what placement does
+with a verdict.
 
 ## Application Progress
 
@@ -2753,10 +2958,13 @@ inferred from silence.
 ## Connection And Credential Lifecycle
 
 A preconnected pool slot that fails reconnects with exponential backoff beginning at 200
-milliseconds and capped at five seconds. A peer removal, incarnation change, or advertised endpoint
-change retires the old target and cancels work tied to its slots. New operations use only the new
-target generation. A new DNS answer for the same advertised endpoint is not a target change: it
-leaves established connections in place and is used by the next connection attempt.
+milliseconds and capped at five seconds. Its present wait ends early only when a member whose target
+was kept through its silence is heard from or becomes live again, as [Application Health And
+Availability](#application-health-and-availability) describes. A peer removal, incarnation change,
+or advertised endpoint change retires the old target and cancels work tied to its slots. New
+operations use only the new target generation. A new DNS answer for the same advertised endpoint is
+not a target change: it leaves established connections in place and is used by the next connection
+attempt.
 
 Each established HTTP/2 connection sends a protocol ping every half of the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, five seconds at the default ten, and waits at most a quarter of it
@@ -2992,6 +3200,9 @@ partition over the real transport, without claiming whole-node Raft or Fjall cra
 
 ## Materialized Inspection Page Operation
 
+[State Inspection](./state-inspection.md) describes the read these three page operations serve:
+the coordinator, its routing to unit owners, the envelope it assembles and its refusals.
+
 `read_materialized_state_page` is a process-targeted Bulk stream request using the Snapshot
 subquota. It names domain, relay, execution unit, committed control revision, schema fingerprint,
 resolved branch selector, optional branch/offset position, row/byte limits and exact owner process.
@@ -3029,7 +3240,7 @@ and obey the ordinary Bulk chunk bound. No operator payload crosses the intercon
 or row maps; the coordinator uses the shared Arrow-to-Row writer at the session reporting boundary.
 
 The coordinator opens the page's stream under the read's own deadline, `--inspection-read-timeout`
-(ten seconds by default) from when the read began, which the exchange carries as its caller's
+(ten seconds by default) from when it asks for the page, which the exchange carries as its caller's
 deadline: it bounds stream admission, setup and the owner's answer, and an opening that does not
 complete within it, or that liveness ends, is refused as `owner_unavailable`. Other typed requests
 carry no deadline of their own, as [Liveness And Deadlines](#liveness-and-deadlines) states.
@@ -3084,6 +3295,12 @@ native tensor generation through projection and build only selected tensor rows 
 Sealed window metadata and columns
 are decoded under bounded admission, with cancellation and storage charges retained through
 encoding. A zero-row request returns only counts for the processor's `DESCRIBE` summary.
+
+A processor page request carries its hard encoded byte limit and the encoded-body size that
+fits the reader's free bulk memory beside the decoding charge. Each value uses 32 bits. The owner
+uses the reader's room when selecting optional rows of its captured page. It still offers the first
+row when the reader needs time for memory to free. The reader admits the bodies from their exact
+encoded lengths in the descriptor.
 
 A deduplicator, window or inferencer inspection during repartitioning additionally requests the complete
 selected branch-fingerprint catalog and a set of copies to exclude. Count-only census requests
@@ -3160,24 +3377,27 @@ relationship checks applied before publication and at receipt.
 
 ## WASM State Page Operation
 
-`read_wasm_state_page` is a process-targeted unary request in the Commands class. It names the
+`stream_wasm_state_page` opens a process-targeted duplex stream in the Commands class. It names the
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
-returned, an entry limit and the exact owner process. The owner waits until it has applied that
+returned, entry, section and byte limits, the remaining time and the exact owner process. The
+opening frame also ends the request direction, so the owner can send and finish a reply as soon
+as it has an answer. The owner waits until it has applied that
 control revision and refuses a newer one as a stale continuation, so any change committed between
 two pages, a reset included, ends the read rather than mixing two schedules. It then checks that it executes the unit and
 that the target names its own incarnation, and reads the unit's committed lifetimes, reset and
 recoveries beside the checkpoints its runtime samples for the unit's branches. Selection, counting
 and the entry limit apply on the owner, so only the selected page crosses the interconnect.
 
-The reply is a typed rkyv value. A page carries the read origin (the owner's identity, a SHA-256
-fingerprint of the unit's selected facts, its newest lifetime and committed revision) and the
-unit's page: complete counts over the selection, at most the requested entries in entry order, and
-whether entries remain after the last one. A refusal carries the envelope's typed reason. The owner
+The owner streams typed rkyv records. Its first record carries the unit's summary and read origin
+(the owner's identity, a SHA-256 fingerprint of the unit's selected facts, its newest lifetime and
+committed revision). It then sends each completed branch entry in order. A normal end reports
+whether entries remain after the last one. A refusal carries the inspection's typed reason. The owner
 caps the entries at what one Commands payload holds: every archived entry fits 512 bytes, and room
 for two entries is left for the unit's own facts. A coordinator refuses a page that returned no
 entry while entries remained and it allowed some, instead of issuing a continuation that cannot
-advance. The request runs under the read's deadline, `--inspection-read-timeout` from when the
-page was requested, which it carries as its caller's deadline, like the other state inspection page
-operations. Branches cross the interconnect only as fingerprints, and
-no guest state bytes travel with the facts.
+advance. The coordinator applies `--inspection-read-timeout` once for the whole read and drops
+the owner stream at that cutoff. The owner uses the carried duration on its own clock to bound
+revision waits and scratch renders. Each completed entry can keep flowing to the client while the
+owner renders the next. Branches cross the interconnect only as fingerprints. Guest state values
+stay at the owner.

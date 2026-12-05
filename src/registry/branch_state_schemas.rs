@@ -33,7 +33,7 @@ use nervix_vm::window::{
 use crate::registry::{
     error::RegistryError,
     validation::{
-        branching::relay_declared_branch_schema,
+        parametrization::relay_branch_schema,
         processor::{ModelValidationContext, deduplicator_key_types},
         window_route::compile_window_route,
         wire::schema_for_ack_model,
@@ -223,7 +223,7 @@ fn window_state_schemas(
         ));
     };
     let input_schema = schema_for_ack_model(domain, identifier, models, input_relay)?;
-    let branch_schema = relay_declared_branch_schema(domain, identifier, models, input_relay)?;
+    let branch_schema = relay_branch_schema(domain, identifier, models, input_relay)?;
     let mut demands: Vec<CompiledWindowDemand> = Vec::new();
     for output in window.output_routes.outputs() {
         let output_schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;

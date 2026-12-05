@@ -23,7 +23,7 @@ use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     RemoteOperationFailure, RuntimeState, StatePlacementEnvelope, StateSchema,
 };
-use nervix_models::{ClusterNodeName, DomainName, DomainSchedule, NodeRef, ScheduledNode};
+use nervix_models::{ClusterNodeName, DomainName, NodeRef, PlacedNode, ScheduledDomain};
 
 use super::{
     CaptureSectionKey, CapturedSection,
@@ -57,20 +57,20 @@ impl SessionServiceImpl {
         &self,
         executor: &Executor,
         captured: Vec<CapturedGuestSave>,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
         let mut staged = Vec::new();
         for save in captured {
             nervix_primitives::task::consume_budget().await;
-            let Some(node) = archived_node(&save.placement, schedule, local_node) else {
+            let Some(node) = archived_node(&save.placement, scheduled, local_node) else {
                 continue;
             };
             let RuntimeState::WasmProcessor { schema, generation } = save.placement.state else {
                 continue;
             };
-            let Some(unit) = node.units.get(&save.placement.unit) else {
+            let Some(unit) = node.placement.unit(save.placement.unit) else {
                 continue;
             };
             let Some(generations) = unit.wasm_state_generations.as_ref() else {
@@ -213,27 +213,32 @@ impl SessionServiceImpl {
     }
 }
 
+/// The scheduled node whose state `placement` captured, when this node is the primary of the unit
+/// that state belongs to.
+pub(super) fn primary_node<'schedule>(
+    placement: &StatePlacementEnvelope,
+    scheduled: Option<&'schedule ScheduledDomain>,
+    local_node: &ClusterNodeName,
+) -> Option<PlacedNode<'schedule>> {
+    let identity = NodeRef::new(placement.kind, placement.identifier.clone());
+    let node = scheduled?.node(&identity)?;
+    let unit = node.placement.unit(placement.unit)?;
+    if unit.primary_node.as_ref() != Some(local_node) {
+        return None;
+    }
+    Some(node)
+}
+
 /// The scheduled node whose state `placement` captured, when this node archives it: this node is
 /// the node's primary, and the state carries the node's committed schema or depends on none.
 pub(super) fn archived_node<'schedule>(
     placement: &StatePlacementEnvelope,
-    schedule: Option<&'schedule DomainSchedule>,
+    scheduled: Option<&'schedule ScheduledDomain>,
     local_node: &ClusterNodeName,
-) -> Option<&'schedule ScheduledNode> {
-    let schedule = schedule?;
-    let node = schedule
-        .nodes
-        .get(&NodeRef::new(placement.kind, placement.identifier.clone()))?;
-    if node
-        .units
-        .get(&placement.unit)
-        .and_then(|unit| unit.primary_node.as_ref())
-        != Some(local_node)
-    {
-        return None;
-    }
+) -> Option<PlacedNode<'schedule>> {
+    let node = primary_node(placement, scheduled, local_node)?;
     if let StateSchema::Fingerprinted(schema) = placement.state.schema()
-        && schema != node.schema_fingerprint
+        && schema != node.node.schema_fingerprint
     {
         return None;
     }

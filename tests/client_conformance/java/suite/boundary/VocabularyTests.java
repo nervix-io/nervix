@@ -1,6 +1,8 @@
 package io.nervix.client;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +28,38 @@ public final class VocabularyTests {
         assertEquals(1, Nervix.InspectionUnitKind.SINGLE.code());
         assertEquals(2, Nervix.InspectionUnitKind.PARTITION.code());
         assertEquals(3, Nervix.InspectionUnitKind.INSTANCE.code());
+        assertArrayEquals(new Nervix.DiscardedWorkKind[] { Nervix.DiscardedWorkKind.UNDELIVERED_RECORDS, Nervix.DiscardedWorkKind.HELD_ROWS, Nervix.DiscardedWorkKind.WINDOW_ROWS, Nervix.DiscardedWorkKind.WAITING_RECORDS, Nervix.DiscardedWorkKind.WAITING_MESSAGES, Nervix.DiscardedWorkKind.RETAINED_PAYLOADS, Nervix.DiscardedWorkKind.RELAY_MESSAGES, Nervix.DiscardedWorkKind.UNPROCESSED_MESSAGES }, Nervix.DiscardedWorkKind.values());
+        assertEquals(1, Nervix.DiscardedWorkKind.UNDELIVERED_RECORDS.code());
+        assertEquals(2, Nervix.DiscardedWorkKind.HELD_ROWS.code());
+        assertEquals(3, Nervix.DiscardedWorkKind.WINDOW_ROWS.code());
+        assertEquals(4, Nervix.DiscardedWorkKind.WAITING_RECORDS.code());
+        assertEquals(5, Nervix.DiscardedWorkKind.WAITING_MESSAGES.code());
+        assertEquals(6, Nervix.DiscardedWorkKind.RETAINED_PAYLOADS.code());
+        assertEquals(7, Nervix.DiscardedWorkKind.RELAY_MESSAGES.code());
+        assertEquals(8, Nervix.DiscardedWorkKind.UNPROCESSED_MESSAGES.code());
+        assertArrayEquals(new Nervix.StopEnding[] { Nervix.StopEnding.COMPLETED, Nervix.StopEnding.ENFORCED_BY_OPERATOR, Nervix.StopEnding.ENFORCED_BY_LICENSING }, Nervix.StopEnding.values());
+        assertEquals(1, Nervix.StopEnding.COMPLETED.code());
+        assertEquals(2, Nervix.StopEnding.ENFORCED_BY_OPERATOR.code());
+        assertEquals(3, Nervix.StopEnding.ENFORCED_BY_LICENSING.code());
+        assertArrayEquals(new Nervix.StopCutKind[] { Nervix.StopCutKind.NODE_WORK_IN_MOTION, Nervix.StopCutKind.RELAY_BATCHES_IN_MOTION, Nervix.StopCutKind.RELAY_ADMITTING, Nervix.StopCutKind.EMITTER_RECORDS_IN_MOTION, Nervix.StopCutKind.PUBLISH_ON_THE_WIRE, Nervix.StopCutKind.WINDOW_ACKNOWLEDGEMENTS, Nervix.StopCutKind.REORDERER_ROWS, Nervix.StopCutKind.CORRELATOR_RECORDS, Nervix.StopCutKind.REQUIRED_WAIT_MESSAGES, Nervix.StopCutKind.EMITTER_UNDELIVERED, Nervix.StopCutKind.BRANCH_LIMIT_ENTRY, Nervix.StopCutKind.RELAY_BATCHES, Nervix.StopCutKind.NODE_BATCHES, Nervix.StopCutKind.INGESTOR_PAUSE_BUFFER }, Nervix.StopCutKind.values());
+        assertEquals(1, Nervix.StopCutKind.NODE_WORK_IN_MOTION.code());
+        assertEquals(2, Nervix.StopCutKind.RELAY_BATCHES_IN_MOTION.code());
+        assertEquals(3, Nervix.StopCutKind.RELAY_ADMITTING.code());
+        assertEquals(4, Nervix.StopCutKind.EMITTER_RECORDS_IN_MOTION.code());
+        assertEquals(5, Nervix.StopCutKind.PUBLISH_ON_THE_WIRE.code());
+        assertEquals(6, Nervix.StopCutKind.WINDOW_ACKNOWLEDGEMENTS.code());
+        assertEquals(7, Nervix.StopCutKind.REORDERER_ROWS.code());
+        assertEquals(8, Nervix.StopCutKind.CORRELATOR_RECORDS.code());
+        assertEquals(9, Nervix.StopCutKind.REQUIRED_WAIT_MESSAGES.code());
+        assertEquals(10, Nervix.StopCutKind.EMITTER_UNDELIVERED.code());
+        assertEquals(11, Nervix.StopCutKind.BRANCH_LIMIT_ENTRY.code());
+        assertEquals(12, Nervix.StopCutKind.RELAY_BATCHES.code());
+        assertEquals(13, Nervix.StopCutKind.NODE_BATCHES.code());
+        assertEquals(14, Nervix.StopCutKind.INGESTOR_PAUSE_BUFFER.code());
+        assertArrayEquals(new Nervix.StopCutReason[] { Nervix.StopCutReason.ENFORCEMENT, Nervix.StopCutReason.NOT_SAVED_YET, Nervix.StopCutReason.SESSION_ENDED }, Nervix.StopCutReason.values());
+        assertEquals(1, Nervix.StopCutReason.ENFORCEMENT.code());
+        assertEquals(2, Nervix.StopCutReason.NOT_SAVED_YET.code());
+        assertEquals(3, Nervix.StopCutReason.SESSION_ENDED.code());
         assertArrayEquals(new Nervix.CellState[] {
             Nervix.CellState.VALUE, Nervix.CellState.NULL, Nervix.CellState.REDACTED
         }, Nervix.CellState.values());
@@ -324,6 +358,30 @@ public final class VocabularyTests {
         assertEquals(3, restore.resourceVersions());
         assertEquals(4, restore.models());
         assertFalse(restore.failed());
+        var dropped = new Nervix.DroppedEntity("REORDERER", "held", Map.of(Nervix.DiscardedWorkKind.HELD_ROWS, -1L));
+        assertEquals("REORDERER", dropped.kind());
+        assertEquals("held", dropped.name());
+        assertEquals("18446744073709551615", Long.toUnsignedString(dropped.discarded().get(Nervix.DiscardedWorkKind.HELD_ROWS)));
+        var drop = new Nervix.DropReport(List.of(dropped), List.of("node-3"));
+        assertEquals(List.of(dropped), drop.entities());
+        assertEquals(List.of("node-3"), drop.unreported());
+        assertEquals(new Nervix.DropReport(List.of(dropped), List.of("node-3")), drop);
+        var cut = new Nervix.StopCut("EMITTER", "published", Nervix.StopCutKind.PUBLISH_ON_THE_WIRE, Nervix.StopCutReason.ENFORCEMENT, 5);
+        assertEquals("EMITTER", cut.entityKind());
+        assertEquals("published", cut.entity());
+        assertEquals(Nervix.StopCutKind.PUBLISH_ON_THE_WIRE, cut.kind());
+        assertEquals(Nervix.StopCutReason.ENFORCEMENT, cut.reason());
+        assertEquals(5, cut.items());
+        var stopped = new Nervix.StopNode("node-1", List.of(cut));
+        var missing = new Nervix.StopNode("node-2", null);
+        assertEquals("node-1", stopped.node());
+        assertEquals(List.of(cut), stopped.cuts());
+        assertNull(missing.cuts());
+        var stop = new Nervix.StopReport("tenant", Nervix.StopEnding.ENFORCED_BY_OPERATOR, "reference", List.of(stopped, missing));
+        assertEquals("tenant", stop.domain());
+        assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, stop.ending());
+        assertEquals("reference", stop.enforcingRequest());
+        assertEquals(List.of(stopped, missing), stop.nodes());
         var mapping = new Nervix.PacedClock(1, 100, 10, 1000, 2000, 2.0);
         assertEquals(1, mapping.generation());
         assertEquals(100, mapping.periodNanos());

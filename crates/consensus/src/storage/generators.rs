@@ -21,10 +21,10 @@ use std::{
 
 use nervix_arbitrary::{Arbitrary, Domain, StatementVariant};
 use nervix_models::{
-    ClusterNodeName, CommandExecutionReference, DomainName, DomainSchedule, DomainStartPoint,
-    DomainState, DomainStatus, ExistingUserPolicy, ResetWasmState, ResourceId, ResourceName,
-    ResourceReplicaKey, ResourceUploadKey, RestoreMode, RestoreStateAuthority, RestoreStep,
-    Statement, Timestamp, TransactionImpactReport, TransactionLifecycle,
+    ClusterNodeName, CommandExecutionReference, DomainName, DomainStartPoint, DomainState,
+    DomainStatus, DomainWrites, ExistingUserPolicy, ModelsWrite, ResetWasmState, ResourceId,
+    ResourceName, ResourceReplicaKey, ResourceUploadKey, RestoreMode, RestoreStateAuthority,
+    RestoreStep, Statement, Timestamp, TransactionImpactReport, TransactionLifecycle,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
     TransactionPosition, TransactionPreviewIdentity, UserName,
 };
@@ -39,17 +39,20 @@ use crate::{
     CommandExecutionStatementDisposition, CommandExecutionStatementResult,
     CommandExecutionTransactionOperation, CommandExecutionTransactionRequest,
     CommandExecutionTransactionStatus, CommandExecutionTransactionTarget, DiagnosticSpan,
-    DomainMutationOwner, DomainPlanningInputs, DomainResourcePlanningInputs, FinishedTransaction,
-    LeaderTenure, RecordedBackupArchive, ReplicatedTransaction, RestoreExecution,
-    RestoreStepEffect, RestoredResource, ScheduleTopologyInputs, TransactionActivity,
-    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
-    TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan, TransactionCommitPlanHeader,
-    TransactionCommitProgress, TransactionDiagnostic, TransactionOutcome, TransactionQueueLimits,
-    TransactionReportArchive, TransactionScheduleEligibility, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
-    TransactionStepResult, UserRecord, command_execution::CommandExecutionRecords,
-    domain_mutation::DomainMutationLease, restore::DomainRestoreInstallation,
-    transaction::AcceptedTransactionStatement, transaction_plan::TransactionCommitPlanRecords,
+    DomainMutationOwner, FinishedTransaction, LeaderTenure, PublishedTransactionDrop,
+    RecordedBackupArchive, ReplicatedTransaction, RestoreExecution, RestoreStepEffect,
+    RestoredResource, ScheduleTopologyInputs, TransactionActivity, TransactionApplicationOutcome,
+    TransactionApplyingStep, TransactionCommandResult, TransactionCommitAdmissionFailure,
+    TransactionCommitAdmissionPlan, TransactionCommitPlanHeader, TransactionCommitProgress,
+    TransactionDiagnostic, TransactionOutcome, TransactionQueueLimits, TransactionReportArchive,
+    TransactionState, TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
+    TransactionStepResult, UserRecord,
+    command_execution::CommandExecutionRecords,
+    domain_change::generators::{domain_change, domain_reads, planning_inputs_with},
+    domain_mutation::DomainMutationLease,
+    restore::DomainRestoreInstallation,
+    transaction::AcceptedTransactionStatement,
+    transaction_plan::TransactionCommitPlanRecords,
     transaction_report::TransactionReportRecords,
 };
 
@@ -123,7 +126,7 @@ pub(super) fn stored_membership(arbitrary: &mut Arbitrary<'_>) -> StoredMembersh
 }
 
 /// A value `build` builds, or none, each as likely as the other.
-fn optional<'bytes, T>(
+pub(crate) fn optional<'bytes, T>(
     arbitrary: &mut Arbitrary<'bytes>,
     build: impl FnOnce(&mut Arbitrary<'bytes>) -> T,
 ) -> Option<T> {
@@ -158,6 +161,15 @@ fn leader_tenure(arbitrary: &mut Arbitrary<'_>) -> LeaderTenure {
     let leader_id = arbitrary.rule_name();
     let term = arbitrary.entropy().any_u64();
     LeaderTenure { leader_id, term }
+}
+
+/// The leadership a planned move's hold was taken under, when the command commits such a move.
+fn optional_tenure(arbitrary: &mut Arbitrary<'_>) -> Option<LeaderTenure> {
+    if arbitrary.entropy().flag() {
+        Some(leader_tenure(arbitrary))
+    } else {
+        None
+    }
 }
 
 /// A user and the password hash it signs in with.
@@ -263,7 +275,7 @@ fn resource_records(
 
 /// The membership schedule decisions read: up to three member nodes, any of them voters, and any
 /// of the voters cordoned, since only a voter is ever read as cordoned.
-fn schedule_topology_inputs(arbitrary: &mut Arbitrary<'_>) -> ScheduleTopologyInputs {
+pub(crate) fn schedule_topology_inputs(arbitrary: &mut Arbitrary<'_>) -> ScheduleTopologyInputs {
     let members = arbitrary.records(Arbitrary::rule_name::<ClusterNodeName>);
     let mut voters = Vec::new();
     for member in &members {
@@ -293,66 +305,24 @@ fn schedule_topology_inputs(arbitrary: &mut Arbitrary<'_>) -> ScheduleTopologyIn
                 }
             })
             .collect(),
+        lost_runs: members
+            .iter()
+            .filter_map(|node| {
+                if arbitrary.entropy().flag() {
+                    let incarnation = arbitrary.incarnation();
+                    Some(nervix_models::ClusterNodeIdentity::new(
+                        node.clone(),
+                        incarnation,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect(),
         members: members.into_iter().collect(),
         voters: voters.into_iter().collect(),
         cordoned: cordoned.into_iter().collect(),
     }
-}
-
-/// The committed schedule of `domain`, or none.
-fn optional_schedule(
-    arbitrary: &mut Arbitrary<'_>,
-    domain: &DomainName,
-) -> Option<Box<DomainSchedule>> {
-    optional(arbitrary, |arbitrary| {
-        Box::new(arbitrary.domain_schedule_of(domain.clone()))
-    })
-}
-
-/// The inputs a plan for `domain` captured beside the domain's `state`: up to three resources the
-/// domain declares and completed versions of its resources, its committed schedule or none, and
-/// the cluster's membership.
-fn planning_inputs_with(
-    arbitrary: &mut Arbitrary<'_>,
-    domain: DomainName,
-    state: Option<DomainState>,
-) -> DomainPlanningInputs {
-    let resources = arbitrary.records(|arbitrary| {
-        (
-            arbitrary.rule_name::<ResourceName>(),
-            arbitrary.entity_labels(),
-        )
-    });
-    let completed_versions = arbitrary.records(|arbitrary| {
-        let identifier = arbitrary.rule_name();
-        let version = arbitrary.entropy().any_u64();
-        ResourceId::new(domain.clone(), identifier, version)
-    });
-    let schedule = optional_schedule(arbitrary, &domain);
-    let topology = schedule_topology_inputs(arbitrary);
-    DomainPlanningInputs {
-        parameters: Some(arbitrary.cluster_parameter_record()),
-        domain,
-        state: state.map(Box::new),
-        resources: DomainResourcePlanningInputs {
-            catalog: resources.into_iter().collect(),
-            completed_versions: completed_versions.into_iter().collect(),
-        },
-        schedule,
-        topology,
-    }
-}
-
-/// The inputs a plan for `domain` captured: the domain's state, or none for a domain that does not
-/// exist, beside everything [`planning_inputs_with`] captures.
-fn domain_planning_inputs(
-    arbitrary: &mut Arbitrary<'_>,
-    domain: DomainName,
-) -> DomainPlanningInputs {
-    let state = optional(arbitrary, |arbitrary| {
-        arbitrary.domain_state_of(domain.clone())
-    });
-    planning_inputs_with(arbitrary, domain, state)
 }
 
 /// The inactivity boundary a transaction's latest activity fixed.
@@ -512,7 +482,7 @@ fn transaction_step_result(
 ) -> TransactionStepResult {
     let impact = arbitrary.execution_step_impact_report(domain, operations);
     let result = transaction_command_result(arbitrary, success, None);
-    TransactionStepResult { impact, result }
+    TransactionStepResult::new(impact, result)
 }
 
 /// The results of `steps` of a transaction of `domain`, every one of which applied successfully.
@@ -523,7 +493,22 @@ fn applied_results(
 ) -> Vec<TransactionStepResult> {
     let mut results = Vec::with_capacity(steps.len());
     for step in steps {
-        results.push(transaction_step_result(arbitrary, domain, *step, true));
+        let mut result = transaction_step_result(arbitrary, domain, *step, true);
+        let mut entities = Vec::new();
+        for config in &result.impact.planned().effects.changed_configuration {
+            if let nervix_models::ConfigurationTransition::Dropped { node } = &config.transition
+                && node.kind.is_schedulable()
+            {
+                entities.push(node.clone());
+            }
+        }
+        if !entities.is_empty() {
+            result.published_drop = Some(Box::new(PublishedTransactionDrop {
+                revision: arbitrary.entropy().any_u64(),
+                entities,
+            }));
+        }
+        results.push(result);
     }
     results
 }
@@ -539,34 +524,31 @@ fn wasm_state_reset(arbitrary: &mut Arbitrary<'_>) -> ResetWasmState {
     reset.assured("statement_of builds the statement form it is asked for")
 }
 
-/// The authoritative change a successful step of a transaction of `domain` made, with the inputs
-/// it was planned from: a schedule replaced, a resource catalog created, a resource's labels
-/// edited, or a WASM processor's guest state reset.
+/// The authoritative change a successful step of a transaction of `domain` made, with what it
+/// read: its schedule changed, a resource catalog created, a resource's labels edited, or a WASM
+/// processor's guest state reset.
 fn transaction_step_effect(
     arbitrary: &mut Arbitrary<'_>,
     domain: &DomainName,
 ) -> TransactionStepEffect {
-    let inputs = Box::new(domain_planning_inputs(arbitrary, domain.clone()));
     match arbitrary.entropy().byte() % 4 {
-        0 => TransactionStepEffect::ReplaceDomainSchedule {
-            inputs,
-            schedule: optional_schedule(arbitrary, domain),
+        0 => TransactionStepEffect::ChangeDomainSchedule {
+            change: Box::new(domain_change(arbitrary, domain.clone())),
         },
         1 => TransactionStepEffect::CreateResourceCatalog {
-            inputs,
+            reads: Box::new(domain_reads(arbitrary, domain.clone())),
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
         },
         2 => TransactionStepEffect::EditResourceLabels {
-            inputs,
+            reads: Box::new(domain_reads(arbitrary, domain.clone())),
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
         },
         _ => TransactionStepEffect::ResetWasmState {
-            inputs,
+            reads: Box::new(domain_reads(arbitrary, domain.clone())),
             reset: Box::new(wasm_state_reset(arbitrary)),
             request: arbitrary.retry_reference(),
-            schedule: Box::new(arbitrary.domain_schedule_of(domain.clone())),
         },
     }
 }
@@ -589,8 +571,9 @@ fn failed_outcome(arbitrary: &mut Arbitrary<'_>, failing_step: usize) -> Transac
 }
 
 /// `step` of a transaction of `domain` while it applies: the revision that recorded its effect, its
-/// result, the effect it made when it succeeded, and the outcome its completion finishes the
-/// transaction with. A failed step fails the transaction, and the `last` step commits it.
+/// result, the effect it made when it succeeded, what that effect replaced when it changed the
+/// schedule, and the outcome its completion finishes the transaction with. A failed step fails the
+/// transaction, and the `last` step commits it.
 fn applying_step(
     arbitrary: &mut Arbitrary<'_>,
     domain: &DomainName,
@@ -614,11 +597,18 @@ fn applying_step(
     } else {
         None
     };
+    let preceding = match &effect {
+        Some(TransactionStepEffect::ChangeDomainSchedule { .. }) => {
+            Some(Box::new(arbitrary.domain_writes(domain)))
+        }
+        Some(_) | None => None,
+    };
     TransactionApplyingStep {
         effect_revision,
         next_statement: step.end_index(),
         result,
         effect,
+        preceding,
         completion,
     }
 }
@@ -924,26 +914,9 @@ fn transaction_records(arbitrary: &mut Arbitrary<'_>) -> Records<String, Replica
     transactions
 }
 
-/// The schedule eligibility commit admission checked a plan of `domain` against: up to three
-/// voters, live node processes and placement candidates.
-fn schedule_eligibility(
-    arbitrary: &mut Arbitrary<'_>,
-    domain: DomainName,
-) -> TransactionScheduleEligibility {
-    let voters = arbitrary.records(Arbitrary::rule_name::<ClusterNodeName>);
-    let live_identities = arbitrary.records(Arbitrary::node_identity);
-    let placement_candidate_identities = arbitrary.records(Arbitrary::node_identity);
-    TransactionScheduleEligibility::new(
-        domain,
-        voters,
-        live_identities,
-        placement_candidate_identities,
-    )
-}
-
 /// The plan commit admission froze for `report`, a report of `domain` as admission freezes it: the
-/// decision for each of its steps, the inputs captured before its first step and the schedule
-/// eligibility it was checked against. Every later step's inputs follow from the step before it.
+/// decision for each of its steps, what each of them read and the schedule eligibility it was
+/// checked against. Every later step reads the domain as the step before it leaves it.
 fn admission_plan_for(
     arbitrary: &mut Arbitrary<'_>,
     domain: DomainName,
@@ -952,10 +925,74 @@ fn admission_plan_for(
     let decision = arbitrary.transaction_commit_plan_for(report);
     let mut state = arbitrary.domain_state_of(domain.clone());
     state.start_version = arbitrary.entropy().boundary_biased(0..=u64::MAX);
-    let first_inputs = planning_inputs_with(arbitrary, domain.clone(), Some(state));
-    let eligibility = schedule_eligibility(arbitrary, domain);
-    TransactionCommitAdmissionPlan::capture(decision, first_inputs, eligibility)
-        .assured("the eligibility names the domain the inputs were captured for")
+    let first_inputs = planning_inputs_with(arbitrary, domain, Some(state));
+    let live_identities = arbitrary.records(Arbitrary::node_identity);
+    let placement_candidate_identities = arbitrary.records(Arbitrary::node_identity);
+    TransactionCommitAdmissionPlan::capture(
+        decision,
+        first_inputs,
+        &live_identities,
+        &placement_candidate_identities,
+    )
+}
+
+/// Writes the committed schedule of `scheduled` again, as further changes of its domain do: nothing
+/// more, its Models or any of its units written once more, or all of it cleared.
+fn write_schedule_again(
+    arbitrary: &mut Arbitrary<'_>,
+    state: &mut StateMachineData,
+    scheduled: &nervix_models::ScheduledDomain,
+) {
+    let domain = scheduled.domain();
+    match arbitrary.entropy().byte() % 3 {
+        0 => {}
+        1 => {
+            let models = if arbitrary.entropy().flag() {
+                ModelsWrite::Replace(Box::new(scheduled.schedule.clone()))
+            } else {
+                ModelsWrite::Keep
+            };
+            let mut units = BTreeMap::new();
+            for (unit, placed) in scheduled.placement.units() {
+                if arbitrary.entropy().flag() {
+                    let placed = Box::new(placed.clone());
+                    units.insert(unit, nervix_models::UnitWrite::Place(placed));
+                }
+            }
+            state.schedule = state
+                .schedule
+                .after(domain, &DomainWrites { models, units })
+                .assured("the same Models schedule the node of every unit they scheduled before");
+        }
+        _ => state.schedule_domain(domain, None),
+    }
+}
+
+/// Leaves the instances of up to three ingestors of `domain`, while it has Models, owing their
+/// broker sessions a retirement, as a write of its Models that changed an MQTT topic ingestor's
+/// subscription does.
+fn owe_session_retirements(
+    arbitrary: &mut Arbitrary<'_>,
+    state: &mut StateMachineData,
+    domain: &DomainName,
+) {
+    if state.schedule.schedule(domain).is_none() {
+        return;
+    }
+    let mut owed = Vec::new();
+    for _ in 0..arbitrary.entropy().count(RECORDS) {
+        let node = nervix_models::NodeRef::new(
+            nervix_models::ModelKind::Ingestor,
+            arbitrary.rule_name::<nervix_models::ModelName>(),
+        );
+        owed.push((
+            nervix_models::NodeUnitRef::new(node, arbitrary.unit()),
+            arbitrary.record_generation(),
+        ));
+    }
+    state
+        .schedule
+        .owe_session_retirements_of(domain, owed.into_iter().collect());
 }
 
 /// Up to three plans admitted for new transactions, each stored through the production insert
@@ -1147,7 +1184,8 @@ fn command_execution_effect(
     arbitrary: &mut Arbitrary<'_>,
     reference: &CommandExecutionReference,
 ) -> CommandExecutionEffect {
-    match arbitrary.entropy().byte() % 14 {
+    match arbitrary.entropy().byte() % 15 {
+        14 => resolve_operation_effect(arbitrary),
         13 => CommandExecutionEffect::StartDomain {
             start: nervix_models::StartDomain {
                 start: arbitrary.start_point(),
@@ -1161,6 +1199,7 @@ fn command_execution_effect(
                 wait_limit: arbitrary.wait_limit(),
             },
             start_version: arbitrary.entropy().any_u64(),
+            withdrawn: optional(arbitrary, stop_request_withdrawal),
         },
         7 => CommandExecutionEffect::AlterCluster {
             changes: arbitrary.cluster_parameter_values().assignments(),
@@ -1206,6 +1245,10 @@ fn command_execution_effect(
         8 => CommandExecutionEffect::ActivateLicense {
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            outcome: arbitrary
+                .entropy()
+                .flag()
+                .then_some(crate::LicensingCommandOutcome::Applied),
         },
         _ => CommandExecutionEffect::Restore(Box::new(restore_execution(arbitrary))),
     }
@@ -1344,8 +1387,9 @@ fn command_execution_disposition(
 
 /// The result a command whose effect was `effect` finished with: a disposition its kind reports,
 /// any message and diagnostics, and the parts only its kind reports: the statement results,
-/// transaction status and admission of a transaction, the archive summary of a backup, and the
-/// report of a restore, each absent when the command ended before producing it.
+/// transaction status, admission and drop report of a transaction, the archive summary of a
+/// backup, the report of a restore, and the report of a stop, each absent when the command ended
+/// before producing it.
 fn command_execution_result(
     arbitrary: &mut Arbitrary<'_>,
     effect: &CommandExecutionEffect,
@@ -1362,6 +1406,8 @@ fn command_execution_result(
         transaction_admission: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     };
     match effect {
         CommandExecutionEffect::Transaction { .. }
@@ -1370,6 +1416,11 @@ fn command_execution_result(
             result.transaction = optional(arbitrary, transaction_status);
             result.transaction_admission =
                 optional(arbitrary, Arbitrary::transaction_operation_admission);
+            result.drop_report = optional(arbitrary, Arbitrary::drop_report);
+        }
+        CommandExecutionEffect::StopDomain { .. }
+        | CommandExecutionEffect::ResolveOperation { .. } => {
+            result.stop_report = optional(arbitrary, Arbitrary::stop_report);
         }
         CommandExecutionEffect::Statement { statement, .. } => {
             if let Statement::Backup(_) = statement.as_ref() {
@@ -1384,7 +1435,6 @@ fn command_execution_result(
         CommandExecutionEffect::CreateDomain { .. }
         | CommandExecutionEffect::AlterCluster { .. }
         | CommandExecutionEffect::EditAdministrativeLabels { .. }
-        | CommandExecutionEffect::StopDomain { .. }
         | CommandExecutionEffect::StartDomain { .. }
         | CommandExecutionEffect::CreateUser { .. }
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -1470,13 +1520,15 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     );
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let domain = arbitrary.rule_name::<DomainName>();
-        let mut schedule = arbitrary.domain_schedule_of(domain.clone());
-        for node in schedule.nodes.values_mut() {
+        let mut scheduled = arbitrary.scheduled_domain_of(domain.clone());
+        for node in scheduled.schedule.nodes.values_mut() {
             if node.config.labels().validate(&limits).is_err() {
                 *node.config.labels_mut() = nervix_models::EntityLabels::default();
             }
         }
-        state.schedule.domains.insert(domain, schedule);
+        state.schedule_domain(&domain, Some(&scheduled));
+        write_schedule_again(arbitrary, &mut state, &scheduled);
+        owe_session_retirements(arbitrary, &mut state, &domain);
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let domain = arbitrary.rule_name::<DomainName>();
@@ -1509,9 +1561,14 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     state.resources = resource_records(arbitrary, &limits);
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let committed = committed_node_record(arbitrary);
-        state
-            .node_records
-            .insert(committed.record.identity().node_id().clone(), committed);
+        let run = committed.record.identity().clone();
+        state.node_records.insert(run.node_id().clone(), committed);
+        // A verdict is only ever about the run its node's record names.
+        if arbitrary.entropy().flag() {
+            let mut loss = arbitrary.node_loss();
+            loss.incarnation = run.incarnation();
+            state.node_losses.insert(run.node_id().clone(), loss);
+        }
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let node = arbitrary.rule_name::<ClusterNodeName>();
@@ -1680,8 +1737,8 @@ fn application_outcome(
         },
         _ => {
             let error = arbitrary.string();
-            let inputs = Box::new(domain_planning_inputs(arbitrary, domain));
-            TransactionApplicationOutcome::RolledBack { error, inputs }
+            let reads = Box::new(domain_reads(arbitrary, domain));
+            TransactionApplicationOutcome::RolledBack { error, reads }
         }
     }
 }
@@ -1821,7 +1878,7 @@ fn fail_commit_admission_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusComm
     } else {
         arbitrary.transaction_preview_identity()
     };
-    let inputs = domain_planning_inputs(arbitrary, domain);
+    let reads = domain_reads(arbitrary, domain);
     let operation = arbitrary.transaction_operation_number();
     let error = arbitrary.string();
     ConsensusCommand::FailTransactionCommitAdmission {
@@ -1831,7 +1888,7 @@ fn fail_commit_admission_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusComm
             activity,
             expected_preview,
             report,
-            inputs,
+            reads,
             operation,
             error,
         }),
@@ -1856,6 +1913,7 @@ fn advance_commit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
         result: Box::new(step.result),
         effect: step.effect.map(Box::new),
         completion: step.completion,
+        tenure: optional_tenure(arbitrary),
     }
 }
 
@@ -1902,13 +1960,14 @@ enum CommandVariant {
     ReleaseCommandDomainMutation,
     FinishCommandExecution,
     ReclaimCommandExecutions,
-    ReplaceDomainSchedule,
+    ChangeDomainSchedule,
     UpdatePartitionTopology,
     ApplyAutomaticDomainSchedule,
     ReconcileOwnershipHandoffPreparations,
     PutDomain,
     RequestDomainStop,
     WithdrawDomainStopRequest,
+    ResolveOperation,
     EndDomainStop,
     RecordDomainStopReport,
     PauseDomain,
@@ -1927,6 +1986,9 @@ enum CommandVariant {
     ImportResourceVersion,
     SetNodeCordoned,
     FenceNodeAdmission,
+    RecordNodeLoss,
+    WithdrawNodeLoss,
+    PayMqttSessionRetirement,
     OpenTransaction,
     QueueTransactionStatement,
     TouchTransaction,
@@ -1975,7 +2037,7 @@ impl CommandVariant {
             }
             ConsensusCommand::FinishCommandExecution { .. } => Self::FinishCommandExecution,
             ConsensusCommand::ReclaimCommandExecutions { .. } => Self::ReclaimCommandExecutions,
-            ConsensusCommand::ReplaceDomainSchedule { .. } => Self::ReplaceDomainSchedule,
+            ConsensusCommand::ChangeDomainSchedule { .. } => Self::ChangeDomainSchedule,
             ConsensusCommand::UpdatePartitionTopology { .. } => Self::UpdatePartitionTopology,
             ConsensusCommand::ApplyAutomaticDomainSchedule { .. } => {
                 Self::ApplyAutomaticDomainSchedule
@@ -1986,6 +2048,7 @@ impl CommandVariant {
             ConsensusCommand::PutDomain { .. } => Self::PutDomain,
             ConsensusCommand::RequestDomainStop { .. } => Self::RequestDomainStop,
             ConsensusCommand::WithdrawDomainStopRequest { .. } => Self::WithdrawDomainStopRequest,
+            ConsensusCommand::ResolveOperation { .. } => Self::ResolveOperation,
             ConsensusCommand::EndDomainStop { .. } => Self::EndDomainStop,
             ConsensusCommand::RecordDomainStopReport { .. } => Self::RecordDomainStopReport,
             ConsensusCommand::PauseDomain { .. } => Self::PauseDomain,
@@ -2008,6 +2071,9 @@ impl CommandVariant {
             ConsensusCommand::ImportResourceVersion { .. } => Self::ImportResourceVersion,
             ConsensusCommand::SetNodeCordoned { .. } => Self::SetNodeCordoned,
             ConsensusCommand::FenceNodeAdmission { .. } => Self::FenceNodeAdmission,
+            ConsensusCommand::RecordNodeLoss { .. } => Self::RecordNodeLoss,
+            ConsensusCommand::WithdrawNodeLoss { .. } => Self::WithdrawNodeLoss,
+            ConsensusCommand::PayMqttSessionRetirement { .. } => Self::PayMqttSessionRetirement,
             ConsensusCommand::OpenTransaction { .. } => Self::OpenTransaction,
             ConsensusCommand::QueueTransactionStatement { .. } => Self::QueueTransactionStatement,
             ConsensusCommand::TouchTransaction { .. } => Self::TouchTransaction,
@@ -2096,8 +2162,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             decision: optional(arbitrary, crate::licensing::tests::received_decision).map(Box::new),
         },
         CommandVariant::ActivateLicense => ConsensusCommand::ActivateLicense {
-            binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
-            decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            reference: arbitrary.retry_reference(),
         },
         CommandVariant::ApplyLicenseDecision => ConsensusCommand::ApplyLicenseDecision {
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
@@ -2148,35 +2213,27 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             finished_before: arbitrary.timestamp(),
             retry_fence: arbitrary.timestamp(),
         },
-        CommandVariant::ReplaceDomainSchedule => {
+        CommandVariant::ChangeDomainSchedule => {
             let domain = arbitrary.rule_name::<DomainName>();
-            let inputs = domain_planning_inputs(arbitrary, domain.clone());
-            let schedule = optional_schedule(arbitrary, &domain);
-            ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(inputs),
-                schedule,
+            ConsensusCommand::ChangeDomainSchedule {
+                change: Box::new(domain_change(arbitrary, domain)),
                 mutation: optional_lease(arbitrary),
+                tenure: optional_tenure(arbitrary),
             }
         }
         CommandVariant::UpdatePartitionTopology => {
             let domain = arbitrary.rule_name::<DomainName>();
-            let inputs = domain_planning_inputs(arbitrary, domain.clone());
-            let schedule = arbitrary.domain_schedule_of(domain);
             ConsensusCommand::UpdatePartitionTopology {
                 tenure: leader_tenure(arbitrary),
-                inputs: Box::new(inputs),
-                schedule: Box::new(schedule),
+                change: Box::new(domain_change(arbitrary, domain)),
             }
         }
         CommandVariant::ApplyAutomaticDomainSchedule => {
             let leader_tenure = leader_tenure(arbitrary);
             let domain = arbitrary.rule_name::<DomainName>();
-            let inputs = domain_planning_inputs(arbitrary, domain.clone());
-            let schedule = optional_schedule(arbitrary, &domain);
             ConsensusCommand::ApplyAutomaticDomainSchedule {
                 fence: AutomaticScheduleFence { leader_tenure },
-                inputs: Box::new(inputs),
-                schedule,
+                change: Box::new(domain_change(arbitrary, domain)),
             }
         }
         CommandVariant::ReconcileOwnershipHandoffPreparations => {
@@ -2242,7 +2299,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::StartDomain => {
             let domain = arbitrary.rule_name::<DomainName>();
             let reference = arbitrary.execution_reference();
-            let inputs = Box::new(domain_planning_inputs(arbitrary, domain));
+            let reads = Box::new(domain_reads(arbitrary, domain));
             let start = resolved_start_point(arbitrary);
             let clock = if arbitrary.entropy().flag() {
                 crate::DomainStartClock::Paced {
@@ -2254,7 +2311,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             };
             ConsensusCommand::StartDomain {
                 reference,
-                inputs,
+                reads,
                 start: Box::new(crate::DomainStart { start, clock }),
             }
         }
@@ -2277,6 +2334,9 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             domain: arbitrary.rule_name(),
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
+        },
+        CommandVariant::ResolveOperation => ConsensusCommand::ResolveOperation {
+            reference: arbitrary.execution_reference(),
         },
         CommandVariant::EditAdministrativeLabels => ConsensusCommand::EditAdministrativeLabels {
             reference: arbitrary.execution_reference(),
@@ -2320,6 +2380,27 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         },
         CommandVariant::FenceNodeAdmission => ConsensusCommand::FenceNodeAdmission {
             identity: arbitrary.node_identity(),
+        },
+        CommandVariant::RecordNodeLoss => ConsensusCommand::RecordNodeLoss {
+            run: arbitrary.node_identity(),
+            since: arbitrary.timestamp(),
+            tenure: leader_tenure(arbitrary),
+        },
+        CommandVariant::WithdrawNodeLoss => ConsensusCommand::WithdrawNodeLoss {
+            run: arbitrary.node_identity(),
+            tenure: leader_tenure(arbitrary),
+        },
+        CommandVariant::PayMqttSessionRetirement => ConsensusCommand::PayMqttSessionRetirement {
+            domain: arbitrary.rule_name(),
+            unit: nervix_models::NodeUnitRef::new(
+                nervix_models::NodeRef::new(
+                    nervix_models::ModelKind::Ingestor,
+                    arbitrary.rule_name::<nervix_models::ModelName>(),
+                ),
+                arbitrary.unit(),
+            ),
+            generation: arbitrary.record_generation(),
+            payer: arbitrary.cluster_node(),
         },
         CommandVariant::OpenTransaction => open_transaction_command(arbitrary),
         CommandVariant::QueueTransactionStatement => queue_statement_command(arbitrary),
@@ -2398,7 +2479,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 54] = [
+const EXPECTED_RECORDS: [&str; 59] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2433,6 +2514,9 @@ const EXPECTED_RECORDS: [&str; 54] = [
     "CommandExecutionEffect::TransactionRequest",
     "CommandExecutionEffect::Statement",
     "CommandExecutionEffect::StopDomain",
+    "CommandExecutionEffect::StopDomain::withdrawn",
+    "CommandExecutionEffect::ResolveOperation",
+    "CommandExecutionEffect::ResolveOperation::outcome",
     "CommandExecutionEffect::StartDomain",
     "CommandExecutionEffect::StartDomain::started_at",
     "CommandExecutionEffect::CreateUser",
@@ -2453,6 +2537,8 @@ const EXPECTED_RECORDS: [&str; 54] = [
     "CommandExecutionResult::transaction_admission",
     "CommandExecutionResult::backup",
     "CommandExecutionResult::restore",
+    "CommandExecutionResult::drop_report",
+    "CommandExecutionResult::stop_report",
 ];
 
 /// Walks generated revisions, asserting the rules the generators promise and recording every
@@ -2620,8 +2706,17 @@ impl RecordWalk {
             CommandExecutionEffect::Statement { .. } => {
                 self.see("CommandExecutionEffect::Statement");
             }
-            CommandExecutionEffect::StopDomain { .. } => {
+            CommandExecutionEffect::StopDomain { withdrawn, .. } => {
                 self.see("CommandExecutionEffect::StopDomain");
+                if withdrawn.is_some() {
+                    self.see("CommandExecutionEffect::StopDomain::withdrawn");
+                }
+            }
+            CommandExecutionEffect::ResolveOperation { outcome, .. } => {
+                self.see("CommandExecutionEffect::ResolveOperation");
+                if outcome.is_some() {
+                    self.see("CommandExecutionEffect::ResolveOperation::outcome");
+                }
             }
             CommandExecutionEffect::StartDomain { started_at, .. } => {
                 self.see("CommandExecutionEffect::StartDomain");
@@ -2691,6 +2786,12 @@ impl RecordWalk {
         if result.restore.is_some() {
             self.see("CommandExecutionResult::restore");
         }
+        if result.drop_report.is_some() {
+            self.see("CommandExecutionResult::drop_report");
+        }
+        if result.stop_report.is_some() {
+            self.see("CommandExecutionResult::stop_report");
+        }
     }
 }
 
@@ -2747,6 +2848,37 @@ fn administrative_label_effect(arbitrary: &mut Arbitrary<'_>) -> CommandExecutio
     CommandExecutionEffect::EditAdministrativeLabels {
         target,
         mutation: arbitrary.entity_label_mutation(),
+        outcome,
+    }
+}
+
+fn stop_request_withdrawal(arbitrary: &mut Arbitrary<'_>) -> crate::StopRequestWithdrawal {
+    if arbitrary.entropy().flag() {
+        crate::StopRequestWithdrawal::Clause
+    } else {
+        crate::StopRequestWithdrawal::Command(arbitrary.execution_reference())
+    }
+}
+
+fn resolve_operation_effect(arbitrary: &mut Arbitrary<'_>) -> CommandExecutionEffect {
+    let outcome = match arbitrary.entropy().byte() % 4 {
+        0 => None,
+        1 => Some(crate::OperationResolutionOutcome::NotWaiting),
+        2 => Some(crate::OperationResolutionOutcome::StopCancelled {
+            domain: arbitrary.rule_name(),
+            remaining: arbitrary.records(Arbitrary::stop_request_id),
+        }),
+        _ => Some(crate::OperationResolutionOutcome::StopEnforced {
+            domain: arbitrary.rule_name(),
+            start_version: arbitrary.entropy().any_u64(),
+        }),
+    };
+    CommandExecutionEffect::ResolveOperation {
+        operation: arbitrary.execution_reference(),
+        resolution: arbitrary.entropy().pick([
+            nervix_models::OperationResolution::Cancel,
+            nervix_models::OperationResolution::Enforce,
+        ]),
         outcome,
     }
 }

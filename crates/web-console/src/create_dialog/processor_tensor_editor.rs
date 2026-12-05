@@ -88,9 +88,9 @@ fn tensor_list_text(list: TensorList) -> TensorListText {
             section: "create-inferencer-state",
             heading: "STATE",
             explanation: "A stateful model carries each state tensor from its output to its input \
-                          on the next row of the same concrete branch, starting from its INITIAL \
-                          value. State tensors have fixed axes, and a stateful inferencer \
-                          declares no BATCH axis in any tensor.",
+                          on the next row of the same branch, starting from its INITIAL value. \
+                          State tensors have fixed axes, and a stateful inferencer declares no \
+                          BATCH axis in any tensor.",
             list: "create-inferencer-state-list",
             entry: "State tensor",
             add: "create-inferencer-add-state",

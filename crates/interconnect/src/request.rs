@@ -433,6 +433,9 @@ impl InterconnectRequest for ApplicationHealthProbe {
     const NAME: &'static str = "application_health_probe";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
+    // A probe is what tells whether its target lives, so it reaches a member that membership does
+    // not list live: a lost run that answers again, or one gossip never introduced.
+    const REQUIRES_LIVE_TARGET: bool = false;
 }
 
 /// The application progress one process incarnation has reached for control-plane completion.
@@ -1807,6 +1810,32 @@ impl Transport {
     where
         M: InterconnectDuplexRequest,
     {
+        self.open_frame_stream(node, message, false).await
+    }
+
+    /// Open an ordered stream of typed replies to a request that sends only its opening. The
+    /// opening frame also ends the request direction, even when the peer replies immediately.
+    pub async fn request_response_frames<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+    ) -> Result<DuplexReceiver<M>, Report<RequestError>>
+    where
+        M: InterconnectDuplexRequest<Item = ()>,
+    {
+        let (_sender, receiver) = self.open_frame_stream(node, message, true).await?;
+        Ok(receiver)
+    }
+
+    async fn open_frame_stream<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        end_with_opening: bool,
+    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>>
+    where
+        M: InterconnectDuplexRequest,
+    {
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
@@ -1857,6 +1886,7 @@ impl Transport {
                     class: M::CLASS,
                     subquota: M::SUBQUOTA,
                     body,
+                    end_with_opening,
                     setup: self.duplex_setup_deadline::<M>(),
                     admission,
                 },

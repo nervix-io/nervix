@@ -124,7 +124,7 @@ impl Runtime {
                 return Ok(BTreeSet::new());
             };
             for relay in revision.activation.relays.values() {
-                let desired = RelayPartitioning::of(Some(&relay.branching));
+                let desired = RelayPartitioning::of(Some(&relay.parametrization));
                 let Some(services) = execution.relay_services.get(&relay.name) else {
                     continue;
                 };
@@ -194,10 +194,13 @@ impl Runtime {
                 domain,
                 &relay.name,
                 relay.capacity,
-                RelaySubscriptionDefinition::new(relay.schema.clone(), relay.branching.clone()),
+                RelaySubscriptionDefinition::new(
+                    relay.schema.clone(),
+                    relay.parametrization.clone(),
+                ),
             ))
             .await;
-            let partitioning = RelayPartitioning::of(Some(&relay.branching));
+            let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let branch_relay = branch_relays.contains(&relay.name);
             let presences = self
                 .relay_branch_presences(domain, &relay.name, partitioning, |unit| {
@@ -221,8 +224,8 @@ impl Runtime {
                     .relay_services
                     .insert(relay.name.clone(), services.clone());
                 execution
-                    .relay_branchings
-                    .insert(relay.name.clone(), relay.branching.clone());
+                    .relay_parametrizations
+                    .insert(relay.name.clone(), relay.parametrization.clone());
             }
             let local_units = match local_node_id {
                 Some(local) => node.units_executing_on(local),

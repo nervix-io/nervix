@@ -8,7 +8,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -20,9 +20,9 @@ Feature: Typed WASM processor state inspection
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /entity/name = "counting_guest"
       /outcome = "page"
@@ -105,7 +105,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -124,9 +124,9 @@ Feature: Typed WASM processor state inspection
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 3
@@ -134,12 +134,12 @@ Feature: Typed WASM processor state inspection
       """
     And the last WASM state inspection JSON lists 2 branch entries
     And the last WASM state inspection JSON branch fingerprints are saved as placeholder "first_page"
-    And the last command output JSON value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state read value at "/continuation" is saved as placeholder "continuation"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 3
@@ -150,9 +150,9 @@ Feature: Typed WASM processor state inspection
     And the last WASM state inspection JSON branch fingerprints are disjoint from placeholder "first_page"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' } LIMIT 1 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' } LIMIT 1 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 1
@@ -163,9 +163,9 @@ Feature: Typed WASM processor state inspection
     And the last WASM state inspection JSON lists 1 branch entries
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 FORMAT JSONL;
       """
-    Then the last command output JSON value at "/continuation" is saved as placeholder "stale_continuation"
+    Then the last WASM state read value at "/continuation" is saved as placeholder "stale_continuation"
     When these Plexus commands are executed through the client on the leader node
       """
       RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'gamma' };
@@ -173,9 +173,9 @@ Feature: Typed WASM processor state inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{stale_continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{stale_continuation}}' FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the typed WASM state read refuses with "stale_continuation"
 
     Examples:
       | cluster_size | replica_count |
@@ -187,7 +187,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -208,9 +208,9 @@ Feature: Typed WASM processor state inspection
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 1
@@ -231,11 +231,11 @@ Feature: Typed WASM processor state inspection
       | 3            | 1             |
 
   @wasm_state_inspection
-  Scenario Outline: An unbranched processor reports one unbranched entry
+  Scenario Outline: An unparametrized processor reports one unparametrized entry
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And an unbranched state-counting WASM reset graph is running
+    And an unparametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -246,9 +246,9 @@ Feature: Typed WASM processor state inspection
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 0
@@ -290,9 +290,9 @@ Feature: Typed WASM processor state inspection
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 2
@@ -304,21 +304,21 @@ Feature: Typed WASM processor state inspection
     And the last WASM state inspection JSON lists 2 branch entries
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /counts/branches = 2
       /unit_count = 2
       """
     And the last WASM state inspection JSON lists 1 branch entries
     And the last WASM state inspection JSON branch fingerprints are saved as placeholder "first_page"
-    And the last command output JSON value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state read value at "/continuation" is saved as placeholder "continuation"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /counts/branches = 2
       /unit_count = 2
@@ -337,28 +337,28 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     Given client "reader" is connected to node "node-1"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR absent_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR absent_guest STATE FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "unknown_entity"
+    Then the typed WASM state read refuses with "unknown_entity"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "invalid_selection"
+    Then the typed WASM state read refuses with "invalid_selection"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 18446744073709551615 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 18446744073709551615 FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "invalid_limit"
+    Then the typed WASM state read refuses with "invalid_limit"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER 'not-a-continuation' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER 'not-a-continuation' FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the typed WASM state read refuses with "stale_continuation"
 
     Examples:
       | cluster_size | replica_count |

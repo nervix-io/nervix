@@ -64,7 +64,7 @@ Feature: The web console keeps uncertain commands after unreadable replies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     When the web console is opened on the leader node with the reply fixture
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"

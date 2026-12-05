@@ -54,8 +54,8 @@ Feature: Language-level client suites
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY typed_rows SCHEMA suite_row BRANCHED BY by_tenant;
-      CREATE RELAY watched_rows SCHEMA suite_row BRANCHED BY by_tenant;
+      CREATE RELAY typed_rows SCHEMA suite_row PARAMETRIZED BY by_tenant;
+      CREATE RELAY watched_rows SCHEMA suite_row PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR typed_in
         FROM SCHEMA suite_row
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -63,9 +63,8 @@ Feature: Language-level client suites
         TIMESTAMP NOW
         TO typed_rows
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER typed_out FROM typed_rows
         TO SCHEMA suite_out_row
@@ -73,8 +72,7 @@ Feature: Language-level client suites
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret), echo = input.id
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR watched_in
         FROM SCHEMA suite_row
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -82,9 +80,8 @@ Feature: Language-level client suites
         TIMESTAMP NOW
         TO watched_rows
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

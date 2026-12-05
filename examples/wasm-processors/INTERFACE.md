@@ -3,8 +3,8 @@
 This prototype uses a native core WebAssembly module loaded by Wasmtime. It does
 not use WASI.
 
-All byte payloads move through the guest module's default exported linear
-memory. The guest owns one reusable byte buffer. The host asks the guest to grow
+All byte payloads move through the guest module's linear memory, exported as
+`memory`. The guest owns one reusable byte buffer. The host asks the guest to grow
 that buffer, builds a batch envelope directly in it, then calls the processor
 entrypoint with the exact pointer and number of valid bytes.
 
@@ -23,8 +23,6 @@ The guest imports these functions from the `env` module:
 | Function | Signature | Meaning |
 | --- | --- | --- |
 | `nervix_buffer_ptr` | `() -> i32` | Current guest buffer offset in linear memory. |
-| `nervix_buffer_len` | `() -> i32` | Current logical buffer length. |
-| `nervix_buffer_capacity` | `() -> i32` | Current allocated buffer capacity. |
 | `nervix_alloc` | `(size: i32) -> i32` | Ensures the single reusable buffer can hold `size` bytes, resizes it, and returns `nervix_buffer_ptr()`. |
 | `nervix_init` | `(ptr: i32, size: i32) -> i32` | Reads size-prefixed FlatBuffers init metadata from guest memory. Must be called before processing. |
 | `nervix_current_domain_time_nanos` | `() -> i64` | Returns the current domain-clock time by calling the host import. |
@@ -200,8 +198,8 @@ expressions such as `input.field`.
 
 Multiple tokens represent merged lineage. `acked` contains token sets consumed
 without output, `nacked` contains token sets failed directly, and
-`message_errors` contains token sets routed through `ON MESSAGE ERROR`. A token
-may be carried into multiple routed output rows or output groups, but it cannot be both
+`message_errors` contains token sets handed to the error arms of their route. A
+token may be carried into multiple routed output rows or output groups, but it cannot be both
 carried and terminally completed in one callback.
 
 Every output group must contain at least one routed output, and every generated
@@ -250,7 +248,7 @@ the upstream ingestor reacts according to its delivery mode and retry policy.
 
 WASM guest state is separate from ACK state. The runtime persists and replicates
 the guest-owned bytes returned from `nervix_dump_state`, then restores them with
-`nervix_load_state` when a branch instance is recreated. A guest that cannot
+`nervix_load_state` when a branch is recreated. A guest that cannot
 decode the snapshot envelope, or that finds it was taken under a different
 branch configuration, returns `-7`; a guest that decodes it but refuses the
 application state it carries returns `-8`. Both example guests put the reason
@@ -275,9 +273,9 @@ The shape is:
 }
 ```
 
-`branch_key` is the concrete branch key of the branch-local WASM instance as its
+`branch_key` is the branch key of the branch-local WASM instance as its
 canonical JSON text, for example `{"tenant":"alpha"}`. It is absent for the
-explicit unbranched instance of an unbranched processor.
+explicit unparametrized instance of an unparametrized processor.
 
 `input_schema` and every entry in `output_schemas` use the `nervix-wasm` ABI
 schema contract:

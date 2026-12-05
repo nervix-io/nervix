@@ -2,8 +2,8 @@
 //!
 //! Layer: language.
 //! - **Owns.** The heads that name an ingestor's connector and entity, the statement tail every
-//!   ingestor shares — timestamp, filter, routes and error policy — and the alterations every
-//!   entity accepts.
+//!   ingestor shares — timestamp, filter, routes and general error policy — and the alterations
+//!   every entity accepts.
 //! - **Depends on.** Shared Plexus grammar primitives, the connector grammar modules that own each
 //!   entity's body, and the connector vocabulary.
 //! - **Must not know.** Connector clients, runtime polling or broker state.
@@ -46,11 +46,11 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         ConstructionChanges, LexedInput, ParseError, ParseFromSourceError,
-        alter_ingestor_route_body, alter_op_separator, boxed_choice, client_ref, codec_for,
-        construction_alteration, field_ref, filter_where_clause, flushed_ingestor_outputs,
-        general_error_policy, if_not_exists_clause, ingestor_name, into_parse_error, kw,
-        kw_phrase2, lex_input, relay_ref, set_general_error_policy, suggest_from, tok,
-        where_expression,
+        alter_ingestor_route_body, alter_op_separator, altered_route, boxed_choice, client_ref,
+        codec_for, construction_alteration, error_arms_alteration, field_ref, filter_where_clause,
+        flushed_ingestor_outputs, general_error_policy, if_not_exists_clause, ingestor_name,
+        into_parse_error, kw, kw_phrase2, lex_input, relay_ref, set_general_error_policy,
+        suggest_from, tok, where_expression,
     },
 };
 
@@ -246,11 +246,18 @@ where
         .ignore_then(kw(Identifier::Route))
         .ignore_then(alter_ingestor_route_body())
         .map(|route| AlterIngestorOperation::ReplaceRoute { route });
-    let alter_route = kw_phrase2(Identifier::Alter, Identifier::Route)
-        .ignore_then(kw(Identifier::To))
-        .ignore_then(relay_ref())
+    let alter_route = altered_route()
         .then(construction_alteration(ConstructionChanges::Every))
         .map(|(relay, alteration)| AlterIngestorOperation::AlterRoute { relay, alteration });
+    let alter_route_error_arms =
+        altered_route()
+            .then(error_arms_alteration())
+            .map(
+                |(relay, alteration)| AlterIngestorOperation::AlterRouteErrorArms {
+                    relay,
+                    alteration,
+                },
+            );
     let set_general_error =
         set_general_error_policy().map(|policy| AlterIngestorOperation::SetGeneralError { policy });
     let rate_limit_operations = rate_limit_operations::<S>();
@@ -265,6 +272,7 @@ where
         drop_route.boxed(),
         replace_route.boxed(),
         alter_route.boxed(),
+        alter_route_error_arms.boxed(),
         set_general_error.boxed(),
     ];
     operations.extend(rate_limit_operations);
@@ -545,8 +553,8 @@ mod tests {
     /// ingestor's name and `FROM` the body.
     fn ingestor_with_source(source: &str) -> String {
         format!(
-            "CREATE {source} DECODE USING sch TO s UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR \
-             LOG ON GENERAL ERROR LOG;"
+            "CREATE {source} DECODE USING sch TO s UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL \
+             ERROR LOG;"
         )
     }
 
@@ -832,9 +840,9 @@ mod tests {
             "ALTER HTTP ENDPOINT INGESTOR event_source SET FROM ingress_b MODE NO ACK ON QUIESCE \
              BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE, SET DECODE USING event_codec_v2, SET \
              TIMESTAMP NOW, SET FILTER WHERE concat(input.kind, ',') != '', REPLACE ROUTE TO \
-             events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR SEND TO errors SET \
-             class = concat(error.class, ',bad'), ADD ROUTE TO audit INHERIT ALL UNBRANCHED FLUSH \
-             EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG, SET GENERAL ERROR IGNORE;",
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON ANY ERROR SEND TO errors SET \
+             class = concat(error.class, ',bad'), ADD ROUTE TO audit INHERIT ALL UNPARAMETRIZED \
+             FLUSH EACH 10ms MAX BATCH SIZE 1MiB, SET GENERAL ERROR IGNORE;",
         )
         .expect("ALTER INGESTOR should parse all operations");
 
@@ -903,25 +911,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_route_message_policies_and_node_general_policy() {
+    fn parses_route_error_arms_and_node_general_policy() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR route_ingestor
                 FROM input_endpoint MODE NO ACK
                 ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_codec
-                TO accepted UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR IGNORE
-                TO rejected UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+                TO accepted UNPARAMETRIZED FLUSH IMMEDIATE ON ANY ERROR DROP
+                TO rejected UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                 ON GENERAL ERROR IGNORE;
         "#;
 
-        let parsed = parse_create_ingestor(input).expect("route policies should parse");
-        assert_eq!(
-            parsed.output_routes.routes[0].message_error_policy,
-            nervix_models::MessageErrorPolicy::Ignore
-        );
-        assert_eq!(
-            parsed.output_routes.routes[1].message_error_policy,
-            nervix_models::MessageErrorPolicy::Log
-        );
+        let parsed = parse_create_ingestor(input).expect("route error arms should parse");
+        assert_eq!(parsed.output_routes.routes[0].error_arms.len(), 1);
+        assert!(parsed.output_routes.routes[1].error_arms.is_empty());
         assert_eq!(
             parsed.general_error_policy,
             nervix_models::GeneralErrorPolicy::Ignore
@@ -939,9 +941,8 @@ mod tests {
                     MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
                 ON QUIESCE SUSPEND DECODE USING notification_kafka_message
                 TO notifications
-                BRANCHED BY notification_params SET user_id = message.user_id
+                PARAMETRIZED BY notification_params SET user_id = message.user_id
                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#;
 
@@ -963,9 +964,9 @@ mod tests {
         );
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(nervix_models::OutputBranch::parametrizer)
+                .and_then(nervix_models::RouteParametrization::parametrizer)
                 .map(|branch| branch.as_str()),
             Some("notification_params")
         );
@@ -1009,14 +1010,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_create_ingestor_unbranched() {
+    fn parses_create_ingestor_unparametrized() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR http_notifications
                 FROM http_notifications_endpoint
                 MODE NO ACK
                 ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-                TO notifications UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG
+                TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                 ON GENERAL ERROR LOG;
         "#;
 
@@ -1024,8 +1024,8 @@ mod tests {
         let parsed = parse_create_ingestor_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(
-            parsed.output_routes.routes[0].branch,
-            Some(nervix_models::OutputBranch::Unbranched)
+            parsed.output_routes.routes[0].parametrization,
+            Some(nervix_models::RouteParametrization::Unparametrized)
         );
     }
 
@@ -1035,8 +1035,8 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1044,15 +1044,15 @@ mod tests {
 
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(nervix_models::OutputBranch::parametrizer)
+                .and_then(nervix_models::RouteParametrization::parametrizer)
                 .map(|branch| branch.as_str()),
             Some("u_branch")
         );
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
                 .expect("branch must parse")
                 .assignments()
@@ -1067,7 +1067,7 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s BY u_branch
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1076,17 +1076,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unbranched_with_ttl() {
+    fn rejects_unparametrized_with_ttl() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
-              TO s UNBRANCHED TTL 5m
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s UNPARAMETRIZED TTL 5m
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
-            .expect_err("TTL must not follow UNBRANCHED");
+            .expect_err("TTL must not follow UNPARAMETRIZED");
     }
 
     #[test]
@@ -1095,8 +1095,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR i
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1130,8 +1130,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR i
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1151,8 +1151,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR i
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE NO ACK MAX 20
               ON QUIESCE SUSPEND DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1176,8 +1176,8 @@ mod tests {
             CREATE PULSAR TOPIC INGESTOR pulsar_notifications
               FROM pulsar_main TOPIC 'notifications' SUBSCRIPTION 'nervix_subscription' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1220,8 +1220,7 @@ mod tests {
               FROM pulsar_main TOPIC 'notifications'
               MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON MESSAGE ERROR LOG
+              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1236,8 +1235,8 @@ mod tests {
             CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
               FROM rabbit_main QUEUE 'notifications' MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 1s MAX 30s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1280,8 +1279,8 @@ mod tests {
             CREATE REDIS PUBSUB INGESTOR redis_notifications
               FROM redis_main CHANNEL 'notifications' MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1343,16 +1342,16 @@ mod tests {
     }
 
     #[test]
-    fn suggests_set_after_branched_by() {
+    fn suggests_set_after_parametrized_by() {
         let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX \
-                     SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s BRANCHED BY u_branch ";
+                     SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s PARAMETRIZED BY u_branch ";
         crate::conformance_support::assert_offers_exactly(input, &["SET"]);
     }
 
     #[test]
     fn suggests_flush_on_output_without_transport_leakage() {
         let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX \
-                     SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s UNBRANCHED FL";
+                     SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s UNPARAMETRIZED FL";
         let suggestions = suggest_create_ingestor(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
         assert!(!suggestions.contains(&"TIMESTAMP".to_string()));
@@ -1487,8 +1486,7 @@ mod tests {
               FROM pulsar_main TOPIC 'notifications' SUBSCRIPTION SHARED 'nervix_subscription'
               MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON MESSAGE ERROR LOG
+              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1505,8 +1503,8 @@ mod tests {
                     OFFSET BY CONSUMER GROUP 'nervix_consumer' START AT LATEST
                     MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
                 ON QUIESCE SUSPEND DECODE USING notification_kafka_message
-                TO notifications BRANCHED BY user_id_kind_branch SET user_id = message.user_id
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+                TO notifications PARAMETRIZED BY user_id_kind_branch SET user_id = message.user_id
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                 ON GENERAL ERROR LOG;
         "#;
 
@@ -1530,8 +1528,8 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH IMMEDIATE
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1552,8 +1550,8 @@ mod tests {
               FROM ep MODE NO ACK
               COLLECT FOR 1s
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
-              TO s UNBRANCHED
-              FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+              TO s UNPARAMETRIZED
+              FLUSH IMMEDIATE
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1569,27 +1567,27 @@ mod tests {
     }
 
     #[test]
-    fn suggests_branched_by_as_compound_keyword() {
+    fn suggests_parametrized_by_as_compound_keyword() {
         let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX \
                      SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s ";
         let suggestions = suggest_create_ingestor(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
-        assert!(!suggestions.contains(&"BRANCHED_BY".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
+        assert!(!suggestions.contains(&"PARAMETRIZED_BY".to_string()));
     }
 
     #[test]
-    fn rejects_unbranched_with_values_block() {
+    fn rejects_unparametrized_with_values_block() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
-              TO s UNBRANCHED VALUES {}
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s UNPARAMETRIZED VALUES {}
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
-            .expect_err("VALUES block must not follow UNBRANCHED");
+            .expect_err("VALUES block must not follow UNPARAMETRIZED");
     }
 
     #[test]
@@ -1598,8 +1596,8 @@ mod tests {
                      SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch TO s ";
         let suggestions = suggest_create_ingestor(input, input.len());
         assert!(suggestions.contains(&"SET".to_string()));
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"VALUES".to_string()));
     }
 
@@ -1648,8 +1646,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1680,8 +1678,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 1 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1719,8 +1717,8 @@ mod tests {
               SESSION PERSISTENT QOS 1
               MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 250ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1760,8 +1758,8 @@ mod tests {
               SUBSCRIPTION SHARED nervix_group
               SESSION CLEAN QOS 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1776,8 +1774,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1806,8 +1804,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1821,8 +1819,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION PERSISTENT QOS 0 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1836,8 +1834,8 @@ mod tests {
             CREATE MQTT TOPIC INGESTOR mqtt_notifications
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 0 MODE NO ACK MAX 4
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1851,8 +1849,8 @@ mod tests {
             CREATE NATS SUBJECT INGESTOR nats_notifications
               FROM nats_main SUBJECT 'notifications' QUEUE GROUP 'nats_notifications_group' INSTANCES 3 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1883,8 +1881,8 @@ mod tests {
             CREATE NATS SUBJECT INGESTOR nats_notifications
               FROM nats_main SUBJECT 'notifications' MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1899,8 +1897,8 @@ mod tests {
             CREATE NATS SUBJECT INGESTOR nats_notifications
               FROM nats_main SUBJECT 'notifications' QUEUE GROUP 'nats_notifications_group' INSTANCES 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -1963,8 +1961,8 @@ mod tests {
               QUERY 'label_replace(vector(42.5), "source", "local", "", "")'
               EVERY 15s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
-              TO samples BRANCHED BY source_branch SET source = message.source
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO samples PARAMETRIZED BY source_branch SET source = message.source
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2079,8 +2077,8 @@ mod tests {
             CREATE HTTP REQUEST INGESTOR http_notifications
               FROM http_main METHOD 'GET' EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2111,8 +2109,8 @@ mod tests {
               FROM http_main METHOD 'GET' EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP AT occurred_at
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2129,8 +2127,8 @@ mod tests {
     fn timestamp_source_of(clause: &str) -> Option<IngestTimestampSource> {
         let input = format!(
             "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK \
-             ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events UNBRANCHED FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events UNPARAMETRIZED FLUSH \
+             IMMEDIATE ON GENERAL ERROR LOG;"
         );
         let tokens = to_tokens(&input);
         let parsed = parse_create_ingestor_tokens(&tokens).expect("parse should succeed");
@@ -2169,8 +2167,8 @@ mod tests {
         ] {
             let input = format!(
                 "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO \
-                 ACK ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events UNBRANCHED \
-                 FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+                 ACK ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events \
+                 UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             );
             let tokens = to_tokens(&input);
             assert!(
@@ -2231,8 +2229,8 @@ mod tests {
               FROM http_main METHOD 'GET' EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP NOW
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2247,8 +2245,8 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR http_notifications
               FROM http_notifications_endpoint MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2275,8 +2273,8 @@ mod tests {
             CREATE WEBSOCKETS ENDPOINT INGESTOR ws_notifications
               FROM ws_notifications_endpoint MODE NO ACK
               ON QUIESCE REJECT RETRY AFTER 2s DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2301,8 +2299,8 @@ mod tests {
             CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
               FROM ws_main MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2329,8 +2327,8 @@ mod tests {
             CREATE ZEROMQ PULL INGESTOR zmq_notifications
               FROM zmq_main MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2356,8 +2354,8 @@ mod tests {
               FROM syslog_listener MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
               DECODE USING syslog_codec
-              TO events INHERIT ALL UNBRANCHED
-              FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+              TO events INHERIT ALL UNPARAMETRIZED
+              FLUSH IMMEDIATE
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2382,8 +2380,8 @@ mod tests {
         assert!(
             parse_create_ingestor(
                 "CREATE SYSLOG LISTENER INGESTOR i FROM c INSTANCES 2 MODE NO ACK ON QUIESCE \
-                 SUSPEND DECODE USING codec TO out INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+                 SUSPEND DECODE USING codec TO out INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
+                 GENERAL ERROR LOG;",
             )
             .is_err()
         );
@@ -2391,7 +2389,7 @@ mod tests {
             parse_create_ingestor(
                 "CREATE SYSLOG LISTENER INGESTOR i FROM c MODE ACK SEQUENTIAL ACK TIMEOUT 1s \
                  RETRY POLICY BACKOFF 1s MAX 2s ON QUIESCE SUSPEND DECODE USING codec TO out \
-                 INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+                 INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
             )
             .is_err()
         );
@@ -2412,8 +2410,8 @@ mod tests {
             CREATE SQS QUEUE INGESTOR sqs_notifications
               FROM sqs_main QUEUE 'notifications' MODE ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2447,8 +2445,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR i
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST INSTANCES 3 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2471,8 +2469,8 @@ mod tests {
             CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
               FROM rabbit_main QUEUE 'notifications' INSTANCES 2 MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 1s MAX 30s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2497,8 +2495,8 @@ mod tests {
             CREATE SQS QUEUE INGESTOR sqs_notifications
               FROM sqs_main QUEUE 'notifications' INSTANCES 4 MODE ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications BRANCHED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2521,8 +2519,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR i
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST INSTANCES 0 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
-              TO s BRANCHED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+              TO s PARAMETRIZED BY u_branch SET u = message.u
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2544,12 +2542,11 @@ mod tests {
               TO notifications
                 SET normalized = lower(message.name), total = message.amount AS INT64
                 WHERE message.kind = "audit"
-                BRANCHED BY user_id_branch SET user_id = message.user_id
+                PARAMETRIZED BY user_id_branch SET user_id = message.user_id
                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG
               TO audit_notifications INHERIT ALL
-                BRANCHED BY user_id_branch SET user_id = message.user_id
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+                PARAMETRIZED BY user_id_branch SET user_id = message.user_id
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2593,8 +2590,8 @@ mod tests {
             CREATE KAFKA TOPIC INGESTOR kafka_notifications
               FROM kafka_main TOPIC 'notifications' OFFSET BY CONSUMER GROUP 'nervix_consumer' START AT LATEST
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_kafka_message
-              TO notifications UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                SET notifications.normalized = ON MESSAGE ERROR LOG
+              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+                SET notifications.normalized =
               ON GENERAL ERROR LOG;
         "#;
 
@@ -2620,8 +2617,8 @@ mod tests {
     /// its body.
     fn client_ingestor(source: &str) -> String {
         format!(
-            "CREATE {source} TIMESTAMP NOW TO events INHERIT ALL UNBRANCHED FLUSH EACH 10ms MAX \
-             BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+            "CREATE {source} TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH EACH 10ms \
+             MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;"
         )
     }
 
@@ -2701,8 +2698,7 @@ mod tests {
         assert!(
             parse_create_ingestor(
                 "CREATE KAFKA TOPIC INGESTOR i FROM c TOPIC 't' OFFSET BY DOMAIN MODE NO ACK ON \
-                 QUIESCE SUSPEND TO s UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL \
-                 ERROR LOG;"
+                 QUIESCE SUSPEND TO s UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             )
             .is_err()
         );

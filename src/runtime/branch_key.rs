@@ -8,7 +8,7 @@ use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 use super::*;
 use crate::runtime_schema::RuntimeValueTypeError;
 
-/// A concrete branch key: its typed fields, the canonical text they render to, and the fingerprint
+/// A branch key: its typed fields, the canonical text they render to, and the fingerprint
 /// of that text, which also gives the key's partition seed. The text and the fingerprint are
 /// computed once, when the key is constructed, so every later reader takes them as they are.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -40,14 +40,14 @@ impl std::hash::Hash for BranchKey {
     }
 }
 
-/// Why a set of fields does not form a concrete branch key.
+/// Why a set of fields does not form a branch key.
 ///
-/// A concrete branch key is non-empty and typed, and unbranched execution is an absent key rather
+/// A branch key is non-empty and typed, and unparametrized execution is an absent key rather
 /// than any value of [`BranchKey`]. No variant carries or names a branch, so a failure can never be
 /// read as an empty or synthetic root branch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum BranchKeyError {
-    #[error("a concrete branch key names at least one field")]
+    #[error("a branch key names at least one field")]
     NoFields,
     #[error("remote branch key field '{field}' is not a valid field name")]
     RemoteFieldName { field: String },
@@ -57,7 +57,7 @@ pub(crate) enum BranchKeyError {
     NonFiniteFloat { field: FieldName },
 }
 
-/// Why a concrete branch key is not a key of a declared branch schema. No variant carries a field
+/// Why a branch key is not a key of a declared branch schema. No variant carries a field
 /// value, which the schema may declare sensitive.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum BranchKeyShapeError {
@@ -85,7 +85,7 @@ impl std::fmt::Debug for BranchKey {
 /// How the concrete keys of one relay are divided among its units, as its branch declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayPartitioning {
-    /// An unbranched relay, or one whose branch declares one partition: its one `Single` unit owns
+    /// An unparametrized relay, or one whose branch declares one partition: its one `Single` unit owns
     /// every key.
     Whole,
     AwaitingTopology,
@@ -96,8 +96,8 @@ pub(crate) enum RelayPartitioning {
 /// Why a batch names no unit of its relay.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum RelayPartitionError {
-    #[error("a batch of a partitioned relay names no concrete branch key")]
-    UnbranchedBatchOfPartitionedRelay,
+    #[error("a batch of a partitioned relay names no branch key")]
+    UnparametrizedBatchOfPartitionedRelay,
     #[error("an inherited branch key has no external partition coordinate")]
     MissingExternalPartition,
     #[error("the inherited branch has no committed external partition topology")]
@@ -105,12 +105,12 @@ pub(crate) enum RelayPartitionError {
 }
 
 impl RelayPartitioning {
-    /// The partitioning a relay of `branching` has.
-    pub(crate) fn of(branching: Option<&ResolvedBranching>) -> Self {
-        if branching.is_some_and(ResolvedBranching::is_awaiting_topology) {
+    /// The partitioning a relay of `parametrization` has.
+    pub(crate) fn of(parametrization: Option<&ResolvedParametrization>) -> Self {
+        if parametrization.is_some_and(ResolvedParametrization::is_awaiting_topology) {
             return Self::AwaitingTopology;
         }
-        match branching.and_then(ResolvedBranching::partitions) {
+        match parametrization.and_then(ResolvedParametrization::partitions) {
             Some(partitions) => Self::of_partitions(partitions),
             None => Self::Whole,
         }
@@ -159,7 +159,7 @@ impl RelayPartitioning {
             }
             (Self::AwaitingTopology, _) => Err(Report::new(RelayPartitionError::AwaitingTopology)),
             (Self::Partitioned(_), None) => Err(Report::new(
-                RelayPartitionError::UnbranchedBatchOfPartitionedRelay,
+                RelayPartitionError::UnparametrizedBatchOfPartitionedRelay,
             )),
         }
     }
@@ -301,7 +301,7 @@ impl BranchKey {
 
     pub(crate) fn to_remote_key(key: &Option<Self>) -> RemoteBranchKey {
         let Some(key) = key else {
-            return RemoteBranchKey::Unbranched;
+            return RemoteBranchKey::Unparametrized;
         };
         let fields = key
             .inner()
@@ -352,7 +352,7 @@ impl BranchKey {
         self.inner().json.as_str()
     }
 
-    /// The non-sensitive identity the control plane names this concrete branch by, computed when
+    /// The non-sensitive identity the control plane names this branch by, computed when
     /// the key was constructed.
     pub(crate) fn fingerprint(&self) -> BranchKeyFingerprint {
         self.inner().fingerprint
@@ -364,7 +364,7 @@ impl BranchKey {
         self.inner().fingerprint.partition_seed()
     }
 
-    /// Orders two branch scopes by their canonical key text, the unbranched execution first, so
+    /// Orders two branch scopes by their canonical key text, the unparametrized execution first, so
     /// that reports and published generations list their branches in one stable order.
     pub(crate) fn canonical_order(left: &Option<Self>, right: &Option<Self>) -> std::cmp::Ordering {
         match (left, right) {
@@ -378,7 +378,7 @@ impl BranchKey {
 
 #[cfg(test)]
 impl BranchKey {
-    /// A concrete branch key of one to three fields, each holding a runtime value of any kind a
+    /// A branch key of one to three fields, each holding a runtime value of any kind a
     /// branch field reaches, for generated storage and wire properties.
     pub(in crate::runtime) fn generated(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>) -> Self {
         use meticulous::ResultExt as _;
@@ -393,7 +393,7 @@ impl BranchKey {
         Self::from_fields(fields).assured("at least one field was drawn above")
     }
 
-    /// A concrete branch key, or the absent key of unbranched execution.
+    /// A branch key, or the absent key of unparametrized execution.
     pub(in crate::runtime) fn generated_scope(
         arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
     ) -> Option<Self> {
@@ -496,12 +496,12 @@ impl BranchKey {
 }
 
 /// The execution a branch scope selects, as errors, runtime events, negative acknowledgements and
-/// logs name it: a concrete branch by the fingerprint of its key, or the unbranched execution.
+/// logs name it: a branch by the fingerprint of its key, or the unparametrized execution.
 ///
 /// A branch schema may declare its key fields `SENSITIVE`, and these texts reach sessions as server
 /// notices and logs as they are, so a branch is never named by its key's field values. It reads as
 /// `branch <fingerprint>`, with the lowercase hexadecimal fingerprint `DESCRIBE` and backup
-/// inspection print for the same branch, or as `unbranched`.
+/// inspection print for the same branch, or as `unparametrized`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BranchScope(Option<BranchKeyFingerprint>);
 
@@ -518,7 +518,7 @@ impl std::fmt::Display for BranchScope {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             Some(fingerprint) => write!(formatter, "branch {fingerprint}"),
-            None => formatter.write_str("unbranched"),
+            None => formatter.write_str("unparametrized"),
         }
     }
 }
@@ -605,13 +605,13 @@ mod tests {
 
     /// A branch is named by the lowercase hexadecimal fingerprint of its key, the text `DESCRIBE`
     /// prints for the same branch, and never by the key's values, which a branch schema may declare
-    /// `SENSITIVE`. Unbranched execution has no key to name.
+    /// `SENSITIVE`. Unparametrized execution has no key to name.
     #[test]
-    fn a_branch_scope_names_a_concrete_branch_by_the_fingerprint_of_its_key() {
+    fn a_branch_scope_names_a_branch_by_the_fingerprint_of_its_key() {
         let secret = string_branch_key("tenant", "acme-secret");
 
         assert_eq!(BranchScope::from(&secret).to_string(), SECRET_TENANT_BRANCH);
-        assert_eq!(BranchScope::from(&None).to_string(), "unbranched");
+        assert_eq!(BranchScope::from(&None).to_string(), "unparametrized");
     }
 
     /// Every error a branch-local failure is reported with names its branch through its scope, so
@@ -660,9 +660,9 @@ mod tests {
         }
     }
 
-    /// Reports list branches by their canonical key text, with unbranched execution first.
+    /// Reports list branches by their canonical key text, with unparametrized execution first.
     #[test]
-    fn branch_scopes_order_by_canonical_key_text_with_unbranched_execution_first() {
+    fn branch_scopes_order_by_canonical_key_text_with_unparametrized_execution_first() {
         let acme = string_branch_key("tenant", "acme");
         let beta = string_branch_key("tenant", "beta");
         let mut scopes = [beta.clone(), None, acme.clone(), beta.clone()];
@@ -680,9 +680,9 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_key_decodes_to_an_absent_or_concrete_branch() {
+    fn a_remote_key_decodes_to_an_absent_or_branch() {
         assert_eq!(
-            BranchKey::from_remote_key(RemoteBranchKey::Unbranched).ok(),
+            BranchKey::from_remote_key(RemoteBranchKey::Unparametrized).ok(),
             Some(None)
         );
 

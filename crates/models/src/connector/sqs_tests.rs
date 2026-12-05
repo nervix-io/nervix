@@ -45,7 +45,7 @@ fn queue_declarations_match_the_acknowledged_transport() {
         ingest.acknowledgement_confirmation,
         AcknowledgementConfirmation::Answered
     );
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(ingest.quiesce, &[DeclaredQuiesce::SUSPEND]);
     for undeclared in [
         IngestQuiesceKind::Buffer,
@@ -207,6 +207,92 @@ fn batching_is_optional_up_to_the_largest_message_sqs_accepts() {
 
     assert_eq!(maximum, SQS_MESSAGE_SIZE_MAXIMUM);
     assert_eq!(maximum.bytes().get(), 1024 * 1024);
+}
+
+#[test]
+fn both_directions_declare_denied_access_and_a_missing_queue_as_the_operators_to_repair() {
+    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let external_code = emit
+        .external_code
+        .verified("the SQS queue emitter names the queue service's codes");
+    assert_eq!(external_code.outcomes, SQS_EMITTER_OUTCOMES);
+    let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue);
+    assert_eq!(
+        ingest.external_outcomes(),
+        <SqsQueueIngestor as IngestorDeclaration>::EXTERNAL_OUTCOMES
+    );
+    for declared in [SQS_EMITTER_OUTCOMES, ingest.external_outcomes()] {
+        for code in [
+            "AccessDenied",
+            "AccessDeniedException",
+            SQS_NON_EXISTENT_QUEUE_CODE,
+            SQS_QUEUE_DOES_NOT_EXIST_CODE,
+        ] {
+            assert_eq!(
+                ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(code)),
+                Some(ConnectorOutcome::Misconfiguration),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            ExternalOutcomeDeclaration::outcome_of(
+                declared,
+                ExternalResponseCode::Code("RequestThrottled")
+            ),
+            Some(ConnectorOutcome::Transient)
+        );
+    }
+    for rule in ingest.external_outcomes() {
+        assert_ne!(
+            rule.outcome,
+            ConnectorOutcome::RecordRejection,
+            "a receive refuses no message: {}",
+            rule.answer
+        );
+    }
+}
+
+#[test]
+fn the_emitter_tells_a_refused_message_from_a_refused_deduplication_by_the_refusals_text() {
+    let refused = |text: &str| {
+        ExternalOutcomeDeclaration::outcome_of(
+            SQS_EMITTER_OUTCOMES,
+            ExternalResponseCode::CodeWithText {
+                code: "InvalidParameterValue",
+                text,
+            },
+        )
+    };
+    assert_eq!(
+        refused("One or more parameters are invalid. Reason: Message body is empty."),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    assert_eq!(
+        refused("Message Attribute 'tenant' must contain a non-empty value."),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    assert_eq!(
+        refused("Value for parameter MessageGroupId is invalid."),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    assert_eq!(
+        refused(
+            "The queue should either have ContentBasedDeduplication enabled or \
+             MessageDeduplicationId provided explicitly"
+        ),
+        Some(ConnectorOutcome::Transient)
+    );
+    assert_eq!(refused("DelaySeconds is not valid for this queue"), None);
+    for code in ["InvalidMessageContents", SQS_MESSAGE_TOO_LONG_CODE] {
+        assert_eq!(
+            ExternalOutcomeDeclaration::outcome_of(
+                SQS_EMITTER_OUTCOMES,
+                ExternalResponseCode::Code(code)
+            ),
+            Some(ConnectorOutcome::RecordRejection),
+            "{code}"
+        );
+    }
 }
 
 #[test]

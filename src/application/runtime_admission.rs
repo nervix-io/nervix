@@ -111,6 +111,7 @@ impl RuntimeAdmission {
                 state.revision,
                 &state.domains,
                 &state.domain_clock_authorities,
+                &state.mqtt_session_retirements,
                 &planned,
             )
             .await;
@@ -312,7 +313,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nervix_models::{
-        ClusterSchedule, CreateRelay, DomainSchedule, Model, RelayBranching, ScheduledNode,
+        ClusterSchedule, CreateRelay, Model, NodeSchedule, RelayParametrization, ScheduledDomain,
         SchemaFingerprint,
     };
     use nonzero_ext::nonzero;
@@ -338,6 +339,7 @@ mod tests {
             schedule: ClusterSchedule::default(),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &current)
@@ -347,10 +349,10 @@ mod tests {
         let stale = ConsensusRuntimeState {
             parameters: None,
             revision: 1,
-            schedule: ClusterSchedule::from_iter([DomainSchedule::new(
+            schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
                 nervix_models::DomainName::parse("testing")
                     .assured("the fixture domain name is valid"),
-                vec![ScheduledNode::new(
+                vec![NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
                         name: nervix_models::RelayName::parse("events")
@@ -358,7 +360,7 @@ mod tests {
                         schema: nervix_models::SchemaName::parse("missing_schema")
                             .assured("the fixture schema name is valid"),
                         buffer: nonzero!(2usize),
-                        branching: RelayBranching::unbranched(),
+                        parametrization: RelayParametrization::unparametrized(),
                         materialized_state: None,
                     }),
                     SchemaFingerprint::from_digest([1; 32]),
@@ -367,6 +369,7 @@ mod tests {
             )]),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &stale)

@@ -81,8 +81,8 @@ fn displayed_rows(section: &StateInspectionSection) -> Vec<DisplayedRow> {
             .assured("verified cells conform to their section schema")
         {
             let (branch, payload) = match line.strip_prefix("key=") {
-                Some(branched) => {
-                    let (branch, payload) = branched
+                Some(parametrized) => {
+                    let (branch, payload) = parametrized
                         .split_once(" payload=")
                         .assured("the shared Row presentation separates key and fields");
                     (
@@ -217,7 +217,7 @@ fn section_times(state: &StateInspection, name: &str, column: &str) -> Vec<(Stri
                         panic!("{column:?} keeps its datetime type");
                     };
                     let key = match line.strip_prefix("key=") {
-                        Some(branched) => branched
+                        Some(parametrized) => parametrized
                             .split_once(" payload=")
                             .assured("the shared Row presentation separates key and fields")
                             .0
@@ -473,7 +473,7 @@ fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: Str
                             .schema
                             .branch
                             .as_ref()
-                            .assured("a keyed frame belongs to a branched section")
+                            .assured("a keyed frame belongs to a parametrized section")
                             .fields()[index]
                             .clone();
                         if branch_field.sensitive {
@@ -742,6 +742,23 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
     }
 }
 
+/// Reads on the unit's owner so the page uses bulk memory for its columns and run records.
+#[then(expr = "the owner reads {word} {string} state in one page with every row once")]
+async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: String) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the last read answered a page");
+    };
+    let [unit] = page.units.as_slice() else {
+        panic!("the inspected processor runs one unit");
+    };
+    let owner = unit.owner.as_str().to_owned();
+    let name = expand_placeholders(world, &name);
+    let client = node_reader(world, &owner).await;
+    let read = read_at_default_limit(world, &client, statement_kind(&kind), &name).await;
+    assert_eq!(read.pages, 1, "the complete page fits on its owner");
+    read.assert_every_row_once(&client);
+}
+
 /// Connects inspection client `name` to a node other than the owner of the unit the last read
 /// inspected, so its next read crosses the interconnect, or to the first node when only the owner
 /// runs.
@@ -768,9 +785,11 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
         panic!("the inspected processor runs one unit");
     };
     let owner = unit.owner.clone();
-    world
-        .fault_injection
-        .hold_bulk_memory_leaving_room_on(&owner, room);
+    world.fault_injection.hold_memory_leaving_room_on(
+        &owner,
+        nervix_execution::MemoryClass::Bulk,
+        room,
+    );
 }
 
 #[when(expr = "client {string} saves a one row page of {word} {string} state")]

@@ -53,6 +53,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
             EntityGateReleaseRequest {
                 coordination: current.clone(),
                 domain: domain.clone(),
+                settled_at: None,
             },
         )
         .await
@@ -69,6 +70,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
             EntityGateReleaseRequest {
                 coordination: prior_incarnation,
                 domain: domain.clone(),
+                settled_at: None,
             },
         )
         .await
@@ -107,6 +109,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
             EntityGateReleaseRequest {
                 coordination: replacement,
                 domain: domain.clone(),
+                settled_at: None,
             },
         )
         .await
@@ -117,6 +120,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
             EntityGateReleaseRequest {
                 coordination: current,
                 domain,
+                settled_at: None,
             },
         )
         .await

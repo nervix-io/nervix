@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Binding the planned filters, route constructions and branch constructions of
 //!   ingestors and reingestors to this node's relay schemas, lookups, materialized state and UDFs,
-//!   and preparing the branched entrypoints their routes feed, before a task runs them, and how a
+//!   and preparing the parametrized entrypoints their routes feed, before a task runs them, and how a
 //!   bound route gives its records their branch key.
 //! - **Depends on.** Decision-layer entrypoint plans, the installed domain surfaces, the VM
 //!   bindings and the runtime planner that parses route cadences.
@@ -46,12 +46,13 @@ pub(crate) enum EntrypointBindingError {
         relay: RelayName,
     },
     #[error(
-        "reingestor '{node}' reads relay '{relay}', whose branching this node has not resolved"
+        "reingestor '{node}' reads relay '{relay}', whose parametrization this node has not \
+         resolved"
     )]
-    MissingInputBranching { node: ModelName, relay: RelayName },
+    MissingInputParametrization { node: ModelName, relay: RelayName },
     #[error(
-        "{kind:?} '{node}' constructs a branch key for relay '{relay}', which is unbranched on \
-         this node"
+        "{kind:?} '{node}' constructs a branch key for relay '{relay}', which is unparametrized \
+         on this node"
     )]
     MissingBranchSchema {
         kind: ModelKind,
@@ -95,21 +96,21 @@ impl EntrypointTarget<'_> {
 
 /// How the records of one bound route receive their outgoing branch key.
 #[derive(Debug, Clone)]
-pub(super) enum BoundRouteBranch {
-    /// The records leave unbranched.
-    Unbranched,
+pub(super) enum BoundRouteParametrization {
+    /// The records leave unparametrized.
+    Unparametrized,
     /// The records receive the branch key this program constructs.
     Constructed(CompiledBranchProgram),
-    Inherited(Box<BoundInheritedBranch>),
+    Inherited(Box<BoundInheritedParametrization>),
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct BoundInheritedBranch {
+pub(super) struct BoundInheritedParametrization {
     pub(super) program: CompiledBranchProgram,
     pub(super) projection: crate::registry::InheritedBranchProjection,
 }
 
-impl BoundRouteBranch {
+impl BoundRouteParametrization {
     pub(super) fn construction(
         &self,
     ) -> Option<(
@@ -119,7 +120,7 @@ impl BoundRouteBranch {
         match self {
             Self::Constructed(program) => Some((program, None)),
             Self::Inherited(branch) => Some((&branch.program, Some(branch.projection))),
-            Self::Unbranched => None,
+            Self::Unparametrized => None,
         }
     }
 }
@@ -129,8 +130,7 @@ impl BoundRouteBranch {
 pub(super) struct BoundEntryRoute {
     pub(super) relay: RelayName,
     pub(super) program: CompiledProgramWithMaterializedInterest,
-    pub(super) branch: BoundRouteBranch,
-    pub(super) message_error_policy: MessageErrorPolicy,
+    pub(super) parametrization: BoundRouteParametrization,
 }
 
 /// The output routes of one running ingestor, compiled once when it starts and shared by every
@@ -175,13 +175,13 @@ pub(super) struct BoundReingestorInput {
 impl ExecutionBuildDeps<'_> {
     fn compile_context<'b>(
         &'b self,
-        current_branching: &'b ResolvedBranching,
+        current_parametrization: &'b ResolvedParametrization,
     ) -> RuntimeVmCompileContext<'b> {
         RuntimeVmCompileContext {
             settings: self.vm_settings,
             available_materialized_streams: self.materialized_relay_specs,
             available_lookups: self.lookups,
-            current_branching,
+            current_parametrization,
             udfs: self.udfs,
         }
     }
@@ -202,27 +202,29 @@ impl ExecutionBuildDeps<'_> {
     }
 
     /// Compiles the branch construction of one route whose records leave for `relay`.
-    fn bind_route_branch(
+    fn bind_route_parametrization(
         &self,
         target: EntrypointTarget<'_>,
-        branch: &PlannedRouteBranch,
+        parametrization: &PlannedRouteParametrization,
         schemas: RouteBranchSchemas,
         context: RuntimeVmCompileContext<'_>,
-    ) -> error_stack::Result<BoundRouteBranch, EntrypointBindingError> {
+    ) -> error_stack::Result<BoundRouteParametrization, EntrypointBindingError> {
         let RouteBranchSchemas {
             relay,
             input,
             output,
         } = schemas;
-        let lowered = match branch {
-            PlannedRouteBranch::Unbranched => return Ok(BoundRouteBranch::Unbranched),
-            PlannedRouteBranch::Constructed { program, .. } => program,
-            PlannedRouteBranch::Inherited(branch) => &branch.program,
+        let lowered = match parametrization {
+            PlannedRouteParametrization::Unparametrized => {
+                return Ok(BoundRouteParametrization::Unparametrized);
+            }
+            PlannedRouteParametrization::Constructed { program, .. } => program,
+            PlannedRouteParametrization::Inherited(branch) => &branch.program,
         };
         let Some(branch_schema) = self
-            .relay_branchings
+            .relay_parametrizations
             .get(&relay)
-            .and_then(RuntimeVmSchema::from_branching)
+            .and_then(RuntimeVmSchema::from_parametrization)
         else {
             return Err(Report::new(EntrypointBindingError::MissingBranchSchema {
                 kind: target.kind,
@@ -243,14 +245,14 @@ impl ExecutionBuildDeps<'_> {
                 relay: relay.clone(),
             }))
         })?;
-        match branch {
-            PlannedRouteBranch::Inherited(branch) => Ok(BoundRouteBranch::Inherited(Box::new(
-                BoundInheritedBranch {
+        match parametrization {
+            PlannedRouteParametrization::Inherited(branch) => Ok(
+                BoundRouteParametrization::Inherited(Box::new(BoundInheritedParametrization {
                     program,
                     projection: branch.projection,
-                },
-            ))),
-            _ => Ok(BoundRouteBranch::Constructed(program)),
+                })),
+            ),
+            _ => Ok(BoundRouteParametrization::Constructed(program)),
         }
     }
 
@@ -270,7 +272,7 @@ impl ExecutionBuildDeps<'_> {
             schema: input_schema.arrow_schema(),
             sensitivity: input_schema.vm_sensitivity(),
         };
-        let unbranched = ResolvedBranching::unbranched();
+        let unparametrized = ResolvedParametrization::unparametrized();
         let filter_where = match ingestor.filter_where.as_ref() {
             Some(filter) => Some(
                 bind_scoped_filter_program(
@@ -278,7 +280,7 @@ impl ExecutionBuildDeps<'_> {
                     filter.program(),
                     input.clone(),
                     MessageErrorOperation::FilterWhere,
-                    self.compile_context(&unbranched),
+                    self.compile_context(&unparametrized),
                     RuntimeFilterScope::Ingestor {
                         allow_header_reads: ingestor.reads_headers(),
                         metadata: ingestor.metadata_declaration(),
@@ -311,28 +313,27 @@ impl ExecutionBuildDeps<'_> {
                     output: output.schema.clone(),
                     output_sensitivity: output.sensitivity.clone(),
                 },
-                self.compile_context(&unbranched),
+                self.compile_context(&unparametrized),
             )
             .map_err(|error| {
                 error.change_context(target.compile_failure(EntrypointProgram::Route {
                     relay: relay.clone(),
                 }))
             })?;
-            let branch = self.bind_route_branch(
+            let parametrization = self.bind_route_parametrization(
                 target,
-                &route.branch,
+                &route.parametrization,
                 RouteBranchSchemas {
                     relay: relay.clone(),
                     input: input.clone(),
                     output,
                 },
-                self.compile_context(&unbranched),
+                self.compile_context(&unparametrized),
             )?;
             routes.push(BoundEntryRoute {
                 relay: relay.clone(),
                 program,
-                branch,
-                message_error_policy: route.message_error_policy().clone(),
+                parametrization,
             });
         }
         let metadata = Self::metadata_projection(ingestor, &routes).map_err(|error| {
@@ -390,7 +391,7 @@ impl ExecutionBuildDeps<'_> {
         } else {
             None
         };
-        let unbranched = ResolvedBranching::unbranched();
+        let unparametrized = ResolvedParametrization::unparametrized();
         let mut clause = 0_usize;
         let bound = BoundRateLimit::bind(ingestor.rate_limit.clauses(), projection, |measure| {
             clause = clause
@@ -402,7 +403,7 @@ impl ExecutionBuildDeps<'_> {
                 ingestor.metadata_declaration(),
                 ingestor.payload_declaration(),
                 ingestor.reads_headers(),
-                self.compile_context(&unbranched),
+                self.compile_context(&unparametrized),
             )
             .map_err(|error| {
                 error.change_context(
@@ -422,7 +423,7 @@ impl ExecutionBuildDeps<'_> {
         let mut read = Vec::new();
         let mut payload_read = Vec::new();
         for route in routes {
-            if let BoundRouteBranch::Inherited(branch) = &route.branch {
+            if let BoundRouteParametrization::Inherited(branch) = &route.parametrization {
                 read.push(branch.projection.field.name().to_string());
             }
         }
@@ -474,11 +475,13 @@ impl ExecutionBuildDeps<'_> {
             schema: input_schema.arrow_schema(),
             sensitivity: input_schema.vm_sensitivity(),
         };
-        let Some(current_branching) = self.relay_branchings.get(&input.relay) else {
-            return Err(Report::new(EntrypointBindingError::MissingInputBranching {
-                node: identifier.clone(),
-                relay: input.relay.clone(),
-            }));
+        let Some(current_parametrization) = self.relay_parametrizations.get(&input.relay) else {
+            return Err(Report::new(
+                EntrypointBindingError::MissingInputParametrization {
+                    node: identifier.clone(),
+                    relay: input.relay.clone(),
+                },
+            ));
         };
         let source_scope = RuntimeFilterScope::Source {
             namespace: "input",
@@ -492,7 +495,7 @@ impl ExecutionBuildDeps<'_> {
                     filter.program(),
                     input_vm.clone(),
                     MessageErrorOperation::SourceWhere,
-                    self.compile_context(current_branching),
+                    self.compile_context(current_parametrization),
                     source_scope,
                 )
                 .map_err(|error| {
@@ -510,7 +513,7 @@ impl ExecutionBuildDeps<'_> {
                     filter.program(),
                     input_vm.clone(),
                     MessageErrorOperation::FilterWhere,
-                    self.compile_context(current_branching),
+                    self.compile_context(current_parametrization),
                     source_scope,
                 )
                 .map_err(|error| {
@@ -543,22 +546,22 @@ impl ExecutionBuildDeps<'_> {
                     output_sensitivity: output.sensitivity.clone(),
                 },
                 None,
-                self.compile_context(current_branching),
+                self.compile_context(current_parametrization),
             )
             .map_err(|error| {
                 error.change_context(target.compile_failure(EntrypointProgram::Route {
                     relay: relay.clone(),
                 }))
             })?;
-            let branch = self.bind_route_branch(
+            let parametrization = self.bind_route_parametrization(
                 target,
-                &route.branch,
+                &route.parametrization,
                 RouteBranchSchemas {
                     relay: relay.clone(),
                     input: input_vm.clone(),
                     output,
                 },
-                self.compile_context(current_branching),
+                self.compile_context(current_parametrization),
             )?;
             let flush_policy = parse_branch_flush_policy(
                 ModelKind::Reingestor,
@@ -576,8 +579,7 @@ impl ExecutionBuildDeps<'_> {
                 route: BoundEntryRoute {
                     relay: relay.clone(),
                     program,
-                    branch,
-                    message_error_policy: route.message_error_policy().clone(),
+                    parametrization,
                 },
                 flush_policy,
             });
@@ -610,14 +612,14 @@ impl ExecutionBuildDeps<'_> {
     }
 }
 
-/// The relay services of one domain execution, through which branched entrypoints publish.
+/// The relay services of one domain execution, through which parametrized entrypoints publish.
 #[derive(Clone, Copy)]
 pub(super) struct RelayRuntimeHandles<'a> {
     pub(super) services: &'a HashMap<RelayName, Arc<RelayBoundaryServices>>,
 }
 
 impl RelayRuntimeHandles<'_> {
-    /// The templates of the branched entrypoints the planned `routes` of the ingestor or
+    /// The templates of the parametrized entrypoints the planned `routes` of the ingestor or
     /// reingestor `kind` `identifier` feed, keyed by the relay each route writes.
     pub(super) fn route_templates(
         &self,
@@ -664,9 +666,9 @@ struct RouteBranchSchemas {
 mod tests {
     use nervix_models::{
         AckMode, CreateClientZeroMq, CreateIngestor, CreateReingestor, FlushPolicy,
-        GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity, Model, OutputBranch, ParseAsType,
-        ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, ZeroMqIngestMode, ZeroMqIngestor,
-        ZeroMqPullIngestor,
+        GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity, Model, ParseAsType,
+        ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RouteParametrization,
+        ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
     };
 
     use super::*;
@@ -675,10 +677,10 @@ mod tests {
     const FIELDS: &[(&str, ParseAsType)] =
         &[("tenant", ParseAsType::String), ("value", ParseAsType::I64)];
 
-    /// The node-local surfaces one binding test installs: every relay's schema and branching.
+    /// The node-local surfaces one binding test installs: every relay's schema and parametrization.
     struct NodeSurfaces {
         relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
-        relay_branchings: HashMap<RelayName, ResolvedBranching>,
+        relay_parametrizations: HashMap<RelayName, ResolvedParametrization>,
         materialized: HashMap<RelayName, RuntimeMaterializedRelaySpec>,
         lookups: HashMap<LookupName, Arc<LookupRuntime>>,
     }
@@ -686,14 +688,14 @@ mod tests {
     impl NodeSurfaces {
         fn of(domain: &EntrypointTestDomain<'_>) -> Self {
             let mut relay_schemas = HashMap::default();
-            let mut relay_branchings = HashMap::default();
+            let mut relay_parametrizations = HashMap::default();
             for relay in domain.relays {
                 relay_schemas.insert(named(relay), domain.relay_schema());
-                relay_branchings.insert(named(relay), domain.branching(relay));
+                relay_parametrizations.insert(named(relay), domain.parametrization(relay));
             }
             Self {
                 relay_schemas,
-                relay_branchings,
+                relay_parametrizations,
                 materialized: HashMap::default(),
                 lookups: HashMap::default(),
             }
@@ -704,7 +706,7 @@ mod tests {
                 vm_settings: nervix_vm::VmSettings::default(),
                 domain,
                 relay_schemas: &self.relay_schemas,
-                relay_branchings: &self.relay_branchings,
+                relay_parametrizations: &self.relay_parametrizations,
                 materialized_relay_specs: &self.materialized,
                 lookups: &self.lookups,
                 udfs: None,
@@ -733,7 +735,7 @@ mod tests {
                 name: named("source"),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("keyed")))
                     .with_flush_policy(FlushPolicy::Immediate)
-                    .with_branch(branched_by("keyed", &["tenant"])),
+                    .with_parametrization(parametrized_by("keyed", &["tenant"])),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(ZeroMqPullIngestor {
@@ -776,7 +778,10 @@ mod tests {
         assert_eq!(bound.routes.routes.len(), 1);
         let route = &bound.routes.routes[0];
         assert_eq!(route.relay, named("keyed"));
-        assert!(matches!(route.branch, BoundRouteBranch::Constructed(_)));
+        assert!(matches!(
+            route.parametrization,
+            BoundRouteParametrization::Constructed(_)
+        ));
     }
 
     #[test]
@@ -794,7 +799,7 @@ mod tests {
                 name: named("source"),
                 output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                     .with_flush_policy(FlushPolicy::Immediate)
-                    .with_branch(OutputBranch::Unbranched),
+                    .with_parametrization(RouteParametrization::Unparametrized),
                 input: nervix_models::IngestorInput::Client(
                     nervix_models::ClientProducerIngestor {
                         schema: named("entrypoint_payload"),
@@ -853,8 +858,8 @@ mod tests {
         let plan = planned_ingestor(&fixture);
         let mut surfaces = NodeSurfaces::of(&fixture);
         surfaces
-            .relay_branchings
-            .insert(named("keyed"), ResolvedBranching::unbranched());
+            .relay_parametrizations
+            .insert(named("keyed"), ResolvedParametrization::unparametrized());
         let domain = domain("default");
 
         let error = surfaces
@@ -933,7 +938,7 @@ mod tests {
                     interval: flush_interval.to_string(),
                     max_batch_size: "1MiB".to_string(),
                 })
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             mode: AckMode::Detached,
             materialized_state: Vec::new(),
             filter_where: Some(expression("input.value > 10")),
@@ -965,7 +970,10 @@ mod tests {
         assert_eq!(bound.routes.len(), 1);
         let route = &bound.routes[0];
         assert_eq!(route.route.relay, named("outgoing"));
-        assert!(matches!(route.route.branch, BoundRouteBranch::Unbranched));
+        assert!(matches!(
+            route.route.parametrization,
+            BoundRouteParametrization::Unparametrized
+        ));
         assert!(matches!(
             route.flush_policy,
             RuntimeFlushPolicy::Each { .. }
@@ -973,12 +981,12 @@ mod tests {
     }
 
     #[test]
-    fn reingestor_binding_requires_the_branching_of_its_input() {
+    fn reingestor_binding_requires_the_parametrization_of_its_input() {
         let fixture = repartitioning_domain();
         let domain = domain("default");
         let plan = fixture.plan_reingestor(&domain, filtering_reingestor("100ms", "25ms"));
         let mut surfaces = NodeSurfaces::of(&fixture);
-        surfaces.relay_branchings.clear();
+        surfaces.relay_parametrizations.clear();
 
         let error = surfaces
             .deps(&domain)
@@ -988,11 +996,11 @@ mod tests {
                 nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             )
             .err()
-            .assured("an input without resolved branching must not bind");
+            .assured("an input without resolved parametrization must not bind");
 
         assert!(matches!(
             error.current_context(),
-            EntrypointBindingError::MissingInputBranching { relay, .. }
+            EntrypointBindingError::MissingInputParametrization { relay, .. }
                 if relay == &named::<RelayName>("incoming")
         ));
     }
@@ -1104,7 +1112,7 @@ mod tests {
 
         assert_eq!(relays.incoming_consumers(), 1);
         assert_eq!(
-            runtimes.branched_entrypoints[&named::<ModelName>("repartition")].len(),
+            runtimes.parametrized_entrypoints[&named::<ModelName>("repartition")].len(),
             1
         );
         assert_eq!(
@@ -1112,7 +1120,7 @@ mod tests {
                 .len(),
             1
         );
-        for runtimes in runtimes.branched_entrypoints.into_values() {
+        for runtimes in runtimes.parametrized_entrypoints.into_values() {
             for runtime in runtimes {
                 runtime.stop(RouteStop::Finish).await;
             }

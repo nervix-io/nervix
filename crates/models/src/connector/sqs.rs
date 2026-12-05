@@ -40,16 +40,17 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ByteSizeUnit, ClientName, ConnectorKind, DeclaredDelivery,
-    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, EnvelopeClauseKind, Expression, HeaderLayout, HeaderModel,
-    HeaderValueType, IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, PositionClass, PropertyType,
-    RetryPolicy,
+    AcknowledgementConfirmation, ByteSizeUnit, ClientName, ConnectorKind, ConnectorOutcome,
+    DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, EnvelopeClauseKind, Expression,
+    ExternalOutcomeDeclaration, ExternalResponseCode, HeaderLayout, HeaderModel, HeaderValueType,
+    IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName,
+    NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    PayloadSizeLimit, PositionClass, PropertyType, RetryPolicy,
 };
 
 configured_client!(Sqs: unpooled, config CLIENT_CONFIG, CreateClientSqs => SqsConfigEntry);
@@ -215,7 +216,13 @@ impl IngestorDeclaration for SqsQueueIngestor {
             IngestorMetadataField::new("sequence_number", IngestorMetadataType::String),
             IngestorMetadataField::new("sender_id", IngestorMetadataType::String),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Sqs),
         position_class: PositionClass::BrokerRedelivered,
         acknowledgement_confirmation: AcknowledgementConfirmation::Answered,
@@ -231,6 +238,24 @@ impl IngestorDeclaration for SqsQueueIngestor {
         options: &[OptionDeclaration::INSTANCES],
         bounds: SQS_INGESTOR_BOUNDS,
     };
+
+    /// A receive, a deletion or a visibility change refuses no message, so no answer rejects one:
+    /// the service denies the client access to the queue or has no queue of the name, which the
+    /// operator repairs, or it holds the request back for now. Any other answer, and one the
+    /// service puts down to its own side, is transient.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[
+        SQS_ACCESS_DENIED,
+        SQS_ACCESS_DENIED_EXCEPTION,
+        SQS_NON_EXISTENT_QUEUE,
+        SQS_QUEUE_DOES_NOT_EXIST,
+        SQS_REQUEST_THROTTLED,
+        SQS_KMS_THROTTLED,
+        // A receive that would put more messages in flight than the queue allows.
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("OverLimit"),
+            outcome: ConnectorOutcome::Transient,
+        },
+    ];
 }
 
 impl IngestorEntityBody for SqsQueueIngestor {
@@ -410,7 +435,8 @@ impl From<SqsReceiveMax> for NonZeroUsize {
 )]
 pub enum SqsReceiveMaxError {
     #[error(
-        "SQS ACK PARALLEL MAX must be between 1 and {max}, found {value}",
+        "{connector} ACK PARALLEL MAX must be between 1 and {max}, found {value}",
+        connector = ConnectorKind::Sqs,
         max = SqsReceiveMax::MAX
     )]
     OutOfRange { value: u64 },
@@ -525,6 +551,108 @@ pub const SQS_ATTRIBUTE_VALUES: &[HeaderValueType] = &[
     },
 ];
 
+/// The code AWS answers a request for a queue it does not have with, in the query-compatible form
+/// its SDK reads a missing queue from.
+pub const SQS_NON_EXISTENT_QUEUE_CODE: &str = "AWS.SimpleQueueService.NonExistentQueue";
+
+/// The code a queue service answers a request for a queue it does not have with when it names only
+/// the JSON protocol's error type, as ElasticMQ does.
+pub const SQS_QUEUE_DOES_NOT_EXIST_CODE: &str = "QueueDoesNotExist";
+
+/// The code SQS refuses a message longer than the queue accepts with.
+pub const SQS_MESSAGE_TOO_LONG_CODE: &str = "MessageTooLong";
+
+/// The code SQS refuses a value it does not accept with, whether the value is one message's body,
+/// attribute or group or what the queue's deduplication needs: only the refusal's text tells them
+/// apart.
+const SQS_INVALID_PARAMETER_VALUE_CODE: &str = "InvalidParameterValue";
+
+/// The client may not use the queue: neither the queue's policy nor IAM allows its credentials the
+/// request. AWS names it `AccessDenied` in the query-compatible form.
+const SQS_ACCESS_DENIED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("AccessDenied"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
+/// The same refusal as [`SQS_ACCESS_DENIED`], named by the JSON protocol's error type.
+const SQS_ACCESS_DENIED_EXCEPTION: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("AccessDeniedException"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
+/// The service has no queue of the name: the operator provisions it.
+const SQS_NON_EXISTENT_QUEUE: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code(SQS_NON_EXISTENT_QUEUE_CODE),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
+/// The same missing queue as [`SQS_NON_EXISTENT_QUEUE`], named by the JSON protocol's error type.
+const SQS_QUEUE_DOES_NOT_EXIST: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code(SQS_QUEUE_DOES_NOT_EXIST_CODE),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
+/// The service holds requests back for now.
+const SQS_REQUEST_THROTTLED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("RequestThrottled"),
+    outcome: ConnectorOutcome::Transient,
+};
+
+/// KMS holds back the key requests of a queue it encrypts for now.
+const SQS_KMS_THROTTLED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("KMS.ThrottlingException"),
+    outcome: ConnectorOutcome::Transient,
+};
+
+/// A refusal of one message's value, which its text names.
+const fn sqs_refused_message_value(text: &'static str) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::CodeWithText {
+            code: SQS_INVALID_PARAMETER_VALUE_CODE,
+            text,
+        },
+        outcome: ConnectorOutcome::RecordRejection,
+    }
+}
+
+/// The outcomes an SQS QUEUE emitter declares for the queue service's answers, in the order they
+/// match, whether the service refused a whole `SendMessage` or `SendMessageBatch` request or one
+/// entry of a batch, so both request shapes classify an answer alike.
+///
+/// A refusal of the queue's deduplication comes first, because its text can also name the
+/// message: a FIFO queue without content-based deduplication refuses a message without a
+/// deduplication id until the queue or the emitter changes, which no message decides. A refusal of
+/// a message's contents, length, body, attributes or group rejects that message. Denied access and
+/// a missing queue are the operator's to repair. A refusal the service puts down to its own side
+/// is transient whatever its code, and so is an answer this table names no way.
+pub const SQS_EMITTER_OUTCOMES: &[ExternalOutcomeDeclaration] = &[
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::CodeWithText {
+            code: SQS_INVALID_PARAMETER_VALUE_CODE,
+            text: "deduplication",
+        },
+        outcome: ConnectorOutcome::Transient,
+    },
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Code("InvalidMessageContents"),
+        outcome: ConnectorOutcome::RecordRejection,
+    },
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Code(SQS_MESSAGE_TOO_LONG_CODE),
+        outcome: ConnectorOutcome::RecordRejection,
+    },
+    sqs_refused_message_value("message body"),
+    sqs_refused_message_value("message attribute"),
+    sqs_refused_message_value("messagegroupid"),
+    sqs_refused_message_value("message group id"),
+    SQS_ACCESS_DENIED,
+    SQS_ACCESS_DENIED_EXCEPTION,
+    SQS_NON_EXISTENT_QUEUE,
+    SQS_QUEUE_DOES_NOT_EXIST,
+    SQS_REQUEST_THROTTLED,
+    SQS_KMS_THROTTLED,
+];
+
 /// One queue an SQS client sends to. The queue is kept as written: words and whole numbers joined
 /// by hyphens, with an optional `.fifo` suffix.
 #[derive(
@@ -620,6 +748,7 @@ impl EmitterDeclaration for SqsQueueEmitter {
             space: "queue service error code",
             form: "the error code the queue service names a refused entry or a failed request with",
             example: "InvalidMessageContents",
+            outcomes: SQS_EMITTER_OUTCOMES,
         }),
         bounds: SQS_EMITTER_BOUNDS,
     };

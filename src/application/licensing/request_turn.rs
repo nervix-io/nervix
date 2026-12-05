@@ -24,8 +24,9 @@
 //! An operator's release commits locally without the turn, so it never waits behind a request to
 //! the licensing service. Three commits that end or depend on the cluster's activation take one
 //! order instead (`activation_commit`): the release, the start of a key rotation and a refreshed
-//! decision. That order is held only around those consensus writes, never while a request waits
-//! for the service, and a holder of the turn takes it after the turn, never the reverse.
+//! decision. That order is held only around those consensus writes and the reads that decide them,
+//! never while a request waits for the service, and a holder of the turn takes it after the turn,
+//! never the reverse.
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
