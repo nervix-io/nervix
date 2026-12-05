@@ -767,6 +767,12 @@ impl<Id> PerRecordOutcome<Id> {
         self.infrastructure_error = Some(error);
     }
 
+    /// The failure that left this outcome's unanswered records for the host's retry, where one
+    /// did.
+    pub fn infrastructure_error(&self) -> Option<&Report<EmitterWriteError>> {
+        self.infrastructure_error.as_ref()
+    }
+
     /// Whether this write already failed for a reason the host must retry, which an emitter writing
     /// several chunks reads before it starts the next one.
     pub fn has_infrastructure_error(&self) -> bool {
@@ -1589,6 +1595,7 @@ pub struct EmitterHost {
     /// The pooled client the host leased for this emitter before it opened, for an entity whose
     /// client pools.
     pooled_client: Option<ErasedPooledClientLease>,
+    client_places: Option<PooledClientLease<crate::ClientPlaces>>,
 }
 
 impl EmitterHost {
@@ -1598,6 +1605,7 @@ impl EmitterHost {
                 services: Box::new(services),
             }),
             pooled_client: None,
+            client_places: None,
         }
     }
 
@@ -1619,7 +1627,34 @@ impl EmitterHost {
                 services: Box::new(services),
             }),
             pooled_client: Some(lease.erased()),
+            client_places: None,
         }
+    }
+
+    /// Retains the node's admission limit for the named client used by this emitter.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "retains the request places while the emitter runs"
+        )
+    )]
+    pub fn leasing_client_places(
+        services: impl EmitterHostServices,
+        lease: PooledClientLease<crate::ClientPlaces>,
+    ) -> Self {
+        Self {
+            client_places: Some(lease),
+            ..Self::new(services)
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(pool, reason = "hands over the named client's shared request places")
+    )]
+    pub fn client_places(&self) -> Option<PooledClientLease<crate::ClientPlaces>> {
+        self.client_places.clone()
     }
 
     /// Resolves one declared observation at connector construction.

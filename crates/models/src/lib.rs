@@ -77,6 +77,7 @@ mod placement;
 mod prerequisites;
 pub use node_operations::*;
 pub use password_credential::{PasswordCost, PasswordCredential};
+mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
 mod rebind_resource;
@@ -88,6 +89,7 @@ mod resource_binding;
 mod restore;
 mod schedule;
 mod scheduled_domain;
+pub use mqtt_session_retirement::OwedSessionRetirements;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
@@ -142,9 +144,10 @@ pub use completion::{
     WindowRouteValue,
 };
 pub use connector::{
-    AcknowledgementConfirmation, AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow,
-    CLICKHOUSE_VALUE_ENCODINGS, CLIENT_CONFIG_REDACTION, ChoiceRequirement, ClickHouseConfigEntry,
-    ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity, ClickHouseTableEmitter,
+    AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
+    AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_VALUE_ENCODINGS,
+    CLIENT_CONFIG_REDACTION, ChoiceRequirement, ClickHouseConfigEntry, ClickHouseEmitter,
+    ClickHouseEmitterChange, ClickHouseEmitterEntity, ClickHouseTableEmitter,
     ClickHouseTableEmitterChange, ClickHouseTableEmitterMode, ClickHouseTableName,
     ClickHouseTablePublishingMode, ClickHouseValueEncoding, ClickHouseValueMapping,
     ClientConfigAlias, ClientConfigEntry, ClientConfigFile, ClientConfigKey, ClientConfigNamespace,
@@ -213,7 +216,9 @@ pub use connector::{
     MqttTopicName, MqttTopicPublishingMode, MqttTransport, MySqlConfigEntry, MySqlConflictAction,
     MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, MySqlTableEmitter,
     MySqlTableEmitterChange, MySqlTableEmitterMode, MySqlTableName, MySqlTablePublishingMode,
-    MySqlValueEncoding, MySqlValueMapping, NatsConfigEntry, NatsConsumerName, NatsEmitter,
+    MySqlValueEncoding, MySqlValueMapping, NATS_AUTHORIZATION_VIOLATION, NATS_MAX_PAYLOAD_EXCEEDED,
+    NATS_NO_RESPONDERS, NATS_PUBLISH_PERMISSION_VIOLATION, NATS_STREAM_EMITTER_CODES,
+    NATS_SUBSCRIPTION_PERMISSION_VIOLATION, NatsConfigEntry, NatsConsumerName, NatsEmitter,
     NatsEmitterChange, NatsEmitterEntity, NatsEmitterMode, NatsIngestMode, NatsIngestor,
     NatsIngestorEntity, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamEmitter,
     NatsStreamEmitterChange, NatsStreamIngestMode, NatsStreamIngestor, NatsStreamIngestorChange,
@@ -261,22 +266,23 @@ pub use connector::{
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
     S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
-    SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS,
-    SentryConfigEntry, SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
-    SentryEventEmitterChange, SentryEventEmitterMode, SentryEventPublishingMode, SqsConfigEntry,
-    SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SqsIngestMode, SqsIngestor, SqsIngestorEntity,
-    SqsQueueEmitter, SqsQueueEmitterChange, SqsQueueEmitterMode, SqsQueueIngestor,
-    SqsQueueIngestorAlteration, SqsQueueIngestorChange, SqsQueueName, SqsQueuePublishingMode,
-    SqsReceiveMax, SqsReceiveMaxError, SqsSend, SyslogCollectorClient, SyslogCollectorEmitter,
-    SyslogCollectorEmitterChange, SyslogCollectorEmitterMode, SyslogCollectorPublishingMode,
-    SyslogCollectorTransport, SyslogConfigEntry, SyslogEmitter, SyslogEmitterChange,
-    SyslogEmitterEntity, SyslogFrameLimits, SyslogFraming, SyslogIngestMode, SyslogIngestor,
-    SyslogIngestorEntity, SyslogListenerClient, SyslogListenerIngestor,
-    SyslogListenerIngestorAlteration, SyslogListenerIngestorChange, SyslogListenerTls,
-    SyslogListenerTransport, UnmetDeliveryRequirement, UnmetPublishingRequirement,
-    WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig,
-    WebsocketsClientConfigError, WebsocketsConfigEntry, WebsocketsConnectionIngestor,
-    WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
+    SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_EMITTER_OUTCOMES, SQS_MESSAGE_SIZE_MAXIMUM,
+    SQS_MESSAGE_TOO_LONG_CODE, SQS_NON_EXISTENT_QUEUE_CODE, SQS_QUEUE_DOES_NOT_EXIST_CODE,
+    SYSLOG_FRAME_LIMITS, SentryConfigEntry, SentryEmitter, SentryEmitterChange,
+    SentryEmitterEntity, SentryEventEmitter, SentryEventEmitterChange, SentryEventEmitterMode,
+    SentryEventPublishingMode, SqsConfigEntry, SqsEmitter, SqsEmitterChange, SqsEmitterEntity,
+    SqsIngestMode, SqsIngestor, SqsIngestorEntity, SqsQueueEmitter, SqsQueueEmitterChange,
+    SqsQueueEmitterMode, SqsQueueIngestor, SqsQueueIngestorAlteration, SqsQueueIngestorChange,
+    SqsQueueName, SqsQueuePublishingMode, SqsReceiveMax, SqsReceiveMaxError, SqsSend,
+    SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
+    SyslogCollectorEmitterMode, SyslogCollectorPublishingMode, SyslogCollectorTransport,
+    SyslogConfigEntry, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, SyslogFrameLimits,
+    SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
+    SyslogListenerIngestor, SyslogListenerIngestorAlteration, SyslogListenerIngestorChange,
+    SyslogListenerTls, SyslogListenerTransport, UnmetDeliveryRequirement,
+    UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound,
+    WebsocketsClientConfig, WebsocketsClientConfigError, WebsocketsConfigEntry,
+    WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
     WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
     WebsocketsIngestor, WebsocketsIngestorAlteration, WebsocketsIngestorEntity,
     WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, WebsocketsUpgradeHeadersError,

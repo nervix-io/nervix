@@ -2665,7 +2665,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
@@ -3015,7 +3015,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
@@ -3835,6 +3835,46 @@ scenario = "An MQTT input moves away from an unavailable endpoint without retain
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "stress-scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Shared MQTT session retirement after the entity swap can no longer be undone, and the replacement's own retirement before its first subscription while the endpoint is unavailable. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/mqtt_sessions.feature"
@@ -4215,7 +4255,7 @@ scenario = "A restarted node retries refused installations of its committed runt
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "scenario.restore-client-inspection"
@@ -4225,7 +4265,7 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "stress.restore-client-inspection"
@@ -4309,6 +4349,10 @@ workloads = [
   "stress.mongodb-pool-wait",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
+  "scenario.prerequisite-preflight-refusal",
+  "stress.prerequisite-preflight-refusal",
+  "scenario.restore-client-inspection",
+  "stress.restore-client-inspection",
 ]
 
 [[owner]]
@@ -6799,21 +6843,21 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports refusal on both ingestor and emitter while their host retries and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: missing NATS identities exercise refusal, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
+coverage = "Under scheduling stress: missing NATS identities exercise the misconfigured refusal of all four NATS entities, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "stress.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "stress-scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide-stress"]

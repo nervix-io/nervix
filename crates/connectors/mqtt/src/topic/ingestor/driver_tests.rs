@@ -87,6 +87,7 @@ async fn an_acknowledgement_its_connection_cannot_write_fails_after_one_keep_ali
         Some(keep_alive),
         default_admission(),
         ReadAheadOverflowFixture::new().report(),
+        super::SubscriptionGrant::Held,
     );
     let mut publish = Publish::new("events", QoS::AtLeastOnce, vec![1], None);
     publish.pkid = 1;
@@ -257,6 +258,7 @@ async fn a_cancelled_discard_keeps_its_acknowledgement_progress_and_original_dea
             Some(keep_alive),
             default_admission(),
             ReadAheadOverflowFixture::new().report(),
+            super::SubscriptionGrant::Held,
         );
         let cancellation = IngestorReadCancellation::new();
         let request = IngestorBatchRequest {
@@ -336,6 +338,7 @@ async fn a_discard_whose_connection_ends_preserves_the_acknowledgement_failure_c
         None,
         default_admission(),
         ReadAheadOverflowFixture::new().report(),
+        super::SubscriptionGrant::Held,
     );
     let request = IngestorBatchRequest {
         max_messages: NonZeroUsize::MIN,
@@ -403,6 +406,7 @@ async fn a_discard_deadline_starts_after_the_host_settles_its_ordinary_prefix() 
         Some(keep_alive),
         default_admission(),
         ReadAheadOverflowFixture::new().report(),
+        super::SubscriptionGrant::Held,
     );
     let request = IngestorBatchRequest {
         max_messages: NonZeroUsize::new(3).assured("three is nonzero"),
@@ -481,6 +485,7 @@ async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() 
         Some(Duration::from_secs(10)),
         default_admission(),
         overflow.report(),
+        super::SubscriptionGrant::Held,
     );
     let mut first = Publish::new("events", QoS::AtLeastOnce, vec![1], None);
     first.pkid = 1;
@@ -579,6 +584,7 @@ async fn a_configured_headroom_is_the_qos_zero_quota_beside_the_receive_maximum(
         Some(Duration::from_secs(10)),
         default_admission(),
         overflow.report(),
+        super::SubscriptionGrant::Held,
     );
     assert_eq!(
         connection.read_ahead_capacity.get(),
@@ -631,6 +637,7 @@ async fn a_connection_that_acknowledges_on_receipt_reads_its_configured_headroom
         None,
         default_admission(),
         ReadAheadOverflowFixture::new().report(),
+        super::SubscriptionGrant::Held,
     );
     assert_eq!(
         connection.read_ahead_capacity.get(),

@@ -546,6 +546,49 @@ async fn an_emitter_takes_its_resolver_and_tls_policy_from_the_handle_it_is_open
     // Opening prepares both clients and reaches neither the catalog nor the bucket.
     assert!(opened.needs_resume());
     assert!(opened.prepared.is_some());
+    assert_eq!(
+        opened
+            .resume()
+            .await
+            .expect("the catalog client builds locally"),
+        EmitterResume::Ready
+    );
+    assert!(opened.needs_resume(), "the table still needs verification");
+}
+
+#[nervix_primitives::test]
+async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unverified() {
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    let mut config = table_emitter_config();
+    config.catalog_config.clear();
+    let mut opened = <IcebergTableEmitter as nervix_connector::EmitterConnector>::open(
+        config,
+        nervix_connector_fake::FakeEmitterHost::on(Executor::default())
+            .with_dns(dns)
+            .host(),
+    )
+    .await
+    .expect("opening prepares the clients");
+    let report = opened
+        .resume()
+        .await
+        .expect_err("the driver requires a catalog URI");
+    assert_eq!(
+        *report.current_context(),
+        EmitterLifecycleError::Resume { connector: ICEBERG }
+    );
+    assert_eq!(
+        report
+            .downcast_ref::<IcebergError>()
+            .map(IcebergError::kind),
+        Some(IcebergErrorKind::DataInvalid)
+    );
+    assert!(opened.needs_resume());
 }
 
 /// What one acknowledgement handover was resolved as, counted by the test that shares it.
@@ -695,6 +738,7 @@ async fn installing_catalog_metadata_retains_the_initialized_storage() {
         table,
         file_name_prefix: "fixture".to_string(),
         data_file_sequence: 0,
+        needs_verification: false,
     };
     client
         .install_table(refreshed)
@@ -929,10 +973,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let wrong_type = arrow_schema::Schema::new(vec![Field::new("user_id", DataType::Utf8, true)]);
     let error = IcebergTableEmitter::validate_table_schema(&wrong_type, &table)
         .expect_err("a mapped type the table cannot write fails at open");
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert!(matches!(
+        error.current_context(),
+        IcebergColumnError::TypeMismatch { .. }
+    ));
     assert!(
         format!("{error:?}").contains(
             "mapped column 'user_id' has Iceberg type string, but the table requires long"
@@ -943,8 +987,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let error = IcebergTableEmitter::validate_table_schema(&missing, &table)
         .expect_err("a column absent from the table fails at open");
     assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        error.current_context(),
+        &IcebergColumnError::Missing {
+            column: "unknown".to_string()
+        }
     );
 }
 
@@ -1023,10 +1069,10 @@ fn iceberg_open_checks_nested_column_names_and_types() {
         let mapped = arrow_schema::Schema::new(vec![field]);
         let error = IcebergTableEmitter::validate_table_schema(&mapped, &table)
             .expect_err("an incompatible nested column must fail before staging");
-        assert_eq!(
-            *error.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-        );
+        assert!(matches!(
+            error.current_context(),
+            IcebergColumnError::TypeMismatch { .. } | IcebergColumnError::UnwritableLayout { .. }
+        ));
         assert!(format!("{error:?}").contains(&format!("mapped column '{name}'")));
     }
 }
@@ -1045,10 +1091,7 @@ fn iceberg_open_retains_the_schema_conversion_cause() {
     let error = IcebergTableEmitter::validate_table_schema(&unsupported, &table)
         .expect_err("an unsupported mapped type fails at open");
 
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert_eq!(error.current_context(), &IcebergColumnError::MappedSchema);
     assert!(error.contains::<::iceberg::Error>());
 }
 
@@ -1318,7 +1361,7 @@ fn iceberg_retained_acknowledgements_resolve_every_staged_batch_at_once() {
 }
 
 #[nervix_primitives::test]
-async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_their_charge() {
+async fn staged_batches_are_appended_and_loaded_in_ordinary_blocking_calls_under_their_charge() {
     let executor = Executor::default();
     let directory = tempfile::tempdir().assured("the staging directory is created");
     let path = directory.path().join("staging-1.arrow");

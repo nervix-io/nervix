@@ -3602,6 +3602,28 @@ impl Cluster {
         wait_for_nats_stream_payload(&self.dependencies, stream, subject, expected).await
     }
 
+    /// Provisions JetStream stream `stream` capturing `subject`, which refuses a message larger
+    /// than `maximum` bytes.
+    pub(crate) async fn provision_nats_stream_with_message_maximum(
+        &self,
+        stream: &str,
+        subject: &str,
+        maximum: i32,
+    ) -> io::Result<()> {
+        provision_nats_stream_with_message_maximum(&self.dependencies, stream, subject, maximum)
+            .await
+    }
+
+    /// Adds `subject` to the subjects JetStream stream `stream` captures, as an operator who
+    /// repairs its setup does.
+    pub(crate) async fn extend_nats_stream_subjects(
+        &self,
+        stream: &str,
+        subject: &str,
+    ) -> io::Result<()> {
+        extend_nats_stream_subjects(&self.dependencies, stream, subject).await
+    }
+
     /// How many messages JetStream `stream` holds.
     pub(crate) async fn nats_stream_message_count(&self, stream: &str) -> io::Result<u64> {
         nats_stream_message_count(&self.dependencies, stream).await
@@ -7730,26 +7752,7 @@ async fn ensure_kafka_topic_partitions(
     }
 
     let admin = kafka_admin_client(dependencies)?;
-    let created = admin
-        .create_topics(
-            &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
-            &AdminOptions::new(),
-        )
-        .await
-        .map_err(io::Error::other)?;
-    let mut created_new = false;
-    for result in created {
-        match result {
-            Ok(_) => created_new = true,
-            Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((topic_name, code)) => {
-                return Err(io::Error::other(format!(
-                    "failed to create kafka topic '{topic_name}': {code:?}"
-                )));
-            }
-        }
-    }
-
+    let created_new = create_kafka_topic_if_missing(&admin, topic, partitions).await?;
     let expected = usize::try_from(partitions)
         .verified("the partition count was checked to be positive above");
     if created_new {
@@ -7780,6 +7783,33 @@ async fn ensure_kafka_topic_partitions(
     }
 
     wait_for_kafka_topic_partitions(dependencies, topic, expected).await
+}
+
+async fn create_kafka_topic_if_missing(
+    admin: &AdminClient<DefaultClientContext>,
+    topic: &str,
+    partitions: i32,
+) -> io::Result<bool> {
+    let results = admin
+        .create_topics(
+            &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .map_err(io::Error::other)?;
+    let mut created = false;
+    for result in results {
+        match result {
+            Ok(_) => created = true,
+            Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+            Err((topic_name, code)) => {
+                return Err(io::Error::other(format!(
+                    "failed to create kafka topic '{topic_name}': {code:?}"
+                )));
+            }
+        }
+    }
+    Ok(created)
 }
 
 async fn reset_kafka_topic_partitions(
@@ -8374,6 +8404,11 @@ async fn observe_kafka(
     dependencies: &DependencyEndpoints,
     topic: &str,
 ) -> io::Result<BrokerObserver> {
+    // Provision destinations through the test administrator before observing them.
+    let admin = kafka_admin_client(dependencies)?;
+    if create_kafka_topic_if_missing(&admin, topic, 1).await? {
+        wait_for_kafka_topic_partitions(dependencies, topic, 1).await?;
+    }
     observe_kafka_through(kafka_client_config(dependencies)?, topic).await
 }
 
@@ -8866,6 +8901,48 @@ async fn provision_nats_stream(
             storage: async_nats::jetstream::stream::StorageType::Memory,
             ..Default::default()
         })
+        .await
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+async fn provision_nats_stream_with_message_maximum(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    subject: &str,
+    maximum: i32,
+) -> io::Result<()> {
+    let client = nats_client(dependencies).await?;
+    async_nats::jetstream::new(client)
+        .create_stream(async_nats::jetstream::stream::Config {
+            name: stream.to_string(),
+            subjects: vec![subject.to_string()],
+            storage: async_nats::jetstream::stream::StorageType::Memory,
+            max_message_size: maximum,
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+async fn extend_nats_stream_subjects(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    subject: &str,
+) -> io::Result<()> {
+    let client = nats_client(dependencies).await?;
+    let context = async_nats::jetstream::new(client);
+    let mut handle = context.get_stream(stream).await.map_err(io::Error::other)?;
+    let mut config = handle
+        .info()
+        .await
+        .map_err(io::Error::other)?
+        .config
+        .clone();
+    config.subjects.push(subject.to_string());
+    context
+        .update_stream(config)
         .await
         .map(|_| ())
         .map_err(io::Error::other)

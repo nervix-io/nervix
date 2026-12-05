@@ -227,6 +227,7 @@ mod session;
 mod start_placement;
 #[cfg(test)]
 pub(crate) use session::{ClockDeliveryOrder, NextClockFrame};
+mod mqtt_session_retirement;
 mod session_service;
 mod shutdown;
 mod startup;
@@ -2122,6 +2123,7 @@ impl Application {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         service.register_wasm_state_reset_service(shutdown.clone())?;
+        service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
         service.register_stopping_node_drain_handler()?;

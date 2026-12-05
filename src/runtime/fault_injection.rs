@@ -28,7 +28,7 @@ use crate::ConfiguredFaultInjection;
 impl ConfiguredFaultInjection {
     pub(in crate::runtime) fn run_accepted_processor_input<F: std::future::Future>(
         &self,
-        _processor: DomainNodeRef,
+        _processor: &DomainNodeRef,
         future: F,
     ) -> F {
         future
@@ -49,6 +49,13 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) async fn pause_processor_branch_restore_if_armed(
+        &self,
+        _domain: &DomainName,
+        _processor: &NodeRef,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn pause_wasm_state_reset_preparation_if_armed(
         &self,
         _domain: &DomainName,
         _processor: &NodeRef,

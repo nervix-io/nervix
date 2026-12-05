@@ -453,6 +453,21 @@ fn statement_corpus_reaches_client_inspection() {
 }
 
 #[test]
+fn alter_client_config_corpus_reaches_the_client_patch() {
+    let bytes = include_bytes!(
+        "__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus/\
+         alter-client-config"
+    );
+    let mut arbitrary = Arbitrary::new(bytes, Domain::Plexus);
+    let statement = client_statement(&mut arbitrary);
+    assert!(matches!(
+        statement,
+        ClientStatement::Server(Statement::AlterClient(_))
+    ));
+    assert_statement_round_trips(&statement);
+}
+
+#[test]
 fn bolero_statement_roundtrip_canonical_plexus() {
     bolero::check!()
         .with_iterations(256)

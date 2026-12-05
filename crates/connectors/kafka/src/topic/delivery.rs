@@ -26,18 +26,25 @@ use std::{
     task::{Context, Poll},
 };
 
+use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_primitives::sync::{
-    Arc, AtomicWaker,
-    atomic::{AtomicU64, Ordering},
-    oneshot,
+use nervix_primitives::{
+    publication::ArcSwapOption,
+    sync::{
+        Arc, AtomicWaker, StdArc,
+        atomic::{AtomicU64, Ordering},
+        oneshot,
+    },
 };
 use nervix_recovery::NoReceiver as _;
 use rdkafka::{
     ClientContext,
-    error::KafkaError,
+    client::DefaultClientContext,
+    error::{KafkaError, RDKafkaErrorCode},
     producer::{DeliveryResult, ProducerContext},
 };
+
+use super::outcomes::is_authentication_refusal;
 
 /// What librdkafka's delivery report says about one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,13 +59,15 @@ pub(crate) enum KafkaDeliveryReport {
 /// The producer's context, through which librdkafka's polling thread serves the delivery report of
 /// every record the producer took.
 ///
-/// Logging, errors and statistics keep rust-rdkafka's default handling. Each record carries a
+/// The polling thread also publishes a typed authentication refusal for the metadata check.
+/// Logging and statistics keep rust-rdkafka's default handling. Each record carries a
 /// [`HandedOverRecord`] as its delivery opaque, which librdkafka gives back with the record's
 /// report.
 pub(crate) struct KafkaProducerContext {
     /// Shared with the retention of every record librdkafka holds, which outlives any borrow of
     /// the producer inside the delivery opaque librdkafka keeps.
     retained: Arc<RetainedRecords>,
+    authentication_failure: ArcSwapOption<KafkaError>,
 }
 
 impl KafkaProducerContext {
@@ -68,6 +77,26 @@ impl KafkaProducerContext {
                 count: AtomicU64::new(0),
                 drained: AtomicWaker::new(),
             }),
+            authentication_failure: ArcSwapOption::empty(),
+        }
+    }
+
+    pub(super) fn clear_authentication_failure(&self) {
+        self.authentication_failure.store(None);
+    }
+
+    /// The native lookup only knows the transport is unavailable when a handshake never
+    /// completed. Keep the transport failure beneath the reason from the polling thread.
+    pub(super) fn explain_metadata_failure(&self, source: KafkaError) -> Report<KafkaError> {
+        let interrupted = matches!(
+            source.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::BrokerTransportFailure | RDKafkaErrorCode::OperationTimedOut)
+        );
+        let failure = Report::new(source);
+        if interrupted && let Some(refusal) = self.authentication_failure.load_full() {
+            failure.change_context(refusal.as_ref().clone())
+        } else {
+            failure
         }
     }
 
@@ -96,7 +125,18 @@ impl KafkaProducerContext {
     }
 }
 
-impl ClientContext for KafkaProducerContext {}
+impl ClientContext for KafkaProducerContext {
+    fn error(&self, error: KafkaError, reason: &str) {
+        if error
+            .rdkafka_error_code()
+            .is_some_and(is_authentication_refusal)
+        {
+            self.authentication_failure
+                .store(Some(StdArc::new(error.clone())));
+        }
+        DefaultClientContext.error(error, reason);
+    }
+}
 
 impl ProducerContext for KafkaProducerContext {
     type DeliveryOpaque = Box<HandedOverRecord>;

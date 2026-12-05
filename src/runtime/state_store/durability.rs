@@ -1,7 +1,7 @@
 //! When the writes a runtime state store applied are on stable storage.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Synchronizing the store's database on the storage workers, sharing one
+//! - **Owns.** Synchronizing the store's database in ordinary blocking calls, sharing one
 //!   synchronization among every writer waiting at the same time, and refusing every durability
 //!   promise once a synchronization failed.
 //! - **Depends on.** The store's database and executor.
@@ -34,7 +34,7 @@ use super::{RuntimePersistenceError, RuntimeStateStore};
 /// one synchronization runs at a time; the writers that asked meanwhile wait for it, and one of
 /// them starts the next synchronization when the finished one did not cover them. Every branch that
 /// checkpoints at the same time therefore shares a synchronization of the node's storage instead of
-/// queuing one each behind the storage workers.
+/// queuing one blocking call each.
 ///
 /// A synchronization is a [`DurabilityRound`] that the job flushing the storage owns and that
 /// records its own outcome. The writer that started it may stop waiting, but the flush runs on, so
@@ -195,8 +195,8 @@ impl DurabilityBarrier {
 impl RuntimeStateStore {
     /// Return once every write this store applied before the call is on stable storage.
     ///
-    /// Callers waiting at the same time share synchronizations, and a synchronization runs on the
-    /// storage workers, never on the async worker that awaits it.
+    /// Callers waiting at the same time share synchronizations, and a synchronization runs as an
+    /// ordinary blocking call, never on the async worker that awaits it.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -210,8 +210,8 @@ impl RuntimeStateStore {
             .await
     }
 
-    /// Synchronize the database on a storage worker as `round`, which the storage job owns and
-    /// records its outcome in, also when the caller stops waiting for it.
+    /// Synchronize the database in an ordinary blocking call as `round`, which the storage job owns
+    /// and records its outcome in, also when the caller stops waiting for it.
     async fn synchronize_storage(
         &self,
         round: DurabilityRound,

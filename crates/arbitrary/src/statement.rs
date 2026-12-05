@@ -5,31 +5,32 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
-    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
-    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
-    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
-    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterTransportIngestorOperation,
-    AlterWireSchema, AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope,
-    BinaryOperator, BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain,
-    CreateResource, CreateStatement, CreateUser, DescribeClient, DescribeCluster,
-    DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
-    DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer,
-    DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
-    DescribeTransaction, DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig,
-    DomainPace, DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality,
-    EmitterBodyForm, EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind,
-    ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity,
-    IngestorAlteration, IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind,
-    InspectionFormat, KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName,
-    MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
-    NodeSelectorField, OperationResolution, PlacementPolicy, PrometheusIngestorEntity,
-    PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource, RebindResourceMembers,
-    RebindResourceSelection, RedisIngestorEntity, RelayName, RelayParametrization, Relocation,
-    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
-    RelocationSelection, ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode,
-    RestoreScope, RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
-    ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
+    AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
+    AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
+    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
+    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
+    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
+    AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
+    AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
+    BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain, CreateResource,
+    CreateStatement, CreateUser, DescribeClient, DescribeCluster, DescribeCorrelator,
+    DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
+    DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement,
+    DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction,
+    DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig, DomainPace,
+    DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality, EmitterBodyForm,
+    EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind, ExistingUserPolicy,
+    Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity, IngestorAlteration,
+    IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind, InspectionFormat,
+    KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName, MqttIngestorEntity,
+    NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef, NodeSelectorField,
+    OperationResolution, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
+    RabbitMqIngestorEntity, RebindResource, RebindResourceMembers, RebindResourceSelection,
+    RedisIngestorEntity, RelayName, RelayParametrization, Relocation, RelocationMember,
+    RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
+    ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
+    ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
     ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
     StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
     SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
@@ -185,6 +186,7 @@ pub enum StatementVariant {
     ShowNodes,
     ResolveOperation,
     ShowOperations,
+    AlterClient,
 }
 
 impl StatementVariant {
@@ -220,6 +222,7 @@ impl StatementVariant {
             Statement::AlterIngestor(_) => Self::AlterIngestor,
             Statement::AlterReingestor(_) => Self::AlterReingestor,
             Statement::AlterGenerator(_) => Self::AlterGenerator,
+            Statement::AlterClient(_) => Self::AlterClient,
             Statement::AlterPlacement(_) => Self::AlterPlacement,
             Statement::AlterParametrizer(_) => Self::AlterParametrizer,
             Statement::DescribeParametrizer(_) => Self::DescribeParametrizer,
@@ -684,6 +687,22 @@ impl Arbitrary<'_> {
                     reingestor: self.name(),
                     operations,
                 })
+            }
+            StatementVariant::AlterClient => {
+                let client = self.name();
+                let operation = if self.entropy.flag() {
+                    AlterClientOperation::SetMaxRequests(self.client_request_count())
+                } else {
+                    let mut config = self.config_entries();
+                    if config.is_empty() {
+                        config.push(nervix_models::ClientConfigEntry {
+                            key: self.string(),
+                            value: self.string(),
+                        });
+                    }
+                    AlterClientOperation::SetConfig(config)
+                };
+                Statement::AlterClient(AlterClient { client, operation })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);

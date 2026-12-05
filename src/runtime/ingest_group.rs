@@ -31,10 +31,10 @@ pub(in crate::runtime) enum IngestGroupRecordOperation {
     FilterBatch,
     #[strum(serialize = "concatenate transformed ingest rows")]
     ConcatenateTransformedRows,
-    #[strum(serialize = "concatenate branch output rows")]
+    #[strum(serialize = "concatenate output rows for parametrization")]
     ConcatenateBranchOutputs,
-    #[strum(serialize = "select branch input rows")]
-    SelectBranchInputs,
+    #[strum(serialize = "select input rows for parametrization")]
+    SelectParametrizationInputs,
     #[strum(serialize = "concatenate branch input batches")]
     ConcatenateBranchInputs,
     #[strum(serialize = "filter a branch input batch")]
@@ -189,13 +189,13 @@ pub(in crate::runtime) enum IngestGroupError {
         ingestor: IngestorName,
         relay: RelayName,
     },
-    #[error("failed to evaluate branch construction for ingestor '{ingestor}' route '{relay}'")]
-    BranchProgram {
+    #[error("failed to evaluate parametrization for ingestor '{ingestor}' route '{relay}'")]
+    ParametrizationProgram {
         ingestor: IngestorName,
         relay: RelayName,
     },
-    #[error("ingestor '{ingestor}' route '{relay}' has no branch result for row {row}")]
-    MissingBranchResult {
+    #[error("ingestor '{ingestor}' route '{relay}' has no parametrization result for row {row}")]
+    MissingParametrizationResult {
         ingestor: IngestorName,
         relay: RelayName,
         row: usize,
@@ -1868,7 +1868,9 @@ impl Runtime {
                 })?;
             let mut route_keys = (0..rows.len()).map(|_| None).collect::<Vec<_>>();
             let mut branch_state_snapshot = HashMap::default();
-            if let Some((branch_program, partition_field)) = output.parametrization.construction() {
+            if let Some((parametrization_program, partition_field)) =
+                output.parametrization.construction()
+            {
                 let successful = outcomes
                     .iter()
                     .enumerate()
@@ -1893,7 +1895,7 @@ impl Runtime {
                     )?;
                     let input_batch = rows.batch.take(&input_rows).change_context(
                         IngestGroupError::RuntimeSchema {
-                            operation: IngestGroupRecordOperation::SelectBranchInputs,
+                            operation: IngestGroupRecordOperation::SelectParametrizationInputs,
                         },
                     )?;
                     let input_keys = vec![None; input_rows.len()];
@@ -1902,7 +1904,7 @@ impl Runtime {
                             routing,
                             domain,
                             &None,
-                            &branch_program.program.materialized_interest,
+                            &parametrization_program.program.materialized_interest,
                         )
                         .await
                         .change_context(IngestGroupError::RouteMaterializedState {
@@ -1948,13 +1950,13 @@ impl Runtime {
                         .remote_ack_timing()
                         .keep_alive_while_pending(
                             rows.acks.as_slice(),
-                            evaluate_output_branch_program(
+                            evaluate_parametrization_program(
                                 ProgramRun {
                                     executor: self.executor(),
                                     now: execution_now,
                                     ack_timing: context.handles.remote_ack_timing(),
                                 },
-                                branch_program,
+                                parametrization_program,
                                 &input_batch,
                                 &output_batch,
                                 &input_keys,
@@ -1963,7 +1965,7 @@ impl Runtime {
                             ),
                         )
                         .await
-                        .change_context(IngestGroupError::BranchProgram {
+                        .change_context(IngestGroupError::ParametrizationProgram {
                             ingestor: ingestor.clone(),
                             relay: output.relay.clone(),
                         })?;
@@ -1987,7 +1989,7 @@ impl Runtime {
                 match outcome {
                     SingleRecordFilterMapOutcome::Output(record) => {
                         let branch_result = route_keys[row].take().ok_or_else(|| {
-                            Report::new(IngestGroupError::MissingBranchResult {
+                            Report::new(IngestGroupError::MissingParametrizationResult {
                                 ingestor: ingestor.clone(),
                                 relay: output.relay.clone(),
                                 row,
@@ -2006,7 +2008,7 @@ impl Runtime {
                                         execution_now,
                                         MessageErrorClass::EVALUATION,
                                         error.to_string(),
-                                        MessageErrorOperation::Set,
+                                        MessageErrorOperation::Parametrization,
                                         None,
                                         std::iter::empty(),
                                     ),

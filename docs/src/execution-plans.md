@@ -145,7 +145,7 @@ both use the same schedule-to-revision planning boundary.
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
 | Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
-| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
+| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
@@ -501,14 +501,13 @@ replacement session at a broker session the preceding input never connected. It 
 preceding sessions and the owned subscription once nothing else of the swap can fail, before the
 revision publishes and the replacement starts. A failed swap therefore starts the previous ingestor
 again on what it left at its broker, with what the broker kept for it meanwhile. A retirement an MQTT
-replacement instance still owes its shared session outlives the domain execution on its node. A
-swap or rebuild that would let that instance run elsewhere under the same session and subscription
-retires the session first, while the change can still fail, and its failure fails the change there.
-A rebuild never puts the previous execution back, so nothing else it owes at a broker fails it: it
-retires the preceding sessions and subscriptions best-effort, reports every failure, and, for MQTT,
-records what each replacement instance it starts owes the session the change left it. A broker that
-does not answer is then the transient error of the instance, which retires its session before it
-first subscribes ([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
+replacement instance still owes its shared session is committed cluster state that the Models
+write records, not part of any plan or node: whichever node starts the instance next reads it with
+the runtime state it applies and retires the session before it first subscribes. A rebuild never
+puts the previous execution back, so nothing it owes at a broker fails it: it retires the preceding
+sessions and subscriptions best-effort and reports every failure. A broker that does not answer is
+then the transient error of the instance
+([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
 
 The swap then fails. The node keeps the previous revision as the one it applied, records the
 failure and its reason in its [application progress](./command-completion.md#application-progress),

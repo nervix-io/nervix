@@ -38,11 +38,13 @@ macro_rules! declare_transports {
     (
         unpooled { $($variant:ident => $model:ident($ty:ident),)+ }
         pooled { $($pooled:ident => $pooled_model:ident($pooled_ty:ident),)+ }
+        request_limit { $($limited:ident => $limited_model:ident($limited_ty:ident),)+ }
     ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum ClientTransport {
             $($variant,)+
             $($pooled,)+
+            $($limited,)+
             Websockets,
         }
 
@@ -54,6 +56,7 @@ macro_rules! declare_transports {
                     Some(match connector {
                         $(ConnectorKind::$variant => Self::$variant,)+
                         $(ConnectorKind::$pooled => Self::$pooled,)+
+                        $(ConnectorKind::$limited => Self::$limited,)+
                         ConnectorKind::Websockets => Self::Websockets,
                         ConnectorKind::Client | ConnectorKind::Iceberg => return None,
                     })
@@ -69,6 +72,7 @@ macro_rules! declare_transports {
                 match self {
                     $(Self::$variant => ConnectorKind::$variant,)+
                     $(Self::$pooled => ConnectorKind::$pooled,)+
+                    $(Self::$limited => ConnectorKind::$limited,)+
                     Self::Websockets => ConnectorKind::Websockets,
                 }
             }
@@ -86,10 +90,18 @@ macro_rules! declare_transports {
                 self == Self::Websockets
             }
 
+            pub(super) fn supports_request_limit(self) -> bool {
+                self.connector()
+                    .client()
+                    .assured("a client transport has a declaration")
+                    .supports_request_limit()
+            }
+
             fn model(
                 self,
                 name: ClientName,
                 pool: Option<ClientPoolBounds>,
+                max_requests: Option<NonZeroU32>,
                 mount: Option<ClientResourceMount<RequestedResourceVersion>>,
                 signaling_protocol: Option<SignalingProtocolName>,
                 config: Vec<ClientConfigEntry>,
@@ -101,6 +113,9 @@ macro_rules! declare_transports {
                         pool: pool.verified("the pooled draft validated its required bounds"),
                         mount,
                         config,
+                    }),)+
+                    $(Self::$limited => Model::$limited_model($limited_ty { labels: Default::default(),
+                        name, max_requests, mount, config,
                     }),)+
                     Self::Websockets => Model::ClientWebsockets(CreateClientWebsockets { labels: Default::default(),
                         name, mount, signaling_protocol, config,
@@ -115,7 +130,6 @@ declare_transports! {
     unpooled {
         Kafka => ClientKafka(CreateClientKafka),
         Pulsar => ClientPulsar(CreateClientPulsar),
-        Http => ClientHttp(CreateClientHttp),
         Sentry => ClientSentry(CreateClientSentry),
         Otel => ClientOtel(CreateClientOtel),
         Prometheus => ClientPrometheus(CreateClientPrometheus),
@@ -125,7 +139,6 @@ declare_transports! {
         ZeroMq => ClientZeroMq(CreateClientZeroMq),
         Sqs => ClientSqs(CreateClientSqs),
         Syslog => ClientSyslog(CreateClientSyslog),
-        ClickHouse => ClientClickHouse(CreateClientClickHouse),
         S3 => ClientS3(CreateClientS3),
         Gcs => ClientGcs(CreateClientGcs),
         AzureBlob => ClientAzureBlob(CreateClientAzureBlob),
@@ -136,6 +149,10 @@ declare_transports! {
         Postgres => ClientPostgres(CreateClientPostgres),
         MySql => ClientMySql(CreateClientMySql),
         MongoDb => ClientMongoDb(CreateClientMongoDb),
+    }
+    request_limit {
+        Http => ClientHttp(CreateClientHttp),
+        ClickHouse => ClientClickHouse(CreateClientClickHouse),
     }
 }
 
@@ -179,6 +196,7 @@ pub(super) struct ClientDraft {
     pub(super) transport: Option<ClientTransport>,
     pub(super) minimum: String,
     pub(super) maximum: String,
+    pub(super) max_requests: String,
     pub(super) mount_enabled: bool,
     pub(super) mount: ResourcePinDraft,
     pub(super) signaling_protocol: Option<SelectedReference<SignalingProtocolName>>,
@@ -200,6 +218,7 @@ impl ClientDraft {
         self.signaling_protocol = None;
         self.minimum.clear();
         self.maximum.clear();
+        self.max_requests.clear();
     }
 
     pub(super) fn select_signaling(&mut self, node: &NodeRef) {
@@ -255,6 +274,15 @@ impl ClientDraft {
                     }),
                 }
             }?)
+        } else {
+            None
+        };
+        let max_requests = self.max_requests.trim();
+        let max_requests = if transport.supports_request_limit() && !max_requests.is_empty() {
+            let count = max_requests.parse::<NonZeroU32>().map_err(|cause| {
+                Report::new(cause).change_context(ClientDraftError::MaxRequests)
+            })?;
+            Some(count)
         } else {
             None
         };
@@ -320,8 +348,16 @@ impl ClientDraft {
             .assured("every client transport declares its configuration")
             .config;
         let presented_config = schema.inspection_entries(&presented_config);
-        let actual = transport.model(name.clone(), pool, mount.clone(), signaling.clone(), config);
-        let presentation = transport.model(name, pool, mount, signaling, presented_config);
+        let actual = transport.model(
+            name.clone(),
+            pool,
+            max_requests,
+            mount.clone(),
+            signaling.clone(),
+            config,
+        );
+        let presentation =
+            transport.model(name, pool, max_requests, mount, signaling, presented_config);
         Ok(CompletedClient {
             actual,
             presentation,
@@ -339,6 +375,8 @@ pub(super) enum ClientDraftError {
     PoolMinimum,
     #[error("Pool maximum must be a positive whole number")]
     PoolMaximum,
+    #[error("Maximum requests must be a positive whole number")]
+    MaxRequests,
     #[error("{0}")]
     PoolBounds(#[from] ClientPoolBoundsError),
     #[error("{0}")]
@@ -430,6 +468,11 @@ mod tests {
                         let pool = arbitrary.pool_bounds();
                         draft.minimum = pool.minimum().to_string();
                         draft.maximum = pool.maximum().to_string();
+                    }
+                    if transport.supports_request_limit()
+                        && let Some(count) = arbitrary.client_max_requests()
+                    {
+                        draft.max_requests = count.to_string();
                     }
                     draft.config[0].value = arbitrary.string();
                     draft.config[0].secret = arbitrary.entropy().flag();

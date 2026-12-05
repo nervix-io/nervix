@@ -875,6 +875,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     &client.config,
                 )?,
                 origin: Self::decide_http_origin(expected, &client.config)?,
+                max_requests: client.max_requests,
             })),
             (
                 EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
@@ -1149,6 +1150,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             ) => EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(
                 ClickHouseTableEmitterPlan {
                     batch: required_batch(),
+                    max_requests: client.max_requests,
                     client: EmitterClientSpec::declared(
                         expected,
                         &client.name,
