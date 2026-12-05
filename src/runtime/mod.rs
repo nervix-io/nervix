@@ -337,6 +337,7 @@ mod processor_partition_moves;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
+mod processor_unit_steps;
 mod processor_wasm_state_reset;
 mod processors;
 mod published_generation;
@@ -621,7 +622,7 @@ use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRes
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
-    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest,
+    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
 };
 pub(in crate::runtime) use processor_branch_task::{
@@ -732,15 +733,16 @@ use test_fixtures::{
     offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
     parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_execution_revision,
-    test_ingestor_quiesce_control, test_named_parametrization, test_optional_schema,
-    test_parametrization, test_relay_boundary_services, test_schema, u32_branch_key,
-    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
-    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
-    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
-    window_aggregate, window_outputs, window_plan, with_inherit_all,
+    runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
+    single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
+    test_execution_revision, test_ingestor_quiesce_control, test_named_parametrization,
+    test_optional_schema, test_parametrization, test_relay_boundary_services, test_schema,
+    u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
+    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
+    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
+    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
+    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
+    with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};

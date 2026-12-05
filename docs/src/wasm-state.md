@@ -604,7 +604,10 @@ request reference with a different scope or reason is rejected.
    paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
    the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
    branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
-   here restores the stopped branch tasks and releases the gate; nothing durable has changed.
+   here restores the stopped branch tasks and releases the gate; nothing durable has changed. The
+   preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the
+   input of the branches outside the scope and answering its other commands while it runs ([Control
+   Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that advances the selected generation and records
    the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
