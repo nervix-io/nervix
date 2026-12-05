@@ -70,7 +70,8 @@ NATS authentication retains the maintained NKey codec's typed refusal beneath th
 length, encoding, user-kind or checksum context, including the original base32 decoding source.
 User-kind validation precedes the checksum, preserving the refusal when both are invalid.
 Credentials parsing retains the driver's typed missing/incomplete-section cause. Neither chain
-renders the JWT or seed. Signing, filesystem admission and retryable no-work refusals keep their
+renders the JWT or seed. Signing, the credentials file's memory admission and blocking read, and
+retryable no-work refusals keep their
 existing owners and outcomes; the [Connector Contract](connector-contract.md) owns preparation.
 
 NATS stream metadata is decoded where a program requests it. A malformed acknowledgement

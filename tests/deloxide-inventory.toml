@@ -2665,7 +2665,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
@@ -3015,7 +3015,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
@@ -4295,7 +4295,7 @@ scenario = "A restarted node retries refused installations of its committed runt
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "scenario.restore-client-inspection"
@@ -4305,7 +4305,7 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "stress.restore-client-inspection"
@@ -4389,6 +4389,10 @@ workloads = [
   "stress.mongodb-pool-wait",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
+  "scenario.prerequisite-preflight-refusal",
+  "stress.prerequisite-preflight-refusal",
+  "scenario.restore-client-inspection",
+  "stress.restore-client-inspection",
 ]
 
 [[owner]]
