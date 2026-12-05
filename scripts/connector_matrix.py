@@ -136,15 +136,15 @@ def bounds_rows(bounds):
 
 
 def outcome_rows(outcomes, answers):
-    """The row that states how an entity classifies the answers of its outside system: that its peer
-    answers nothing at all, or the outcome it declares for each particular answer, where it declares
-    any."""
-    if answers["class"] == "none":
-        return [("External outcomes", f"{answers['class']}: {answers['meaning']}")]
-    if not outcomes:
+    """The row that states how an entity classifies the answers of its outside system: the outcome
+    it declares for each particular answer, followed by what its answers mean wherever they mean
+    something other than the default, such as a peer that answers nothing at all."""
+    lines = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
+    if answers["class"] != "classified":
+        lines.append(f"{answers['class']}: {answers['meaning']}")
+    if not lines:
         return []
-    declared = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
-    return [("External outcomes", "\n".join(declared))]
+    return [("External outcomes", "\n".join(lines))]
 
 
 def header_label(model):

@@ -112,6 +112,19 @@ macro_rules! connector_ingestor_kinds {
             );
         )+
 
+        // An entity whose every answer judges a whole operation has no answer that rejects a
+        // record.
+        $(
+            const _: () = assert!(
+                <$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS.judges_records()
+                    || !$crate::ExternalOutcomeDeclaration::rejects_a_record(
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,
+                    ),
+                "an ingestor entity whose answers never judge a single record declares no record \
+                 rejection"
+            );
+        )+
+
         $(
             impl $crate::IngestorEntityModel for $Model {
                 const KIND: $crate::IngestorEntityKind =
@@ -643,6 +656,22 @@ macro_rules! connector_emitters {
                         .external_code
                         .is_none(),
                 "an emitter entity whose outside system answers nothing declares no external code"
+            );
+        )+
+
+        // An entity whose every answer judges a whole operation has no answer that rejects a
+        // record.
+        $(
+            const _: () = assert!(
+                <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.judges_records()
+                    || match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
+                        Some(code) => {
+                            !$crate::ExternalOutcomeDeclaration::rejects_a_record(code.outcomes)
+                        }
+                        None => true,
+                    },
+                "an emitter entity whose answers never judge a single record declares no record \
+                 rejection"
             );
         )+
     };

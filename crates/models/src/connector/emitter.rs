@@ -458,9 +458,10 @@ pub struct UnmetPublishingRequirement {
 pub trait EmitterDeclaration {
     const CAPABILITIES: EmitterEntityCapabilities;
 
-    /// Whether this entity's outside system answers its connector at all. An entity whose
-    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
-    /// classify, no external code.
+    /// Whether this entity's outside system answers its connector at all, and what an answer can
+    /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
+    /// having nothing to classify, no external code; one whose every answer judges a whole
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
     /// The requirement of this destination's publishing mode its statement leaves unmet, as its

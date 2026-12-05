@@ -115,6 +115,19 @@ class ConnectorMatrixTests(unittest.TestCase):
         notes["KAFKA TOPIC"]["external_code"] = "The peer answers nothing, so no answer carries a code."
         self.assertEqual(matrix.render_matrix(surface, notes).count(rendered), 2)
 
+    def test_an_entity_whose_answers_judge_whole_operations_states_it_after_its_outcomes(self):
+        meaning = ("every answer judges a whole operation, never a single record: no answer rejects "
+                   "a record, and an answer no declared outcome names is transient")
+        rendered = (f"| External outcomes | `403`: misconfigured<br>`503`: transient<br>"
+                    f"whole_operation: {meaning} |")
+        surface = declarations()
+        surface["emit"][0]["answers"] = {"class": "whole_operation", "meaning": meaning}
+        surface["emit"][0]["external_code"]["outcomes"] = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "503", "outcome": "transient"},
+        ]
+        self.assertEqual(matrix.render_matrix(surface, reasons()).count(rendered), 1)
+
     def test_the_host_policy_follows_the_declaration(self):
         surface = declarations()
         text = matrix.render_matrix(surface, reasons())
