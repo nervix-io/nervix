@@ -1832,7 +1832,9 @@ fields becoming typed nulls. `REQUIRED SKIP` drops that message; `REQUIRED WAIT`
 in memory, applies backpressure, and restarts resolution from the first dependency after progress.
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
-ready. A transport failure or an executed remote failure does not become absence.
+ready. A transport failure or an executed remote failure does not become absence. A remote read
+has no deadline of its own: a busy owner delays the message rather than failing it. When the
+interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner

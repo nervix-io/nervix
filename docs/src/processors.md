@@ -105,7 +105,10 @@ all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
-otherwise. Each generator enumerates only its own partition's materialized rows.
+otherwise. A remote read waits for the owner for as long as the owner lives: an owner whose workers
+are busy costs the message latency, never the message
+([Liveness And Deadlines](interconnect.md#liveness-and-deadlines)). Each generator enumerates
+only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
