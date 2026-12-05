@@ -10139,6 +10139,63 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     }
 }
 
+/// The WASM processor of the scenario's domain named `processor`.
+fn wasm_processor_ref(world: &ScenarioWorld, processor: &str) -> nervix_models::DomainNodeRef {
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let processor =
+        nervix_models::ModelName::try_from(expand_placeholders(world, processor).as_str())
+            .assured("the scenario WASM processor is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(
+        domain,
+        nervix_models::ModelKind::WasmProcessor,
+        processor,
+    )
+}
+
+/// The next preparation of a coordinated state reset of the WASM processor stops after it stopped
+/// a selected branch and before it builds that branch's fresh guest, wherever its unit runs.
+#[when(expr = "the next reset preparation of WASM processor {string} is held")]
+async fn when_wasm_state_reset_preparation_is_held(world: &mut ScenarioWorld, processor: String) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .pause_wasm_state_reset_preparation(processor);
+}
+
+/// A reset reaches its preparation only once the leader admitted it and engaged its gate, which
+/// takes a consensus write and a gate round on every live node.
+#[then(expr = "within {string} the reset preparation of WASM processor {string} reaches its hold")]
+async fn then_wasm_state_reset_preparation_reaches_its_hold(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let processor = wasm_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_wasm_state_reset_preparation(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the reset preparation of {processor:?} did not reach its hold within {duration:?}")
+    });
+}
+
+#[when(expr = "the held reset preparation of WASM processor {string} is released")]
+async fn when_held_wasm_state_reset_preparation_is_released(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .release_wasm_state_reset_preparation(&processor);
+}
+
 #[when("runtime state replica installations fail on every node")]
 async fn when_runtime_state_replica_installations_fail(world: &mut ScenarioWorld) {
     world.fault_injection.fail_state_replica_installation();
@@ -32993,6 +33050,44 @@ async fn given_nats_jetstream_stream_exists(
     subject: String,
 ) {
     provision_nats_jetstream_stream(world, &stream, &subject).await;
+}
+
+/// The stream exists before the scenario's graph publishes to it, and refuses a message larger
+/// than `maximum` bytes.
+#[given(
+    expr = "NATS JetStream stream {string} exists for subject {string} and takes messages of at \
+            most {int} bytes"
+)]
+async fn given_nats_jetstream_stream_with_message_maximum_exists(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+    maximum: i32,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .provision_nats_stream_with_message_maximum(&stream, &subject, maximum)
+        .await
+        .expect("failed to provision NATS JetStream stream with a maximum message size");
+}
+
+/// An operator repairs a stream's setup while the scenario's graph already publishes to the subject
+/// it adds.
+#[when(expr = "NATS JetStream stream {string} is changed to capture subject {string} too")]
+async fn when_nats_jetstream_stream_captures_another_subject(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .extend_nats_stream_subjects(&stream, &subject)
+        .await
+        .expect("failed to change the subjects of a NATS JetStream stream");
 }
 
 /// An operator provisions the stream while the scenario's graph already publishes to its subject.

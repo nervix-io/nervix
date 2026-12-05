@@ -24,7 +24,9 @@ use crate::runtime::{
     branch_runtime::{
         evict_branch_instance_instances_to_capacity, expire_branch_instance_instances,
     },
-    processor_branch_task::{evict_processor_branches_to_capacity, expire_processor_branches},
+    processor_unit_steps::{
+        StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops,
+    },
 };
 
 /// The time a branch's last input was accepted at.
@@ -128,6 +130,20 @@ impl BranchKeyIngressSlots {
     }
 }
 
+/// Runs a processor unit's expiry or eviction step to its end and applies what it stopped, as the
+/// unit's supervisor does.
+async fn finish_branch_step(
+    context: &ProcessorRuntimeContext,
+    template: &Arc<BranchTemplate>,
+    instances: &mut ProcessorBranches,
+    steps: &mut UnitSteps,
+) {
+    let Some(StepDone::Stopped(stopped)) = steps.next_done().await else {
+        panic!("an expiry or an eviction reports the branches it stopped");
+    };
+    finish_branch_stops(context, template, instances, stopped);
+}
+
 /// Keeps the processor's instantiated producer until the production stop path ends its task.
 fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
     let (input, _) = mpsc::channel(1);
@@ -159,15 +175,18 @@ async fn an_expiring_processor_branch_ends_only_the_channels_it_publishes_throug
         ProcessorBranchSlot::Live(processor_branch_task(branch)),
     );
 
-    expire_processor_branches(
-        &lane.runtime,
-        &lane.domain,
-        &lane.template,
+    let context = ProcessorRuntimeContext::new(lane.runtime.clone(), lane.domain.clone());
+    let template = Arc::new(lane.template.clone());
+    let mut steps = UnitSteps::new();
+    begin_expiry(
+        &context,
+        &template,
         long_after_last_input(),
         Duration::from_secs(1),
         &mut instances,
-    )
-    .await;
+        &mut steps,
+    );
+    finish_branch_step(&context, &template, &mut instances, &mut steps).await;
 
     assert!(!instances.contains_key(&key), "the idle branch expires");
     slots.assert_only_the_published_channel_ended();
@@ -195,14 +214,20 @@ async fn an_evicted_processor_branch_ends_only_the_channels_it_publishes_through
         ProcessorBranchSlot::Live(processor_branch_task(retained_branch)),
     );
 
-    evict_processor_branches_to_capacity(
-        &lane.runtime,
-        &lane.domain,
-        &lane.template,
-        nonzero!(1usize),
-        &mut instances,
-    )
-    .await;
+    let context = ProcessorRuntimeContext::new(lane.runtime.clone(), lane.domain.clone());
+    let template = Arc::new(lane.template.clone());
+    let mut steps = UnitSteps::new();
+    assert!(
+        begin_eviction(
+            &context,
+            &template,
+            nonzero!(1usize),
+            &mut instances,
+            &mut steps
+        ),
+        "a unit over its branch limit starts an eviction"
+    );
+    finish_branch_step(&context, &template, &mut instances, &mut steps).await;
 
     assert!(
         !instances.contains_key(&evicted),

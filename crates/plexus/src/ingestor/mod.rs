@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_route_local_branch_set() {
+    fn parses_route_parametrization_assignments() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK

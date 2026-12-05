@@ -2705,7 +2705,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | REPLY TO reply_queue |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | Not offered: Core NATS answers no publish; a record the client refuses itself carries no code. |
+| External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2730,7 +2731,13 @@ writing it, as [Broker and message emitters](#broker-and-message-emitters) descr
 `NO ACK` publishes through Core NATS. A write delivers its records only after the client's queued
 bytes have drained and their connection has flushed. The flush is local: the server answers
 nothing, so a delivered record can still be lost if its connection fails before the server reads
-it. If the connection is replaced before the write completes, its records stay unresolved and
+it, or if the server refuses it. A server that refuses the client's login, or the subject to a user
+who may not publish to it, makes the emitter misconfigured: `DESCRIBE EMITTER` shows
+`misconfigured: NATS answered: Authorization Violation` or `misconfigured: NATS answered:
+Permissions Violation for Publish to "<subject>"`, the records wait, and the emitter tries again at
+its `RETRY POLICY`'s `MAX`. The server sends a refused publish's notice only after it read the
+publish, so the records of a write flushed before the notice arrived count as delivered, and the
+next write is the first the emitter holds. If the connection is replaced before the write completes, its records stay unresolved and
 Nervix retries them on the emitter's policy. A replacement connection's flush cannot certify bytes
 discarded with the failed connection. Records queued while the client is already disconnected
 can complete on its next connection; another replacement makes that write uncertain too.
@@ -2783,6 +2790,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | MESSAGE ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; its MESSAGE ID envelope and written headers travel with the payload. |
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2792,17 +2800,26 @@ See the [NATS STREAM capability and mirror reference](connector-capabilities.md#
 <!-- connector-matrix:emit-nats-stream:end -->
 
 `STREAM` names a stream an operator provisioned; Nervix never creates one. The emitter looks the
-stream up when it opens, within `ACK TIMEOUT`. While the stream does not exist the emitter stays
-unavailable and its records wait: `DESCRIBE EMITTER` shows `NATS stream '<stream>' does not exist`
-with the reconnect backoff, and the host opens the emitter again on its `RETRY POLICY` until the
-stream is provisioned. Once open, its client connects again after it loses its server as a
+stream up after it connects, within `ACK TIMEOUT`. While the stream does not exist the emitter is
+misconfigured and its records wait: `DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>'
+does not exist` with the reconnect backoff, and the host looks the stream up again at the
+`RETRY POLICY`'s `MAX` until it is provisioned. A lookup the server refuses its user shows
+`misconfigured: access to NATS stream '<stream>' was refused` with the server's notice, and a
+refused login `misconfigured: NATS answered: Authorization Violation`. Once open, its client connects again after it loses its server as a
 `NATS SUBJECT` emitter's client does, and a stopping emitter has nothing to finish, since every
 publish ends with each record answered or retained for the retry. `SUBJECT` names one literal
 publication subject, under the rule of a
 `NATS SUBJECT` emitter's subject. Every message carries the expected-stream header,
-`Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream: a record
-whose subject the named stream does not capture, because no stream or another stream captures it,
-is rejected through the error arms, as is one above the server's `max_payload`.
+`Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream. The
+stream and the subject are the same for every message, so a subject the named stream does not
+capture holds every message alike, whether no stream captures it or another one does (JetStream
+error code 10060), and so does a publish the server refuses its user: the emitter is misconfigured,
+`DESCRIBE EMITTER` shows the server's answer, the records wait and the emitter looks its stream up
+again at the `RETRY POLICY`'s `MAX`, and it delivers them once an operator repairs the setup.
+`GIVE UP AFTER` still ends the records it holds, with JetStream's code as `error.external_code`
+where the answer carried one. A message larger than the stream's maximum message size (JetStream
+error code 10054) or the server's `max_payload` is rejected alone through the error arms, with class
+`destination_limit`.
 
 `MESSAGE ID <expr>` writes `Nats-Msg-Id`. JetStream drops a message whose ID the stream already
 stored within its duplicate window, an interval the stream's operator configures. The host

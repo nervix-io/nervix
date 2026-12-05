@@ -767,6 +767,12 @@ impl<Id> PerRecordOutcome<Id> {
         self.infrastructure_error = Some(error);
     }
 
+    /// The failure that left this outcome's unanswered records for the host's retry, where one
+    /// did.
+    pub fn infrastructure_error(&self) -> Option<&Report<EmitterWriteError>> {
+        self.infrastructure_error.as_ref()
+    }
+
     /// Whether this write already failed for a reason the host must retry, which an emitter writing
     /// several chunks reads before it starts the next one.
     pub fn has_infrastructure_error(&self) -> bool {

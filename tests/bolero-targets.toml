@@ -5367,6 +5367,36 @@ test_target = "test:representations"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/models/tests/representations/__fuzz__/error_arms__bolero_message_error_operations_keep_their_canonical_names/corpus"
+domain_version = 1
+features = []
+id = "models-message-error-operations"
+invariant = "Every generated message error operation has the same canonical name in JSON and record fields, and both readers recover the exact operation."
+manifest = "Cargo.toml"
+max_input_bytes = 1
+package = "nervix-models"
+random_iterations = 128
+source = "crates/models/tests/representations/error_arms.rs"
+test = "error_arms::bolero_message_error_operations_keep_their_canonical_names"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/filter_map/tests/__fuzz__/runtime__filter_map__tests__planned_failure_tests__bolero_parametrization_preserves_scalar_key_outcomes_in_a_batch/corpus"
+domain_version = 1
+features = ["testing"]
+id = "runtime-parametrization-outcomes"
+invariant = "Every branch key or typed division error from parametrization of a batch equals the full single-row outcome and matches checked signed division."
+manifest = "Cargo.toml"
+max_input_bytes = 8
+package = "nervix-server"
+random_iterations = 64
+source = "src/runtime/filter_map/tests/planned_failure_tests.rs"
+test = "runtime::filter_map::tests::planned_failure_tests::bolero_parametrization_preserves_scalar_key_outcomes_in_a_batch"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/parser_support/__fuzz__/parser_support__error_arms__tests__bolero_error_arms_and_their_alterations_read_back_as_they_render/corpus"
 domain_version = 1
 features = []
@@ -5620,6 +5650,36 @@ package = "nervix-connector-nats"
 random_iterations = 256
 source = "crates/connectors/nats/src/subject/ingestor.rs"
 test = "subject::ingestor::tests::bolero_ordered_headers_survive_the_transport_and_retention"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/nats/src/answer/__fuzz__/answer__tests__bolero_refusal_notices_keep_their_text_and_the_outcome_each_entity_declares/corpus"
+domain_version = 1
+features = []
+id = "nats-refusal-notices"
+invariant = "Every notice in which a NATS server refuses a publish, or a subscription with or without a queue group, reads back as the server wrote it and has exactly the outcome each NATS entity declares for it: a misconfiguration for the entity that publishes or subscribes that way, and none of its answers for an entity that does not."
+manifest = "Cargo.toml"
+max_input_bytes = 40
+package = "nervix-connector-nats"
+random_iterations = 256
+source = "crates/connectors/nats/src/answer/tests.rs"
+test = "answer::tests::bolero_refusal_notices_keep_their_text_and_the_outcome_each_entity_declares"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/nats/src/stream/__fuzz__/stream__emitter__tests__bolero_jetstream_answers_keep_their_code_and_the_outcome_the_emitter_declares/corpus"
+domain_version = 1
+features = []
+id = "nats-jetstream-answers"
+invariant = "Every JetStream error the driver's parser reads keeps its error code as the emitter's external code and has exactly the outcome the NATS STREAM emitter declares for that code: a message above its stream's maximum is over the destination limit, a missing stream or another stream's subject is a misconfiguration, and every other code is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 24
+package = "nervix-connector-nats"
+random_iterations = 256
+source = "crates/connectors/nats/src/stream/emitter.rs"
+test = "stream::emitter::tests::bolero_jetstream_answers_keep_their_code_and_the_outcome_the_emitter_declares"
 test_target = "lib"
 
 [[target]]

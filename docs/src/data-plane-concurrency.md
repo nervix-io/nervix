@@ -944,13 +944,51 @@ A materialized relay unit captures a row for release in its state task. The task
 release request encodes that row on the bulk workers and asks the state task to confirm it before
 answering. The state task keeps applying input and handling requests while the encoding waits.
 
-New owners serve the two planes from separate tasks. A processor unit still serves both from one
-supervisor loop, which dispatches the unit's input to its branches and handles every
-`ProcessorNodeCommand`. A checkpoint, a handoff and a WASM reset's preparation drain that input
-before they are handled, which orders them within the data stream.
+New owners serve the two planes from separate tasks. A processor unit's supervisor loop hands the
+unit's input to its branches and answers every `ProcessorNodeCommand`. A checkpoint, a handoff and
+a WASM reset's preparation drain that input before they are handled, which orders them within the
+data stream.
 
-Until the planes are separate there, the loop runs three heavy steps as attempts, each of which can
-wait for a place on the workers or for room in a memory class:
+The heavy steps the unit's commands and its own schedule start run on tasks of their own beside
+the loop:
+
+- a checkpoint's visit of every branch;
+- a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest,
+  and the confirmations its commit waits for: the replicas' copy of the recreated branch lifecycle
+  and each fresh branch's first save;
+- a claimant's release of a key, which stops the key's branch, and its forget of a key whose branch
+  runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
+- the branch stops of an expiry scan and of an eviction to the branch limit.
+
+When a step starts, the loop marks the branches it changes as changing, in their own entries of
+the unit's branch list, and hands the step the running branches it stops. When the step ends, the
+loop applies what it reports and answers the command that started it. A step that fails puts back
+what it took: a reset's preparation that stops short restarts every branch it stopped, and a
+release that fails leaves the key's branch where it was. While a step runs, the loop goes on:
+
+- It answers the unit's reads, which arrive on a channel of their own. An inspection's choice of
+  branches omits a branch a step is changing, whose task is stopping for that step.
+- It hands input to every branch no step holds. A batch for a branch a step is changing, or for a
+  branch the scope of a running WASM reset reaches, waits for that step, and the loop takes nothing
+  further from its relays or its commands until it can deliver that batch. A new branch never begins
+  inside a reset's scope while the reset prepares, and the reset's fence refuses that scope's input
+  once it publishes.
+- It starts a command's step whose branches no running step holds, so a claimant's release of a key
+  runs beside a WASM reset of other branches. One step that changes single branches runs at a time,
+  and so does one that needs the whole unit or a reset's scope. A command that needs what a running
+  step holds waits for that step, and the loop takes no further command until that one has started.
+  A claim's report and a retired transition install branches and hand input to them, so they wait
+  for a running checkpoint or reset.
+
+A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
+takes no input until it ends. An eviction to the branch limit holds the unit's input until the
+branches it stops have stopped, as the loop held it while it stopped them itself. A stop, a handoff
+or a drop, and the end of the domain's clock, wait for every running step and are handled once they
+have ended, while the loop keeps answering reads: a step's branch is never cut short by its unit's
+end.
+
+The loop runs three other heavy steps as attempts, each of which can wait for a place on the
+workers or for room in a memory class:
 
 - restoring the unit's branches, which reopens the retained state of the lifetimes they resume;
 - building a claimed key's branch, which reopens the state the claim brought;
@@ -968,24 +1006,33 @@ Once it waits, the loop answers its commands beside it:
   beside it, and the key's input stays parked until the report installs the branch ([Partition
   transitions and key claims](#partition-transitions-and-key-claims)).
 - A new key's build that waits goes on on a task of its own too, and its first batch waits with it.
-  Meanwhile the loop takes no new input. It answers state inspections and runs its lifecycle
+  Meanwhile the loop takes no new input. It answers the unit's reads and runs its lifecycle
   snapshots and claim retries beside the build. Every other event follows the build, in the order it
   arrived: input a drain delivers, and every command that drains input, changes the unit's branches
-  or dispatches input. An expiry scan waits too, since it would change the branch registry the
-  build's lifetime was allocated from. A stop or a handoff waits for the build, which holds a batch
-  the unit accepted.
+  or dispatches input. An expiry scan and the end of a running step wait too, since each would
+  change the branch registry the build's lifetime was allocated from. A stop or a handoff waits for
+  the build, which holds a batch the unit accepted.
 
 A build that waits leaves the loop because of how the executor grants capacity. It hands a freed
 place, or freed room, to the waiter first in line, and only that waiter's own progress uses it. So a
 build the loop stopped driving, while it handled a command that itself waits for capacity, could
 hold what that command waits for.
 
-A WASM reset's rebuilds build branches whose guest their branch task instantiates later, so they
-wait for nothing in the loop. The reset's preparation, which builds a fresh guest for each branch
-it reaches, and its commit still run inline. They are heavy work a command starts in a loop that
-still serves both planes: commands queued behind them wait with them until the planes are separate
-tasks. So does data work in that loop, such as a batch dispatched to a branch whose input is full,
-which waits for capacity as backpressure.
+A WASM reset's rebuilds, its abort's restore of the branches it stopped and its commit's start of
+the fresh branches build branches whose guest their branch task instantiates later, so they wait for
+nothing in the loop and run there.
+
+Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
+for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
+answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
+removes it once every branch reads its own relay channel. Two other owners still serve both planes
+from one task, each with the task that splits it:
+
+- a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
+  ([its task](https://app.clickup.com/t/86bd8azya));
+- a branched entry point's lifecycle task, which answers a checkpoint request only once its
+  dispatches have ended and builds a new key's branch inline
+  ([its task](https://app.clickup.com/t/86bd8azyw)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -4475,9 +4522,12 @@ Reorderer route buffers and correlator pending sides stay exclusively owned by t
 channel, the bounded channel that already carries its checkpoint and stop commands.
 
 The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch
-key. The unit task answers a `SelectStateBranches` command from its own branch registry by cloning
-the selected live tasks' handles in canonical branch order, without waiting for any branch, so
-input dispatch is never held behind the branches' answers. While the unit task's restore is pending,
+key. The unit task answers a `SelectStateBranches` read, which reaches it on a channel of its own
+beside its commands, from its own branch registry by cloning the selected live tasks' handles in
+canonical branch order, without waiting for any branch, so input dispatch is never held behind the
+branches' answers and the read never waits behind a command or a step. A branch a step of the unit
+is changing is not selected, since its task is stopping for that step. While the unit task's restore
+is pending,
 the branches its lifecycle names are not installed yet and hold rows no branch task can copy, so it
 refuses the selection as unrestored, which the read reports as `not_ready`, rather than selecting
 fewer branches than the unit holds. The reader then sends each selected branch task one `Inspect`

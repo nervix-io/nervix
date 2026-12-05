@@ -408,7 +408,9 @@ current connection, retry and deadline limits.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
 - Every flush-based route has a flush policy and every failure the user wants handled has an error
-  arm on its route. Treat `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  arm on its route. For key failures, check the [Reingestor](../../../../docs/src/processors.md#reingestor)
+  and [expression error](../../../../docs/src/filter-map-functions.md#errors) contracts. Treat
+  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
   IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
   changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
@@ -605,9 +607,11 @@ current connection, retry and deadline limits.
   and a client with `tls_ca_file` trusts only that file, not the platform's roots.
 - A `NATS STREAM` emitter publishes to an operator-provisioned `STREAM '<stream>'` and a literal
   `SUBJECT '<subject>'` that stream captures. Use `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX
-  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter opens, and
-  a missing one keeps the emitter unavailable, holding its records, until an operator provisions
-  it; a subject the named stream does not capture is rejected per record. `MESSAGE ID <expression>`
+  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter connects,
+  and a missing stream, a subject the named stream does not capture, and a login, subject or lookup
+  the server refuses make the emitter misconfigured, holding its records until an operator repairs
+  the setup; a message above the stream's maximum message size or the server's `max_payload` is
+  rejected per record as `destination_limit`. `MESSAGE ID <expression>`
   writes `Nats-Msg-Id` so a retry after a lost PubAck can be deduplicated by JetStream within the
   stream's duplicate window. The emitter's own `Nats-Expected-Stream`, and under `MESSAGE ID` its
   `Nats-Msg-Id`, replace a written header spelled exactly that way. Read `Emitters` → `NATS` for the

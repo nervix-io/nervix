@@ -61,6 +61,11 @@ where
         self.entries.is_empty()
     }
 
+    /// How many branches this registry holds.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn states(&self) -> Vec<Arc<V>> {
         self.entries
             .values()
@@ -131,6 +136,17 @@ where
         let state = Arc::new(state);
         entry.state = state.clone();
         Some(state)
+    }
+
+    /// Put `state`, a state this registry held before, back as the state of one existing branch,
+    /// keeping its lifetime, its activity and its place in the eviction order, as
+    /// [`Self::replace_state`] does. Holders of that same state keep sharing it.
+    pub fn restore_state(&mut self, key: &K, state: Arc<V>) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        entry.state = state;
+        true
     }
 
     pub fn insert_restored(
@@ -264,6 +280,71 @@ where
             self.bump_version();
         }
         expired
+    }
+
+    /// The keys of the branches idle for at least `max_idle` at `now`, least recently active
+    /// first, without removing any. As in [`Self::expire`], the scan ends at the first branch
+    /// active within `max_idle`. A branch `passed_over` names is skipped wherever it lies: it is
+    /// neither selected nor ends the scan.
+    pub fn idle_keys(
+        &self,
+        now: Timestamp,
+        max_idle: Duration,
+        mut passed_over: impl FnMut(&K, &V) -> bool,
+    ) -> Vec<K> {
+        let mut idle = Vec::new();
+        for (key, entry) in &self.entries {
+            if passed_over(key, &entry.state) {
+                continue;
+            }
+            let Ok(elapsed) = now
+                .into_datetime()
+                .signed_duration_since(entry.last_ingestion.into_datetime())
+                .to_std()
+            else {
+                break;
+            };
+            if elapsed < max_idle {
+                break;
+            }
+            idle.push(key.clone());
+        }
+        idle
+    }
+
+    /// The keys of the least recently active branches whose removal brings the branches
+    /// `passed_over` does not name within `max_entries`, least recently active first, without
+    /// removing any. A branch `passed_over` names neither counts toward the limit nor is selected.
+    pub fn keys_over_capacity(
+        &self,
+        max_entries: NonZeroUsize,
+        mut passed_over: impl FnMut(&K, &V) -> bool,
+    ) -> Vec<K> {
+        if self.entries.len() <= max_entries.get() {
+            return Vec::new();
+        }
+        let mut counted = 0_usize;
+        for (key, entry) in &self.entries {
+            if !passed_over(key, &entry.state) {
+                counted = counted
+                    .checked_add(1)
+                    .verified("the count is bounded by the entries of this map");
+            }
+        }
+        let Some(excess) = counted.checked_sub(max_entries.get()) else {
+            return Vec::new();
+        };
+        let mut over = Vec::with_capacity(excess);
+        for (key, entry) in &self.entries {
+            if over.len() == excess {
+                break;
+            }
+            if passed_over(key, &entry.state) {
+                continue;
+            }
+            over.push(key.clone());
+        }
+        over
     }
 
     pub fn evict_lru_to_capacity(&mut self, max_entries: NonZeroUsize) -> Vec<(K, Arc<V>)> {
@@ -578,6 +659,127 @@ mod tests {
             vec![("globex".to_string(), 2)]
         );
         assert_eq!(registry.ordered_keys(), vec!["acme".to_string()]);
+    }
+
+    #[test]
+    fn idle_keys_select_what_expire_would_remove_without_removing_it() {
+        let base = timestamp(31, 0);
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(0, 0), |_| 1);
+        registry.get_or_create_with("globex".to_string(), timestamp(1, 0), |_| 2);
+        registry.get_or_create_with("initech".to_string(), timestamp(26, 0), |_| 3);
+        registry.get_or_create_with("umbrella".to_string(), timestamp(0, 0), |_| 4);
+        let version = registry.version();
+
+        let idle = registry.idle_keys(base, Duration::from_secs(30), |_, _| false);
+
+        assert_eq!(idle, vec!["acme".to_string(), "globex".to_string()]);
+        assert_eq!(
+            registry.ordered_keys(),
+            vec![
+                "acme".to_string(),
+                "globex".to_string(),
+                "initech".to_string(),
+                "umbrella".to_string(),
+            ],
+            "selecting idle branches removes none of them"
+        );
+        assert_eq!(registry.version(), version, "nor changes the lifecycle");
+        assert_eq!(
+            registry.expire(base, Duration::from_secs(30)).len(),
+            idle.len(),
+            "the selection is what an expiry removes"
+        );
+    }
+
+    #[test]
+    fn idle_keys_skip_a_passed_over_branch_without_ending_the_scan() {
+        let base = timestamp(31, 0);
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(0, 0), |_| 1);
+        registry.get_or_create_with("globex".to_string(), timestamp(1, 0), |_| 2);
+        registry.get_or_create_with("initech".to_string(), timestamp(26, 0), |_| 3);
+
+        let idle = registry.idle_keys(base, Duration::from_secs(30), |key, _| key == "acme");
+
+        assert_eq!(idle, vec!["globex".to_string()]);
+    }
+
+    #[test]
+    fn keys_over_capacity_select_the_oldest_branches_the_limit_leaves_out() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
+        registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
+        registry.get_or_create_with("initech".to_string(), timestamp(3, 0), |_| 3);
+        let version = registry.version();
+
+        let over = registry.keys_over_capacity(NonZeroUsize::MIN, |_, _| false);
+
+        assert_eq!(over, vec!["acme".to_string(), "globex".to_string()]);
+        assert_eq!(
+            registry.ordered_keys().len(),
+            3,
+            "selecting removes nothing"
+        );
+        assert_eq!(registry.version(), version);
+        assert!(
+            registry
+                .keys_over_capacity(NonZeroUsize::new(3).assured("three is not zero"), |_, _| {
+                    false
+                })
+                .is_empty(),
+            "a registry within its limit has nothing over it"
+        );
+    }
+
+    #[test]
+    fn keys_over_capacity_neither_count_nor_select_a_passed_over_branch() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
+        registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
+        registry.get_or_create_with("initech".to_string(), timestamp(3, 0), |_| 3);
+        let two = NonZeroUsize::new(2).assured("two is not zero");
+
+        assert!(
+            registry
+                .keys_over_capacity(two, |key, _| key == "acme")
+                .is_empty(),
+            "the passed-over branch does not count toward the limit"
+        );
+        assert_eq!(
+            registry.keys_over_capacity(NonZeroUsize::MIN, |key, _| key == "acme"),
+            vec!["globex".to_string()],
+            "and is never selected"
+        );
+    }
+
+    #[test]
+    fn a_restored_state_keeps_the_branch_and_is_shared_with_its_holders() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+        let original = registry
+            .get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1)
+            .state;
+        registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
+        let version = registry.version();
+        let before = registry.snapshot_entries();
+
+        registry.replace_state(&"acme".to_string(), 7);
+        assert!(registry.restore_state(&"acme".to_string(), original.clone()));
+
+        assert!(Arc::ptr_eq(
+            &original,
+            &registry
+                .get(&"acme".to_string())
+                .assured("the branch stays in the registry")
+        ));
+        assert_eq!(registry.version(), version);
+        let after = registry.snapshot_entries();
+        assert_eq!(before[0].incarnation, after[0].incarnation);
+        assert_eq!(
+            registry.ordered_keys(),
+            vec!["acme".to_string(), "globex".to_string()]
+        );
+        assert!(!registry.restore_state(&"initech".to_string(), original));
     }
 
     #[test]
