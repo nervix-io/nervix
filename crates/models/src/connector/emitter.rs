@@ -24,14 +24,14 @@ use serde::{Deserialize, Serialize};
 use super::{
     ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity,
     ClientEmitter, ClientEmitterChange, ClientEmitterEntity, DeclaredBounds, EnvelopeClauseKind,
-    ExternalAnswers, ExternalCodeDeclaration, HeaderModel, HttpEmitter, HttpEmitterChange,
-    HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange, IcebergEmitterEntity, KafkaEmitter,
-    KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration, MongoDbEmitter,
-    MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange, MqttEmitterEntity,
-    MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter, NatsEmitterChange,
-    NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange, OtelEmitterEntity,
-    PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity, PropertyDeclaration,
-    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
+    ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
+    HttpEmitterChange, HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange,
+    IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration,
+    MongoDbEmitter, MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange,
+    MqttEmitterEntity, MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter,
+    NatsEmitterChange, NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange,
+    OtelEmitterEntity, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
+    PropertyDeclaration, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
     RabbitMqEmitterChange, RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange,
     RedisEmitterEntity, RuntimeCapability, SentryEmitter, SentryEmitterChange, SentryEmitterEntity,
     SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange,
@@ -464,6 +464,13 @@ pub trait EmitterDeclaration {
     /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
+    /// The outcomes this entity declares for specific answers of an outside system that answers
+    /// with no code an error route could read, such as a refused login or a notice naming the
+    /// subject it refused. An entity whose outside system answers with a code declares its
+    /// outcomes beside that code, in its [`external_code`](EmitterEntityCapabilities::external_code),
+    /// and leaves this empty, so its outcomes are declared in one place.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
+
     /// The requirement of this destination's publishing mode its statement leaves unmet, as its
     /// entity declares the mode.
     fn unmet_publishing(&self) -> Option<UnmetPublishingRequirement>
@@ -532,6 +539,10 @@ pub trait EmitterEntityMetadata {
 
     /// Whether the entity's outside system answers its connector at all.
     fn external_answers(&self) -> ExternalAnswers;
+
+    /// The outcomes the entity declares for specific answers of its outside system, wherever its
+    /// declaration states them.
+    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
 }
 
 emitter_destinations! {
@@ -593,6 +604,12 @@ impl EmitterEntityKind {
     /// Whether this pair's outside system answers its connector at all.
     pub fn external_answers(self) -> ExternalAnswers {
         self.entity().external_answers()
+    }
+
+    /// The outcomes this pair declares for specific answers of its outside system: those beside
+    /// the code its outside system answers with, or, where that system answers with none, its own.
+    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
+        self.entity().external_outcomes()
     }
 }
 

@@ -1565,7 +1565,9 @@ cause of the driver's connection error, which describes the connection and carri
 credentials nor a record. An answer from the service itself is the typed `SqsAnswer` beneath the
 step it ended, which names the request and the service's code, such as `SQS SendMessage failed: the
 queue service answered AccessDenied`, and never the service's message, which can repeat what the
-request carried. The outcomes the SQS entities declare decide what it means: a record rejection
+request carried. The report keeps the original SDK error as an opaque attachment, so code can
+inspect it by type while neither normal display nor debug output exposes the raw service response.
+The outcomes the SQS entities declare decide what it means: a record rejection
 fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
 `over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
 or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
@@ -1574,6 +1576,15 @@ else is the step's transient failure. None of the failures to reach the service 
 acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
 service that has not answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
+
+An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
+an unknown entry, and entries with no result. A failed entry with a code is shown with its request
+identifier, as in `SQS batch entry m2 failed with ServiceUnavailable`. An unknown identifier that
+cannot be read as an entry number is described without printing the service's raw text. The
+first coded unresolved entry supplies `error.external_code` unless a later entry reports a
+misconfiguration, which takes precedence. Confirmed records and definite refusals settle once.
+If a publish has no resolved queue URL, or the SDK refuses to build an entry, the connector returns
+a typed publish failure and leaves the unsent records for the host.
 
 An SQS receive whose system attribute cannot be represented in its declared metadata type reports
 `SqsQueueIngestorError::SystemAttribute` with the typed attribute name beneath `IngestorError::Read`.
@@ -1592,8 +1603,10 @@ last, which `DESCRIBE EMITTER` shows. An SQS client whose keys its connections c
 `InvalidSqsClientKey`, which names the key, above its cause: the contract's `ClientConfigError` for
 a missing key, an unreadable file or an invalid deadline, `TlsClientConfigError::ParseCaCertificate`
 or `AddCaCertificate` for a `tls_ca_file` rustls cannot take as a trust store, and `EmptyCaFile` for
-one without a certificate. The ingestor reports it as `SqsQueueIngestorError::ClientConfig`, the
-emitter as `EmitterOpenError::InvalidConfiguration`, and `CREATE SQS CLIENT`, which reads the client
+one without a certificate. Parse and trust-store failures retain the underlying error in the report
+without displaying the file's contents. The ingestor reports it as
+`SqsQueueIngestorError::ClientConfig`, the emitter as `EmitterOpenError::InvalidConfiguration`, and
+`CREATE SQS CLIENT`, which reads the client
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
@@ -1675,15 +1688,21 @@ A NATS ingestor whose client loses its connection to the server reports
 received, and each reconnect that fails reports `NatsSubjectIngestorError::Connect` beneath
 `IngestorError::Resume`; the ingestor host shows the deepest cause as the ingestor's transient error.
 The driver's `ConnectError` remains beneath `Connect`, so a peer that closes before its initial
-INFO message is reported as `expected INFO, got nothing`. The driver's ordered header decoder
+INFO message is reported as `expected INFO, got nothing`. A login the server refuses is
+`NatsAnswer::LoginRefused` beneath `Connect` in place of the driver's error, and a subscription it
+refuses ends the read with the server's notice as `NatsAnswer::Refused` beneath
+`NatsSubjectIngestorError::Subscribe`; both are beneath `IngestorError::Misconfigured`. The driver's ordered header decoder
 keeps invalid UTF-8, header-name, header-value and checked-offset conversion failures as typed
 causes under `io::Error`; these remain transport failures, separate from projected delivery-field
-failures. A NATS STREAM ingestor reports the
-server's answer that its stream or consumer does not exist as
-`NatsStreamIngestorError::MissingStream` or `MissingConsumer` beneath `IngestorError::Resume`,
-naming the stream and the consumer, and a consumer it cannot read as declared as `PushConsumer` or
-`AcknowledgementPolicy`; a lookup that learned nothing keeps the driver's `ConsumerInfoError`
-beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
+failures. A NATS STREAM ingestor's consumer lookup is its verification: the server's answer that its stream
+or consumer does not exist is `EntityVerificationError::Missing` naming it, a lookup the server
+refuses is `Refused` with the server's `NatsAnswer` notice beneath it, and one that learned nothing
+keeps the driver's `ConsumerInfoError` beneath `Unavailable`, each beneath
+`NatsStreamIngestorError::VerifyConsumer`; a consumer it cannot read as declared is `PushConsumer` or
+`AcknowledgementPolicy`. All but `Unavailable` are beneath `IngestorError::Misconfigured`, the rest
+beneath `IngestorError::Resume`. A pull request, an acknowledgement or an inbox subscription the
+server refuses with a notice ends the step with the `NatsAnswer` beneath
+`NatsStreamIngestorError::Refused`, beneath `IngestorError::Misconfigured`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
@@ -1691,15 +1710,27 @@ send it on is `Disconnected`. A pull release that reaches the client's `timeout_
 `DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
 `IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
 connection or the driver's typed inbox-drain or flush failure. A
-NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
-lookup finds no stream; its public emitter status uses that typed error's value-free display text
-to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
-A stream publish whose subject the named stream does not capture is a per-record `refused` rejection.
-Other NATS JetStream publish failures keep the driver's `PublishError` beneath `EmitterWriteError::Publish` when the
-client does not take a record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the
-connector's description of the failure for the emitter's transient error. A message above the
-server's `max_payload` becomes a record rejection with class `refused` and operation `publish`, and a
-missed `ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+NATS STREAM emitter's `verify_entity` reports `EntityVerificationError::Missing` with the stream
+name if its lookup finds no stream, `Refused` with the server's `NatsAnswer` notice beneath it if the
+server refuses the lookup, and `Unavailable` with the driver's typed cause beneath it otherwise; its
+public emitter status uses the verification's value-free display text. A publish no stream answers,
+and a `PubAck` with JetStream error code 10060, keep the driver's `PublishError` beneath
+`NatsStreamPublishError::NotTaken`, which names the stream and the subject, beneath
+`EmitterWriteError::Misconfigured`, with the code attached where the answer carried one; a publish
+the server refuses keeps its `NatsAnswer` beneath `NatsStreamPublishError::Refused`. Either makes the
+emitter look its stream up again before it publishes more. Other NATS JetStream publish failures keep
+the driver's `PublishError` beneath `EmitterWriteError::Publish` when the client does not take a
+record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the connector's
+description of the failure for the emitter's transient error. A message above the server's
+`max_payload`, or a `PubAck` with JetStream error code 10054, becomes a record rejection with class
+`destination_limit` and operation `publish`, the latter carrying its code, and a missed
+`ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+
+A NATS server's refusal is the typed `NatsAnswer`: `LoginRefused` for a refused login, which every
+NATS entity's resume keeps beneath its connection failure as a misconfiguration, and `Refused` with
+the server's notice for a refused publish or subscription, which the declared outcomes match by its
+text because the driver gives it no code. A Core NATS write the server refused fails as
+`EmitterWriteError::Misconfigured` with the notice beneath it.
 
 A ZeroMQ ingestor keeps the driver's `ZmqError` as the typed cause of its `ZeroMqPullIngestorError`. `Bind`
 and `Connect` name the configured address and sit beneath `IngestorError::Resume`, and `Receive` sits

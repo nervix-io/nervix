@@ -32959,6 +32959,44 @@ async fn given_nats_jetstream_stream_exists(
     provision_nats_jetstream_stream(world, &stream, &subject).await;
 }
 
+/// The stream exists before the scenario's graph publishes to it, and refuses a message larger
+/// than `maximum` bytes.
+#[given(
+    expr = "NATS JetStream stream {string} exists for subject {string} and takes messages of at \
+            most {int} bytes"
+)]
+async fn given_nats_jetstream_stream_with_message_maximum_exists(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+    maximum: i32,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .provision_nats_stream_with_message_maximum(&stream, &subject, maximum)
+        .await
+        .expect("failed to provision NATS JetStream stream with a maximum message size");
+}
+
+/// An operator repairs a stream's setup while the scenario's graph already publishes to the subject
+/// it adds.
+#[when(expr = "NATS JetStream stream {string} is changed to capture subject {string} too")]
+async fn when_nats_jetstream_stream_captures_another_subject(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .extend_nats_stream_subjects(&stream, &subject)
+        .await
+        .expect("failed to change the subjects of a NATS JetStream stream");
+}
+
 /// An operator provisions the stream while the scenario's graph already publishes to its subject.
 #[when(expr = "NATS JetStream stream {string} is provisioned for subject {string}")]
 async fn when_nats_jetstream_stream_is_provisioned(
