@@ -196,7 +196,7 @@ impl<K> Clone for PooledClientLease<K> {
     }
 }
 
-impl<K: PooledClient> PooledClientLease<K> {
+impl<K: Send + Sync + 'static> PooledClientLease<K> {
     /// Leases `client` to one emitter, publishing its waits through `waits`. `interest` is
     /// whatever the host gives back when the emitter lets the lease go.
     #[cfg_attr(
@@ -253,7 +253,10 @@ impl<K: PooledClient> PooledClientLease<K> {
     }
 
     /// This lease without its client's type, as an emitter host handle carries it.
-    pub(crate) fn erased(self) -> ErasedPooledClientLease {
+    pub(crate) fn erased(self) -> ErasedPooledClientLease
+    where
+        K: PooledClient,
+    {
         ErasedPooledClientLease {
             connector: K::CONNECTOR,
             lease: StdArc::new(self),

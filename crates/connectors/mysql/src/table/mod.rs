@@ -50,8 +50,8 @@ use mysql_async::{
     prelude::Queryable as _,
 };
 use nervix_connector::{
-    ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, KeptPool, MappedEmitterMember, MappedEmitterRows,
     MeasuredRequest, PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost,
     PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
@@ -62,7 +62,7 @@ use nervix_models::{
     MYSQL_MAX_PLACEHOLDERS, MySqlTableName, Timestamp,
 };
 use nervix_primitives::{
-    sync::atomic::Ordering,
+    sync::{OwnedSemaphorePermit, StdArc, atomic::Ordering},
     time::{Instant, timeout},
 };
 use tracing::{debug, trace};
@@ -101,6 +101,8 @@ pub struct MySqlPool {
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
 pub struct MySqlConnection {
     connection: Conn,
+    // Return the driver connection before another borrower receives this place.
+    _place: OwnedSemaphorePermit,
     timeout: Option<ConfiguredDeadline>,
 }
 
@@ -108,12 +110,14 @@ pub struct MySqlConnection {
 #[derive(Clone)]
 struct ConfiguredPool {
     driver: DriverPool,
+    places: StdArc<ClientPlaces>,
     timeout: Option<ConfiguredDeadline>,
     checkout: ConfiguredDeadline,
 }
 
 impl ConfiguredPool {
-    async fn connection(&self) -> error_stack::Result<Conn, MySqlWriteError> {
+    async fn connection(&self) -> error_stack::Result<MySqlConnection, MySqlWriteError> {
+        let place = self.places.acquire().await;
         let acquisition = self.driver.get_conn();
         let acquired = match timeout(self.checkout.bound(), acquisition).await {
             Ok(acquired) => acquired,
@@ -124,7 +128,12 @@ impl ConfiguredPool {
                 ));
             }
         };
-        acquired.change_context(MySqlWriteError::CheckOut)
+        let connection = acquired.change_context(MySqlWriteError::CheckOut)?;
+        Ok(MySqlConnection {
+            connection,
+            _place: place,
+            timeout: self.timeout,
+        })
     }
 }
 
@@ -394,7 +403,7 @@ const ER_NET_PACKET_TOO_LARGE: u16 = 1153;
 /// The driver's pool as the keeper of its declared minimum counts and draws on it.
 impl KeptPool for ConfiguredPool {
     const CONNECTOR: ConnectorKind = MySqlPool::CONNECTOR;
-    type Checkout = Conn;
+    type Checkout = MySqlConnection;
     type CheckoutError = MySqlWriteError;
 
     /// The driver counts a connection from the moment it starts opening it until it closes it,
@@ -407,7 +416,7 @@ impl KeptPool for ConfiguredPool {
     }
 
     /// The driver hands over a connection it holds idle before it opens a new one.
-    async fn check_out(&self) -> Result<Conn, Report<MySqlWriteError>> {
+    async fn check_out(&self) -> Result<MySqlConnection, Report<MySqlWriteError>> {
         self.connection().await
     }
 }
@@ -443,12 +452,14 @@ impl MySqlPool {
         })?;
         let pool = ConfiguredPool {
             driver: DriverPool::new(builder.pool_opts(policy.pool_options(constraints))),
+            places: StdArc::new(ClientPlaces::new(bounds.maximum())),
             timeout: operation_timeout,
             checkout: policy.checkout(operation_timeout),
         };
         let validation = async {
             let mut connection = pool.connection().await?;
             connection
+                .connection
                 .query_drop("SELECT 1")
                 .await
                 .change_context(MySqlWriteError::Validate)?;
@@ -477,15 +488,10 @@ impl MySqlPool {
 
     /// Borrow one connection, which returns to the pool when the borrow is dropped.
     pub async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
-        let connection = self
-            .pool
+        self.pool
             .connection()
             .await
-            .change_context(EmitterWriteError::NotInitialized { connector: MYSQL })?;
-        Ok(MySqlConnection {
-            connection,
-            timeout: self.pool.timeout,
-        })
+            .change_context(EmitterWriteError::NotInitialized { connector: MYSQL })
     }
 
     /// Preserve the URL's TLS policy while installing the explicitly declared files.
@@ -1859,6 +1865,7 @@ mod tests {
         let policy = MySqlPoolPolicy::read(&[]).expect("the declared defaults are valid");
         let pool = ConfiguredPool {
             driver: DriverPool::new(opts),
+            places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
             timeout: None,
             checkout: policy.checkout(None),
         };
@@ -1961,6 +1968,7 @@ mod tests {
             .expect("the address is a valid MySQL URL");
         let pool = ConfiguredPool {
             driver: DriverPool::new(opts),
+            places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
             timeout: None,
             checkout: MySqlPoolPolicy::read(&[])
                 .expect("the declared defaults are valid")

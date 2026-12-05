@@ -356,7 +356,7 @@ impl Runtime {
     }
 
     /// Receive and verify exactly a described generation. When publication replaced it before
-    /// opening, re-describe within the opening attempt's original deadline. Return the envelope
+    /// opening, re-describe and open the replacement while the owner lives. Return the envelope
     /// actually verified so a retained read never caches new contents under a preceding identity.
     #[cfg_attr(
         nervix_lint,

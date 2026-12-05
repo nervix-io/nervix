@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn credentials_preparation_uses_the_node_filesystem_class_and_releases_its_bytes() {
+    async fn credentials_preparation_runs_one_ordinary_blocking_call_and_releases_its_bytes() {
         let executor = nervix_execution::Executor::default();
         let before = executor.ordinary_blocking().submitted;
         let path = concat!(
