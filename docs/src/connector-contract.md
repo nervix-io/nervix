@@ -3336,8 +3336,10 @@ injector's stall, replaces the connector's failure and with it the records lost 
 
 The host calls `close` only after it has received the terminal finish outcome, or after an ending
 without a finish deadline has been explicitly reported unfinished. Close ends the exact instance
-and marks it unready. The host bounds close by the existing task shutdown grace. A failed or
-expired stop drain retains the running instance; it does not close or replace its staged work.
+and marks it unready. It ends only what the connector holds, and any transport work it does
+ends within its client's own declared deadlines, so the host waits for it with no limit of its
+own. A failed or expired stop drain retains the running instance; it does not close or replace its
+staged work.
 
 
 Every emitter implements `finish`, and no emitter inherits a default. A publish reports a record
@@ -3363,10 +3365,12 @@ The host calls `finish` once the emitter will publish nothing more through the e
 the emitter's buffer, publishes and commits everything it holds, and then finishes the emitter by the
 stop's own deadline; an alteration, placement move or ownership handoff that replaces the emitter
 stops it this way. A failed finish fails that stop, so the emitter keeps running and the stop can be
-asked again. The host bounds the buffer drain by the stop deadline. It gives `finish` that same
-deadline, then uses half of the task supervisor's existing response grace to receive the finish's
-outcome and leaves the other half to deliver the stop answer. A finish that does not answer in that
-window fails with a stop deadline error. This reporting grace gives no emitter more time to send.
+asked again. The host bounds the buffer drain by the stop deadline and gives `finish` that same
+deadline, by which the emitter answers. The host waits for that answer with no limit of its own and
+judges it against the deadline: a finish that reports success only after it fails the stop with a
+stop deadline error, and one that reports its own failure keeps that failure and its count however
+late it answers. Either retains the running instance, as a failed finish does. Waiting gives no
+emitter more time to send.
 
 Terminal teardown of a domain execution, when the domain stops, its execution is
 rebuilt or the node shuts down, ends the emitter task wherever it is, including in the middle of a

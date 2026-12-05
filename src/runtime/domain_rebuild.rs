@@ -297,7 +297,12 @@ impl Runtime {
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
-        Box::pin(self.stop_domain_ingestors(domain, self.domain_route_stop(domain))).await;
+        Box::pin(self.stop_domain_ingestors(
+            domain,
+            self.domain_route_stop(domain),
+            self.graceful_task_stop(),
+        ))
+        .await;
         // What the replaced inputs leave at their brokers is retired here, best-effort: what an
         // MQTT instance owes its session the cluster committed with the change, and the instance
         // that starts next pays it wherever it runs. Nothing here fails the rebuild. The inputs retire at once, because the previous

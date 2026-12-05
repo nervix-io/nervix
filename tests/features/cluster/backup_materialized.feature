@@ -306,7 +306,7 @@ Feature: Materialized backup and archived lifecycle resumption
       | 3            | 1             |
 
   @stopped_checkpoint_writes @deloxide_stress_restore @long_running
-  Scenario Outline: A stopped cut taken as soon as STOP returns holds the materialized relay whose last write outlasts the stop grace
+  Scenario Outline: A stopped cut taken as soon as STOP returns holds the materialized relay whose last write is slow
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

@@ -1454,8 +1454,13 @@ impl TransportState {
                 _ = sleep(self.options.retry_delay(backoff)) => {}
                 _ = slot.redial.notified() => {}
             }
-            backoff = backoff
-                .checked_mul(2)
+            let doubled = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "the redial backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                backoff.checked_mul(2)
+            );
+            backoff = doubled
                 .unwrap_or(self.options.max_reconnect_backoff)
                 .min(self.options.max_reconnect_backoff);
         }

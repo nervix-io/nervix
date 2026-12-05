@@ -148,8 +148,8 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
         held().is_empty(),
         "a retired unit withdraws the holdings it published"
     );
-    task.stop(crate::runtime::TaskStopWait::Teardown {
-        grace: Duration::from_secs(1),
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
     })
     .await
     .expect("relay state task should stop");
@@ -377,8 +377,8 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     ));
     holder
         .task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .assured("the state task stops");
