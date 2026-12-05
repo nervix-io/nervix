@@ -283,11 +283,8 @@ Feature: Pulsar clients authenticate to their broker
       | 1            |
       | 3            |
 
-  # Nothing answers the connection while the endpoint is paused, so the domain's start fails on the
-  # node that runs the ingestor. Which node that is decides what START itself reports, so the
-  # scenario accepts its outcome and observes the subscription instead: what brings the ingestor up
-  # is the node's own retry of the start, without a further statement.
-  Scenario Outline: A Pulsar ingestor whose broker is away when its domain starts joins once the broker returns
+  @pulsar_offline_start @deloxide_stress
+  Scenario Outline: START succeeds while a new Pulsar subscription waits for its broker
     Given Pulsar is running
     And a stallable Pulsar endpoint is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -305,7 +302,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC INGESTOR returning
         FROM pulsar_ingress TOPIC 'returning_{{test_id}}'
-          SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT LATEST TYPE SHARED
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
@@ -313,20 +310,39 @@ Feature: Pulsar clients authenticate to their broker
           UNPARAMETRIZED
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     And the stallable endpoint "pulsar" is paused
-    # While a node cannot start the ingestor, START keeps its client waiting and the node keeps
-    # trying. START answers once the domain runs on every node, or with the failure of the node that
-    # serves it, so its outcome depends on where the ingestor runs.
-    And these Plexus commands begin executing in the background
+    And these Plexus commands are executed on the active session
       """
       START;
       """
-    # A second connection means the ingestor's first attempt ended while the broker was away.
-    Then the stallable endpoint "pulsar" eventually accepts 2 connections
-    When the stallable endpoint "pulsar" is resumed
+    Then within "45s" DESCRIBE INGESTOR "returning" on the leader node contains
+      """
+      transient error: timeout connecting to the Pulsar server
+      """
+    When Pulsar message is published to topic "returning_{{test_id}}"
+      """
+      {"user_id":41}
+      """
+    And the stallable endpoint "pulsar" is resumed
     Then within "120s" Pulsar subscription "returning_{{test_id}}" of topic "returning_{{test_id}}" has 1 consumer
-    And within "120s" the background Plexus execution reaches a terminal outcome
+    When Pulsar message is published to topic "returning_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
+    And the relay subscription does not receive a payload containing fragments within "2s"
+      """
+      "user_id":41
+      """
+    And within "30s" DESCRIBE INGESTOR "returning" on the leader node contains
+      """
+      transient error: -
+      """
 
     Examples:
       | cluster_size |
