@@ -152,7 +152,7 @@ fn inheritance(value: Option<&Inheritance>) -> InheritDraft {
     }
 }
 
-fn route_branch(value: Option<&RouteParametrization>) -> RouteParametrizationDraft {
+fn route_parametrization(value: Option<&RouteParametrization>) -> RouteParametrizationDraft {
     match value {
         None => RouteParametrizationDraft::Unselected,
         Some(RouteParametrization::Unparametrized) => RouteParametrizationDraft::Unparametrized,
@@ -228,7 +228,7 @@ fn route(value: &ProcessorOutput) -> IngestRouteDraft {
         assignments: assignments(&construction.assignments),
         where_clause: optional_expression(&construction.where_clause),
         invocations,
-        parametrization: route_branch(value.parametrization.as_ref()),
+        parametrization: route_parametrization(value.parametrization.as_ref()),
         flush: flush(value.flush_policy.as_ref()),
         error_arms: error_arms(&value.error_arms),
     }

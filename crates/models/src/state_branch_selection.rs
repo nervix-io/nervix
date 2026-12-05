@@ -180,7 +180,7 @@ mod tests {
     fn tenant_branch() -> ResolvedParametrization {
         ResolvedParametrization::parametrized(
             ParametrizerName::parse("by_tenant")
-                .assured("the test name satisfies the branch name grammar"),
+                .assured("the test name satisfies the parametrizer name grammar"),
             CreateSchema {
                 labels: Default::default(),
                 name: SchemaName::parse("tenant_key")

@@ -125,7 +125,7 @@ impl<'a> ConfiguredQuery<'a> {
                     RelayQuestion::ProcessorInput { first }
                 });
             }
-            ChoiceTarget::ProcessorInputBranchRelay => {
+            ChoiceTarget::ProcessorInputParametrizationRelay => {
                 return Self::processor_relays(request.dependencies(), |source| {
                     RelayQuestion::ProcessorBranch { source }
                 });
@@ -299,7 +299,7 @@ impl<'a> ConfiguredQuery<'a> {
     }
 
     /// A generator's materialized relays: the domain alone asks for unparametrized ones, and the
-    /// domain followed by a branch for ones parametrized by exactly that branch.
+    /// domain followed by a parametrizer for ones parametrized by exactly that parametrizer.
     fn generator_materialized_relays(dependencies: &'a [ChoiceSelection]) -> Option<Self> {
         match dependencies {
             [
@@ -931,7 +931,7 @@ impl ModelCandidate {
             parametrizer.schema, parametrizer.ttl
         );
         if let Some(eviction) = &parametrizer.eviction {
-            detail.push_str(&format!(" · at most {} instances", eviction.max_branches()));
+            detail.push_str(&format!(" · at most {} branches", eviction.max_branches()));
         }
         let node = NodeRef::new(ModelKind::Parametrizer, &parametrizer.name);
         Self::new(
@@ -1037,13 +1037,13 @@ mod tests {
         })
     }
 
-    fn branch(
+    fn parametrizer(
         name: &str,
         eviction: Option<ParametrizerEviction>,
     ) -> Model<RequestedResourceVersion> {
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
-            name: ParametrizerName::parse(name).assured("the test branch names are valid"),
+            name: ParametrizerName::parse(name).assured("the test parametrizer names are valid"),
             schema: SchemaName::parse("tenant_key").assured("the test schema name is valid"),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
@@ -1052,7 +1052,8 @@ mod tests {
     }
 
     fn configuration() -> ConfiguredChoices {
-        let tenant = ParametrizerName::parse("by_tenant").assured("the test branch name is valid");
+        let tenant =
+            ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid");
         ConfiguredChoices::new(
             domain(),
             vec![
@@ -1068,8 +1069,8 @@ mod tests {
                         field("placed_at", ParseAsType::Datetime, false, false),
                     ],
                 ),
-                branch("by_tenant", None),
-                branch(
+                parametrizer("by_tenant", None),
+                parametrizer(
                     "bounded_tenants",
                     Some(ParametrizerEviction::Lru {
                         max_branches: NonZeroU64::new(3).assured("three is nonzero"),
@@ -1216,7 +1217,7 @@ mod tests {
                 "other_record",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
+            parametrizer("by_tenant", None),
             relay(
                 "input",
                 "order_record",
@@ -1270,7 +1271,7 @@ mod tests {
                 vec!["input", "same_contract"],
             ),
             (
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 ConfiguredQuestion::CompatibleRelays(RelayQuestion::ProcessorBranch {
                     source: relay_name("input"),
                 }),
@@ -1328,8 +1329,8 @@ mod tests {
                 "notification",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
-            branch("by_region", None),
+            parametrizer("by_tenant", None),
+            parametrizer("by_region", None),
             relay(
                 "tenant_state",
                 "notification",
@@ -1367,7 +1368,7 @@ mod tests {
             ResourceVersionStatus::default(),
             Vec::new(),
         );
-        let branch_ref = NodeRef::new(ModelKind::Parametrizer, &tenant);
+        let parametrizer_ref = NodeRef::new(ModelKind::Parametrizer, &tenant);
         /// One generator lookup: the dependencies it sends, the question they ask, and the relays
         /// that question offers.
         struct Case {
@@ -1391,7 +1392,7 @@ mod tests {
                         value: ChoiceValue::Domain(domain()),
                     },
                     ChoiceSelection {
-                        value: ChoiceValue::Model(branch_ref.clone()),
+                        value: ChoiceValue::Model(parametrizer_ref.clone()),
                     },
                 ],
                 question: ConfiguredQuestion::CompatibleRelays(
@@ -1658,12 +1659,12 @@ mod tests {
             relays.choices[0].presentation.detail.as_deref(),
             Some("schema order_record · unparametrized")
         );
-        let branches = configuration()
+        let parametrizers = configuration()
             .resolve(&ConfiguredQuestion::Parametrizers, "")
-            .assured("branches resolve");
+            .assured("parametrizers resolve");
         assert_eq!(
-            branches.choices[0].presentation.detail.as_deref(),
-            Some("key schema tenant_key · TTL 5m · at most 3 instances")
+            parametrizers.choices[0].presentation.detail.as_deref(),
+            Some("key schema tenant_key · TTL 5m · at most 3 branches")
         );
         let schemas = configuration()
             .resolve(&ConfiguredQuestion::Schemas, "")
@@ -2164,7 +2165,7 @@ mod tests {
         ] {
             assert!(
                 labels(&question, "").is_empty(),
-                "a target must accept every input's branch"
+                "a target must accept every input's parametrization"
             );
         }
         let missing = configuration().resolve(

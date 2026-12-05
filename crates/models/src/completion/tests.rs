@@ -15,12 +15,14 @@ fn relay_name(name: &str) -> RelayName {
 }
 
 fn parametrizer_name(name: &str) -> ParametrizerName {
-    ParametrizerName::parse(name).assured("the test names a valid branch")
+    ParametrizerName::parse(name).assured("the test names a valid parametrizer")
 }
 
-fn relay(name: &str, schema: &str, branch: Option<&str>, materialized: bool) -> CreateRelay {
-    let parametrization = match branch {
-        Some(branch) => RelayParametrization::parametrized_by(parametrizer_name(branch)),
+fn relay(name: &str, schema: &str, parametrizer: Option<&str>, materialized: bool) -> CreateRelay {
+    let parametrization = match parametrizer {
+        Some(parametrizer) => {
+            RelayParametrization::parametrized_by(parametrizer_name(parametrizer))
+        }
         None => RelayParametrization::unparametrized(),
     };
     let materialized_state = if materialized {
@@ -241,7 +243,8 @@ fn a_generator_state_admits_what_its_form_offers_on_some_branch() {
     assert_eq!(
         relays.admitted(&RelayQuestion::GeneratorState),
         on_some_branch,
-        "the generator's branch follows its relay, so any branch its form could choose counts"
+        "the generator's parametrization follows its relay, so any parametrization its form could \
+         choose counts"
     );
 }
 

@@ -1,6 +1,6 @@
 @inherited_partitions
-Feature: Branches inherit their external producers' partitions
-  An inherited branch keeps the external partition as its routing provenance. Readers that follow
+Feature: Parametrizers inherit their external producers' partitions
+  A parametrizer with inherited partitions keeps the external partition as its routing provenance. Readers that follow
   partitions are placed with the corresponding relay partition, including after topology changes.
 
   Scenario Outline: An inherited partition declaration keeps its canonical form across restart

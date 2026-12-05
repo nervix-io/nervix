@@ -162,7 +162,7 @@ fn row_views_borrow_from_the_frame() {
 fn unparametrized_schema(fields: Vec<SchemaField>) -> RowSchema {
     RowSchema {
         fields,
-        branch: None,
+        parametrization: None,
     }
 }
 
@@ -228,9 +228,9 @@ fn branch_identity_must_match_the_schema() {
         .assured("an unparametrized batch follows an unparametrized schema");
 
     let parametrized = RowSchema {
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
-                .assured("a branch with a key field"),
+                .assured("a parametrization with a key field"),
         ),
         ..unparametrized.clone()
     };
@@ -260,7 +260,7 @@ fn branch_identity_must_match_the_schema() {
     );
 
     let redacted_key = RowSchema {
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(
                 name("tenants"),
                 vec![SchemaField {
@@ -268,7 +268,7 @@ fn branch_identity_must_match_the_schema() {
                     ..field("tenant", ParseAsType::String)
                 }],
             )
-            .assured("a branch with a key field"),
+            .assured("a parametrization with a key field"),
         ),
         ..unparametrized
     };
@@ -813,7 +813,7 @@ fn schema_reply(
         },
     );
     let fields = builder.create_vector(&[field]);
-    let branch = branch_fields.map(|count| {
+    let parametrization = branch_fields.map(|count| {
         let branch_name = builder.create_string("tenants");
         let key_fields = builder.create_vector(&vec![field; count]);
         wire::RowParametrization::create(
@@ -828,7 +828,7 @@ fn schema_reply(
         &mut builder,
         &wire::RowSchemaArgs {
             fields: Some(fields),
-            branch,
+            parametrization,
         },
     );
     let handle_name = builder.create_string("live");
@@ -973,14 +973,14 @@ fn display_schema(parametrized: bool) -> RowSchema {
         optional: false,
         sensitive: false,
     };
-    let branch = RowParametrization::new(
+    let parametrization = RowParametrization::new(
         name("tenants"),
         vec![
             field("tenant", ParseAsType::String),
             field("region", ParseAsType::U16),
         ],
     )
-    .assured("the display branch has key fields");
+    .assured("the display parametrization has key fields");
     RowSchema {
         fields: vec![
             field("user_id", ParseAsType::U32),
@@ -1001,7 +1001,7 @@ fn display_schema(parametrized: bool) -> RowSchema {
                 },
             ),
         ],
-        branch: parametrized.then_some(branch),
+        parametrization: parametrized.then_some(parametrization),
     }
 }
 

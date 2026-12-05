@@ -2053,7 +2053,7 @@ async fn deliver_processor_node_input(
         ..
     } = *context;
     let Some(task) = state.live() else {
-        // The key was released to the unit its branch's partition count places it in, which
+        // The key was released to the unit its parametrizer's partition count places it in, which
         // receives its input from here on; input that still reaches this unit is refused, and
         // its source sends it again.
         for ack in batch.acks.iter() {
@@ -2116,7 +2116,7 @@ async fn deliver_processor_node_input(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "one concrete processor branch installs its clock, routing and task handles"
+        reason = "one processor branch installs its clock, routing and task handles"
     )
 )]
 pub(super) async fn spawn_processor_branch_task(
@@ -2142,7 +2142,7 @@ pub(super) async fn spawn_processor_branch_task(
     Ok(branch.start(pending_materialized))
 }
 
-/// A concrete processor branch built from its plan and not started yet.
+/// A processor branch built from its plan and not started yet.
 ///
 /// Building a branch opens its retained state and can fail; starting it cannot. A restore builds
 /// every branch it installs before it starts any, so a failed attempt leaves nothing running.
@@ -2158,7 +2158,7 @@ impl PreparedProcessorBranch {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete processor branch opens its retained state and binds its clock"
+            reason = "one processor branch opens its retained state and binds its clock"
         )
     )]
     pub(super) async fn prepare(
@@ -2226,10 +2226,7 @@ impl PreparedProcessorBranch {
     /// Start the branch's task with the input still pending for it.
     #[cfg_attr(
         nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one concrete processor branch installs its task handles"
-        )
+        nervix::context(lifecycle, reason = "one processor branch installs its task handles")
     )]
     pub(super) fn start(
         self,

@@ -18,7 +18,7 @@ fn card(id: &str) -> LayoutItem<String, String> {
         width: 176,
         height: 64,
         relay: false,
-        branch: None,
+        group: None,
     }
 }
 
@@ -28,12 +28,12 @@ fn pill(id: &str) -> LayoutItem<String, String> {
         width: 96,
         height: 26,
         relay: true,
-        branch: None,
+        group: None,
     }
 }
 
-fn in_group(mut item: LayoutItem<String, String>, branch: &str) -> LayoutItem<String, String> {
-    item.branch = Some(branch.to_string());
+fn in_group(mut item: LayoutItem<String, String>, group: &str) -> LayoutItem<String, String> {
+    item.group = Some(group.to_string());
     item
 }
 
@@ -351,7 +351,7 @@ fn branch_group_bands_hold_members_and_nothing_else() {
     let group = layout
         .groups
         .iter()
-        .find(|group| group.branch == "by_tenant")
+        .find(|group| group.group == "by_tenant")
         .expect("branch group must be drawn");
     for (id, rect) in &layout.items {
         let member = id == "relay:parametrized" || id == "junction:split";
@@ -391,12 +391,12 @@ fn interleaved_branch_groups_keep_their_members_together() {
     for group in &layout.groups {
         for item in &items {
             let rect = layout.items[&item.id];
-            let member = item.branch.as_ref() == Some(&group.branch);
+            let member = item.group.as_ref() == Some(&group.group);
             let inside = group.bands.iter().any(|band| band.intersects(&rect));
             assert_eq!(
                 inside, member,
                 "{} containment in {} must match membership",
-                item.id, group.branch
+                item.id, group.group
             );
         }
     }
@@ -490,7 +490,7 @@ fn items_sharing_a_name_across_kinds_keep_their_own_places() {
         width: 176,
         height: 64,
         relay: kind == Kind::Relay,
-        branch: None,
+        group: None,
     };
     let link = |source: (Kind, &'static str), target: (Kind, &'static str), kind| LayoutEdge {
         id: (source, target, kind),

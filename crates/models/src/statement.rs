@@ -1513,7 +1513,7 @@ impl Model {
 
     /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
     /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// branch's partition count moves that state between the model's units.
+    /// parametrizer's partition count moves that state between the model's units.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_) | Self::WindowProcessor(_) | Self::WasmProcessor(_) => true,
@@ -2071,14 +2071,14 @@ pub struct AlterParametrizer {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum AlterParametrizerOperation {
-    /// `SET PARTITIONS n`: begins the branch's next partition epoch, on a running domain as on a
+    /// `SET PARTITIONS n`: begins the parametrizer's next partition epoch, on a running domain as on a
     /// stopped one. Keys the previous count placed elsewhere move to their new partition when
     /// their next record reaches it.
     SetPartitions { partitions: ParametrizerPartitions },
 }
 
 impl AlterParametrizer {
-    /// Whether this alteration changes the branch's partition count, which begins a new partition
+    /// Whether this alteration changes the parametrizer's partition count, which begins a new partition
     /// epoch.
     pub fn sets_partitions(&self) -> bool {
         self.operations

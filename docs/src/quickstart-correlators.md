@@ -6,7 +6,7 @@ or a deadline passes. There is no ambiguous default input — a correlator has e
 `RIGHT` sides, and every expression reads through the `left.` and `right.` scopes.
 
 Branch identity is node-wide here too: the left relays, right relays, output relays, and timeout
-targets must all share the correlator's exact branch. This one is fully unparametrized, joining the
+targets must all share the correlator's exact parametrization. This one is fully unparametrized, joining the
 Kafka-fed `orders` relay with a new payments feed.
 
 ## The Payments Feed

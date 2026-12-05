@@ -1,7 +1,7 @@
 //! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
+//! - **Owns.** Shared compiled processor artifacts and the state of one processor branch.
 //! - **Depends on.** Typed processor plans, execution units, Arrow and the execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or control-plane placement decisions.
 

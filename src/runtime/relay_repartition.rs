@@ -1,4 +1,4 @@
-//! Replacing a relay's boundary services when its branch's partition count changes.
+//! Replacing a relay's boundary services when its parametrizer's partition count changes.
 //!
 //! Layer: data plane.
 //!
@@ -98,7 +98,7 @@ impl<'a> InstalledRegistrations<'a> {
 }
 
 impl Runtime {
-    /// Gives every relay whose branch's partition count `revision` changes new boundary services
+    /// Gives every relay whose parametrizer's partition count `revision` changes new boundary services
     /// for the new count, and returns those relays. The swap's gate holds every producer and
     /// consumer of them; the swap replaces those entities next, and they register with the new
     /// services.

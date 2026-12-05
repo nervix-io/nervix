@@ -87,7 +87,7 @@ schema. See [Streams And State](relay.md).
 CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
-`UNPARAMETRIZED` means one shared stream. [Parametrized Processing](./quickstart-branched-processing.md)
+`UNPARAMETRIZED` means one shared stream. [Parametrized Processing](./quickstart-parametrized-processing.md)
 introduces the alternative.
 
 ## Declare The External Connections

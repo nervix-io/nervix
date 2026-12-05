@@ -208,7 +208,7 @@ impl UnitHoldingsPublication {
         self.runtime
             .inner
             .metrics
-            .observe_branch_partition_key_claimed(
+            .observe_parametrizer_partition_key_claimed(
                 &self.unit.entity.domain,
                 parametrizer,
                 dispatcher
@@ -255,7 +255,7 @@ impl Runtime {
             .checked_sub(before)
             .assured("two counts below 2^63 differ by less than 2^63");
         let dispatcher = self.inner.remote_dispatcher.load();
-        self.inner.metrics.add_branch_partition_keys_pending(
+        self.inner.metrics.add_parametrizer_partition_keys_pending(
             domain,
             parametrizer,
             dispatcher
@@ -275,20 +275,20 @@ impl Runtime {
         let node = dispatcher
             .as_deref()
             .map(super::RemoteDispatcher::local_node_id);
-        let mut branches = std::collections::BTreeSet::new();
+        let mut parametrizers = std::collections::BTreeSet::new();
         for relay in revision.activation.relays.values() {
-            if let Some(branch) = relay.parametrization.parametrizer() {
-                branches.insert(branch);
+            if let Some(parametrizer) = relay.parametrization.parametrizer() {
+                parametrizers.insert(parametrizer);
             }
         }
-        for branch in branches {
-            let epoch = match revision.partition_epochs.get(branch) {
+        for parametrizer in parametrizers {
+            let epoch = match revision.partition_epochs.get(parametrizer) {
                 Some(epoch) => epoch.number,
                 None => PartitionEpochNumber::FIRST,
             };
             self.inner
                 .metrics
-                .set_branch_partition_epoch(domain, branch, node, epoch);
+                .set_parametrizer_partition_epoch(domain, parametrizer, node, epoch);
         }
     }
 }

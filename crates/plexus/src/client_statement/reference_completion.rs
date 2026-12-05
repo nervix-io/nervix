@@ -173,7 +173,7 @@ impl NamedRelays {
                     Some(first) => Some(RelayQuestion::ProcessorInput {
                         first: first.clone(),
                     }),
-                    // A correlator's branch covers both sides, so the first right relay keeps the
+                    // A correlator's parametrization covers both sides, so the first right relay keeps the
                     // parametrization of the first left one.
                     None => Some(RelayQuestion::ProcessorBranch {
                         source: left.first()?.clone(),
@@ -214,7 +214,7 @@ impl NamedRelays {
             }
             (RelayRole::Error, Self::Ingestor) => Some(RelayQuestion::OnBranch(None)),
             // Validation accepts a timeout relay with any schema that provides the fields of its
-            // side's records, which no question decides, so only the correlator's branch narrows it.
+            // side's records, which no question decides, so only the correlator's parametrization narrows it.
             (RelayRole::LeftTimeout, Self::Correlator { left, .. }) => {
                 Some(RelayQuestion::ProcessorBranch {
                     source: left.first()?.clone(),
@@ -394,7 +394,7 @@ mod tests {
             "CREATE CORRELATOR pairs LEFT FROM readings, ",
             side("readings"),
         );
-        // A correlator's branch is node-wide, so its first right relay keeps the left one's.
+        // A correlator's parametrization is node-wide, so its first right relay keeps the left one's.
         assert_relay_question(
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM ",
             RelayQuestion::ProcessorBranch {
@@ -406,7 +406,7 @@ mod tests {
             side("labels"),
         );
         // Validation accepts a timeout relay with any schema the side's records satisfy, so only
-        // the correlator's branch narrows it here.
+        // the correlator's parametrization narrows it here.
         let branch = |name: &str| RelayQuestion::ProcessorBranch {
             source: relay(name),
         };

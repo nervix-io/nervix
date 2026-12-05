@@ -862,7 +862,7 @@ pub struct DomainDrainStatusResponse {
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntityGatePurpose {
     ModelAlteration,
-    /// A change of a branch's partition count. It gates and holds its entities as a model
+    /// A change of a parametrizer's partition count. It gates and holds its entities as a model
     /// alteration does, while every processor unit hands its branches to its next supervisor in
     /// place, so the shares and messages a unit keeps parked travel with them, as in an ownership
     /// handoff.

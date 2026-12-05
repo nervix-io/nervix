@@ -414,7 +414,7 @@ key or ordering expression that does not compile against the input schema, or a 
 read, inline while the draft stays editable. [Deduplicator](processors.md#deduplicator) and
 [Reorderer](processors.md#reorderer) describe the keyspace, ordering, and holding-time semantics.
 
-A window processor form follows the same branch, input, state, and relay rules. It edits its `WIDTH`
+A window processor form follows the same parametrization, input, state, and relay rules. It edits its `WIDTH`
 and `STEP`, each as a message count, a duration, or both, and an optional `MAX STATE SIZE` that caps
 the state of each branch with a byte size such as `1MiB`. Its routes are set-only and emit on the
 window's cadence, so the form offers no inheritance, invocation, or flush policy, and each route
@@ -440,14 +440,14 @@ editable. [Window processor](processors.md#window-processor) and [Correlator](pr
 describe the aggregate, cadence, matching, and timeout semantics.
 
 A generator form reads no input relays, so it has no input list, acknowledgement mode, node filter,
-or materialized dependencies. It chooses its exact unparametrized or named branch, then its
-materialized relay: the session offers only relays with materialized state on exactly that branch,
-through the generator-materialized-relay choice, and a changed branch or domain requires the relay
-again. `EACH` is a domain-clock period such as `100ms`, read as the language reads it; the first
+or materialized dependencies. It chooses whether it is unparametrized or which parametrizer it
+uses, then its materialized relay: the session offers only relays with materialized state under
+exactly that parametrization, through the generator-materialized-relay choice, and a changed
+parametrization or domain requires the relay again. `EACH` is a domain-clock period such as `100ms`, read as the language reads it; the first
 occurrence is immediate and later ones keep that schedule. Its set-only routes are offered relays
-with the materialized relay's branch, require at least one output assignment and an explicit
+with the materialized relay's parametrization, require at least one output assignment and an explicit
 flush policy, and insert the materialized relay's fields as `relay_state.<relay>.<field>` and, for
-a named branch, the key's fields as `branch.<field>` into the last assignment. No picker offers a
+a parametrized generator, the key's fields as `branch.<field>` into the last assignment. No picker offers a
 live input, which a generator does not have; the registry reports such a scope inline while the
 draft stays editable.
 
@@ -467,8 +467,8 @@ fields, and never offer the live input. The model file is read when the inferenc
 a missing or unreadable file, like a mapping the model rejects, is reported inline while the
 draft, its tensors included, stays editable.
 
-A WASM processor form follows the same branch, input, filter, acknowledgement, state and relay
-rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a
+A WASM processor form follows the same parametrization, input, filter, acknowledgement, state and
+relay rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a
 positive whole number of fuel units, `MAX MEMORY` a positive byte size such as `64MiB`, and
 `MAX TABLE ELEMENTS` a whole number of table slots, zero for a guest without a table; all three are
 required. `ON REJECTED STATE` starts at `PRESERVE`, and the form states the consequence of each
@@ -485,8 +485,8 @@ the cadence, tensor, state and guest semantics.
 
 An emitter form starts with its connector and entity, then selects the configured client or the
 schema a client consumer publishes. Its searchable input list preserves written order and offers
-additional relays with the same payload schema; those relays may have different branch
-declarations. Input predicates, optional collection bounds and attachment are explicit controls.
+additional relays with the same payload schema; those relays may have different
+parametrizations. Input predicates, optional collection bounds and attachment are explicit controls.
 The form offers the publishing modes, envelope clauses, properties and batching choices declared
 by that entity. Acknowledged broker and client modes require a sequential or bounded parallel
 window and an acknowledgement timeout; every mode requires its retry policy. Database emitters
@@ -575,16 +575,17 @@ When traffic is flowing, each edge carries its own rate, with the full messages,
 per second on hover, and a pulse travelling along the edge. Where a node declares several routes to
 the same relay they are drawn as one edge, and hovering reports how many routes it stands for.
 
-Branch groups are drawn as a tinted region with a stacked outline around the part of the graph that
-runs per branch, containing exactly the items that run per branch and nothing else. Regions of
-different branches never touch, even where they share a column. The region is
-headed with the branch name, its key fields, and how many branches are currently live; the
+Parametrizer groups are drawn as a tinted region with a stacked outline around the part of the
+graph that runs per branch of one parametrizer, containing exactly the items that run per branch
+and nothing else. Regions of different parametrizers never touch, even where they share a column.
+The region is headed with the parametrizer name, its key fields, and how many branches are
+currently live; the
 outline thickens with that count. The count comes from the per-branch statistics of the graph
 snapshot, which name each branch by the lowercase hexadecimal fingerprint of its key, so a
 snapshot never carries key values a branch schema may declare `SENSITIVE`. The ingestors and
-reingestors that construct the branch, and the emitters and reingestors that collapse it, sit on
-the region's border rather than inside it. Clicking the header opens the branch's key schema and
-its live instances.
+reingestors that construct its branches, and the emitters and reingestors that collapse them, sit
+on the region's border rather than inside it. Clicking the header opens the parametrizer's key
+schema and its live branches.
 
 The toolbar controls framing. Search highlights matching items, dims the rest, and brings the
 matches into view; the zoom buttons step in tens and `Ctrl`/`Cmd` with the scroll wheel is

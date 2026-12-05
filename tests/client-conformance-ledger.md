@@ -100,7 +100,7 @@ runtime and held to one expected report:
 - An operation: `SHOW CREATE RELAY` completes.
 - An error: a malformed statement fails with one diagnostic at the exact source span.
 - The schema a subscription announces: every field's name, type, nullability and sensitivity, the
-  declared branch and its key fields.
+  parametrizer and its key fields.
 - Typed rows from two interleaved branches: every integer width at both extremes, 64-bit
   values on both sides of the JavaScript safe-integer boundary, an absent and a present-zero optional
   value, multi-byte text with an embedded NUL, bytes that are not UTF-8, empty text and bytes,
@@ -170,7 +170,7 @@ they are checked rather than printed.
 `A <runtime> client publishes typed batches through a client ingestor and acknowledges their output
 through a client emitter` runs every binding host, the C ABI in process, C, C++, Python, Java and
 Ruby, against a one- and a three-node cluster, through a TCP forwarder in front of `node-1`. The
-client ingestor branches its rows by tenant, and the client emitter inherits every field, adds an
+client ingestor parametrizes its rows by tenant, and the client emitter inherits every field, adds an
 `echo` of the identifier and leaks the sensitive one, under a sequential window of one attempt.
 Every probe prints the same report:
 

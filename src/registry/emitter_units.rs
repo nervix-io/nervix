@@ -29,7 +29,7 @@ pub(crate) enum EmitterInstancingError {
     SingleInstance(SingleInstanceRefusal),
     #[error("INSTANCES {count} cannot be represented as execution units on this target")]
     UnaddressableCount { count: NonZeroU64 },
-    #[error("INSTANCES PER PARTITION requires input relays parametrized by one branch")]
+    #[error("INSTANCES PER PARTITION requires input relays parametrized by one parametrizer")]
     MissingPartitions,
     #[error(
         "INSTANCES requires every input relay to share one branch or all to be unparametrized; \

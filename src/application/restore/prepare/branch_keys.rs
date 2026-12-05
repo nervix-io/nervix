@@ -409,7 +409,7 @@ impl VerifiedArchive {
             let Some(PlacedNode { node, placement }) = scheduled.node(&entity) else {
                 continue;
             };
-            // A branch's partitions place an archived key in the unit the restored count gives it,
+            // A parametrizer's partitions place an archived key in the unit the restored count gives it,
             // whichever unit archived it, so every archived unit of such an entity is restored.
             if node.schema_fingerprint != schema
                 || (placement.unit(unit).is_none() && node.partition_parametrizer().is_none())
@@ -696,19 +696,19 @@ mod tests {
 
         source
             .admit(&tenant(StateValue::I32(4)))
-            .assured("a key of the first route's branch is admitted");
+            .assured("a key of the first route\'s parametrization is admitted");
         source
             .admit(&archived(&[(
                 "region",
                 StateValue::String("west".to_string()),
             )]))
-            .assured("a key of the second route's branch is admitted");
+            .assured("a key of the second route\'s parametrization is admitted");
         source
             .admit(&nervix_models::BranchKeyFields::Unparametrized)
             .assured("the unparametrized route's absent key is admitted");
         let foreign = source
             .admit(&archived(&[("zone", StateValue::I32(1))]))
-            .expect_err("a key of no route's branch is refused");
+            .expect_err("a key of no route\'s parametrization is refused");
         assert_eq!(
             foreign.to_string(),
             "it is a key of none of parametrizers 'by_region', 'by_tenant_shard'"

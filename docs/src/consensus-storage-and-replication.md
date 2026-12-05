@@ -640,7 +640,7 @@ an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms ea
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
 selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
-whose signaling data exists only on its WebSockets variant, the branch partition count every
+whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
 committed Models record for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:

@@ -122,7 +122,7 @@ Feature: Explicit emitter record keys and destination partitions
       | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
 
   @emitter_destinations
-  Scenario Outline: A broker destination follows each branch partition modulo its own count on <broker>
+  Scenario Outline: A broker destination follows each parametrizer partition modulo its own count on <broker>
     Given <broker> is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

@@ -85,7 +85,7 @@ impl IngestorInstancingCapability {
 }
 
 /// The intake units an instance-capable ingestor declares. Fixed counts retain their full-width
-/// positive count; the transport-partition form takes the constructed branch's partition count
+/// positive count; the transport-partition form takes the constructed parametrizer's partition count
 /// and deals the transport's partitions among its instances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IngestorInstances {

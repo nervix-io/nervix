@@ -239,13 +239,13 @@ impl ArrowCase {
             });
             branch_columns.push(array);
         }
-        let branch = if parametrized {
+        let parametrization = if parametrized {
             Some(
                 nervix_client_wire::RowParametrization::new(
-                    "by_tenant".parse().assured("a branch name"),
+                    "by_tenant".parse().assured("a parametrizer name"),
                     branch_fields.clone(),
                 )
-                .assured("a nonempty branch"),
+                .assured("a nonempty parametrization"),
             )
         } else {
             None
@@ -282,7 +282,10 @@ impl ArrowCase {
         let rows_per_frame = NonZeroUsize::new(arbitrary.entropy().count(2) + 1)
             .assured("one to three rows per frame");
         Self {
-            schema: nervix_client_wire::RowSchema { fields, branch },
+            schema: nervix_client_wire::RowSchema {
+                fields,
+                parametrization,
+            },
             batch,
             branches,
             branch_columns,
@@ -356,14 +359,12 @@ impl ArrowCase {
             assert_eq!(batch.len(), encoded.rows.get());
             for cells in batch.rows() {
                 let row = selected[position];
-                if let Some(branch) = &self.schema.branch {
+                if let Some(parametrization) = &self.schema.parametrization {
                     let key = batch.branch_key().assured("a branch is present");
-                    assert_eq!(key.len(), branch.fields().len());
+                    assert_eq!(key.len(), parametrization.fields().len());
                     for (index, array) in self.branch_columns.iter().enumerate() {
-                        let cell = key
-                            .get(index)
-                            .assured("every declared branch cell is present");
-                        if branch.fields()[index].sensitive {
+                        let cell = key.get(index).assured("every branch key cell is present");
+                        if parametrization.fields()[index].sensitive {
                             assert_eq!(cell, CellView::Redacted);
                         } else {
                             assert_arrow_cell(array.as_ref(), [0, 2, 0][row], cell);

@@ -1627,7 +1627,7 @@ polling and emitting alike:
 
 Kafka topic ingestors can construct [inherited branches](partitioning.md). With `OFFSET BY DOMAIN
 INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external partitions and is placed
-with the matching branch partition. Consumer-group readers using a fixed instance count still
+with the matching parametrizer partition. Consumer-group readers using a fixed instance count still
 inherit the native partition and route records to its owner.
 
 <!-- connector-matrix:ingest-kafka-topic:start -->
@@ -1891,7 +1891,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 Pulsar topic ingestors can construct [inherited branches](partitioning.md). With `INSTANCES PER
 TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's partition
-topics and is placed with the matching branch partition. Readers using a fixed count continue to
+topics and is placed with the matching parametrizer partition. Readers using a fixed count continue to
 route inherited keys to their branch owners.
 
 <!-- connector-matrix:ingest-pulsar-topic:start -->
@@ -4442,13 +4442,13 @@ own subscription and delivery guarantees.
 `INSTANCES PER TRANSPORT PARTITION` creates one instance per Nervix partition of the branch its
 routes construct, and deals the transport's partitions among them: transport partition `k` is read
 by instance `k mod n`. Every constructing route must target the same ordered key-field contract and
-partition count. Branch names and retention settings may differ. At least one route must construct
+partition count. Parametrizer names and retention settings may differ. At least one route must construct
 a branch; additional unparametrized routes do not define its partition structure. Instance `p` is
 colocated with partition `p` of every constructed relay. A branch with one partition places
 instance `0` with the relay's `Single` unit and deals it every transport partition. Into an
 [inherited branch](partitioning.md), instance `p` reads exactly the transport partitions of branch
 partition `p`, so no record crosses a node. Into a branch that divides its keys by fingerprint
-(`PARTITIONS n`), a transport partition still carries keys of every branch partition, and a record
+(`PARTITIONS n`), a transport partition still carries keys of every parametrizer partition, and a record
 travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only

@@ -136,7 +136,7 @@ fn check(bytes: &[u8]) {
     let parametrized = values.arbitrary.entropy().flag();
     let schema = RowSchema {
         fields,
-        branch: if parametrized {
+        parametrization: if parametrized {
             Some(
                 RowParametrization::new(name("by_tenant"), vec![field(0, ParseAsType::String)])
                     .assured("one branch field"),
@@ -210,7 +210,7 @@ fn check(bytes: &[u8]) {
         assert_eq!(
             batch
                 .branch_key()
-                .assured("branch remains present")
+                .assured("parametrization remains present")
                 .iter()
                 .collect::<Vec<_>>(),
             [CellView::String(&text)]

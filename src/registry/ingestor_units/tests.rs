@@ -69,12 +69,15 @@ fn graph(instances: IngestorInstances, parametrized: bool) -> super::super::grap
         Model::Ingestor(source),
     ];
     if parametrized {
-        let mut branch = branch_for_relay("events", "row");
-        let Model::Parametrizer(declaration) = &mut branch else {
-            unreachable!("the fixture declares a branch")
+        let mut parametrizer = parametrizer_for_relay("events", "row");
+        let Model::Parametrizer(declaration) = &mut parametrizer else {
+            unreachable!("the fixture declares a parametrizer")
         };
         declaration.partitions = ParametrizerPartitions::Direct(nonzero!(4u16));
-        models.extend([branch, relay_parametrized_by_relay_branch("events", "row")]);
+        models.extend([
+            parametrizer,
+            relay_parametrized_by_relay_parametrizer("events", "row"),
+        ]);
     } else {
         models.push(relay("events", "row"));
     }

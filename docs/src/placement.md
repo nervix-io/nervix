@@ -75,7 +75,7 @@ partitions with that emitter. That is the declared correspondence, and inspectio
 
 Validation uses the winning policy after rank resolution. A stronger `NEUTRAL` rule can therefore
 carve an inapplicable hop out of a broader requirement. A refusal names the hop and its class.
-Every candidate graph is checked, including changes to instancing, branch partitions, branch
+Every candidate graph is checked, including changes to instancing, parametrizer partitions, branch
 selection and routes. An alteration cannot silently invalidate an existing placement rule.
 
 ## Defining A Domain-Wide Rule

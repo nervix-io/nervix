@@ -18,7 +18,7 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a branch's partition transition retires once per partition epoch"
+        reason = "a parametrizer's partition transition retires once per partition epoch"
     )
 )]
 

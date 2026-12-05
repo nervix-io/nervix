@@ -312,12 +312,12 @@ archive; see [Restore Streams](#restore-streams).
   parametrized relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
   error relays use the unparametrized target. A branch-field lookup carries a domain followed by a
   parametrizer `Model` reference. Decoded and relay output fields
-  use the codec-field and relay-field targets above. Processor compatible-input, input-branch
+  use the codec-field and relay-field targets above. Processor compatible-input, input-parametrization
   output, and materialized-relay targets each carry a domain followed by the first input relay's
-  `Model` reference. The first requires the same named schema and branch, the second the same
-  branch, and the third a relay with materialized state in that branch. A junction's first input
-  uses the ingestor relay target for its selected branch; a reingestor's first input uses the
-  ordinary relay target. Reingestor routes that construct a different branch use the ingestor
+  `Model` reference. The first requires the same named schema and parametrization, the second
+  the same parametrization, and the third a relay with materialized state under that parametrization.
+  A junction's first input uses the ingestor relay target for its selected parametrization; a reingestor's first input uses the
+  ordinary relay target. Reingestor routes that construct a different parametrization use the ingestor
   relay and branch-field targets. A generator's materialized-relay target carries a domain alone
   for an unparametrized generator, or a domain followed by its parametrizer `Model` reference, and returns
   only relays with materialized state on exactly that parametrization; the generator's routes

@@ -5,9 +5,10 @@ Feature: CLI completion offers the codecs and relays a statement can accept
   to the same reference. A codec is offered where its clause uses it in a direction the codec
   supports, and a relay where it is compatible with the relays the statement has already named.
   The first input of a statement is compatible with every relay, because the clauses that would
-  narrow it come after it. A correlator's first right input keeps the branch its left inputs read,
-  and a generator's materialized relay needs materialized state on whichever branch follows it. A
-  correlator's timeout relay keeps the correlator's branch, and its schema only has to provide the
+  narrow it come after it. A correlator's first right input keeps the parametrization its left inputs
+  read, and a generator's materialized relay needs materialized state under whichever
+  parametrization follows it. A
+  correlator's timeout relay keeps the correlator's parametrization, and its schema only has to provide the
   fields of the side's records, which completion leaves to validation.
 
   Scenario Outline: Codec completion follows the direction its clause uses the codec in on <cluster_size> nodes

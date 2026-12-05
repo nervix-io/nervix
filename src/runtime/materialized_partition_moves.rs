@@ -63,7 +63,7 @@ pub(super) enum RelayStateCommand {
     PartitionKey(RowHolderRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(RowClaimProgress),
-    /// The partition transition of the relay's branch retired: every row lies in its partition, so
+    /// The partition transition of the relay's parametrizer retired: every row lies in its partition, so
     /// the unit stops claiming rows and applies the batches it parked.
     TransitionRetired,
 }
@@ -947,7 +947,7 @@ mod tests {
     fn transition() -> UnitPartitionTransition {
         UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
@@ -1011,7 +1011,7 @@ mod tests {
                 .assured("the test relay's assignment stays authoritative");
             let branches = state
                 .read()
-                .restored_branch_instances(Timestamp::from_unix_nanos(1));
+                .restored_branches(Timestamp::from_unix_nanos(1));
             let (commands, _command_rx) = mpsc::channel(1);
             let held = branches.snapshot_entries();
             let moves = MaterializedPartitionMoves::begin(

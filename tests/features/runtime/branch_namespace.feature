@@ -144,7 +144,7 @@ Feature: Branch namespace
           FLUSH IMMEDIATE;
       """
 
-  Scenario Outline: Reingestor branch mapping reads the current branch key
+  Scenario Outline: Reingestor parametrization reads the current branch key
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

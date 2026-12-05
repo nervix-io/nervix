@@ -40,13 +40,13 @@ pub(crate) enum IngestorInstancingError {
     #[error("{entity} INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN")]
     KafkaOffsets { entity: IngestorEntityKind },
     #[error(
-        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch partition \
-         structure"
+        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer \
+         partition structure"
     )]
     MissingConstruction,
     #[error(
-        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch partition \
-         structure; route to '{relay}' differs"
+        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer \
+         partition structure; route to '{relay}' differs"
     )]
     DifferentStructure { relay: RelayName },
 }

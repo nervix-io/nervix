@@ -1,4 +1,4 @@
-//! The control-plane side of a branch's partition transitions: answering a peer's claim, catalog
+//! The control-plane side of a parametrizer's partition transitions: answering a peer's claim, catalog
 //! and holdings requests, describing a branch's epoch, and retiring a transition once no unit holds
 //! a key outside its partition.
 //!
@@ -60,7 +60,7 @@ pub(in crate::application) enum TransitionHoldingsError {
 
 /// The holdings of every unit of a branch's keyed entities, summed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(in crate::application) struct BranchTransitionHoldings {
+pub(in crate::application) struct TransitionHoldings {
     pub(in crate::application) pending: u64,
     pub(in crate::application) claimed: u64,
 }
@@ -87,12 +87,12 @@ impl SessionServiceImpl {
 
     /// Reads the holdings of every unit of `branch`'s keyed entities in `scheduled`, from the node
     /// owning each, and sums them. Every unit must answer for the sum to count.
-    pub(in crate::application) async fn branch_transition_holdings(
+    pub(in crate::application) async fn transition_holdings(
         &self,
         scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
-    ) -> error_stack::Result<BranchTransitionHoldings, TransitionHoldingsError> {
+    ) -> error_stack::Result<TransitionHoldings, TransitionHoldingsError> {
         let mut expected = Self::keyed_units(scheduled, parametrizer);
         let mut owners = BTreeSet::new();
         for unit in &expected {
@@ -146,7 +146,7 @@ impl SessionServiceImpl {
                 }
             }
         }
-        let mut sum = BranchTransitionHoldings::default();
+        let mut sum = TransitionHoldings::default();
         for holdings in answered {
             let unit = NodeUnitRef::new(holdings.entity.clone(), holdings.unit);
             if !expected.remove(&unit) {
@@ -258,7 +258,7 @@ impl SessionServiceImpl {
                         transition.previous.count()
                     ));
                     match self
-                        .branch_transition_holdings(scheduled, &describe.parametrizer, epoch)
+                        .transition_holdings(scheduled, &describe.parametrizer, epoch)
                         .await
                     {
                         Ok(holdings) => {
@@ -356,7 +356,7 @@ impl SessionServiceImpl {
                     continue;
                 }
                 let holdings = match self
-                    .branch_transition_holdings(scheduled, branch, epoch.number)
+                    .transition_holdings(scheduled, branch, epoch.number)
                     .await
                 {
                     Ok(holdings) => holdings,

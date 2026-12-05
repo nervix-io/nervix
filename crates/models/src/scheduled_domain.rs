@@ -267,7 +267,7 @@ impl<'a> PlacedNode<'a> {
     }
 
     /// Whether the scheduled units match the current declaration together with `holding`, the
-    /// units a partition transition of this node's branch keeps scheduled beyond the current
+    /// units a partition transition of this node's parametrizer keeps scheduled beyond the current
     /// count. Ingestor units also depend on resolved construction references and are validated by
     /// their entrypoint plan, and the units of an emitter that declares instances depend on its
     /// inputs' partitions and are validated by its execution plan.

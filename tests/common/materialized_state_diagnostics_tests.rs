@@ -94,7 +94,7 @@ fn inspection(value: Option<&str>) -> nervix_client_wire::StateInspection {
         SchemaField, Timestamp, Unit,
     };
     let schema = RowSchema {
-        branch: None,
+        parametrization: None,
         fields: [
             ("round", ParseAsType::I64),
             ("value", ParseAsType::String),

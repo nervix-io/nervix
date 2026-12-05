@@ -270,7 +270,7 @@ Feature: Typed WASM processor state inspection
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a state-counting WASM reset graph with 2 branch partitions is running
+    And a state-counting WASM reset graph with 2 parametrizer partitions is running
     When these Plexus commands are executed through the client on the leader node
       """
       SHOW CLUSTER STATUS;

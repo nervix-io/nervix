@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
     AckMode, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation, AlterSchema,
-    AlterSchemaOperation, ClusterNodeName, CommandExecutionReference, ConcreteBranchCoverage,
+    AlterSchemaOperation, BranchCoverage, ClusterNodeName, CommandExecutionReference,
     CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace, DomainStartPoint,
     DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
     NodeParametrization, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
@@ -17,7 +17,7 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::test_fixtures::{
-    branch, branch_schema_with_types, client_model, codec, ingestor, junction, named, relay,
+    branch_schema_with_types, client_model, codec, ingestor, junction, named, parametrizer, relay,
     relay_parametrized_by, schema, wasm_processor_parametrized_by, wire_schema,
 };
 
@@ -218,7 +218,7 @@ fn wasm_reset_fixture() -> (
         [
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
-            branch("by_tenant", "tenant_schema"),
+            parametrizer("by_tenant", "tenant_schema"),
             relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
             relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
             wasm_processor_parametrized_by(
@@ -272,7 +272,7 @@ fn reset_is_an_ordered_effect_and_replanning_the_same_identity_keeps_its_generat
         &step.impact.planned().effects.state_resets.as_slice()[0]
             .node
             .branches,
-        Some(ConcreteBranchCoverage::Selected { .. })
+        Some(BranchCoverage::Selected { .. })
     ));
     let PlannedTransactionStepKind::ResetWasmState { units, .. } = &step.kind else {
         panic!("the reset must stay an effect even when no Model changes");
@@ -1002,10 +1002,7 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
         .nodes()
         .iter()
         .map(|node| {
-            assert_eq!(
-                node.coverage.branches,
-                Some(ConcreteBranchCoverage::Unparametrized)
-            );
+            assert_eq!(node.coverage.branches, Some(BranchCoverage::Unparametrized));
             node.coverage.node.clone()
         })
         .collect::<BTreeSet<_>>();

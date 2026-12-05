@@ -37,11 +37,11 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema, branch_schema_with_types,
-        client_model, codec, emitter, endpoint, explicitly_unparametrized_relay,
-        ingestor_statement, jaq_native_codec, named, parametrized_by, protobuf_codec, relay,
-        relay_parametrized_by, relay_parametrized_by_relay_branch, schema, signaling_protocol,
-        temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
+        TOO_LONG_DURATION_TEXT, branch_schema, branch_schema_with_types, client_model, codec,
+        emitter, endpoint, explicitly_unparametrized_relay, ingestor_statement, jaq_native_codec,
+        named, parametrized_by, parametrizer, parametrizer_for_relay, protobuf_codec, relay,
+        relay_parametrized_by, relay_parametrized_by_relay_parametrizer, schema,
+        signaling_protocol, temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
     },
 };
 
@@ -868,7 +868,7 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                     "tenant_branch_schema",
                     &[("tenant", ParseAsType::String)],
                 ),
-                branch("tenant_branch", "tenant_branch_schema"),
+                parametrizer("tenant_branch", "tenant_branch_schema"),
                 relay_parametrized_by("tenant_events", "event_schema", "tenant_branch"),
                 Model::ClientSqs(CreateClientSqs {
                     labels: Default::default(),
@@ -1844,9 +1844,9 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker"),
-                relay_parametrized_by_relay_branch("notifications", "transformed_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "transformed_schema"),
                 branch_schema("tenant_branch", &["tenant"]),
-                branch_for_relay("notifications", "tenant_branch"),
+                parametrizer_for_relay("notifications", "tenant_branch"),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: IngestorName::parse("ing").expect("valid identifier"),
@@ -2129,8 +2129,8 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
                 relay_parametrized_by("source_a", "event_schema", "branch_a"),
                 relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 branch_schema("value_branch", &["value"]),
-                branch("branch_a", "value_branch"),
-                branch("branch_b", "value_branch"),
+                parametrizer("branch_a", "value_branch"),
+                parametrizer("branch_b", "value_branch"),
                 Model::Emitter(emitter),
             ],
         )
@@ -2235,8 +2235,8 @@ fn emitter_materialized_state_must_match_every_input_branch() {
                 relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 Model::Relay(profiles),
                 branch_schema("value_branch", &["value"]),
-                branch("branch_a", "value_branch"),
-                branch("branch_b", "value_branch"),
+                parametrizer("branch_a", "value_branch"),
+                parametrizer("branch_b", "value_branch"),
                 Model::Emitter(emitter),
             ],
         )
@@ -2245,7 +2245,7 @@ fn emitter_materialized_state_must_match_every_input_branch() {
     assert!(
         format!("{error:#}").contains(
             "emitter materialized state requires relay 'source_b' and materialized relay \
-             'profiles' to use the same exact branch"
+             'profiles' to use the same exact parametrization"
         ),
         "unexpected error: {error:#}"
     );

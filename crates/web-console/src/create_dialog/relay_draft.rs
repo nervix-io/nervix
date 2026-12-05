@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Incomplete relay editor state — its schema and branch references, the parametrization
+//! - **Owns.** Incomplete relay editor state — its schema and parametrizer references, the parametrization
 //!   decision, capacity, and materialized state — and its one-way conversion into the current
 //!   relay Model.
 //! - **Depends on.** Vocabulary Models and names, and the create dialog's selected references.
@@ -78,7 +78,7 @@ impl RelayParametrizationDraft {
     /// The branch the picker selected, whether or not it still belongs to the draft's domain.
     pub(super) fn selected_parametrizer(&self) -> Option<&SelectedReference<ParametrizerName>> {
         match self {
-            Self::ParametrizedBy(branch) => branch.as_ref(),
+            Self::ParametrizedBy(parametrizer) => parametrizer.as_ref(),
             Self::Unselected | Self::Unparametrized => None,
         }
     }
@@ -121,7 +121,7 @@ impl RelayDraft {
 
     pub(super) fn selects_branch(&self, node: &NodeRef) -> bool {
         match self.parametrization.selected_parametrizer() {
-            Some(branch) => branch.selects(ModelKind::Parametrizer, node),
+            Some(parametrizer) => parametrizer.selects(ModelKind::Parametrizer, node),
             None => false,
         }
     }
@@ -132,8 +132,10 @@ impl RelayDraft {
         if let Some(schema) = &mut self.schema {
             schema.invalidate();
         }
-        if let RelayParametrizationDraft::ParametrizedBy(Some(branch)) = &mut self.parametrization {
-            branch.invalidate();
+        if let RelayParametrizationDraft::ParametrizedBy(Some(parametrizer)) =
+            &mut self.parametrization
+        {
+            parametrizer.invalidate();
         }
     }
 
@@ -154,11 +156,11 @@ impl RelayDraft {
             RelayParametrizationDraft::ParametrizedBy(None) => {
                 return Err(Report::new(RelayDraftError::ParametrizerRequired));
             }
-            RelayParametrizationDraft::ParametrizedBy(Some(branch)) => {
-                let Some(branch) = branch.current_name() else {
+            RelayParametrizationDraft::ParametrizedBy(Some(parametrizer)) => {
+                let Some(parametrizer) = parametrizer.current_name() else {
                     return Err(Report::new(RelayDraftError::ParametrizerChanged));
                 };
-                RelayParametrization::parametrized_by(branch.clone())
+                RelayParametrization::parametrized_by(parametrizer.clone())
             }
         };
         let buffer = self
@@ -259,7 +261,7 @@ mod tests {
             assert_eq!(
                 relay.parametrization,
                 RelayParametrization::parametrized_by(
-                    ParametrizerName::parse("by_tenant").assured("valid branch name")
+                    ParametrizerName::parse("by_tenant").assured("valid parametrizer name")
                 )
             );
             assert_eq!(relay.buffer.get(), 4);

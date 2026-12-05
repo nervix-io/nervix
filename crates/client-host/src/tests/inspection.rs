@@ -84,13 +84,16 @@ fn check(input: &[u8]) {
     );
     let schema = inspection.schema(0, 0).assured("the section exists");
     assert_eq!(schema.fields(Part::Rows), section.schema.fields);
-    let branch = section
+    let parametrization = section
         .schema
-        .branch
+        .parametrization
         .as_ref()
         .assured("the fixture is parametrized");
-    assert_eq!(schema.parametrizer(), Some(branch.parametrizer().as_str()));
-    assert_eq!(schema.fields(Part::BranchKey), branch.fields());
+    assert_eq!(
+        schema.parametrizer(),
+        Some(parametrization.parametrizer().as_str())
+    );
+    assert_eq!(schema.fields(Part::BranchKey), parametrization.fields());
     let frame = inspection
         .row_frame(0, 0, 0)
         .assured("the verified frame conforms");

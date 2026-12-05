@@ -274,10 +274,10 @@ impl DomainSchedule {
         if !node.keeps_state_per_key() {
             return Vec::new();
         }
-        let Some(branch) = node.partition_parametrizer() else {
+        let Some(parametrizer) = node.partition_parametrizer() else {
             return Vec::new();
         };
-        match self.partition_epochs.get(branch) {
+        match self.partition_epochs.get(parametrizer) {
             Some(epoch) if epoch.transition.is_some() => placement
                 .units
                 .keys()
@@ -397,7 +397,7 @@ impl ScheduledNode {
         if !config.kind().is_schedulable() {
             return Vec::new();
         }
-        if Self::uses_branch_units(config)
+        if Self::uses_partition_units(config)
             && let Some(parametrization) = &self.resolved_parametrization
         {
             return parametrization.units();
@@ -431,7 +431,7 @@ impl ScheduledNode {
             .collect()
     }
 
-    fn uses_branch_units(config: &Model) -> bool {
+    fn uses_partition_units(config: &Model) -> bool {
         matches!(
             config,
             Model::Relay(_)
@@ -456,7 +456,7 @@ impl ScheduledNode {
     /// The branch whose partition count decides this node's units: none for a node a branch's
     /// partitions do not divide.
     pub fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
-        if !Self::uses_branch_units(self.config.as_ref()) {
+        if !Self::uses_partition_units(self.config.as_ref()) {
             return None;
         }
         self.resolved_parametrization.as_ref()?.parametrizer()

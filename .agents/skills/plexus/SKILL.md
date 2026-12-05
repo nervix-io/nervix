@@ -245,7 +245,7 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
   Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
   competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
-  which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
+  which deals the topic's partitions among one reader per parametrizer partition. NATS, RabbitMQ, SQS,
   MQTT and Redis have no transport partitions, so they take a count; read
   [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
   a partitioned branch back into one node, decide its `INSTANCES` (a count or `PER PARTITION`); read
@@ -292,7 +292,7 @@ For Kafka domain offsets, retain the documented native checkpoint quorum budget 
 retry boundary when explaining ingestor recovery.
 For intake parallelism, read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing).
 Check the entity's instancing capability, Pulsar subscription type, Kafka offset mode and constructing
-routes before setting a count or following branch partitions. Use `DESCRIBE INGESTOR` to verify
+routes before setting a count or following parametrizer partitions. Use `DESCRIBE INGESTOR` to verify
 the planned instance placement.
 To cap how fast an ingestor takes from its source, read
 [Ingestors → Rate Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT`

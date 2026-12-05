@@ -94,7 +94,7 @@ pub enum RelayQuestion {
     ProcessorInput { first: RelayName },
     /// The output or error relay of a processor that keeps the branch of `source`, its first input
     /// or a generator's materialized relay; a correlator's first right input, whose `source` is its
-    /// first left input because a correlator's branch covers both sides; and, where text completion
+    /// first left input because a correlator's parametrization covers both sides; and, where text completion
     /// leaves the schema to validation, a correlator side's timeout relay beside that side's first
     /// input: exactly that parametrization.
     ProcessorBranch { source: RelayName },
@@ -111,7 +111,7 @@ pub enum RelayQuestion {
     /// A relay on exactly `branch`, or an unparametrized one for `None`: the relay of an ingestor
     /// route on a chosen branch, and an ingestor's error relay, which is never parametrized.
     OnBranch(Option<ParametrizerName>),
-    /// A generator's materialized relay once the generator's branch is chosen: a relay with
+    /// A generator's materialized relay once the generator's parametrization is chosen: a relay with
     /// materialized state on exactly `branch`, or an unparametrized one for `None`.
     MaterializedOnBranch(Option<ParametrizerName>),
     /// A generator's materialized relay where its statement names it, before the parametrization clause that

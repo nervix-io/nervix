@@ -740,7 +740,7 @@ tasks and state identities.
 
 An archive carries each key and the unit that held it. A direct key's field fingerprint is its
 partition seed; an inherited key retains its external coordinate, admitting epoch and actual unit.
-For every entity a branch's partitions divide, restore resolves each archived key against the
+For every entity a parametrizer's partitions divide, restore resolves each archived key against the
 restored layout and stages every piece of the key's state for its authoritative unit:
 
 - each deduplicator, window and WASM section is installed under the key's unit;
@@ -1023,7 +1023,7 @@ generation its schedule assigns. Inferencer placements additionally carry the de
 pinned model fingerprint; the archive descriptor retains that identity and the branch incarnation.
 The archive descriptors and section paths retain the unit, so
 two units of one entity stage and install separate checkpoints. Restore stages state of an entity a
-branch's partitions divide, inferencer state included, in the unit the restored count places each
+parametrizer's partitions divide, inferencer state included, in the unit the restored count places each
 key in, as [State Installation](#state-installation) describes; any other state section is accepted
 only when its unit exists in the restored schedule. Each staged checkpoint is sent to its unit's
 assigned nodes.

@@ -7,7 +7,7 @@
     - [nervix-server Reference](./nervix-server-reference.md)
   - [Your First Pipeline: Kafka To Redis](./quickstart-first-pipeline.md)
   - [Conditional Routing](./quickstart-conditional-routing.md)
-  - [Parametrized Processing](./quickstart-branched-processing.md)
+  - [Parametrized Processing](./quickstart-parametrized-processing.md)
   - [Error Routes](./quickstart-error-routes.md)
   - [HTTP Ingestion](./quickstart-http-ingestion.md)
   - [JAQ Transformations](./quickstart-jaq-transformations.md)

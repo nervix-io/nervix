@@ -1030,7 +1030,7 @@ from one task, each with the task that splits it:
 
 - a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
   ([its task](https://app.clickup.com/t/86bd8azya));
-- a branched entry point's lifecycle task, which answers a checkpoint request only once its
+- a parametrized entry point's lifecycle task, which answers a checkpoint request only once its
   dispatches have ended and builds a new key's branch inline
   ([its task](https://app.clickup.com/t/86bd8azyw)).
 
@@ -2068,7 +2068,7 @@ existing receiver whose `borrow` leaves a subsequent `changed` able to see an in
 
 ### Partition transitions and key claims
 
-A committed change of a direct branch's partition count begins the branch's next partition epoch. The
+A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
 activation is an entity-level swap of every entity the branch reaches: its relays, the processors
 it divides into units, and every producer into and consumer of its relays. The swap's gate drains
 and force-flushes those entities first, so no unit holds pending work for a key when producers start
@@ -2387,7 +2387,7 @@ it:
   polls the transport's hold hook beside it, and the payload counts in its unit's admitted work
   until it reached its graph, so a drain, a handoff and a graceful stop wait for it. The race holds
   no lock and no guard across an await
-- one concrete processor branch serializes its own batches, while other branches remain
+- one processor branch serializes its own batches, while other branches remain
   independent
 - accepted branch input and programs wait for a place in their bounded worker class through the
   executor's borrowed `AcceptedWork` contract. The class semaphore preserves arrival order ahead

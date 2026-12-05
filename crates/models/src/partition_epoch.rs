@@ -2,11 +2,11 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** A branch's partition epoch once its partition count first changed: the epoch's
+//! - **Owns.** A parametrizer's partition epoch once its partition count first changed: the epoch's
 //!   number and count and, while keys placed under the previous count may still lie outside their
 //!   partition under the current one, the transition from that previous count together with the
 //!   units it keeps scheduled for those keys.
-//! - **Depends on.** Branch partitions and execution-unit identity.
+//! - **Depends on.** Parametrizer partitions and execution-unit identity.
 //! - **Must not know.** How a key moves between units, how a unit's keys are counted, or when a
 //!   transition retires.
 //!
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ResolvedParametrizerPartitions, Unit};
 
-/// The number of a branch's partition epoch: one for the count the branch was created with, and one
+/// The number of a parametrizer's partition epoch: one for the count the branch was created with, and one
 /// more for each committed change of that count.
 #[derive(
     Debug,

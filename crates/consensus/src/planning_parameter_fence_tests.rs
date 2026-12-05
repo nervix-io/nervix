@@ -243,8 +243,8 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
 
     fn assignment(count: u16) -> ScheduledDomain {
         let domain = DomainName::parse("orders").assured("valid fixture domain");
-        let branch =
-            nervix_models::ParametrizerName::parse("by_tenant").assured("valid fixture branch");
+        let parametrizer = nervix_models::ParametrizerName::parse("by_tenant")
+            .assured("valid fixture parametrizer");
         let source = nervix_models::IngestorName::parse("input").assured("valid fixture ingestor");
         let mut values =
             nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary);

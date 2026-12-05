@@ -151,7 +151,7 @@ fn restored_materialized_branches_receive_retention_from_activation_time() {
             .assured("the fixture assignment originates both branches");
     }
     let read = originator.read();
-    let mut instances = read.restored_branch_instances(activated_at);
+    let mut instances = read.restored_branches(activated_at);
     let ttl = Duration::from_secs(1800);
     let expires_at = activated_at
         .checked_add(ttl)

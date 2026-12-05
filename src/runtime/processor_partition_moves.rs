@@ -1,5 +1,5 @@
-//! A processor unit's part in moving its branch's keys between units while the branch's partition
-//! count changes.
+//! A processor unit's part in moving its parametrizer's keys between units while the parametrizer's
+//! partition count changes.
 //!
 //! Layer: data plane.
 //!

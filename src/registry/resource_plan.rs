@@ -407,7 +407,7 @@ mod tests {
 
     use super::*;
     use crate::registry::test_fixtures::{
-        branch, branch_schema, named, relay, schema, syslog_codec, unplaced_schedule,
+        branch_schema, named, parametrizer, relay, schema, syslog_codec, unplaced_schedule,
         wasm_processor,
     };
 
@@ -556,7 +556,7 @@ mod tests {
 
         let mut mismatched_branch = generator_models();
         mismatched_branch.push(branch_schema("tenant_key", &["value"]));
-        mismatched_branch.push(branch("by_tenant", "tenant_key"));
+        mismatched_branch.push(parametrizer("by_tenant", "tenant_key"));
         let Model::Relay(output) = &mut mismatched_branch[2] else {
             unreachable!("the third fixture model is the output relay");
         };

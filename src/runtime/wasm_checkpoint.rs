@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** The success acknowledgements one guest callback decides, the checkpoint of the guest
 //!   instance the callback leaves behind, releasing those acknowledgements once that checkpoint
-//!   reached its boundary, and the branch's transition when it does not.
+//!   reached its boundary, and the parametrizer's transition when it does not.
 //! - **Depends on.** Replicated WASM guest state, the runtime's checkpoint stages, the processor's
 //!   error policies and reporting, and acknowledgement sets.
 //! - **Must not know.** Plexus parsing, placement policy, connector clients, or how stable storage

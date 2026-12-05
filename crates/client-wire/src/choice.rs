@@ -71,7 +71,7 @@ pub enum ChoiceTarget {
     IngestParametrizedRelay,
     BranchField,
     ProcessorCompatibleInputRelay,
-    ProcessorInputBranchRelay,
+    ProcessorInputParametrizationRelay,
     ProcessorMaterializedRelay,
     EmitterHttpRequestReference,
     EmitterKafkaTopicReference,
@@ -100,7 +100,7 @@ pub enum ChoiceTarget {
     EmitterMaterializedRelay,
     EmitterErrorRelay,
     SchemaField,
-    /// Relays with materialized state on exactly a generator's branch, asked with the domain
+    /// Relays with materialized state under exactly a generator's parametrization, asked with the domain
     /// alone for an unparametrized generator, or with the domain and then its named branch.
     GeneratorMaterializedRelay,
     /// The runtime nodes of a domain a placement rule may name as a `FROM` or `TO` member: the
@@ -145,7 +145,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     IngestParametrizedRelay,
     BranchField,
     ProcessorCompatibleInputRelay,
-    ProcessorInputBranchRelay,
+    ProcessorInputParametrizationRelay,
     ProcessorMaterializedRelay,
     EmitterHttpRequestReference,
     EmitterKafkaTopicReference,
@@ -431,7 +431,7 @@ impl ChoiceTarget {
             | Self::IngestParametrizedRelay
             | Self::BranchField
             | Self::ProcessorCompatibleInputRelay
-            | Self::ProcessorInputBranchRelay
+            | Self::ProcessorInputParametrizationRelay
             | Self::ProcessorMaterializedRelay
             | Self::EmitterHttpRequestReference
             | Self::EmitterKafkaTopicReference

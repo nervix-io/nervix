@@ -1,4 +1,4 @@
-//! Branch partition declarations and the concrete layouts resolved before execution.
+//! Parametrizer partition declarations and the concrete layouts resolved before execution.
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Direct and inherited declarations, resolved nonzero layouts.

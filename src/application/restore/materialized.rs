@@ -419,7 +419,7 @@ pub(super) struct ArchivedMaterializedUnit<'a> {
 }
 
 impl<'a> ArchivedMaterializedUnit<'a> {
-    /// The archived units of every materialized relay a branch's partitions divide under
+    /// The archived units of every materialized relay a parametrizer's partitions divide under
     /// `partitions`, by relay. A unit archived under a schema the restored relay no longer has is
     /// left out, as installation leaves out any such state.
     pub(super) fn of_divided_relays(
@@ -865,7 +865,7 @@ impl ScannedIdentities {
                     section: section.clone(),
                     record: record_number,
                 })?;
-            // A branch's partitions divide only concrete keys.
+            // A parametrizer's partitions divide only concrete keys.
             let Some(key) = key else {
                 return Err(Report::new(MaterializedRestoreError::Identities));
             };

@@ -269,7 +269,7 @@ A subscription delivers typed rows against the schema its subscribe reply announ
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
 `DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
 `SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
+branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
 reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
 events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
 subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema

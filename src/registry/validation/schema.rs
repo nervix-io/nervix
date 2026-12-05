@@ -289,8 +289,9 @@ mod tests {
         mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, codec, explicitly_unparametrized_relay, junction,
-            named, relay, schema, temp_db_path, unparametrized_transforming_outputs, wire_schema,
+            branch_schema, codec, explicitly_unparametrized_relay, junction, named,
+            parametrizer_for_relay, relay, schema, temp_db_path,
+            unparametrized_transforming_outputs, wire_schema,
         },
     };
 
@@ -445,7 +446,7 @@ mod tests {
                     relay("long_stream", "long_schema"),
                     relay("merged", "short_schema"),
                     branch_schema("window_branch", &["window"]),
-                    branch_for_relay("short_stream", "window_branch"),
+                    parametrizer_for_relay("short_stream", "window_branch"),
                     junction("merge_windows", &["short_stream", "long_stream"], "merged"),
                 ],
             )

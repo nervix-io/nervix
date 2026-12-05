@@ -60,9 +60,9 @@ pub(super) fn validate(
             route: route.clone(),
         }));
     };
-    if let Some(branch) = processor.parametrized_by.parametrizer() {
-        let branch = parametrizer_model(domain, identifier, models, branch)?;
-        if branch.eviction.is_none() {
+    if let Some(parametrizer) = processor.parametrized_by.parametrizer() {
+        let declaration = parametrizer_model(domain, identifier, models, parametrizer)?;
+        if declaration.eviction.is_none() {
             return Err(Report::new(
                 RegistryError::WindowSketchRequiresBranchLimit {
                     domain: domain.clone(),

@@ -272,7 +272,7 @@ fn a_node_is_defined_otherwise_by_anything_but_its_labels() {
     assert!(before.nodes_defined_otherwise_than(&before).is_empty());
 }
 
-/// A branch's partition count of one to sixteen partitions, the boundaries included.
+/// A parametrizer's partition count of one to sixteen partitions, the boundaries included.
 fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParametrizerPartitions {
     let count = arbitrary.entropy().boundary_biased(1..=16);
     let count = u16::try_from(count).assured("a count of at most sixteen fits u16");

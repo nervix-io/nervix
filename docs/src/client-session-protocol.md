@@ -608,12 +608,12 @@ target needs a domain; a parametrized-relay target also needs the selected param
 relays with exactly that parametrizer. Ingestor error relays use the unparametrized target. A
 branch-field target takes a domain and parametrizer reference. Ingestor decoded and output fields use the existing
 codec-field and relay-field targets. A junction, deduplicator, reorderer, or reingestor asks for
-another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and branch.
-The same dependencies with the output-relay target select the input branch, and with the
-materialized-relay target select only relays with materialized state in that branch. A generator
+another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and parametrization.
+The same dependencies with the output-relay target select the input parametrization, and with the
+materialized-relay target select only relays with materialized state under that parametrization. A generator
 reads no input, so its materialized relay uses the generator-materialized-relay target: with a
-domain alone it offers unparametrized relays with materialized state, and with a domain and a branch
-reference the relays with materialized state parametrized by exactly that branch. A placement form
+domain alone it offers unparametrized relays with materialized state, and with a domain and a parametrizer
+reference the relays with materialized state parametrized by exactly that parametrizer. A placement form
 asks the placement-member target with a domain for each `FROM` and `TO` member; it offers the
 placement-eligible runtime nodes, with the attached transaction prefix applied, and its page digest
 includes each candidate's definition. Route

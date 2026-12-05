@@ -67,7 +67,7 @@ impl ResolvedParametrization {
         }
     }
 
-    /// Whether `other` names the same branch with the same key schema, whatever partition count
+    /// Whether `other` names the same parametrizer with the same key schema, whatever partition count
     /// each places keys by: the keys and their values are the same under either count.
     pub fn same_key_as(&self, other: &Self) -> bool {
         self.parametrizer() == other.parametrizer() && self.schema() == other.schema()

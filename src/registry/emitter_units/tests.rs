@@ -42,16 +42,19 @@ fn relay_ref(relay: &str) -> NodeRef {
     NodeRef::new(ModelKind::Relay, named::<ModelName>(relay))
 }
 
-/// A branch of `partitions` partitions on relay `relay`, with the relay parametrized by it.
+/// A parametrizer of `partitions` partitions on relay `relay`, with the relay parametrized by it.
 fn partitioned_relay(relay: &str, partitions: u16) -> [Model; 2] {
-    let mut branch = branch_for_relay(relay, "row");
-    let Model::Parametrizer(declaration) = &mut branch else {
-        unreachable!("the fixture declares a branch")
+    let mut parametrizer = parametrizer_for_relay(relay, "row");
+    let Model::Parametrizer(declaration) = &mut parametrizer else {
+        unreachable!("the fixture declares a parametrizer")
     };
     declaration.partitions = ParametrizerPartitions::Direct(
         std::num::NonZeroU16::new(partitions).assured("the fixture counts are nonzero"),
     );
-    [branch, relay_parametrized_by_relay_branch(relay, "row")]
+    [
+        parametrizer,
+        relay_parametrized_by_relay_parametrizer(relay, "row"),
+    ]
 }
 
 fn sink(instances: EmitterInstances, inputs: &[&str]) -> CreateEmitter {

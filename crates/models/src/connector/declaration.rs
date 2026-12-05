@@ -168,7 +168,7 @@ impl OptionDeclaration {
         form: OptionForm::Choice(&[Self::INSTANCE_COUNT]),
     };
 
-    /// Independent consumers by count, or one consumer for each constructed branch partition with
+    /// Independent consumers by count, or one consumer for each constructed parametrizer partition with
     /// the transport's partitions dealt among them: what an entity whose transport keeps partitions
     /// offers.
     pub const TRANSPORT_PARTITION_INSTANCES: Self = Self {

@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser route order, reingestor branch choices, construction and flush controls
+//! - **Owns.** Browser route order, reingestor parametrization choices, construction and flush controls
 //!   until each route is complete, showing only the construction and flush controls the family's
 //!   route contract admits.
 //! - **Depends on.** Shared route drafts, typed choices, the ordered construction editors and the
@@ -107,7 +107,7 @@ pub(super) fn ProcessorRouteEditor(
     section.into_any()
 }
 
-/// The active route's branch and its branch key assignments, for the families whose routes choose one.
+/// The active route's parametrization and its branch key assignments, for the families whose routes choose one.
 #[component]
 fn ProcessorRouteParametrizeditor(
     family: ProcessorFamily,

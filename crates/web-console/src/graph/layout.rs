@@ -5,7 +5,7 @@
 //! a row of their own in each column they pass, which is what makes "an edge never crosses an
 //! item" a property of the arrangement rather than something a router has to rediscover.
 //!
-//! Items, edges and branch groups keep the identities their caller gives them. Two items of
+//! Items, edges and groups keep the identities their caller gives them. Two items of
 //! different kinds that share a name, or two relations between the same pair of items, therefore
 //! stay distinct all the way from the caller's graph to the geometry it gets back.
 
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use meticulous::{OptionExt as _, ResultExt as _};
 
 /// Vertical clearance between two items in the same column, wide enough for two rate badges to
-/// sit above one another without touching. Where a branch group's region begins or ends between
+/// sit above one another without touching. Where a group's region begins or ends between
 /// the two items, the gap grows to hold the region's padding and header as well.
 #[cfg_attr(
     nervix_lint,
@@ -25,13 +25,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
     )
 )]
 const ROW_GAP: i32 = 36;
-/// Vertical clearance between a branch group's region and anything outside it in one column.
+/// Vertical clearance between a group's region and anything outside it in one column.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the layout's designed clearance around a branch group's region in a column, so \
-                  regions of different branches never touch, as the web console chapter states"
+        reason = "the layout's designed clearance around a group group's region in a column, so \
+                  regions of different groups never touch, as the web console chapter states"
     )
 )]
 const GROUP_CLEARANCE: i32 = 12;
@@ -94,12 +94,12 @@ const BADGE_HEIGHT: i32 = 16;
     )
 )]
 const BADGE_GAP: i32 = 8;
-/// The band reserved above a branch group's first column for its header.
+/// The band reserved above a group's first column for its header.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the layout's designed header band above a branch group's first column"
+        reason = "the layout's designed header band above a group group's first column"
     )
 )]
 const GROUP_HEADER_HEIGHT: i32 = 24;
@@ -107,7 +107,7 @@ const GROUP_HEADER_HEIGHT: i32 = 24;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the layout's designed padding between a branch group's region and its members"
+        reason = "the layout's designed padding between a group group's region and its members"
     )
 )]
 const GROUP_PADDING: i32 = 8;
@@ -179,8 +179,8 @@ pub struct LayoutItem<I, G> {
     pub width: i32,
     pub height: i32,
     pub relay: bool,
-    /// The branch group this item belongs to, if it runs per branch.
-    pub branch: Option<G>,
+    /// The group this item belongs to, if it runs per branch.
+    pub group: Option<G>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +248,7 @@ pub struct RoutedEdge<I> {
 
 #[derive(Debug, Clone)]
 pub struct GroupRegion<G> {
-    pub branch: G,
+    pub group: G,
     /// One band per column the group spans, left to right. Their union is the region.
     pub bands: Vec<Rect>,
 }
@@ -288,9 +288,9 @@ impl<G> GroupRegion<G> {
 }
 
 /// The geometry of one graph: where every item sits, how every edge is routed, and the region
-/// each branch group occupies.
+/// each group occupies.
 ///
-/// `I` names items, `E` names edges and `G` names branch groups. Routes are keyed by edge
+/// `I` names items, `E` names edges and `G` names groups. Routes are keyed by edge
 /// identity rather than by their endpoints, so parallel relations between one pair of items each
 /// keep their own route.
 #[derive(Debug, Clone)]
@@ -338,7 +338,7 @@ struct Slot<I, G> {
     column: usize,
     width: i32,
     height: i32,
-    branch: Option<G>,
+    group: Option<G>,
     /// Sort key that keeps ordering stable and reproducible across renders.
     key: SlotKey<I>,
     order: usize,
@@ -383,7 +383,7 @@ struct LaneKey {
     edge: usize,
 }
 
-/// Where a row sorts within its column. Branch members sort together on their group's median
+/// Where a row sorts within its column. Group members sort together on their group's median
 /// weight first, and the row key breaks ties so ordering is reproducible across renders.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ColumnSortKey<'a, I, G> {
@@ -438,7 +438,7 @@ struct Builder<'a, I, E, G> {
     columns: Vec<Vec<usize>>,
     segments: Vec<Segment>,
     item_slot: Vec<usize>,
-    /// The column each branch group starts in, which is where its region carries its header.
+    /// The column each group starts in, which is where its region carries its header.
     group_first_column: BTreeMap<G, usize>,
     column_x: Vec<i32>,
     column_width: Vec<i32>,
@@ -670,7 +670,7 @@ where
                         column,
                         width: self.items[item].width,
                         height: self.items[item].height,
-                        branch: self.items[item].branch.clone(),
+                        group: self.items[item].group.clone(),
                         key: SlotKey {
                             anchor: self.items[item].id.clone(),
                             corridor: None,
@@ -681,9 +681,9 @@ where
                     });
                     item_slot[item] = Some(slot);
                     rows.push(slot);
-                    if let Some(branch) = &self.items[item].branch {
+                    if let Some(group) = &self.items[item].group {
                         self.group_first_column
-                            .entry(branch.clone())
+                            .entry(group.clone())
                             .or_insert(column);
                     }
                 }
@@ -748,7 +748,7 @@ where
                     column,
                     width: 0,
                     height: 0,
-                    branch: None,
+                    group: None,
                     key: SlotKey {
                         anchor: self.items[drawn.from].id.clone(),
                         corridor: Some(CorridorKey {
@@ -809,7 +809,7 @@ where
         neighbours
     }
 
-    /// Order rows within each column to reduce crossings, keeping every branch group's members
+    /// Order rows within each column to reduce crossings, keeping every group's members
     /// contiguous so a group's region can contain exactly its members.
     fn order_columns(&mut self) {
         let Neighbours {
@@ -873,22 +873,22 @@ where
         self.columns[column] = rows;
     }
 
-    /// Where each branch group sits in a column, so all of its members sort together.
+    /// Where each group sits in a column, so all of its members sort together.
     fn group_medians(&self, column: usize) -> BTreeMap<&G, i64> {
         let mut weights: BTreeMap<&G, Vec<i64>> = BTreeMap::new();
         for slot in &self.columns[column] {
-            if let Some(branch) = &self.slots[*slot].branch {
+            if let Some(group) = &self.slots[*slot].group {
                 weights
-                    .entry(branch)
+                    .entry(group)
                     .or_default()
                     .push(self.slots[*slot].weight);
             }
         }
         weights
             .into_iter()
-            .map(|(branch, mut values)| {
+            .map(|(group, mut values)| {
                 values.sort_unstable();
-                (branch, values[values.len() / 2])
+                (group, values[values.len() / 2])
             })
             .collect()
     }
@@ -899,13 +899,13 @@ where
         medians: &BTreeMap<&G, i64>,
     ) -> ColumnSortKey<'s, I, G> {
         let row = &self.slots[slot];
-        let group_weight = match &row.branch {
-            Some(branch) => medians.get(branch).copied().unwrap_or(row.weight),
+        let group_weight = match &row.group {
+            Some(group) => medians.get(group).copied().unwrap_or(row.weight),
             None => row.weight,
         };
         ColumnSortKey {
             group_weight,
-            group: row.branch.as_ref(),
+            group: row.group.as_ref(),
             weight: row.weight,
             key: &row.key,
         }
@@ -1096,15 +1096,15 @@ where
     fn lowest_y_below(&self, upper: usize, lower: usize) -> i32 {
         let upper_row = &self.slots[upper];
         let lower_row = &self.slots[lower];
-        let gap = if upper_row.branch == lower_row.branch {
+        let gap = if upper_row.group == lower_row.group {
             ROW_GAP
         } else {
-            let below_upper = match upper_row.branch {
+            let below_upper = match upper_row.group {
                 Some(_) => GROUP_PADDING,
                 None => 0,
             };
-            let above_lower = match &lower_row.branch {
-                Some(branch) => GROUP_PADDING + self.header_height(branch, lower_row.column),
+            let above_lower = match &lower_row.group {
+                Some(group) => GROUP_PADDING + self.header_height(group, lower_row.column),
                 None => 0,
             };
             ROW_GAP.max(below_upper + above_lower + GROUP_CLEARANCE)
@@ -1113,8 +1113,8 @@ where
     }
 
     /// The header band a group's region carries in `column`: only its first column has one.
-    fn header_height(&self, branch: &G, column: usize) -> i32 {
-        if self.group_first_column.get(branch) == Some(&column) {
+    fn header_height(&self, group: &G, column: usize) -> i32 {
+        if self.group_first_column.get(group) == Some(&column) {
             GROUP_HEADER_HEIGHT
         } else {
             0
@@ -1471,18 +1471,18 @@ where
         }
     }
 
-    /// A band per column a branch group spans. Members are contiguous within every column, so
+    /// A band per column a group spans. Members are contiguous within every column, so
     /// each band holds its members and nothing else.
     fn group_regions(&self) -> Vec<GroupRegion<G>> {
-        /// The vertical extent one branch group covers in one column.
+        /// The vertical extent one group covers in one column.
         struct BandExtent {
             top: i32,
             bottom: i32,
         }
 
-        let mut by_branch: BTreeMap<&G, BTreeMap<usize, BandExtent>> = BTreeMap::new();
+        let mut by_group: BTreeMap<&G, BTreeMap<usize, BandExtent>> = BTreeMap::new();
         for slot in 0..self.slots.len() {
-            let Some(branch) = &self.slots[slot].branch else {
+            let Some(group) = &self.slots[slot].group else {
                 continue;
             };
             if self.slots[slot].item.is_none() {
@@ -1490,8 +1490,8 @@ where
             }
             let rect = self.slot_rect(slot);
             let column = self.slots[slot].column;
-            let entry = by_branch
-                .entry(branch)
+            let entry = by_group
+                .entry(group)
                 .or_default()
                 .entry(column)
                 .or_insert(BandExtent {
@@ -1502,9 +1502,9 @@ where
             entry.bottom = entry.bottom.max(rect.bottom());
         }
 
-        by_branch
+        by_group
             .into_iter()
-            .map(|(branch, columns)| {
+            .map(|(group, columns)| {
                 let bands = columns
                     .into_iter()
                     .enumerate()
@@ -1523,7 +1523,7 @@ where
                     })
                     .collect();
                 GroupRegion {
-                    branch: branch.clone(),
+                    group: group.clone(),
                     bands,
                 }
             })

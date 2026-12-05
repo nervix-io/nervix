@@ -410,7 +410,7 @@ struct ProcessorInspectionPlan {
     processor: NodeRef,
     layout: ProcessorLayout,
     control_revision: u64,
-    branch: Option<RowParametrization>,
+    parametrization: Option<RowParametrization>,
     selection: StateInspectionBranchSelection,
     rows: usize,
     sections: usize,
@@ -716,7 +716,7 @@ impl SessionServiceImpl {
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
         let selection = resolve_selection(show, parametrization)?;
-        let branch = match parametrization {
+        let row_parametrization = match parametrization {
             ResolvedParametrization::Unparametrized => None,
             ResolvedParametrization::Parametrized {
                 parametrizer,
@@ -781,7 +781,7 @@ impl SessionServiceImpl {
             processor,
             layout,
             control_revision: state.revision,
-            branch,
+            parametrization: row_parametrization,
             selection,
             rows,
             sections,
@@ -1085,7 +1085,7 @@ impl SessionServiceImpl {
         page: OwnerPage,
         byte_limit: usize,
     ) -> Result<EncodedOwnerPage, StateInspectionRejection> {
-        let branch = plan.branch.clone();
+        let parametrization = plan.parametrization.clone();
         let limits = plan.limits;
         let executor = self.inner.runtime.inspection_executor();
         let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
@@ -1094,7 +1094,13 @@ impl SessionServiceImpl {
                 nervix_execution::CpuClass::Bulk,
                 admission,
                 move |_charge, cancellation| {
-                    encode_page(page, branch.as_ref(), &limits, byte_limit, cancellation)
+                    encode_page(
+                        page,
+                        parametrization.as_ref(),
+                        &limits,
+                        byte_limit,
+                        cancellation,
+                    )
                 },
             )
             .await
@@ -1537,7 +1543,7 @@ struct EncodedOwnerPage {
 /// the first row whose frame no longer fits the reply.
 fn encode_page(
     page: OwnerPage,
-    branch: Option<&RowParametrization>,
+    parametrization: Option<&RowParametrization>,
     limits: &SessionLimits,
     byte_limit: usize,
     cancellation: &nervix_execution::Cancellation,
@@ -1552,7 +1558,7 @@ fn encode_page(
     for section in &sections {
         schemas.push(RowSchema {
             fields: section.fields.clone(),
-            branch: branch.cloned(),
+            parametrization: parametrization.cloned(),
         });
     }
     let mut section_rows = Vec::with_capacity(sections.len());
@@ -1577,20 +1583,20 @@ fn encode_page(
             let Some((columns, row)) = returned.next() else {
                 return Err(StateInspectionRejection::NotReady);
             };
-            let mut encoder = match (branch, key) {
+            let mut encoder = match (parametrization, key) {
                 (None, None) => StateRowsEncoder::unparametrized(limits),
-                (Some(branch), Some(key)) => {
-                    key.conform_to(branch.fields()).map_err(|error| {
+                (Some(parametrization), Some(key)) => {
+                    key.conform_to(parametrization.fields()).map_err(|error| {
                         inspection_refusal(error, StateInspectionRejection::NotReady)
                     })?;
                     StateRowsEncoder::parametrized(limits, |writer| {
-                        for field in branch.fields() {
+                        for field in parametrization.fields() {
                             if field.sensitive {
                                 writer.push_redacted()?;
                             } else {
                                 let value = key
                                     .field_value(field.name.as_str())
-                                    .verified("the branch conforms to its declared fields");
+                                    .verified("the branch key conforms to its declared fields");
                                 write_runtime_value(value, writer)?;
                             }
                         }

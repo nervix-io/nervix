@@ -277,7 +277,7 @@ impl ParametrizedProcessorSpec {
 }
 
 /// Every branch one set of validated Models declares, keyed by its name.
-fn branch_declarations<'a>(
+fn parametrizer_declarations<'a>(
     models: impl Iterator<Item = &'a Model>,
 ) -> HashMap<ParametrizerName, CreateParametrizer> {
     let mut parametrizers = HashMap::default();
@@ -345,22 +345,22 @@ struct BranchPolicy {
 
 fn branch_policy(
     parametrizer_ref: Option<&ParametrizerName>,
-    branches: &HashMap<ParametrizerName, CreateParametrizer>,
+    parametrizers: &HashMap<ParametrizerName, CreateParametrizer>,
 ) -> BranchPolicy {
-    let Some(branch_ref) = parametrizer_ref else {
+    let Some(parametrizer) = parametrizer_ref else {
         return BranchPolicy {
             parametrizer: None,
             ttl: None,
             max_branches: None,
         };
     };
-    let branch = branches.get(branch_ref).verified(
-        "the registry resolved every branch reference before the schedule reached planning",
+    let declaration = parametrizers.get(parametrizer).verified(
+        "the registry resolved every parametrizer reference before the schedule reached planning",
     );
     BranchPolicy {
-        parametrizer: Some(branch_ref.clone()),
-        ttl: Some(branch.ttl.clone()),
-        max_branches: branch
+        parametrizer: Some(parametrizer.clone()),
+        ttl: Some(declaration.ttl.clone()),
+        max_branches: declaration
             .eviction
             .as_ref()
             .map(|eviction| eviction.max_branches()),
@@ -370,9 +370,9 @@ fn branch_policy(
 fn processor_node_spec(
     spec: ParametrizedProcessorSpec,
     parametrized_by: &nervix_models::NodeParametrization,
-    branches: &HashMap<ParametrizerName, CreateParametrizer>,
+    parametrizers: &HashMap<ParametrizerName, CreateParametrizer>,
 ) -> ParametrizedProcessorNodeSpec {
-    let policy = branch_policy(parametrized_by.parametrizer(), branches);
+    let policy = branch_policy(parametrized_by.parametrizer(), parametrizers);
     ParametrizedProcessorNodeSpec {
         spec,
         parametrizer: policy.parametrizer,
@@ -415,7 +415,7 @@ pub(crate) fn parametrized_node_specs_from_models(
     nodes: impl Iterator<Item = PlannedModel>,
 ) -> ParametrizedNodeSpecs {
     let nodes = nodes.collect::<Vec<_>>();
-    let branches = branch_declarations(nodes.iter().map(|planned| &planned.model));
+    let parametrizers = parametrizer_declarations(nodes.iter().map(|planned| &planned.model));
     let mut processors = Vec::new();
 
     for PlannedModel {
@@ -448,7 +448,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &deduplicator.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::Reorderer(reorderer) => {
@@ -474,7 +474,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &reorderer.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::Correlator(correlator) => {
@@ -510,7 +510,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &correlator.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::WindowProcessor(window_processor) => {
@@ -539,7 +539,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &window_processor.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::Junction(junction) => {
@@ -563,7 +563,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &junction.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::Inferencer(inferencer) => {
@@ -598,7 +598,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &inferencer.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             Model::WasmProcessor(processor) => {
@@ -627,7 +627,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                 processors.push(processor_node_spec(
                     spec,
                     &processor.parametrized_by,
-                    &branches,
+                    &parametrizers,
                 ));
             }
             _ => {}
@@ -765,7 +765,7 @@ mod tests {
             parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "alternate", "5m"));
         let changed_schema =
             parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(2, "incoming", "5m"));
-        let changed_branch =
+        let changed_ttl =
             parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "10m"));
 
         assert!(
@@ -774,7 +774,7 @@ mod tests {
                 .assured("the fixture contains the unchanged junction plan")
                 .reuses_prepared_revision(Some(current))
         );
-        for changed in [&changed_topology, &changed_schema, &changed_branch] {
+        for changed in [&changed_topology, &changed_schema, &changed_ttl] {
             assert!(
                 !changed
                     .processor(ModelKind::Junction, &named("route_events"))

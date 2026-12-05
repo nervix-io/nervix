@@ -670,9 +670,11 @@ impl Arbitrary<'_> {
         ClusterNodeIdentity::new(node, incarnation)
     }
 
-    /// The partition count of a generated relay's branch, from one through
+    /// The partition count of a generated relay's parametrizer, from one through
     /// [`SCHEDULED_PARTITIONS`], for a scheduled relay or a relay whose batches a case routes.
-    pub fn scheduled_branch_partitions(&mut self) -> nervix_models::ResolvedParametrizerPartitions {
+    pub fn scheduled_parametrizer_partitions(
+        &mut self,
+    ) -> nervix_models::ResolvedParametrizerPartitions {
         let count = self
             .entropy
             .boundary_biased(1..=u64::from(SCHEDULED_PARTITIONS));
@@ -1105,7 +1107,7 @@ impl Arbitrary<'_> {
             _ => {
                 let branch = self.name();
                 let schema = self.create_schema();
-                let partitions = self.scheduled_branch_partitions();
+                let partitions = self.scheduled_parametrizer_partitions();
                 Some(ResolvedParametrization::parametrized(
                     branch, schema, partitions,
                 ))
@@ -1337,7 +1339,7 @@ impl Arbitrary<'_> {
         let nodes = self.records(Self::scheduled_node);
         let placement_groups = self.records(Self::placement_group);
         let mut partition_epochs = std::collections::BTreeMap::new();
-        for epoch in self.records(Self::branch_partition_epoch) {
+        for epoch in self.records(Self::parametrizer_partition_epoch) {
             partition_epochs.insert(self.name::<nervix_models::ParametrizerName>(), epoch);
         }
         ScheduledDomain::new(domain, nodes, placement_groups)
@@ -1381,7 +1383,7 @@ impl Arbitrary<'_> {
             );
         }
         for _ in 0..self.entropy.count(3) {
-            let groups = self.scheduled_branch_partitions().count();
+            let groups = self.scheduled_parametrizer_partitions().count();
             let layout = if self.entropy.flag() {
                 InheritedPartitionLayout::Identity(groups)
             } else {
@@ -1415,15 +1417,15 @@ impl Arbitrary<'_> {
 
     /// The partition epoch of one branch whose count changed since it was created: a later epoch,
     /// settled or in a transition from the count before it.
-    pub fn branch_partition_epoch(&mut self) -> nervix_models::ParametrizerPartitionEpoch {
+    pub fn parametrizer_partition_epoch(&mut self) -> nervix_models::ParametrizerPartitionEpoch {
         let number = self.entropy.boundary_biased(1..=u64::MAX);
         let number = nervix_models::PartitionEpochNumber::new(
             std::num::NonZeroU64::new(number).verified("the range above starts at one"),
         );
-        let partitions = self.resolved_branch_partitions();
+        let partitions = self.resolved_parametrizer_partitions();
         let transition = if self.entropy.flag() {
             Some(nervix_models::PartitionTransition {
-                previous: self.resolved_branch_partitions(),
+                previous: self.resolved_parametrizer_partitions(),
             })
         } else {
             None

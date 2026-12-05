@@ -463,7 +463,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         .bind_domain_clock(&domain)
         .assured("the test clock is installed");
     let activated_at = clock.snapshot().assured("the test clock is running").now();
-    let branches = state.read().restored_branch_instances(activated_at);
+    let branches = state.read().restored_branches(activated_at);
     let held = branches.snapshot_entries();
     // The fixture has no catalog peers. Drive the owner events for a key that stays in this unit
     // and let the unrelated catalog result queue without scheduling its retry timer.

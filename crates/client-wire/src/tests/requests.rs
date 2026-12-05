@@ -109,7 +109,7 @@ fn a_codec_field_choice_round_trips_with_its_domain_and_codec() {
 fn processor_relay_choices_round_trip_with_the_first_input_reference() {
     for target in [
         ChoiceTarget::ProcessorCompatibleInputRelay,
-        ChoiceTarget::ProcessorInputBranchRelay,
+        ChoiceTarget::ProcessorInputParametrizationRelay,
         ChoiceTarget::ProcessorMaterializedRelay,
     ] {
         let message = ClientMessage {
@@ -140,13 +140,13 @@ fn generator_materialized_relay_choices_round_trip_with_and_without_a_branch() {
     let domain = ChoiceSelection {
         value: ChoiceValue::Domain(name("tenant")),
     };
-    let branch = ChoiceSelection {
+    let parametrizer = ChoiceSelection {
         value: ChoiceValue::Model(nervix_models::NodeRef::new(
             nervix_models::ModelKind::Parametrizer,
             name::<nervix_models::ModelName>("by_tenant"),
         )),
     };
-    for dependencies in [vec![domain.clone()], vec![domain, branch]] {
+    for dependencies in [vec![domain.clone()], vec![domain, parametrizer]] {
         let message = ClientMessage {
             request_id: request(4),
             request: ClientRequest::Choice(ChoiceLookupRequest::new(
@@ -185,7 +185,7 @@ fn bolero_processor_choice_request_round_trip() {
             let byte = |index| bytes.get(index).copied().unwrap_or(0);
             let target = [
                 ChoiceTarget::ProcessorCompatibleInputRelay,
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 ChoiceTarget::ProcessorMaterializedRelay,
             ][usize::from(byte(0)) % 3];
             let domain = format!("d_{:02x}", byte(1));

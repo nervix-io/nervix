@@ -1080,7 +1080,7 @@ mod tests {
         };
         let shrinking = |unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(4)),
             previous: RelayPartitioning::of_partitions(partitions(8)),
@@ -1099,7 +1099,7 @@ mod tests {
         };
         let transition = UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),

@@ -40,7 +40,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_generator_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" is clicked
-    # Only a materialized relay on exactly the generator's branch can feed it.
+    # Only a materialized relay under exactly the generator's parametrization can feed it.
     And selector ".create-generator-relay .create-choice-search" is filled with "visual_generator_"
     Then selector ".create-generator-relay [data-value='visual_generator_state']" exists
     And selector ".create-generator-relay [data-value='visual_generator_plain']" does not exist
@@ -467,7 +467,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-menu [data-create-kind='generator']" is clicked
     And selector ".create-name" is filled with "visual_tx_generator"
     And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
-    # Only relays with materialized state on exactly the generator's branch are offered, the staged one included.
+    # Only relays with materialized state under exactly the generator's parametrization are offered, the staged one included.
     And selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_plain"
     Then selector ".create-generator-relay [data-value='visual_tx_plain']" does not exist
     When selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_parametrized_state"

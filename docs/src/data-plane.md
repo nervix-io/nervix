@@ -160,7 +160,7 @@ while the attached ACK chain reports downstream processing after admission. A bo
 does not mean the runtime admitted the batch. Control traffic such as lookups and state-sync RPCs
 still uses separate control-envelope formats.
 
-Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where a concrete relay branch is being inspected. See [Metrics And Observability](metrics-and-observability.md).
+Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where one branch's part on a relay is being inspected. See [Metrics And Observability](metrics-and-observability.md).
 
 The runtime ownership above produces a per-branch resource cost. See
 [Capacity Planning For Parametrized Graphs](capacity-planning.md) for the operator-facing cost

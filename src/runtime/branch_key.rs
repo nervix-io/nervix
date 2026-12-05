@@ -359,7 +359,7 @@ impl BranchKey {
     }
 
     /// The seed this key is partitioned by: the first eight bytes of its fingerprint. A key lands
-    /// in partition `seed mod n` of a branch declared with n partitions.
+    /// in partition `seed mod n` of a parametrizer declared with n partitions.
     pub(crate) fn partition_seed(&self) -> PartitionSeed {
         self.inner().fingerprint.partition_seed()
     }

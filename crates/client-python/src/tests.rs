@@ -276,7 +276,7 @@ fn rows_event() -> host::Event {
                 ..field("secret", ParseAsType::String)
             },
         ],
-        branch: None,
+        parametrization: None,
     };
     let handle = SubscriptionHandle {
         name: name("watch"),

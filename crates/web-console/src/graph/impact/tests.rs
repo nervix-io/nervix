@@ -46,13 +46,13 @@ fn item(kind: ModelKind, name: &str) -> ImpactItemId {
 }
 
 fn unparametrized(kind: ModelKind, name: &str) -> ImpactNodeCoverage {
-    ImpactNodeCoverage::execution(node(kind, name), ConcreteBranchCoverage::Unparametrized)
+    ImpactNodeCoverage::execution(node(kind, name), BranchCoverage::Unparametrized)
 }
 
 fn parametrized(kind: ModelKind, name: &str, branch: &str) -> ImpactNodeCoverage {
     ImpactNodeCoverage::execution(
         node(kind, name),
-        ConcreteBranchCoverage::AllOfParametrizer {
+        BranchCoverage::AllOfParametrizer {
             parametrizer: named(branch),
         },
     )
@@ -181,7 +181,7 @@ fn gate(relay: &str, numbers: &[usize]) -> AttributedGateBoundary {
     AttributedGateBoundary {
         boundary: ImpactGateBoundary {
             relay: named::<RelayName>(relay),
-            branches: ConcreteBranchCoverage::Unparametrized,
+            branches: BranchCoverage::Unparametrized,
         },
         attribution: ops(numbers),
     }
@@ -492,7 +492,7 @@ fn configuration_nodes_stand_beside_the_runtime_nodes_that_require_them() {
     }
     assert_eq!(
         graph.items[&item(ModelKind::Relay, "orders")].branches_after,
-        Some(ConcreteBranchCoverage::AllOfParametrizer {
+        Some(BranchCoverage::AllOfParametrizer {
             parametrizer: named("by_tenant")
         })
     );
@@ -553,7 +553,7 @@ fn shared_gates_and_pauses_appear_once_with_every_contributing_operation() {
 
     let route = item(ModelKind::Junction, "route");
     let pause = ImpactRole::Pause {
-        branches: Some(ConcreteBranchCoverage::Unparametrized),
+        branches: Some(BranchCoverage::Unparametrized),
         engagement: Engagement::Planned,
     };
     assert_eq!(roles(&graph, &route), std::slice::from_ref(&pause));
@@ -717,7 +717,7 @@ fn a_domain_pause_frames_the_whole_drawing_apart_from_branch_groups() {
         "the domain frame is not a branch group"
     );
     assert_eq!(
-        graph.groups[0].branch,
+        graph.groups[0].group,
         named::<ParametrizerName>("by_tenant")
     );
     for band in &graph.groups[0].bands {
@@ -774,7 +774,7 @@ fn interleaved_branch_groups_hold_exactly_their_members() {
 
     assert_eq!(graph.groups.len(), 2);
     for group in &graph.groups {
-        let expected = &members[&group.branch];
+        let expected = &members[&group.group];
         for item in graph.items.values() {
             let inside = group.bands.iter().any(|band| band.intersects(&item.rect));
             assert_eq!(
@@ -782,7 +782,7 @@ fn interleaved_branch_groups_hold_exactly_their_members() {
                 expected.contains(&item.id),
                 "{:?} containment in {:?}",
                 item.id,
-                group.branch
+                group.group
             );
         }
     }
@@ -950,21 +950,21 @@ fn recorded_outcomes_are_drawn_apart_from_the_plan() {
     assert_eq!(
         roles(&planned, &route),
         [ImpactRole::Pause {
-            branches: Some(ConcreteBranchCoverage::Unparametrized),
+            branches: Some(BranchCoverage::Unparametrized),
             engagement: Engagement::Planned,
         }]
     );
     assert_eq!(
         roles(&recorded, &route),
         [ImpactRole::Pause {
-            branches: Some(ConcreteBranchCoverage::Unparametrized),
+            branches: Some(BranchCoverage::Unparametrized),
             engagement: Engagement::Recorded(outcomes.clone()),
         }]
     );
     assert_eq!(
         roles(&recorded, &item(ModelKind::Relay, "input")),
         [ImpactRole::Gate {
-            branches: ConcreteBranchCoverage::Unparametrized,
+            branches: BranchCoverage::Unparametrized,
             engagement: Engagement::Recorded(outcomes),
         }]
     );
@@ -1033,7 +1033,7 @@ fn every_role_is_attached_to_the_item_it_names() {
     let step = planned_step(range(1, 1), effects, PauseRequirement::NoPause);
     let graph = ImpactGraph::execution_step(&step, ImpactOutcome::Planned);
 
-    let unparametrized_coverage = Some(ConcreteBranchCoverage::Unparametrized);
+    let unparametrized_coverage = Some(BranchCoverage::Unparametrized);
     assert_eq!(
         roles(&graph, &item(ModelKind::Junction, "route")),
         [
@@ -1086,7 +1086,7 @@ fn every_role_is_attached_to_the_item_it_names() {
 #[test]
 fn explicit_branch_coverage_is_kept_on_every_role() {
     let parametrizer: ParametrizerName = named("by_tenant");
-    let keys = ConcreteBranchCoverage::selected(
+    let keys = BranchCoverage::selected(
         parametrizer.clone(),
         [
             BranchKeyFingerprint::new([1; 32]),
@@ -1119,7 +1119,7 @@ fn explicit_branch_coverage_is_kept_on_every_role() {
         }]
     );
     assert_eq!(graph.groups.len(), 1);
-    assert_eq!(graph.groups[0].branch, parametrizer);
+    assert_eq!(graph.groups[0].group, parametrizer);
 }
 
 #[test]

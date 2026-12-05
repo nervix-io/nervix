@@ -648,7 +648,7 @@ an emitter, and a list that writes no arm has no plan. Each `SEND TO` is keyed b
 node, that place, the position of its arm, the position of the action in the arm, and its
 destination relay, so two routes to one relay never share one. The planner resolves the eligible
 original input, the optional all-nullable partial output, captured materialized-state shape, each
-condition, and each record's destination schema and exact branch, flush policy, and ordered
+condition, and each record's destination schema and exact parametrization, flush policy, and ordered
 assignments. Installation binds the programs against local capabilities once and keeps each node's
 bound lists beside its error counters, so one lookup of a failed record's node finds both. The
 record is offered to its bound list with a structured, non-sensitive error reference, class,
@@ -749,7 +749,7 @@ including sensitive payload values.
 
 The principal guarantees are one current plan shape, one complete typed revision per committed
 domain schedule, no Model interpretation by production data-plane tasks, coherent node-local
-routing publication, exact branch and schema identities, and retries of unsuccessful revision
+routing publication, exact parametrization and schema identities, and retries of unsuccessful revision
 applications. These do not make all cluster nodes switch simultaneously, persist in-flight
 messages, guarantee an ingestor or emitter transport is available, or turn a connector's delivery
 contract into exactly-once end-to-end delivery. Engine-specific resource, batch, expression,

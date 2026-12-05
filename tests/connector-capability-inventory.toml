@@ -2172,7 +2172,7 @@ scenarios = [
 capability = "PARTITION FROM BRANCH"
 entity = "KAFKA TOPIC EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each branch partition modulo its own count on <broker>" },
+  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each parametrizer partition modulo its own count on <broker>" },
 ]
 
 [[capability]]
@@ -2186,7 +2186,7 @@ scenarios = [
 capability = "PARTITION FROM BRANCH"
 entity = "PULSAR TOPIC EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each branch partition modulo its own count on <broker>" },
+  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each parametrizer partition modulo its own count on <broker>" },
 ]
 
 [[capability]]

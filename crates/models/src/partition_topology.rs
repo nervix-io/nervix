@@ -2,7 +2,7 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Source configuration fingerprints, observed partition sets and inherited layouts.
-//! - **Depends on.** Typed ingestor and branch names, partition counts and execution-unit identity.
+//! - **Depends on.** Typed ingestor and parametrizer names, partition counts and execution-unit identity.
 //! - **Must not know.** Broker clients, observation tasks, registry decisions or record handling.
 
 #![cfg_attr(

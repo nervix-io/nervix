@@ -174,8 +174,8 @@ every key has one partition that may hold it outside its own:
 parametrizer 'by_tenant' in domain 'payments' is still moving keys placed under its previous partition count 4 to its current count 8; change its partition count again once DESCRIBE PARAMETRIZER reports no previous partitions
 ```
 
-Each node also reports its own part: `nervix_branch_partition_epoch`,
-`nervix_branch_partition_keys_pending` and `nervix_branch_partition_keys_claimed_total`, described
+Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
+`nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`, described
 in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move restores
 every key into the partition the restored count places it in, and the restored parametrizer begins
 its first partition epoch with no keys pending.

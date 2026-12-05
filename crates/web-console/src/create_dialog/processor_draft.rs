@@ -3,7 +3,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser drafts for processor key expressions, node branches, state dependencies,
+//! - **Owns.** Browser drafts for processor key expressions, node parametrizations, state dependencies,
 //!   routes, and branch-boundary choices, composed with their ordered input lists and family
 //!   stages, the scoped references their pickers insert, and their conversion to current semantic
 //!   Models.
@@ -148,7 +148,7 @@ impl ProcessorFamily {
         }
     }
 
-    /// The label of the node-wide branch choice, for the families that declare one.
+    /// The label of the node-wide parametrizer choice, for the families that declare one.
     pub(super) fn node_parametrization_label(self) -> Option<&'static str> {
         match self {
             Self::Junction => Some("Junction parametrization"),
@@ -1161,7 +1161,7 @@ impl ProcessorDraft {
     }
 
     /// A generator, whose source is one materialized relay rather than inputs, and whose routes
-    /// keep that relay's branch.
+    /// keep that relay's parametrization.
     fn build_generator(
         &self,
         generator: &GeneratorDraft,

@@ -3,7 +3,7 @@ Feature: Partitioned processors and generators
   Processors keep one supervisor and branch registry per partition. The partition's state and
   materialized reads follow that partition's owner.
 
-  Scenario Outline: A deduplicator runs each branch partition on its scheduled owner
+  Scenario Outline: A deduplicator runs each parametrizer partition on its scheduled owner
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -320,7 +320,7 @@ Feature: Partitioned processors and generators
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a state-counting WASM reset graph with 2 branch partitions is running
+    And a state-counting WASM reset graph with 2 parametrizer partitions is running
     When these Plexus commands are executed through the client on the leader node
       """
       SHOW CLUSTER STATUS;

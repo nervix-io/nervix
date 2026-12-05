@@ -27,7 +27,7 @@ pub(crate) enum RelayRole {
     Input,
     /// A relay whose materialized state a processor or an emitter reads.
     State,
-    /// The relay a route of a processor that keeps its input's branch writes to.
+    /// The relay a route of a processor that keeps its input's parametrization writes to.
     Output,
     /// The relay message errors are sent to.
     Error,

@@ -2,8 +2,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of a generator's node-wide branch, the materialized relay it reads
-//!   on exactly that branch, and its `EACH` period.
+//! - **Owns.** Browser editing of a generator's node-wide parametrization, the materialized relay it
+//!   reads under exactly that parametrization, and its `EACH` period.
 //! - **Depends on.** The generator draft, typed choice controls and Leptos signals.
 //! - **Must not know.** Generator scheduling, materialized-state reads or registry validation.
 

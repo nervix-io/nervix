@@ -154,7 +154,8 @@ pub(crate) enum EntrypointPlanError {
         relay: RelayName,
     },
     #[error(
-        "{kind:?} '{node}' route to '{relay}' declares a branch its relay is not parametrized by"
+        "{kind:?} '{node}' route to '{relay}' declares a parametrizer its relay is not \
+         parametrized by"
     )]
     RouteParametrizationMismatch {
         kind: ModelKind,
@@ -747,10 +748,10 @@ mod tests {
 
     use super::*;
     use crate::registry::test_fixtures::{
-        branch_for_relay, branch_schema, client_model, codec, ingestor, ingestor_statement,
-        ingestor_with_params, named, parametrizer_name_for_relay, planned_entrypoints, reingestor,
-        relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
-        with_inherit_all,
+        branch_schema, client_model, codec, ingestor, ingestor_statement, ingestor_with_params,
+        named, parametrizer_for_relay, parametrizer_name_for_relay, planned_entrypoints,
+        reingestor, relay, relay_parametrized_by_relay_parametrizer, schema, unplaced_schedule,
+        wire_schema, with_inherit_all,
     };
 
     #[test]
@@ -775,8 +776,8 @@ mod tests {
             client_model("broker"),
             relay("events", "payload"),
             branch_schema("value_key", &["value"]),
-            branch_for_relay("by_value", "value_key"),
-            relay_parametrized_by_relay_branch("by_value", "payload"),
+            parametrizer_for_relay("by_value", "value_key"),
+            relay_parametrized_by_relay_parametrizer("by_value", "payload"),
         ]
     }
 
@@ -858,10 +859,10 @@ mod tests {
             Some(&by_value_retention())
         );
 
-        let rebranch = plans
-            .reingestor(&named("rebranch"))
+        let reparametrize = plans
+            .reingestor(&named("reparametrize"))
             .assured("the reparametrization reingestor is planned");
-        let route = only_route(&rebranch.routes);
+        let route = only_route(&reparametrize.routes);
         assert!(matches!(
             route.parametrization,
             PlannedRouteParametrization::Constructed { .. }

@@ -2183,8 +2183,8 @@ after its cut's deadline therefore retains the installation refusal beneath the 
 
 Ingestor and reingestor planning has typed failures for an ingestor whose connector is missing or
 resolves to another kind or name, a missing codec, a signaling protocol its client names that the
-domain does not hold, a route or input relay missing from the domain, a route whose declared branch
-is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
+domain does not hold, a route or input relay missing from the domain, a route whose parametrizer
+is not the parametrizer of its relay, reingestor inputs whose schemas differ, a node without inputs or
 routes, and a filter, route construction or parametrization that cannot be lowered. The report
 names the ingestor or reingestor, the route or input relay where the contract is route-local,
 and the operation. Binding the lowered programs on a node has its own typed failures: a relay or

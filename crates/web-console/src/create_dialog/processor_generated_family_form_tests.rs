@@ -282,7 +282,7 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
                 ]
             )
         );
-        // The routes keep the materialized relay's branch, so they wait for that relay.
+        // The routes keep the materialized relay's parametrization, so they wait for that relay.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorRouteRelay),
             "Choose the materialized relay before its output relay"
@@ -310,14 +310,14 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
         assert_eq!(
             question(signals, ChoiceControl::ProcessorRouteRelay),
             (
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![ChoiceValue::Domain(models()), notifications.clone()]
             )
         );
         assert_eq!(
             question(signals, ChoiceControl::ProcessorErrorRelay),
             (
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![ChoiceValue::Domain(models()), notifications.clone()]
             )
         );

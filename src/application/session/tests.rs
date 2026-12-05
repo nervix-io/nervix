@@ -1160,7 +1160,7 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
             optional: false,
             sensitive: false,
         }],
-        branch: None,
+        parametrization: None,
     };
     let statement = "CREATE SUBSCRIPTION watch TO events;";
 

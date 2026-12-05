@@ -9722,12 +9722,15 @@ async fn when_unparametrized_wasm_processor_state_is_reset(
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
-#[given(expr = "a state-counting WASM reset graph with {int} branch partitions is running")]
+#[given(expr = "a state-counting WASM reset graph with {int} parametrizer partitions is running")]
 async fn given_partitioned_state_counting_wasm_reset_graph(
     world: &mut ScenarioWorld,
     partitions: u16,
 ) {
-    assert!(partitions > 0, "the branch partition count is positive");
+    assert!(
+        partitions > 0,
+        "the parametrizer partition count is positive"
+    );
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
@@ -26210,17 +26213,17 @@ async fn then_parallel_graph_edges_are_drawn_apart(
     .await;
 }
 
-#[then(expr = "branch group {string} header shows key fields {string}")]
-async fn then_branch_group_header_shows_key_fields(
+#[then(expr = "parametrizer group {string} header shows key fields {string}")]
+async fn then_parametrizer_group_header_shows_key_fields(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     fields: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let fields = expand_placeholders(world, &fields);
     let expected = fields
         .split(',')
@@ -26230,10 +26233,10 @@ async fn then_branch_group_header_shows_key_fields(
         r#"
         () => {{
             const body = Array
-                .from(document.querySelectorAll("path.graph-branch-body"))
-                .find((element) => element.dataset.branch === {branch:?});
+                .from(document.querySelectorAll("path.graph-parametrizer-body"))
+                .find((element) => element.dataset.parametrizer === {parametrizer:?});
             if (!body) {{
-                return "branch group is not drawn";
+                return "parametrizer group is not drawn";
             }}
             const declared = (body.dataset.keyFields || "")
                 .split(",")
@@ -26248,30 +26251,35 @@ async fn then_branch_group_header_shows_key_fields(
         }}
         "#
     );
-    assert_graph_probe(page, &script, "a branch group names its own key fields").await;
+    assert_graph_probe(
+        page,
+        &script,
+        "a parametrizer group names its own key fields",
+    )
+    .await;
 }
 
-#[then(expr = "branch group {string} contains graph item {string}")]
-async fn then_branch_group_contains_graph_item(
+#[then(expr = "parametrizer group {string} contains graph item {string}")]
+async fn then_parametrizer_group_contains_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_branch_group_containment(world, branch, item, true).await;
+    then_parametrizer_group_containment(world, parametrizer, item, true).await;
 }
 
-#[then(expr = "branch group {string} does not contain graph item {string}")]
-async fn then_branch_group_does_not_contain_graph_item(
+#[then(expr = "parametrizer group {string} does not contain graph item {string}")]
+async fn then_parametrizer_group_does_not_contain_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_branch_group_containment(world, branch, item, false).await;
+    then_parametrizer_group_containment(world, parametrizer, item, false).await;
 }
 
-async fn then_branch_group_containment(
+async fn then_parametrizer_group_containment(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
     expected: bool,
 ) {
@@ -26279,15 +26287,15 @@ async fn then_branch_group_containment(
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
         () => {{
             {GRAPH_GEOMETRY_HELPERS}
             const body = Array
-                .from(document.querySelectorAll("path.graph-branch-body"))
-                .find((element) => element.dataset.branch === {branch:?});
+                .from(document.querySelectorAll("path.graph-parametrizer-body"))
+                .find((element) => element.dataset.parametrizer === {parametrizer:?});
             const entry = itemBoxes().find((candidate) => candidate.label === {item:?});
             if (!body || !entry) {{
                 return `missing group=${{Boolean(body)}} item=${{Boolean(entry)}}`;
@@ -26298,7 +26306,12 @@ async fn then_branch_group_containment(
         }}
         "#
     );
-    assert_graph_probe(page, &script, "a branch group holds exactly its members").await;
+    assert_graph_probe(
+        page,
+        &script,
+        "a parametrizer group holds exactly its members",
+    )
+    .await;
 }
 
 #[then("the whole graph is visible in the graph viewport")]
@@ -26510,27 +26523,27 @@ async fn then_inspector_item_labels_do_not_overlap(world: &mut ScenarioWorld) {
     .await;
 }
 
-#[then(expr = "inspector branch group {string} contains item {string}")]
-async fn then_inspector_branch_group_contains_item(
+#[then(expr = "inspector parametrizer group {string} contains item {string}")]
+async fn then_inspector_parametrizer_group_contains_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_inspector_branch_group_containment(world, branch, item, true).await;
+    then_inspector_parametrizer_group_containment(world, parametrizer, item, true).await;
 }
 
-#[then(expr = "inspector branch group {string} does not contain item {string}")]
-async fn then_inspector_branch_group_does_not_contain_item(
+#[then(expr = "inspector parametrizer group {string} does not contain item {string}")]
+async fn then_inspector_parametrizer_group_does_not_contain_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_inspector_branch_group_containment(world, branch, item, false).await;
+    then_inspector_parametrizer_group_containment(world, parametrizer, item, false).await;
 }
 
-async fn then_inspector_branch_group_containment(
+async fn then_inspector_parametrizer_group_containment(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
     expected: bool,
 ) {
@@ -26538,12 +26551,12 @@ async fn then_inspector_branch_group_containment(
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before inspector assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
         () => {{
-            const group = document.querySelector(`.transaction-inspector .inspector-branch[data-branch=${{JSON.stringify({branch})}}]`);
+            const group = document.querySelector(`.transaction-inspector .inspector-parametrizer[data-parametrizer=${{JSON.stringify({parametrizer})}}]`);
             const item = Array.from(document.querySelectorAll('.transaction-inspector .inspector-item'))
                 .find((candidate) => candidate.dataset.name === {item});
             if (!group || !item) return `missing group=${{Boolean(group)}} item=${{Boolean(item)}}`;
@@ -26556,13 +26569,14 @@ async fn then_inspector_branch_group_containment(
             return contained === {expected} ? 'OK' : `containment is ${{contained}}`;
         }}
         "#,
-        branch = serde_json::to_string(&branch).assured("a test branch serializes as JSON text"),
+        parametrizer = serde_json::to_string(&parametrizer)
+            .assured("a test parametrizer serializes as JSON text"),
         item = serde_json::to_string(&item).assured("a test item serializes as JSON text"),
     );
     assert_graph_probe(
         page,
         &script,
-        "an inspector branch group to hold exactly its members",
+        "an inspector parametrizer group to hold exactly its members",
     )
     .await;
 }
@@ -27162,12 +27176,15 @@ async fn then_graph_edge_from_to_does_not_intersect_graph_item(
     }
 }
 
-#[then(expr = "graph edge from {string} to {string} does not intersect branch group {string} body")]
-async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
+#[then(
+    expr = "graph edge from {string} to {string} does not intersect parametrizer group {string} \
+            body"
+)]
+async fn then_graph_edge_from_to_does_not_intersect_parametrizer_group_body(
     world: &mut ScenarioWorld,
     source: String,
     target: String,
-    branch: String,
+    parametrizer: String,
 ) {
     let page = world
         .browser_page
@@ -27175,7 +27192,7 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
         .expect("a browser page must be opened before graph assertions");
     let source = expand_placeholders(world, &source);
     let target = expand_placeholders(world, &target);
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let script = format!(
         r#"
         () => {{
@@ -27189,8 +27206,8 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
                     && path.dataset.target.endsWith(`:${{target}}`)
                 );
             const bodies = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!edge || bodies.length === 0) {{
                 return `missing edge=${{Boolean(edge)}} bodies=${{bodies.length}}`;
             }}
@@ -27199,7 +27216,7 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
                 const box = bodyScreenBox(body);
                 if (pathIntersectsScreenBox(edge, box, 2)) {{
                     return `intersects path=${{path}} body=${{JSON.stringify({{
-                        branch: body.dataset.branch,
+                        parametrizer: body.dataset.parametrizer,
                         box,
                     }})}}`;
                 }}
@@ -27247,14 +27264,14 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
         let result = page
             .evaluate::<(), String>(&script, None::<&()>)
             .await
-            .expect("graph edge and branch group positions must be readable");
+            .expect("graph edge and parametrizer group positions must be readable");
         if result == "OK" {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected graph edge from '{source}' to '{target}' not to intersect branch group \
-             '{branch}' body: {result}"
+            "expected graph edge from '{source}' to '{target}' not to intersect parametrizer \
+             group '{parametrizer}' body: {result}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
@@ -28213,17 +28230,17 @@ async fn then_graph_edge_from_to_has_exact_hover_target(
     }
 }
 
-#[then(expr = "branch group {string} body does not overlap graph item {string}")]
-async fn then_branch_group_body_does_not_overlap_graph_item(
+#[then(expr = "parametrizer group {string} body does not overlap graph item {string}")]
+async fn then_parametrizer_group_body_does_not_overlap_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
@@ -28232,8 +28249,8 @@ async fn then_branch_group_body_does_not_overlap_graph_item(
                 .from(document.querySelectorAll(".graph-hit-layer button"))
                 .find((element) => element.dataset.label === {item:?});
             const paths = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!item || paths.length === 0) {{
                 return false;
             }}
@@ -28258,29 +28275,29 @@ async fn then_branch_group_body_does_not_overlap_graph_item(
         let does_not_overlap = page
             .evaluate::<(), bool>(&script, None::<&()>)
             .await
-            .expect("branch group body position must be readable");
+            .expect("parametrizer group body position must be readable");
         if does_not_overlap {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected branch group '{branch}' body not to overlap graph item '{item}'"
+            "expected parametrizer group '{parametrizer}' body not to overlap graph item '{item}'"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-#[then(expr = "branch group {string} body overlaps graph item {string}")]
-async fn then_branch_group_body_overlaps_graph_item(
+#[then(expr = "parametrizer group {string} body overlaps graph item {string}")]
+async fn then_parametrizer_group_body_overlaps_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
@@ -28289,8 +28306,8 @@ async fn then_branch_group_body_overlaps_graph_item(
                 .from(document.querySelectorAll(".graph-hit-layer button"))
                 .find((element) => element.dataset.label === {item:?});
             const bodies = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!item || bodies.length === 0) {{
                 return false;
             }}
@@ -28313,13 +28330,13 @@ async fn then_branch_group_body_overlaps_graph_item(
         let overlaps = page
             .evaluate::<(), bool>(&script, None::<&()>)
             .await
-            .expect("branch group body position must be readable");
+            .expect("parametrizer group body position must be readable");
         if overlaps {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected branch group '{branch}' body to overlap graph item '{item}'"
+            "expected parametrizer group '{parametrizer}' body to overlap graph item '{item}'"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }

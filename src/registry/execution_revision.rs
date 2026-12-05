@@ -111,7 +111,7 @@ pub(crate) struct ExecutionNode {
     pub(crate) ownership_state_components: Vec<OwnershipStateComponent>,
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     pub(crate) executes_on_every_cluster_node: bool,
-    /// The transition this node's branch is in while keys placed under its previous partition
+    /// The transition this node's parametrizer is in while keys placed under its previous partition
     /// count may lie outside their partition, for a node that keeps state per key.
     pub(crate) partition_transition: Option<NodePartitionTransition>,
 }
@@ -1206,7 +1206,7 @@ mod tests {
                     .assured("the schedule declares its key schema")
                     .clone();
                 let Model::Parametrizer(mut parametrizer) =
-                    crate::registry::test_fixtures::branch("by_value", "event")
+                    crate::registry::test_fixtures::parametrizer("by_value", "event")
                 else {
                     unreachable!("the branch fixture constructs a branch");
                 };

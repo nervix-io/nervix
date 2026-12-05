@@ -57,7 +57,7 @@ impl Arbitrary<'_> {
         let name = self.name();
         let schema = self.name();
         let ttl = self.duration();
-        let partitions = self.branch_partitions();
+        let partitions = self.parametrizer_partitions();
         let eviction = if self.entropy.flag() {
             Some(ParametrizerEviction::Lru {
                 max_branches: self.positive_u64(),
@@ -76,7 +76,7 @@ impl Arbitrary<'_> {
     }
 
     /// A current parametrizer declaration, including discovered and grouped inheritance.
-    pub fn branch_partitions(&mut self) -> ParametrizerPartitions {
+    pub fn parametrizer_partitions(&mut self) -> ParametrizerPartitions {
         match self.entropy.up_to(2) {
             0 => ParametrizerPartitions::Direct(self.branch_partition_count()),
             1 => ParametrizerPartitions::Inherited,
@@ -85,7 +85,9 @@ impl Arbitrary<'_> {
     }
 
     /// A resolved layout across the complete 16-bit count range.
-    pub fn resolved_branch_partitions(&mut self) -> nervix_models::ResolvedParametrizerPartitions {
+    pub fn resolved_parametrizer_partitions(
+        &mut self,
+    ) -> nervix_models::ResolvedParametrizerPartitions {
         let count = self.branch_partition_count();
         if self.entropy.flag() {
             nervix_models::ResolvedParametrizerPartitions::Inherited(count)

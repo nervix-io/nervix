@@ -483,7 +483,7 @@ three-node clusters.
 11. HTTPS trust, hostname verification, and mounted client certificates follow the declared
     configuration. An invalid certificate never produces an acknowledged request.
 12. Interleaved branches and multiple eligible source relays retain independent collection and
-    request values; error routes obey the exact branch contract.
+    request values; error routes obey the exact parametrizer contract.
 13. Create, inspect, canonical formatting, and ALTER preserve expressions and body mode. Invalid
     body-mode replacements leave the active emitter unchanged. A successful replacement drains
     requests under their admitted configuration. A transactional emitter replacement validates its

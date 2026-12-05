@@ -23,12 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
-    ActivationAction, AffectedTopology, ClusterNodeName, ConcreteBranchCoverage,
-    ConfigurationTransition, DomainName, ExecutionStepImpactReport, ImpactAttribution,
-    ImpactEdgeKind, ImpactEffects, ImpactTopology, ModelKind, NodeRef, OperationImpactReport,
-    ParametrizerName, PauseRequirement, QuiescenceOutcome, RebuildReason, RequestedResourceVersion,
-    ResourceCatalogAction, ResourceName, StatePurge, TransactionImpactReport,
-    TransactionOperationNumber, TransactionOperationRange,
+    ActivationAction, AffectedTopology, BranchCoverage, ClusterNodeName, ConfigurationTransition,
+    DomainName, ExecutionStepImpactReport, ImpactAttribution, ImpactEdgeKind, ImpactEffects,
+    ImpactTopology, ModelKind, NodeRef, OperationImpactReport, ParametrizerName, PauseRequirement,
+    QuiescenceOutcome, RebuildReason, RequestedResourceVersion, ResourceCatalogAction,
+    ResourceName, StatePurge, TransactionImpactReport, TransactionOperationNumber,
+    TransactionOperationRange,
 };
 
 use crate::graph::{
@@ -276,37 +276,35 @@ pub enum ImpactRole {
     Configuration(ConfigurationChange),
     /// These executions of the node pause with the affected subgraph.
     Pause {
-        branches: Option<ConcreteBranchCoverage>,
+        branches: Option<BranchCoverage>,
         engagement: Engagement,
     },
     /// New admission into the paused subgraph is held at this relay for these executions.
     Gate {
-        branches: ConcreteBranchCoverage,
+        branches: BranchCoverage,
         engagement: Engagement,
     },
     /// These executions move from one cluster node to another.
     Move {
-        branches: Option<ConcreteBranchCoverage>,
+        branches: Option<BranchCoverage>,
         source: ClusterNodeName,
         destination: ClusterNodeName,
     },
     /// These executions are rebuilt.
     Rebuild {
-        branches: Option<ConcreteBranchCoverage>,
+        branches: Option<BranchCoverage>,
         reason: RebuildReason,
     },
     /// Part of these executions' state is discarded.
     StateReset {
-        branches: Option<ConcreteBranchCoverage>,
+        branches: Option<BranchCoverage>,
         state: StatePurge,
     },
     /// These executions flush their buffered work before the change applies.
-    ForceFlush {
-        branches: Option<ConcreteBranchCoverage>,
-    },
+    ForceFlush { branches: Option<BranchCoverage> },
     /// These executions are activated, deactivated, or have their listener refreshed.
     Activation {
-        branches: Option<ConcreteBranchCoverage>,
+        branches: Option<BranchCoverage>,
         action: ActivationAction,
     },
     /// The node binds a version of a resource.
@@ -326,9 +324,9 @@ pub struct ImpactItem {
     pub presence: TopologyPresence,
     /// The concrete executions the node covers before the change. A configuration node, a
     /// resource, or a node absent before covers none.
-    pub branches_before: Option<ConcreteBranchCoverage>,
+    pub branches_before: Option<BranchCoverage>,
     /// The concrete executions the node covers after the change.
-    pub branches_after: Option<ConcreteBranchCoverage>,
+    pub branches_after: Option<BranchCoverage>,
     /// Every operation the item is attributed to.
     pub contributors: Contributors,
     /// Every role the item plays, each once, with every operation that contributes it. A gate
@@ -338,7 +336,7 @@ pub struct ImpactItem {
 }
 
 impl ImpactItem {
-    /// The branch group the item is drawn inside: the declared branch of every execution it
+    /// The parametrizer group the item is drawn inside: the parametrizer of every execution it
     /// covers, preferring the side the change leaves it on.
     fn group(&self) -> Option<ParametrizerName> {
         let coverage = if self.presence.after() {
@@ -348,12 +346,10 @@ impl ImpactItem {
         };
         match coverage {
             Some(
-                ConcreteBranchCoverage::AllOfParametrizer { parametrizer }
-                | ConcreteBranchCoverage::Selected { parametrizer, .. },
+                BranchCoverage::AllOfParametrizer { parametrizer }
+                | BranchCoverage::Selected { parametrizer, .. },
             ) => Some(parametrizer.clone()),
-            Some(ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unparametrized) | None => {
-                None
-            }
+            Some(BranchCoverage::All | BranchCoverage::Unparametrized) | None => None,
         }
     }
 
@@ -493,7 +489,7 @@ impl ImpactGraph {
 /// configuration node.
 #[derive(Debug, Clone)]
 struct Holding {
-    branches: Option<ConcreteBranchCoverage>,
+    branches: Option<BranchCoverage>,
 }
 
 /// Where a node stands across the steps a drawing composes. The first step holding it says what
@@ -572,7 +568,7 @@ impl TransitionDraft {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FlushedExecution {
     node: NodeRef,
-    branches: Option<ConcreteBranchCoverage>,
+    branches: Option<BranchCoverage>,
 }
 
 /// The report content one drawing composes, assembled step by step and then placed once.
@@ -894,7 +890,7 @@ impl Projection {
                 width: IMPACT_ITEM_WIDTH,
                 height: IMPACT_ITEM_HEIGHT,
                 relay: item.id.is_relay(),
-                branch: item.group(),
+                group: item.group(),
             })
             .collect::<Vec<_>>();
         let layout_edges = edges

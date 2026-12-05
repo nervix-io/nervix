@@ -13,7 +13,7 @@ CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
 ```
 
 `PARTITIONS INHERITED` follows the observed partition count. A topic with twelve partitions gives
-the branch twelve partitions, with external partition `p` assigned to branch partition `p`.
+the branch twelve partitions, with external partition `p` assigned to parametrizer partition `p`.
 Until the external topology is observed, the branch awaits topology and has no execution units.
 It never assumes a partition count of one. An observed unpartitioned Pulsar topic has one external
 coordinate, zero.
@@ -31,7 +31,7 @@ same committed grouping.
 More groups than external partitions are allowed. With twelve external partitions and sixteen
 groups, groups 12 through 15 are idle. `DESCRIBE PARAMETRIZER` reports the resolved count, external count
 and idle groups. An automatic count above 65535 cannot be installed; a declared grouping can fold
-a larger enumerable set into the supported number of branch partitions.
+a larger enumerable set into the supported number of parametrizer partitions.
 The largest native partition coordinate must also fit the connectors' signed 32-bit metadata.
 
 ## Producers And Key Identity
@@ -54,8 +54,8 @@ committed layout and state until coherent observations are available.
 ## Reader Placement
 
 With Kafka `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, instance `p` reads the external
-partitions of branch group `p`. Its native offset originator belongs to that instance. The reader,
-branch partition and an emitter using `INSTANCES PER PARTITION` can therefore execute together
+partitions assigned to parametrizer partition `p`. Its native offset originator belongs to that instance. The reader,
+parametrizer partition and an emitter using `INSTANCES PER PARTITION` can therefore execute together
 without an interconnect relay hop. Grouping changes retain each external partition's acknowledged
 next offset.
 

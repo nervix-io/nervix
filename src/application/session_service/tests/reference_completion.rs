@@ -194,7 +194,7 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels, ".to_string(),
             vec!["labels"],
         ),
-        // A timeout relay keeps the correlator's branch, and validation accepts any schema that
+        // A timeout relay keeps the correlator's parametrization, and validation accepts any schema that
         // provides the side's fields, such as `reading_ids` for `readings`, so completion leaves
         // the schema to validation.
         (format!("{CORRELATOR} SEND TO "), unparametrized.clone()),
@@ -258,7 +258,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
     let mut subscriptions = SessionSubscriptions::new();
     queue_configuration(&service, &mut subscriptions).await;
 
-    // Each position with the questions its form control asks. A form that chooses the node's branch
+    // Each position with the questions its form control asks. A form that chooses the node's parametrization
     // before a relay the statement names ahead of its branch asks one question per branch, and the
     // position offers what any of them offers.
     let cases = [
@@ -280,7 +280,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         (
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ".to_string(),
             vec![(
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![domain(), relay("readings")],
             )],
         ),
@@ -289,7 +289,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
              IMMEDIATE ON ANY ERROR SEND TO "
                 .to_string(),
             vec![(
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![domain(), relay("readings")],
             )],
         ),

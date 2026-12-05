@@ -1140,7 +1140,7 @@ where
     ))
 }
 
-/// `ALTER PARAMETRIZER … SET PARTITIONS` begins the branch's next partition epoch on a running, paused
+/// `ALTER PARAMETRIZER … SET PARTITIONS` begins the parametrizer's next partition epoch on a running, paused
 /// or stopped domain alike. While keys placed under the epoch's previous count may still lie
 /// outside their partition, a change to yet another count is refused, so every key keeps exactly
 /// one unit that may hold it outside its partition: the unit its previous count placed it in.

@@ -19,11 +19,12 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        branch_for_relay, branch_schema, client_model, codec, deduplicator, example_graph_models,
+        branch_schema, client_model, codec, deduplicator, example_graph_models,
         explicitly_unparametrized_relay, ingestor_with_params, junction, named,
-        parametrizer_name_for_relay, processor, relay, relay_parametrized_by_relay_branch,
-        relay_parametrized_like, schema, temp_db_path, unparametrized_transforming_outputs,
-        window_processor, with_inherit_all, with_output_branch,
+        parametrizer_for_relay, parametrizer_name_for_relay, processor, relay,
+        relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema, temp_db_path,
+        unparametrized_transforming_outputs, window_processor, with_inherit_all,
+        with_output_parametrization,
     },
 };
 
@@ -638,10 +639,10 @@ fn apply_batch_rejects_incompatible_deduplicator_stream_schemas() {
                         },
                     ],
                 }),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("wide", "wide_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 processor("project", "notifications", "wide"),
             ],
         )
@@ -752,7 +753,7 @@ fn apply_batch_rejects_incompatible_junction_stream_schemas() {
                 relay("notifications_b", "wide_schema"),
                 relay("merged", "event_schema"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications_a", "value_branch"),
+                parametrizer_for_relay("notifications_a", "value_branch"),
                 junction(
                     "join_streams",
                     &["notifications_a", "notifications_b"],
@@ -781,10 +782,10 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay("deduped", "event_schema"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 deduplicator(
                     "dedup",
                     "notifications",
@@ -1080,10 +1081,10 @@ fn apply_batch_rejects_window_message_target() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 window_processor(
                     "window",
                     "notifications",
@@ -1117,10 +1118,10 @@ fn apply_batch_rejects_window_aggregate_argument_outside_input() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 window_processor(
                     "window",
                     "notifications",
@@ -1190,12 +1191,12 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker_in"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
-                relay_parametrized_by_relay_branch("errors", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("errors", "event_schema"),
                 relay_parametrized_like("info", "event_schema", "errors"),
                 branch_schema("tenant_branch", &["tenant"]),
-                branch_for_relay("notifications", "tenant_branch"),
-                branch_for_relay("errors", "tenant_branch"),
+                parametrizer_for_relay("notifications", "tenant_branch"),
+                parametrizer_for_relay("errors", "tenant_branch"),
                 ingestor_with_params(
                     "ing",
                     "notifications",
@@ -1207,7 +1208,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                     labels: Default::default(),
                     name: named("route_logs"),
                     from: ProcessorInputs::single(named("notifications")),
-                    output_routes: with_output_branch(
+                    output_routes: with_output_parametrization(
                         with_inherit_all(ProcessorOutputs::new(vec![
                             ProcessorOutput {
                                 relay: named("errors"),

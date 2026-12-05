@@ -1035,9 +1035,9 @@ fn test_report_with_completeness(
 ) -> TransactionImpactReport {
     use meticulous::ResultExt as _;
     use nervix_models::{
-        ActualExecutionStepImpact, AffectedTopology, AttributedImpactNode, CanonicalImpactSet,
-        ConcreteBranchCoverage, ImpactAttribution, ImpactEffects, ImpactNodeCoverage,
-        ImpactTopology, ModelKind, ModelName, NodeRef, OperationImpactReport, PauseRequirement,
+        ActualExecutionStepImpact, AffectedTopology, AttributedImpactNode, BranchCoverage,
+        CanonicalImpactSet, ImpactAttribution, ImpactEffects, ImpactNodeCoverage, ImpactTopology,
+        ModelKind, ModelName, NodeRef, OperationImpactReport, PauseRequirement,
         PlannedExecutionStepImpact, TransactionOperation, TransactionOperationNumber,
         TransactionOperationRange, TransactionPosition,
     };
@@ -1057,7 +1057,7 @@ fn test_report_with_completeness(
                         ModelName::parse("retained_report_relay")
                             .assured("the test relay is an identifier-shaped literal"),
                     ),
-                    ConcreteBranchCoverage::Unparametrized,
+                    BranchCoverage::Unparametrized,
                 ),
                 attribution: ImpactAttribution::single(number),
             }]),
