@@ -84,8 +84,10 @@ Every ingestor defines:
 window for `FLUSH IMMEDIATE`. It has no size boundary. Every route handles the errors of its rows
 with its own [error arms](processors.md#message-errors), and a route that writes none has every
 error reported and its row refused. Each route buffers and handles message-specific construction
-failures independently. The `SEND TO` of an arm uses that same route's interval and maximum
-batch-size boundaries for error-record delivery. `ON GENERAL ERROR` remains node-level because it
+failures independently. A failed key assignment in `PARAMETRIZED BY ... SET` has operation
+`parametrization` and the arm reads the finalized route output as `partial_output`. The `SEND TO`
+of an arm uses that same route's interval and maximum batch size for error-record delivery.
+`ON GENERAL ERROR` remains node-level because it
 handles ingestor or transport failures that are not tied to one message or output route.
 
 `MAX BATCH SIZE` counts logical Arrow value, offset, and validity bytes. It excludes unused Arrow
@@ -320,7 +322,7 @@ the allowance cannot admit yet:
   cause `rejected`.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
-see [When The Extension Workers Are Full](#when-the-extension-workers-are-full). A `SYSLOG
+see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
 LISTENER` stays bound: TCP and TLS senders wait once its frame queue is full, while the kernel drops
 UDP datagrams beyond the socket's receive buffer. A Kafka ingestor using
 `OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit hold. Once half of the
@@ -594,10 +596,10 @@ time. Bounds are per instance, and an endpoint has an independent buffer on ever
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
 until its messages enter their ingest group, and overflow never discards it while it drains. Its
 sender was already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds the node's extension workers full, the payload waits for them rather than
-being refused, ahead of work that asks after it, and nothing behind it drains first. A new quiesce
-or a shutdown ends that wait and leaves the payload at the front of the buffer. A payload its codec
-refuses leaves the buffer as a decode rejection; see
+transformation finds every data-path permit held, the payload waits for one. It stays ahead of
+work that asks later and keeps its place at the front of the buffer. A new quiesce or a shutdown
+ends the wait and leaves the payload there. A payload its codec refuses leaves the buffer as a
+decode rejection. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -657,39 +659,40 @@ The node counts the payloads its ingestor consumed this way in
 `last decode rejection:`, the latest rejection on the node that runs the ingestor, or `-` before
 the first.
 
-A payload that waits for the node's extension workers to unfold it has not been judged by its
-codec, so it is not a decode rejection; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+A payload waiting for a data-path permit has yet to be decoded. The wait leaves the decode
+rejection count unchanged. See [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 An endpoint ingestor in `MODE NO ACK` accepts a body its codec refuses and reports it the same way, including a body
 its quiesce buffer retained.
 
-## When The Extension Workers Are Full
+## When Every Data-Path Permit Is Held
 
-A codec with an `ON INGESTION` transformation [unfolds](schemas-and-codecs.md#unfolding-payloads)
-every payload on the node's extension workers. When every worker is busy, a payload a source handed
-over waits for one and is never refused: a busy node delivers late, and it never drops what it was
-handed.
+A codec with an `ON INGESTION` transformation takes a data-path permit to
+[unfold](schemas-and-codecs.md#unfolding-payloads) each payload. The node makes one permit available
+per CPU by default and shares those permits with UDF calls, model runs and WASM state renders.
+When every permit is held, the ingestor keeps the payload it has accepted and waits its turn
+before decoding it.
 
 - An ingestor's payload, acknowledged or not, waits in its host before it is decoded. The ingestor
   takes nothing further from its source while it waits, so the wait reaches the transport as
   backpressure, and the payloads behind it stay with the transport, in order. An acknowledged batch
   is not rejected and presented again, and its `ACK TIMEOUT` starts only once it is dispatched.
-- A payload that `BUFFER` retained waits for a place when its buffer drains; see
+- A payload that `BUFFER` retained waits for a permit when its buffer drains. See
   [Quiesce Modes](#quiesce-modes).
 - A paced ingestor's poll waits the same way. Waiting delays the next poll, and the domain cadence
   coalesces the occurrences it missed into one poll at the newest due instant.
-- An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a place too,
-  for as long as its request lasts: its sender still holds the body and waits for the answer, and a
-  sender that gives up the request gives up the place. Only a node that is stopping, or a body
+- An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a permit
+  while its request lasts. The sender still holds the body and waits for an answer. A sender
+  that gives up the request gives up its place in line. Only a node that is stopping, or a body
   whose unfolding needs a charge larger than its whole memory class, is answered 503 without
   `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the sender to
   send again. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
-  a place like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts as
-  work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it, and
-  it ends unprocessed only when its ingestor's intake ends.
+  a permit like an ingestor's payload, and its connection reads nothing further meanwhile.
+  The frame counts as work its ingestor admitted, so a drain, an ownership handoff and a graceful
+  stop wait for it, and it ends unprocessed only when its ingestor's intake ends.
 
 While a payload waits, its ingestor keeps its transport within the transport's own bounds:
 
-| Entity | While a payload waits for a place |
+| Entity | While a payload waits for a permit |
 | --- | --- |
 | `HTTP REQUEST`, `PROMETHEUS QUERY` | Nothing is read. The next poll is delayed. |
 | `NATS SUBJECT` | The client keeps its connection and reads the subscription, holding up to 65,536 messages before it drops the newest as a slow consumer. |
@@ -704,16 +707,16 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
-drain and an ownership handoff wait for a payload that waits for a place, as for any other work in
+drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
 motion, because the payload counts as work its ingestor admitted. When the ingestor stops before
-the payload has its place, the payload is not delivered and its positions stay unconfirmed, so a
+the payload has its permit, the payload is not delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
 quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
 `DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
-which a payload the ingestor already handed over still dispatches, lets it wait on until the workers
-have room.
+which a payload the ingestor already handed over still dispatches, lets it wait until a permit
+becomes available.
 
 ## Branch Semantics
 
@@ -1157,7 +1160,7 @@ Every clause is required and there are no defaults:
   that admission is suspended, queued batches that were not admitted yet are refused as
   `suspended`, and the producer keeps them to send again once admission reopens.
 
-Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, branch construction, route
+Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, parametrization, route
 `FLUSH`, error arms, and `ON GENERAL ERROR` behave as for every ingestor; `message` and
 `input` read the submitted row. `metadata.user` is the opening session's authenticated user name,
 shared by every row of every batch that producer submits. It is a `STRING` field with the metadata
@@ -1560,8 +1563,9 @@ body.
 
 A poll delivers at most one payload, which enters the graph as an intake batch of its own. The next
 poll waits until that payload has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A poll whose `ON INGESTION` unfolding finds the node's extension
-workers full waits for them; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+has been handed to its buffer. If every data-path permit is held, the payload waits for a permit
+before its `ON INGESTION` transformation can run. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips polls and leaves a gap. `BUFFER` keeps polling on the declared cadence and delivers
 retained payloads in order after resume. It retains each payload whole: `MAX SIZE` counts the bytes
@@ -2264,8 +2268,8 @@ a parallel read. Neither replaces consumer prefetch. These are consumer controls
 no delivery acknowledgements or rejections. RabbitMQ considers a delivery complete when it sends
 it, so connection loss, broker restart or a stopped consumer can lose a delivery the graph has not
 processed. Lapin's existing delivery queue has no bound in this mode; a publisher that outpaces the
-host can grow that queue, and so does a payload that waits for the node's extension workers; see
-[When The Extension Workers Are Full](#when-the-extension-workers-are-full). Use an acknowledged
+host can grow that queue, and so does a payload that waits for a data-path permit. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). Use an acknowledged
 mode when the broker must retain unprocessed deliveries.
 
 `ACK SEQUENTIAL` uses a prefetch of one. `ACK PARALLEL MAX n` uses a prefetch of `n` per instance,
@@ -2860,6 +2864,11 @@ of its subjects as it stores a JetStream one, and a subscription receives a JetS
 to its subject as it receives a Core one, so either entity reads what either
 [NATS emitter](emitters.md#nats) publishes to a subject it reads.
 
+Both ingestors preserve header order, including repeated names separated by other headers.
+For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
+returns `one` and `read_headers('Trace')` returns `['one', 'two']`. Names match exactly, so
+`trace` is a different name. The tables call this model `ordered_repeats` with exact names.
+
 <!-- connector-matrix:ingest-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT INGESTOR <name>
@@ -2909,7 +2918,6 @@ the NATS wildcards as whole tokens: `SUBJECT 'orders.*.EU'` matches one token in
 `SUBJECT 'orders.>'` every remaining token, so `>` comes last. `metadata.subject` is the concrete
 subject of the delivered message, including when the subscription uses a wildcard.
 `metadata.reply` is its reply subject, or `NULL` when absent. Both have type `STRING`.
-Header reads retain the wire order, including interleaved repeated names, with exact name matching.
 
 `NATS SUBJECT` ingestors use Core NATS queue subscriptions. `QUEUE GROUP` and `INSTANCES`
 are mandatory. `INSTANCES <n>` creates that many queue-group members across the cluster; use
@@ -3009,15 +3017,21 @@ an operator: Nervix creates neither. `STREAM` and `CONSUMER` are string literals
 exactly as written within the [external name rules](#external-names). This entity runs one instance
 and accepts no `INSTANCES` clause.
 
-The instance connects, looks the consumer up, and refuses a consumer it cannot read as it declares:
-a push consumer, which delivers to a subject of its own, and a consumer whose acknowledgement policy
-is not explicit, which would not wait for each message's own acknowledgement. Each of these is the
-setup's: a stream or consumer that does not exist is reported by name, such as `misconfigured: NATS
-consumer 'nervix' does not exist`, a lookup the server refuses the client's user is reported as
-`misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice, and the
-instance looks again at its `RETRY POLICY`'s `MAX` until an operator repairs the setup. A refused pull
-request, acknowledgement or subscription to the inbox the deliveries arrive on ends the instance's
-pull as misconfigured too, after the deliveries it already received were read.
+After connecting and before pulling messages, the instance looks up the named consumer on the
+configured stream. A pull consumer sends messages when the instance asks for them. It must use
+explicit acknowledgements so that the server tracks each message's confirmation.
+
+A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by name, for example
+`misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
+reports `misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice. A
+push consumer, which delivers to a subject of its own, is also misconfigured, as is a consumer
+with a different acknowledgement policy. The instance tries those checks again at its
+`RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer, for example
+because the connection drops, Nervix treats it as transient and retries on its normal cadence.
+The instance stays unready and makes no pull request until the check succeeds.
+
+A refused pull request, acknowledgement or subscription to the inbox the deliveries arrive on
+ends the instance's pull as misconfigured, after the deliveries it already received were read.
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
@@ -3054,7 +3068,7 @@ Stream messages expose `metadata.subject` and `metadata.reply` as well as `metad
 `metadata.timestamp` (`DATETIME`). The sequence is the stream sequence; the delivery count is the
 number of attempts to deliver this message. The timestamp is when the server accepted the
 publication and can supply `TIMESTAMP AT metadata.timestamp`. A stream delivery's reply subject
-is the server's `$JS.ACK` acknowledgement subject. Header reads preserve the received order.
+is the server's `$JS.ACK` acknowledgement subject.
 Delivery metadata is decoded only where a program reads it. A malformed requested field, a
 nonpositive sequence or delivery count, or a timestamp outside Nervix's signed Unix-nanosecond
 range refuses that row through every route's error arms, after `FILTER WHERE` and before event-time
@@ -3261,7 +3275,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
-| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`OverLimit`: transient |
+| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient<br>`OverLimit`: transient |
 | Buffers | messages gathered for one host read: set by 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10; when full, holds back what fills it |
 | Network waits | gathering further messages after the first under ACK PARALLEL; cancellation hands over every message already gathered: `BATCH TIMEOUT`<br>connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup, a deletion, a batch deletion and a batch visibility change: `timeout_ms`; unbounded when omitted<br>a receive, after the long poll of at most one second it asks the service to hold it for: `timeout_ms`; unbounded when omitted |
 | Driver limits | A request that stalls below 1 byte a second for 5 s is cancelled. |
@@ -3340,15 +3354,17 @@ The [SQS ingestor outcome table](connector-capabilities.md#sqs-queue-ingest) cla
 refusals of queue lookups, receives, deletes and visibility changes. A lookup recognizes a
 missing-queue code directly and names the queue, as in `SQS queue 'orders' does not exist`. For
 other refusals, Nervix treats a fault the service attributes to itself as transient, even if the
-code matches a row in the table. Unlisted codes are also transient. The table classifies denied
-access and a missing queue as misconfigurations. For example, an access refusal on a poll reports
+code matches a row in the table. Unlisted codes, throttling and `KMS.InvalidStateException` are
+also transient. The table classifies a missing queue, denied access to a queue or its encryption
+key, and refusals of a key's configuration or the client's credentials as misconfigurations.
+For example, an access refusal on a poll reports
 `SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
 also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
 queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
-`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operator
-provisions the queue or grants access. A missing-queue code in a refusal of a whole receive, delete
-or visibility change request also makes the instance look up its queue again before it receives
-anything more.
+`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operation
+succeeds. An `ExpiredToken` refusal calls for replacing the client's configured `session_token`.
+A missing-queue code in a refusal of a whole receive, delete or visibility change request also
+makes the instance look up its queue again before it receives anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
 which the service answers as soon as a message arrives or after a one-second wait without one.
@@ -3601,8 +3617,9 @@ The samples of one response enter the graph in intake batches of at most 1024 sa
 batch is decoded and routed as its own group, so a large vector is never taken in as one batch of
 any size. The remaining samples wait while a batch is routed, and the next query waits until every
 sample of the current one has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A query whose `ON INGESTION` unfolding finds the node's extension
-workers full waits for them; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+has been handed to its buffer. If every data-path permit is held, the payload waits for a permit
+before its `ON INGESTION` transformation can run. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips queries and leaves a gap in the series. `BUFFER` keeps querying at the declared
 cadence and delivers retained results in order after resume. It retains each intake batch as one
@@ -3839,7 +3856,7 @@ CREATE HTTP ENDPOINT INGESTOR acknowledged
 | --- | --- | --- | --- |
 | 200 | `completed` | `none` | The payload's graph acknowledgement root completed under the declared error arms and general error policy. |
 | 400 | `processing_failed` | `rejected` | The codec or local route construction refused the input. |
-| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, or the node could not unfold the payload at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. A full extension class holds the payload back instead. |
+| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, the node is stopping, or unfolding needs a charge larger than its whole memory class. A payload whose only wait is for a data-path permit keeps its place while the request lasts. |
 | 503 | `not_admitted` | `suspended` | Intake is quiesced, or the deadline or intake ended while the payload was still waiting to enter the graph. |
 | 503 | `processing_failed` | `rejected` | Downstream negatively acknowledged admitted work. |
 | 503 | `processing_failed` | `ack_timeout` | The absolute response deadline expired after admission. |
@@ -3866,11 +3883,11 @@ A codec refusal becomes a decode rejection consumed by `ON GENERAL ERROR`; it al
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
-receives HTTP 503 and its body is discarded. A fresh HTTP body the extension workers cannot unfold
-yet waits for a place for as long as its request lasts, a fresh WebSocket frame waits for a place,
-its connection reading nothing further meanwhile, and buffered payloads retain their place until
-workers can take them. See
-[When The Extension Workers Are Full](#when-the-extension-workers-are-full) and
+receives HTTP 503 and its body is discarded. When every data-path permit is held, a fresh HTTP body
+waits for one for as long as its request lasts. A fresh WebSocket frame waits for a permit, and its
+connection reads nothing further in the meantime. Buffered payloads keep their places until a
+permit becomes available. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held) and
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and

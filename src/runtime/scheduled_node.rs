@@ -139,6 +139,8 @@ impl PlacementTasks {
 
 pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
+    /// The unit's reads, answered beside its lifecycle commands and its data work.
+    pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
     pub(super) task: JoinHandle<()>,
 }
 

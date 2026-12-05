@@ -363,7 +363,7 @@ A failure of one row or one record is a typed value in its batch's outcome too. 
 returns the row errors of a batch beside its result, each a `SideError` with its reason and
 expression span. An emitter answers a write with the records it delivered, the records it rejected,
 each with a structured message error, and at most one infrastructure failure of the attempt, which
-is a report; a record in neither list stays unresolved. Branch construction keeps the outcome of
+is a report; a record in neither list stays unresolved. Parametrization keeps the outcome of
 each row. None of these builds a report or formats a message per row: the typed value becomes a
 structured message error only where a route's policy reports it, and hot paths do not allocate a
 formatted diagnostic when the variant already names the failure. An ingestor poll and a decode are
@@ -699,7 +699,7 @@ error with the `evaluation` class, and only a failure of the batch as a whole is
 which.
 
 Binding a lowered program on a node returns a `RuntimeVmCompileError` report that names the
-program and its node: a filter, a FILTER-MAP route, an output branch construction, a WASM output
+program and its node: a filter, a FILTER-MAP route, route parametrization, a WASM output
 construction or its refused `INVOKE`, and a generator output. The lowering, `LOOKUP_HASH_MAP`,
 materialized-state binding or VM compile failure stays beneath it. The binding names no domain;
 its caller adds that context above it, as the processor plan, the entrypoint binding, and an
@@ -1571,10 +1571,16 @@ The outcomes the SQS entities declare decide what it means: a record rejection
 fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
 `over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
 or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
-instance look its queue up again before its next request, a lookup that names the queue; anything
-else is the step's transient failure. None of the failures to reach the service is a record rejection, and none
-acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
-service that has not answered it within 10 seconds of the cancellation ends the read with
+instance look its queue up again before its next request, a lookup that names the queue. The SQS
+outcome declarations recognize both the query-compatible KMS code, such as
+`KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
+the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
+invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
+and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
+None of the failures to reach the service is a record rejection, and none acknowledges input. An
+ingestor read the host cancelled still waits for its receive in flight. A service that has not
+answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
 
 An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
@@ -2190,10 +2196,10 @@ Ingestor and reingestor planning has typed failures for an ingestor whose connec
 resolves to another kind or name, a missing codec, a signaling protocol its client names that the
 domain does not hold, a route or input relay missing from the domain, a route whose declared branch
 is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
-routes, and a filter, route or branch construction that cannot be lowered. The report names the
-ingestor or reingestor, the route or input relay where the contract is route-local, and the
-operation. Binding the lowered programs on a node has its own typed failures: a relay or branch
-schema the node has not instantiated, a program that does not compile against the node's schemas,
+routes, and a filter, route construction or parametrization that cannot be lowered. The report
+names the ingestor or reingestor, the route or input relay where the contract is route-local,
+and the operation. Binding the lowered programs on a node has its own typed failures: a relay or
+branch schema the node has not instantiated, a program that does not compile against the node's schemas,
 lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
@@ -2826,18 +2832,20 @@ schema was not prepared or does not match, an ordering group column that is miss
 that could not be selected. A record whose own envelope fails keeps its `EnvelopeError` instead:
 the host rejects only that record, as an `evaluation` error of the `publish` operation whose message
 begins `envelope`. It names the program by its clause, such as
-`FILTER WHERE`, `FILTER-MAP` or branch construction, and the failure the step returned, such as the
+`FILTER WHERE`, `FILTER-MAP` or parametrization, and the failure the step returned, such as the
 VM's `RuntimeError` or a `RuntimeSchemaError`, stays beneath it. The node's general or internal
 error policy renders the whole chain when it reports the failure and resolves the
 acknowledgements. That report already names the node, so the planned failure does not repeat it.
 
-Branch construction keeps the outcome of each row as a typed value. A row whose branch `SET`
-recorded an error holds that `SideError`, and a row the program did not select says so; neither
-builds a report or a message until the row is reported. An ingestor route offers such a row to its
-error arms with the `evaluation` class and the `set` operation. A reingestor route fails its whole
-batch with a `PlannedGeneralError` naming the input row, with the row's failure beneath it. On
-either kind of route, a branch field that cannot be read or is null, and a program that writes no
-branch field, fail the whole batch.
+Parametrization keeps each row's key or typed failure. A row whose assignment failed holds its
+`SideError`, and a row the program did not select records that outcome. The runtime formats the
+error when it builds the message error. Ingestor and reingestor routes offer these rows to their
+error arms with class `evaluation` and operation `parametrization`. A reingestor supplies the
+original input and branch, the finalized route output as `partial_output`, and the captured
+materialized state. The compilation site supplies the assignment position and affected fields
+when the VM names the assignment. Delivery and acknowledgements use the route's existing per-row
+outcomes. A program that fails as a whole, or whose output cannot be read as a branch key,
+reports a `PlannedGeneralError` through the batch-wide path.
 
 A failure that ends a node's work as a whole, rather than one message of it, reaches the node's
 policy as a typed `error_stack::Report`. An ingestor and an emitter apply their `ON GENERAL ERROR`
