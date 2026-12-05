@@ -582,6 +582,10 @@ async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unve
         *report.current_context(),
         EmitterLifecycleError::Resume { connector: ICEBERG }
     );
+    assert!(matches!(
+        report.downcast_ref::<IcebergEmitterError>(),
+        Some(IcebergEmitterError::OpenCatalog { .. })
+    ));
     assert_eq!(
         report
             .downcast_ref::<IcebergError>()
@@ -589,6 +593,28 @@ async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unve
         Some(IcebergErrorKind::DataInvalid)
     );
     assert!(opened.needs_resume());
+}
+
+#[test]
+fn a_staging_directory_failure_keeps_the_filesystem_error() {
+    let file = tempfile::NamedTempFile::new().assured("the fixture can create a file");
+    let report = IcebergTableEmitter::create_staging_dir(file.path().to_path_buf())
+        .expect_err("the staging root is a file");
+    assert_eq!(
+        report.current_context(),
+        &EmitterOpenError::Initialize { connector: ICEBERG }
+    );
+    let failure = report
+        .downcast_ref::<IcebergEmitterError>()
+        .assured("the report names the failed staging step");
+    let IcebergEmitterError::StagingDirectory { root } = failure else {
+        panic!("expected a staging directory failure, got {failure:?}");
+    };
+    assert_eq!(root, file.path());
+    let cause = report
+        .downcast_ref::<std::io::Error>()
+        .assured("the report retains the original filesystem error");
+    assert_eq!(cause.kind(), std::io::ErrorKind::AlreadyExists);
 }
 
 /// What one acknowledgement handover was resolved as, counted by the test that shares it.
