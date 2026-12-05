@@ -110,6 +110,12 @@ impl<'p> BatchDecoding<'p> {
     /// Decodes `payloads` through `codec` into groups that close at `row_bound` rows when `codec`
     /// reads a payload in pieces. A codec that reads a payload whole keeps the batch's messages in
     /// their group, as it always did, and its caller closes the group after the batch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies an iterator over the batch's lent or kept payload bytes"
+        )
+    )]
     pub(in crate::runtime) fn new(
         codec: &Arc<CompiledCodec>,
         payloads: impl IntoIterator<Item = BatchPayload<'p>>,

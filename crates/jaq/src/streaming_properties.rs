@@ -33,7 +33,7 @@ fn json_value(kind: u8, drawn: u64) -> String {
         5 => format!("\"text {small} with \\\"quotes\\\" and \\u00e9\""),
         6 => "NaN".to_string(),
         7 => {
-            if drawn % 2 == 0 {
+            if drawn.is_multiple_of(2) {
                 "Infinity".to_string()
             } else {
                 "-Infinity".to_string()
