@@ -448,6 +448,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: PostgresTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(PostgresTableName::DECLARATION),

@@ -305,6 +305,8 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
+    /// A relay capacity change that exercises the window replacement path without repartitioning.
+    window_swaps_on_relay_capacity: DashMap<EntitySwapFaultKey, (RelayName, NodeRef), RandomState>,
     /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
     entity_swap_replacement_pauses: EntitySwapPauses,
     /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
@@ -650,6 +652,7 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
+                window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
                 entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),

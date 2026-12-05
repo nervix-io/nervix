@@ -43,7 +43,8 @@ use super::{
         abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
     },
     relay_interaction::{
-        RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteractionFailure, RelayInteractionWork,
+        RELAY_INTERACTION_COMMAND_CAPACITY, RelayCommandDrain, RelayInteractionFailure,
+        RelayInteractionWork,
     },
     *,
 };
@@ -239,19 +240,33 @@ pub(super) enum ProcessorUnitRead {
 )]
 pub(super) const PROCESSOR_UNIT_READ_CAPACITY: usize = 1;
 
+impl ProcessorNodeCommand {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "classifies the input a processor command can handle at admission"
+        )
+    )]
+    pub(super) fn input_drain(&self, restoring: bool) -> RelayCommandDrain {
+        match (restoring, self) {
+            (true, Self::Handoff { .. }) => RelayCommandDrain::Deferred,
+            (
+                false,
+                Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. },
+            ) => RelayCommandDrain::Ready,
+            _ => RelayCommandDrain::Skip,
+        }
+    }
+}
+
 impl RelayInteractionCommand for ProcessorNodeCommand {
     fn drain_inputs_before_handling(&self) -> bool {
-        matches!(
-            self,
-            Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. }
-        )
+        self.input_drain(false) == RelayCommandDrain::Ready
     }
 
     fn cancels_external_waits_while_draining(&self) -> bool {
-        matches!(
-            self,
-            Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. }
-        )
+        self.drain_inputs_before_handling()
     }
 }
 
@@ -741,15 +756,16 @@ pub(super) async fn run_processor_node_runtime(
             },
             None => RuntimeWake::never(),
         };
-        // A pending restore keeps new input in the relays; only a drain still delivers it. A unit
-        // whose parked input fills its bound takes no more until a claim releases some, and a step
-        // that holds the unit's input back, or an eviction to the branch limit that is due, takes
-        // none until the step or the eviction has ended.
+        // A pending restore keeps new input in the relays. A handover captures a finite cut of
+        // that input and waits to drain it until the restore has installed its branches. A unit
+        // whose parked input fills its bound also pauses input, as do steps that hold input back
+        // and due evictions to the branch limit.
+        let restoring = pending_restore.is_some();
         let parked_full = match moves.as_ref() {
             Some(moves) => moves.is_full(),
             None => false,
         };
-        let receive_input = pending_restore.is_none()
+        let receive_input = !restoring
             && pending_build.is_none()
             && !parked_full
             && !steps.pauses_input()
@@ -758,6 +774,17 @@ pub(super) async fn run_processor_node_runtime(
         // commands. Dropping the interaction's wait loses nothing: what it collected and every
         // pending command stay in the interaction for its next call.
         let takes_events = waiting.is_none() && ending.is_none();
+        let command_drain = |command: &ProcessorNodeCommand| {
+            let drain = command.input_drain(restoring);
+            #[cfg(feature = "testing")]
+            if drain == RelayCommandDrain::Deferred {
+                runtime_handle
+                    .inner
+                    .fault_injection
+                    .record_processor_restore_input_drain(&domain, &template.owner.node);
+            }
+            drain
+        };
         let event = match waiting.take() {
             Some(parked) if parked.at != progress => UnitEvent::Resumed(parked.event),
             parked => {
@@ -774,7 +801,7 @@ pub(super) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    next = interaction.next_with_input(wake.clone(), receive_input),
+                    next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
                     woke = wake.wait(), if !takes_events => match woke {
                         Ok(()) => UnitEvent::Progressed,
@@ -933,8 +960,8 @@ pub(super) async fn run_processor_node_runtime(
                     "a batch event always carries the quiesce work the interaction recorded for it",
                 );
                 if pending_restore.is_some() {
-                    // A drain delivers input the restore has not caught up with. Processing it
-                    // would start a new lifetime for a branch the restore resumes.
+                    // A terminal stop can end the restore while a batch is still waiting.
+                    // Processing it here would start a new lifetime for an unrestored branch.
                     runtime_handle.handle_internal_processor_error_for_acks(
                         &domain,
                         template.owner.node.kind,

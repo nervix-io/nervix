@@ -61,6 +61,7 @@ def declarations():
                               "form": "upper-case words joined by underscores",
                               "example": "MSG_SIZE_TOO_LARGE"},
             "external_outcomes": [],
+            "lost_in_flight": None,
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
@@ -88,6 +89,24 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_lost_in_flight_follows_the_compiled_declaration(self):
+        refused = "| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |"
+        self.assertEqual(matrix.render_matrix(declarations(), reasons()).count(refused), 1)
+
+        partial = declarations()
+        partial["emit"][0]["lost_in_flight"] = {
+            "unit": "the frames of one write", "modes": ["NO ACK"],
+            "transports": {"key": "protocol", "choices": ["tcp", "tls"]},
+            "actions": ["RESEND", "ASSUME DELIVERED", "FAIL"],
+        }
+        rendered = matrix.render_matrix(partial, reasons())
+        self.assertIn(
+            "| ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is "
+            "`tcp` or `tls`, refused elsewhere; the transfer unit is the frames of one write; "
+            "actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |",
+            rendered,
+        )
+
     def test_external_outcomes_follow_the_compiled_declaration(self):
         outcomes = [
             {"answer": "403", "outcome": "misconfigured"},

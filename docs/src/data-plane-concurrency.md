@@ -998,9 +998,10 @@ workers or for room in a memory class:
 An attempt runs alone while it makes progress, so commands keep their order behind work that moves.
 Once it waits, the loop answers its commands beside it:
 
-- While the restore waits, the loop answers commands that need the branches as unrestored, as
-  [Restoring Processor Branches](./shutdown.md#restoring-processor-branches) states. Those answers
-  are light, so the loop is soon back driving the restore.
+- While the restore waits, the loop can refuse a checkpoint and answer a state inspection. A
+  handover with queued input waits for the restore to finish, then the old task processes that
+  input before handing over. [Restoring Processor Branches](./shutdown.md#restoring-processor-branches)
+  describes how the loop handles the other commands.
 - A claimed key's build that waits goes on on a task of its own and reports the built branch back
   through the unit's commands. Meanwhile the loop goes on with everything else, further claims build
   beside it, and the key's input stays parked until the report installs the branch ([Partition

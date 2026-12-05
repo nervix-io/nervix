@@ -470,7 +470,10 @@ contract, not a loss.
 An entity swap that fails on a node never rebuilds the domain there. The swap records each part of
 the running execution it stops, replaces or starts, before the operation that can fail after it.
 When a later step fails, a hold that cannot be fenced included, it puts the previous execution
-back, last change first, while the entities stay gated, and only then opens every hold it engaged:
+back, last change first, while the entities stay gated, and only then opens every hold it engaged.
+Before any task restarts, the node makes the last published routing its binding view. A restarted
+source therefore binds the previous relay's services, not the replacement services whose owner
+queues the rollback stops:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
   branches it handed over; a replacement that already took them hands them back first;
@@ -485,8 +488,8 @@ back, last change first, while the entities stay gated, and only then opens ever
   when another part of the change fails;
 - a relay gets back its previous partition count's services and owner tasks, and a rebound or
   materialized node its previous placement and state tasks;
-- every consumer registration a previous task had is restored, and the routing, state identities
-  and relay capacities the swap staged are discarded, so the domain keeps what it last published.
+- every consumer registration a previous task had is restored, and the state identities and relay
+  capacities the swap staged are discarded, so the domain keeps what it last published.
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can

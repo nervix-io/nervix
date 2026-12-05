@@ -50,6 +50,8 @@ struct OpenWindowFixture {
     processor: ModelName,
     input_relay: RelayName,
     input_schema: Arc<CompiledSchema>,
+    output_relay: RelayName,
+    output_schema: Arc<CompiledSchema>,
     plan: WindowAccumulatorPlan,
     template: BranchTemplate,
 }
@@ -84,7 +86,7 @@ impl OpenWindowFixture {
         let output_schema = test_schema(&[("samples", ParseAsType::I64)]);
         let mut relay_schemas = HashMap::default();
         relay_schemas.insert(input_relay.clone(), input_schema.clone());
-        relay_schemas.insert(output_relay.clone(), output_schema);
+        relay_schemas.insert(output_relay.clone(), output_schema.clone());
         let aggregate = window_aggregate("SET samples = COUNT(input.latency)");
         let compiled = CompiledWindowAggregateProgram::compile(
             &aggregate,
@@ -138,7 +140,7 @@ impl OpenWindowFixture {
             branch_max_branches: None,
             general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
-                output_relay,
+                output_relay.clone(),
                 RelayProcessorRelayTemplate {
                     services: test_relay_boundary_services(),
                 },
@@ -153,6 +155,8 @@ impl OpenWindowFixture {
             processor,
             input_relay,
             input_schema,
+            output_relay,
+            output_schema,
             plan,
             template,
         }
@@ -181,6 +185,37 @@ impl OpenWindowFixture {
             self.processor.clone(),
         );
         (runtime, domain)
+    }
+
+    /// Publishes the input and output schemas and runs the relay owner that receives completed
+    /// windows, so it can resolve the acknowledgements of rows contained in them.
+    fn start_output(&self, runtime: &Runtime, domain: &DomainName) -> RelayOwnerTask {
+        runtime.inner.domain_routings.insert(
+            domain.clone(),
+            StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot {
+                relay_schemas: [
+                    (self.input_relay.clone(), self.input_schema.clone()),
+                    (self.output_relay.clone(), self.output_schema.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                ..DomainRoutingSnapshot::default()
+            })),
+        );
+        let output = self
+            .template
+            .relays
+            .get(&self.output_relay)
+            .expect("the template declares the fixture's output relay");
+        runtime
+            .spawn_relay_owner_task(
+                domain,
+                &self.output_relay,
+                Unit::SINGLE,
+                output.services.clone(),
+                RelayRetention::default(),
+            )
+            .expect("the fixture's relay has one owner unit")
     }
 
     fn window_placement(
@@ -1198,16 +1233,15 @@ async fn a_restarted_window_processor_resumes_every_open_window_before_its_domai
     processor.stop().await;
 }
 
-/// A restore the node cannot complete yet, here because decoding the open windows finds the bulk
-/// CPU class full, installs no branch and stays pending. The processor takes no new input,
-/// refuses the input a drain hands it, and refuses to checkpoint or reset branches it does not
-/// hold. A later attempt installs every branch with the window it had open.
+/// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
+/// while its input stays queued. It resumes the open windows before processing the waiting input.
 #[nervix_primitives::test]
 async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let output = fixture.start_output(&runtime, &domain);
     let alpha = string_branch_key("tenant", "alpha");
     let beta = string_branch_key("tenant", "beta");
     fixture
@@ -1232,7 +1266,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-    // The pending restore leaves this input in the relay until the checkpoint's drain delivers it.
+    // The pending restore leaves this input in the relay while lifecycle commands answer.
     let (acks, completion) = AckSet::root();
     input
         .broadcast(fixture.input_batch(&alpha, 20, acks))
@@ -1250,9 +1284,10 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         ),
         "the checkpoint names the unrestored processor, found {refused:?}"
     );
-    assert!(
-        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
-        "input a drain hands the unrestored processor is refused rather than starting a branch"
+    assert_eq!(
+        input.len(),
+        1,
+        "a refused checkpoint keeps the input queued"
     );
     let request =
         CommandExecutionReference::parse("reset-open-windows").expect("the reference is valid");
@@ -1289,20 +1324,21 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
             "the reset names the unrestored processor, found {refusal:?}"
         );
     }
+    assert_eq!(input.len(), 1, "a refused reset keeps the input queued");
 
     filled.release().await;
     let restored = processor.restored_lifecycle().await;
     assert_eq!(
         (restored.lsm, branch_lifetimes(&restored)),
-        (5, vec![(alpha.clone(), 3), (beta.clone(), 4)]),
-        "the later attempt resumes every branch under its lifetime"
+        (6, vec![(beta.clone(), 4), (alpha.clone(), 3)]),
+        "the queued input advances the lifecycle while preserving both branch incarnations"
     );
     assert_eq!(
         fixture
             .published_latencies(&runtime, &domain, &alpha, 3)
             .await,
-        Some(vec![10]),
-        "branch alpha keeps the window it had open, without the input it refused"
+        Some(vec![10, 20]),
+        "branch alpha adds the queued row to the window it had open"
     );
     assert_eq!(
         fixture
@@ -1311,7 +1347,16 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         Some(vec![100]),
         "branch beta keeps the window it had open"
     );
+    input
+        .broadcast(fixture.input_batch(&alpha, 30, AckSet::empty()))
+        .await
+        .expect("the next row fills the original window");
+    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     processor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture's output relay owner stops");
 }
 
 /// A restore that finds the bulk CPU class full waits for a place there instead of being refused.
@@ -1547,6 +1592,112 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
         "the successor keeps the window branch alpha had open"
     );
     successor.stop().await;
+}
+
+/// A handover gives the old processor time to restore its branch lifetimes and process queued
+/// input. The successor then opens the windows left by that work.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branches() {
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = single_worker_executor();
+    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let output = fixture.start_output(&runtime, &domain);
+    let alpha = string_branch_key("tenant", "alpha");
+    let beta = string_branch_key("tenant", "beta");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[
+                OpenBranch {
+                    key: alpha.clone(),
+                    incarnation: 3,
+                    latency: 10,
+                },
+                OpenBranch {
+                    key: beta.clone(),
+                    incarnation: 4,
+                    latency: 100,
+                },
+            ],
+        )
+        .await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let previous = fixture.start(&runtime, &domain, &input, Vec::new());
+    let error = previous
+        .checkpoint()
+        .await
+        .expect_err("the occupied worker holds the restore");
+    assert!(matches!(
+        error.current_context(),
+        OwnershipHandoffError::BranchesUnrestored { .. }
+    ));
+
+    let (ack, completion) = AckSet::root();
+    input
+        .broadcast(fixture.input_batch(&alpha, 20, ack))
+        .await
+        .expect("the acknowledged record reaches the waiting task's input");
+    input
+        .broadcast(fixture.input_batch(&beta, 200, AckSet::empty()))
+        .await
+        .expect("the unacknowledged record reaches the waiting task's input");
+    input
+        .broadcast(fixture.input_batch(&alpha, 30, AckSet::empty()))
+        .await
+        .expect("the third alpha row reaches the waiting task's input");
+    assert_eq!(
+        input.len(),
+        3,
+        "all three batches wait on the restoring task"
+    );
+
+    let faults = &runtime.inner.fault_injection;
+    let processor = fixture.template.owner.node.in_domain(&domain);
+    faults.observe_processor_restore_input_drain(processor.clone());
+    let handoff = nervix_primitives::task::spawn(previous.handoff());
+    timeout(
+        WAIT,
+        faults.wait_for_processor_restore_input_drain(&processor),
+    )
+    .await
+    .expect("the handover reaches the queued input while the restore waits");
+    assert_eq!(input.len(), 3, "the handover leaves the batches queued");
+    filled.release().await;
+    let handoff = timeout(WAIT, handoff)
+        .await
+        .expect("the handover finishes")
+        .expect("the handover task joins");
+    let successor = fixture.start(&runtime, &domain, &input, handoff);
+    successor.restored_lifecycle().await;
+    assert_eq!(
+        ack_outcome(completion).await,
+        AckOutcome::Ack,
+        "the handover processes the acknowledged record once its branch has restored"
+    );
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &alpha, 3)
+            .await,
+        Some(Vec::new()),
+        "the two queued alpha records fill its original window exactly once"
+    );
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &beta, 4)
+            .await,
+        Some(vec![100, 200]),
+        "the unacknowledged record reaches the original beta window once"
+    );
+    successor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture's output relay owner stops");
 }
 
 /// Handed-over branches resume only under the lifecycle they belong to. Without that lifecycle,
