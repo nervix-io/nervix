@@ -4543,7 +4543,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/sqs/src/queue/__fuzz__/queue__answer__tests__bolero_sqs_answers_keep_their_code_and_get_the_outcome_both_entities_declare_for_them/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "sqs-service-answers"
 invariant = "Every error the queue service refuses a request or one batch entry with keeps its code and gets exactly the outcome the SQS emitter's and ingestor's declared tables give it, by its code and, where a declaration names one, a fragment of its message in any letter case: transient where the service names its own fault or no declaration names it, and never printing the service's message."
@@ -5364,6 +5364,36 @@ random_iterations = 256
 source = "crates/models/tests/representations/error_arms.rs"
 test = "error_arms::bolero_error_arms_and_their_alterations_keep_every_part_through_json_and_the_archive"
 test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/models/tests/representations/__fuzz__/error_arms__bolero_message_error_operations_keep_their_canonical_names/corpus"
+domain_version = 1
+features = []
+id = "models-message-error-operations"
+invariant = "Every generated message error operation has the same canonical name in JSON and record fields, and both readers recover the exact operation."
+manifest = "Cargo.toml"
+max_input_bytes = 1
+package = "nervix-models"
+random_iterations = 128
+source = "crates/models/tests/representations/error_arms.rs"
+test = "error_arms::bolero_message_error_operations_keep_their_canonical_names"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/filter_map/tests/__fuzz__/runtime__filter_map__tests__planned_failure_tests__bolero_parametrization_preserves_scalar_key_outcomes_in_a_batch/corpus"
+domain_version = 1
+features = ["testing"]
+id = "runtime-parametrization-outcomes"
+invariant = "Every branch key or typed division error from parametrization of a batch equals the full single-row outcome and matches checked signed division."
+manifest = "Cargo.toml"
+max_input_bytes = 8
+package = "nervix-server"
+random_iterations = 64
+source = "src/runtime/filter_map/tests/planned_failure_tests.rs"
+test = "runtime::filter_map::tests::planned_failure_tests::bolero_parametrization_preserves_scalar_key_outcomes_in_a_batch"
+test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10

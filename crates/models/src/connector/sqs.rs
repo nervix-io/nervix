@@ -53,6 +53,55 @@ use crate::{
     PayloadSizeLimit, PositionClass, PropertyType, RetryPolicy,
 };
 
+/// Outcomes both SQS entities share. AWS sends the dotted KMS codes in its query-compatible
+/// header. A JSON error without that header carries the modeled error's name.
+macro_rules! sqs_outcomes {
+    ([$($before:expr),* $(,)?], [$($after:expr),* $(,)?]) => {{
+        use ConnectorOutcome::{Misconfiguration, Transient};
+        &[
+            $($before,)*
+            sqs_code("AccessDenied", Misconfiguration),
+            sqs_code("AccessDeniedException", Misconfiguration),
+            sqs_code(SQS_NON_EXISTENT_QUEUE_CODE, Misconfiguration),
+            sqs_code(SQS_QUEUE_DOES_NOT_EXIST_CODE, Misconfiguration),
+            sqs_code("KMS.AccessDeniedException", Misconfiguration),
+            sqs_code("KmsAccessDenied", Misconfiguration),
+            sqs_code("KMS.DisabledException", Misconfiguration),
+            sqs_code("KmsDisabled", Misconfiguration),
+            sqs_code("KMS.InvalidKeyUsageException", Misconfiguration),
+            sqs_code("KmsInvalidKeyUsage", Misconfiguration),
+            sqs_code("KMS.NotFoundException", Misconfiguration),
+            sqs_code("KmsNotFound", Misconfiguration),
+            sqs_code("KMS.OptInRequired", Misconfiguration),
+            sqs_code("KmsOptInRequired", Misconfiguration),
+            sqs_code("InvalidSecurity", Misconfiguration),
+            sqs_code("InvalidClientTokenId", Misconfiguration),
+            sqs_code("SignatureDoesNotMatch", Misconfiguration),
+            sqs_code("UnrecognizedClientException", Misconfiguration),
+            sqs_code("MissingAuthenticationToken", Misconfiguration),
+            sqs_code("IncompleteSignature", Misconfiguration),
+            // The configured session token is static.
+            sqs_code("ExpiredToken", Misconfiguration),
+            sqs_code("RequestThrottled", Transient),
+            sqs_code("KMS.ThrottlingException", Transient),
+            sqs_code("KmsThrottled", Transient),
+            // A key can leave this state on its own, such as when AWS finishes creating a replica.
+            sqs_code("KMS.InvalidStateException", Transient),
+            sqs_code("KmsInvalidState", Transient),
+            // A new attempt signs the request with a fresh timestamp.
+            sqs_code("RequestExpired", Transient),
+            $($after,)*
+        ]
+    }};
+}
+
+const fn sqs_code(code: &'static str, outcome: ConnectorOutcome) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Code(code),
+        outcome,
+    }
+}
+
 configured_client!(Sqs: unpooled, config CLIENT_CONFIG, CreateClientSqs => SqsConfigEntry);
 
 /// The current keys this connector reads, shared by validation, completion and inspection. Every
@@ -243,19 +292,13 @@ impl IngestorDeclaration for SqsQueueIngestor {
     /// the service denies the client access to the queue or has no queue of the name, which the
     /// operator repairs, or it holds the request back for now. Any other answer, and one the
     /// service puts down to its own side, is transient.
-    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[
-        SQS_ACCESS_DENIED,
-        SQS_ACCESS_DENIED_EXCEPTION,
-        SQS_NON_EXISTENT_QUEUE,
-        SQS_QUEUE_DOES_NOT_EXIST,
-        SQS_REQUEST_THROTTLED,
-        SQS_KMS_THROTTLED,
-        // A receive that would put more messages in flight than the queue allows.
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Code("OverLimit"),
-            outcome: ConnectorOutcome::Transient,
-        },
-    ];
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = sqs_outcomes!(
+        [],
+        [
+            // A receive that would put more messages in flight than the queue allows.
+            sqs_code("OverLimit", ConnectorOutcome::Transient),
+        ]
+    );
 }
 
 impl IngestorEntityBody for SqsQueueIngestor {
@@ -567,43 +610,6 @@ pub const SQS_MESSAGE_TOO_LONG_CODE: &str = "MessageTooLong";
 /// apart.
 const SQS_INVALID_PARAMETER_VALUE_CODE: &str = "InvalidParameterValue";
 
-/// The client may not use the queue: neither the queue's policy nor IAM allows its credentials the
-/// request. AWS names it `AccessDenied` in the query-compatible form.
-const SQS_ACCESS_DENIED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code("AccessDenied"),
-    outcome: ConnectorOutcome::Misconfiguration,
-};
-
-/// The same refusal as [`SQS_ACCESS_DENIED`], named by the JSON protocol's error type.
-const SQS_ACCESS_DENIED_EXCEPTION: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code("AccessDeniedException"),
-    outcome: ConnectorOutcome::Misconfiguration,
-};
-
-/// The service has no queue of the name: the operator provisions it.
-const SQS_NON_EXISTENT_QUEUE: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code(SQS_NON_EXISTENT_QUEUE_CODE),
-    outcome: ConnectorOutcome::Misconfiguration,
-};
-
-/// The same missing queue as [`SQS_NON_EXISTENT_QUEUE`], named by the JSON protocol's error type.
-const SQS_QUEUE_DOES_NOT_EXIST: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code(SQS_QUEUE_DOES_NOT_EXIST_CODE),
-    outcome: ConnectorOutcome::Misconfiguration,
-};
-
-/// The service holds requests back for now.
-const SQS_REQUEST_THROTTLED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code("RequestThrottled"),
-    outcome: ConnectorOutcome::Transient,
-};
-
-/// KMS holds back the key requests of a queue it encrypts for now.
-const SQS_KMS_THROTTLED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
-    answer: ExternalResponseCode::Code("KMS.ThrottlingException"),
-    outcome: ConnectorOutcome::Transient,
-};
-
 /// A refusal of one message's value, which its text names.
 const fn sqs_refused_message_value(text: &'static str) -> ExternalOutcomeDeclaration {
     ExternalOutcomeDeclaration {
@@ -622,36 +628,26 @@ const fn sqs_refused_message_value(text: &'static str) -> ExternalOutcomeDeclara
 /// A refusal of the queue's deduplication comes first, because its text can also name the
 /// message: a FIFO queue without content-based deduplication refuses a message without a
 /// deduplication id until the queue or the emitter changes, which no message decides. A refusal of
-/// a message's contents, length, body, attributes or group rejects that message. Denied access and
-/// a missing queue are the operator's to repair. A refusal the service puts down to its own side
-/// is transient whatever its code, and so is an answer this table names no way.
-pub const SQS_EMITTER_OUTCOMES: &[ExternalOutcomeDeclaration] = &[
-    ExternalOutcomeDeclaration {
-        answer: ExternalResponseCode::CodeWithText {
-            code: SQS_INVALID_PARAMETER_VALUE_CODE,
-            text: "deduplication",
+/// a message's contents, length, body, attributes or group rejects that message. Queue access,
+/// key configuration and credential refusals use the shared SQS outcomes.
+pub const SQS_EMITTER_OUTCOMES: &[ExternalOutcomeDeclaration] = sqs_outcomes!(
+    [
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::CodeWithText {
+                code: SQS_INVALID_PARAMETER_VALUE_CODE,
+                text: "deduplication",
+            },
+            outcome: ConnectorOutcome::Transient,
         },
-        outcome: ConnectorOutcome::Transient,
-    },
-    ExternalOutcomeDeclaration {
-        answer: ExternalResponseCode::Code("InvalidMessageContents"),
-        outcome: ConnectorOutcome::RecordRejection,
-    },
-    ExternalOutcomeDeclaration {
-        answer: ExternalResponseCode::Code(SQS_MESSAGE_TOO_LONG_CODE),
-        outcome: ConnectorOutcome::RecordRejection,
-    },
-    sqs_refused_message_value("message body"),
-    sqs_refused_message_value("message attribute"),
-    sqs_refused_message_value("messagegroupid"),
-    sqs_refused_message_value("message group id"),
-    SQS_ACCESS_DENIED,
-    SQS_ACCESS_DENIED_EXCEPTION,
-    SQS_NON_EXISTENT_QUEUE,
-    SQS_QUEUE_DOES_NOT_EXIST,
-    SQS_REQUEST_THROTTLED,
-    SQS_KMS_THROTTLED,
-];
+        sqs_code("InvalidMessageContents", ConnectorOutcome::RecordRejection),
+        sqs_code(SQS_MESSAGE_TOO_LONG_CODE, ConnectorOutcome::RecordRejection),
+        sqs_refused_message_value("message body"),
+        sqs_refused_message_value("message attribute"),
+        sqs_refused_message_value("messagegroupid"),
+        sqs_refused_message_value("message group id"),
+    ],
+    []
+);
 
 /// One queue an SQS client sends to. The queue is kept as written: words and whole numbers joined
 /// by hyphens, with an optional `.fifo` suffix.

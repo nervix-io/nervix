@@ -331,6 +331,8 @@ class InventoryTests(unittest.TestCase):
             "models-iceberg-declarations",
             "models-emitter-envelopes",
             "models-error-arms",
+            "models-message-error-operations",
+            "runtime-parametrization-outcomes",
             "models-json-paths",
             "models-json-path-validation",
             "models-batch-limits",

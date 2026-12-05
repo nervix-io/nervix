@@ -382,6 +382,24 @@ pub(crate) enum RegistryError {
         relay: RelayName,
         parametrization: ParametrizerName,
     },
+    #[error(
+        "parametrization is invalid for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    LowerRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
+    },
+    #[error(
+        "parametrization compile failed for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    CompileRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
+    },
     #[error("external partition topology is invalid in domain '{domain}'")]
     PartitionTopology { domain: DomainName },
     #[error("inferencer '{node}' has invalid tensor schemas in domain '{domain}'")]
