@@ -2667,6 +2667,10 @@ answer, and a subscription receives what a `NATS STREAM` emitter publishes to it
 either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to a subject it
 reads.
 
+Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
+`Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
+is distinct from `Trace`. The stream emitter also writes its JetStream headers as described below.
+
 <!-- connector-matrix:emit-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT EMITTER <name>
@@ -2715,11 +2719,11 @@ subject, the written headers and the payload. Optional `REPLY TO <expression>` e
 `STRING` once for each outgoing record and sets its reply subject. It follows the publication
 subject rule. A literal is validated when the emitter is created or altered; an invalid computed
 name is rejected per record before any bytes are published.
-A retry retains that evaluated reply subject. Header writes retain their order, including
-interleaved repeated names, with exact name matching. `BATCH` is optional.
-The NATS protocol sets no message size of its own:
-each server announces its `max_payload`, and the client refuses a batch message above it before
-writing it, as [Broker and message emitters](#broker-and-message-emitters) describes.
+A retry retains that evaluated reply subject. `BATCH` is optional. Each NATS server announces its
+own `max_payload` limit. The client rejects a message above that limit before writing it, with
+error class `destination_limit`. The other messages can still be written. The rejection carries
+no `error.external_code` because the client rejects it before the server answers. See
+[Broker and message emitters](#broker-and-message-emitters) for how the limit applies to batches.
 
 `NO ACK` publishes through Core NATS. A write delivers its records only after the client's queued
 bytes have drained and their connection has flushed. The flush is local: the server answers
@@ -2792,23 +2796,25 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-emit).
 <!-- connector-matrix:emit-nats-stream:end -->
 
-`STREAM` names a stream an operator provisioned; Nervix never creates one. The emitter looks the
-stream up after it connects, within `ACK TIMEOUT`. While the stream does not exist the emitter is
-misconfigured and its records wait: `DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>'
-does not exist` with the reconnect backoff, and the host looks the stream up again at the
-`RETRY POLICY`'s `MAX` until it is provisioned. A lookup the server refuses its user shows
-`misconfigured: access to NATS stream '<stream>' was refused` with the server's notice, and a
-refused login `misconfigured: NATS answered: Authorization Violation`. Once open, its client connects again after it loses its server as a
-`NATS SUBJECT` emitter's client does, and a stopping emitter has nothing to finish, since every
-publish ends with each record answered or retained for the retry. `SUBJECT` names one literal
-publication subject, under the rule of a
-`NATS SUBJECT` emitter's subject. Every message carries the expected-stream header,
-`Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream. The
-stream and the subject are the same for every message, so a subject the named stream does not
-capture holds every message alike, whether no stream captures it or another one does (JetStream
-error code 10060), and so does a publish the server refuses its user: the emitter is misconfigured,
-`DESCRIBE EMITTER` shows the server's answer, the records wait and the emitter looks its stream up
-again at the `RETRY POLICY`'s `MAX`, and it delivers them once an operator repairs the setup.
+`STREAM` names a stream an operator provisioned. The emitter connects and looks it up within
+`ACK TIMEOUT` before publishing. If JetStream says the stream is missing (code `10059`),
+`DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>' does not exist` with its reconnect
+backoff. A denied lookup shows `misconfigured: access to NATS stream '<stream>' was refused` with
+the server's notice. A refused login shows `misconfigured: NATS answered: Authorization
+Violation`. The records wait while the host retries these setup failures at its `RETRY POLICY`'s
+`MAX`. When the server gives no answer to the lookup, the emitter stays unready and retries on
+its normal transient schedule. Nervix only reads the stream configuration during this check.
+
+Once open, its client reconnects after it loses its server as a `NATS SUBJECT` emitter's client
+does. A stopping emitter has nothing to finish because each publish ends with each record
+answered or retained for retry. `SUBJECT` names one literal publication subject, under the rule of
+a `NATS SUBJECT` emitter's subject. JetStream checks that subject when it receives each message.
+The message carries `Nats-Expected-Stream` with the stream's name so JetStream stores it only in
+that stream. All messages share the same stream and subject. If no stream captures the subject,
+or a different stream captures it (JetStream code `10060`), the emitter is misconfigured and
+holds every message. A publish denied by the server also makes the emitter misconfigured.
+`DESCRIBE EMITTER` shows the server's answer. The emitter looks up its stream again at the
+`RETRY POLICY`'s `MAX` and delivers the waiting records once an operator repairs the setup.
 `GIVE UP AFTER` still ends the records it holds, with JetStream's code as `error.external_code`
 where the answer carried one. A message larger than the stream's maximum message size (JetStream
 error code 10054) or the server's `max_payload` is rejected alone through the error arms, with class

@@ -2860,6 +2860,11 @@ of its subjects as it stores a JetStream one, and a subscription receives a JetS
 to its subject as it receives a Core one, so either entity reads what either
 [NATS emitter](emitters.md#nats) publishes to a subject it reads.
 
+Both ingestors preserve header order, including repeated names separated by other headers.
+For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
+returns `one` and `read_headers('Trace')` returns `['one', 'two']`. Names match exactly, so
+`trace` is a different name. The tables call this model `ordered_repeats` with exact names.
+
 <!-- connector-matrix:ingest-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT INGESTOR <name>
@@ -2909,7 +2914,6 @@ the NATS wildcards as whole tokens: `SUBJECT 'orders.*.EU'` matches one token in
 `SUBJECT 'orders.>'` every remaining token, so `>` comes last. `metadata.subject` is the concrete
 subject of the delivered message, including when the subscription uses a wildcard.
 `metadata.reply` is its reply subject, or `NULL` when absent. Both have type `STRING`.
-Header reads retain the wire order, including interleaved repeated names, with exact name matching.
 
 `NATS SUBJECT` ingestors use Core NATS queue subscriptions. `QUEUE GROUP` and `INSTANCES`
 are mandatory. `INSTANCES <n>` creates that many queue-group members across the cluster; use
@@ -3009,15 +3013,21 @@ an operator: Nervix creates neither. `STREAM` and `CONSUMER` are string literals
 exactly as written within the [external name rules](#external-names). This entity runs one instance
 and accepts no `INSTANCES` clause.
 
-The instance connects, looks the consumer up, and refuses a consumer it cannot read as it declares:
-a push consumer, which delivers to a subject of its own, and a consumer whose acknowledgement policy
-is not explicit, which would not wait for each message's own acknowledgement. Each of these is the
-setup's: a stream or consumer that does not exist is reported by name, such as `misconfigured: NATS
-consumer 'nervix' does not exist`, a lookup the server refuses the client's user is reported as
-`misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice, and the
-instance looks again at its `RETRY POLICY`'s `MAX` until an operator repairs the setup. A refused pull
-request, acknowledgement or subscription to the inbox the deliveries arrive on ends the instance's
-pull as misconfigured too, after the deliveries it already received were read.
+After connecting and before pulling messages, the instance looks up the named consumer on the
+configured stream. A pull consumer sends messages when the instance asks for them. It must use
+explicit acknowledgements so that the server tracks each message's confirmation.
+
+A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by name, for example
+`misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
+reports `misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice. A
+push consumer, which delivers to a subject of its own, is also misconfigured, as is a consumer
+with a different acknowledgement policy. The instance tries those checks again at its
+`RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer, for example
+because the connection drops, Nervix treats it as transient and retries on its normal cadence.
+The instance stays unready and makes no pull request until the check succeeds.
+
+A refused pull request, acknowledgement or subscription to the inbox the deliveries arrive on
+ends the instance's pull as misconfigured, after the deliveries it already received were read.
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
@@ -3054,7 +3064,7 @@ Stream messages expose `metadata.subject` and `metadata.reply` as well as `metad
 `metadata.timestamp` (`DATETIME`). The sequence is the stream sequence; the delivery count is the
 number of attempts to deliver this message. The timestamp is when the server accepted the
 publication and can supply `TIMESTAMP AT metadata.timestamp`. A stream delivery's reply subject
-is the server's `$JS.ACK` acknowledgement subject. Header reads preserve the received order.
+is the server's `$JS.ACK` acknowledgement subject.
 Delivery metadata is decoded only where a program reads it. A malformed requested field, a
 nonpositive sequence or delivery count, or a timestamp outside Nervix's signed Unix-nanosecond
 range refuses that row through every route's error arms, after `FILTER WHERE` and before event-time
