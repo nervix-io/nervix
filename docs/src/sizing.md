@@ -2,8 +2,8 @@
 
 A Nervix node sizes itself from two inputs: how many CPUs it has and how much memory it may use.
 It detects both when it starts, and either can be overridden. Every CPU-class and database worker
-count, thread count, memory budget, client credit, operation limit and memory-pressure watermark the
-node is not given explicitly derives from them, while the three storage worker pools keep fixed
+count, thread count, memory budget, operation limit and memory-pressure watermark the node is not
+given explicitly derives from them, while the three storage worker pools keep fixed
 sizes, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
 the whole cluster and prerequisites must agree between the nodes that run together.
 
@@ -102,8 +102,8 @@ refuses the start.
 [Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
 explains what each class admits.
 
-The limits of single operations, the bounds a node accepts from its peers, the client credit and
-the memory-pressure watermarks follow from the same memory:
+The limits of single operations, the bounds a node accepts from its peers and the memory-pressure
+watermarks follow from the same memory:
 
 | Capacity | Option | Default |
 | --- | --- | --- |
@@ -113,11 +113,9 @@ the memory-pressure watermarks follow from the same memory:
 | Bulk chunk | `--execution-bulk-chunk-bytes` | 1/512 of the bulk pool, at most 64 KiB |
 | Largest relay body and decoded batch the node accepts from a peer | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes` | The node's own relay operation limits |
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
-| Producer and consumer byte credit | `--client-producer-node-bytes`, `--client-consumer-node-bytes` | 1/32 of memory each, at least 32 MiB; 128 MiB each with unknown memory |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory; none with unknown memory |
 
-A peer receive bound given explicitly cannot exceed the node's own operation limit, and client
-credit cannot exceed known memory. The watermarks are given together or not at all, the low one
+A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks are given together or not at all, the low one
 below the high one, and the high one within known memory; an explicit pair keeps its exact values.
 They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
 watermark until allocation falls to the low one, and reserve nothing.
@@ -127,17 +125,21 @@ A 1 GiB node derives these pools: `intake` 128 MiB, `management` 8 MiB, `command
 `relay`, `state_read` and `state_read_cache` 64 MiB each, `bulk` 32 MiB, `bulk_window` 16 MiB,
 `restore_metadata` 128 MiB and `credentials` 19 MiB, 555 MiB together. Its relay operations take
 one sixth and one twelfth of that 64 MiB relay pool, it keeps four resident replication batches and
-a 64 KiB bulk chunk, it grants 32 MiB of producer credit and 32 MiB of consumer credit, and it
-pauses ingestors at 896 MiB and resumes them at 768 MiB.
+a 64 KiB bulk chunk, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
 
-Between their minimums and the ceiling of a pool, the ten pools take 119/256 of memory and the two
-credits another 1/16, so a node's budgets come to a little over half of its memory:
+Between their minimums and the ceiling of a pool, the ten pools take 119/256 of memory, so a node's
+budgets come to a little under half of its memory:
 
-| Memory | Pools | Client credit | Database caches | Checked total | High and low watermarks |
-| --- | --- | --- | --- | --- | --- |
-| 1 GiB | 555 MiB | 64 MiB | 64 MiB | 683 MiB | 896 MiB and 768 MiB |
-| 4 GiB | 1,907 MiB | 256 MiB | 64 MiB | 2,227 MiB | 3.5 GiB and 3 GiB |
-| 16 GiB | 7,616 MiB | 1 GiB | 64 MiB | 8.5 GiB | 14 GiB and 12 GiB |
+| Memory | Pools | Database caches | Checked total | High and low watermarks |
+| --- | --- | --- | --- | --- |
+| 1 GiB | 555 MiB | 64 MiB | 619 MiB | 896 MiB and 768 MiB |
+| 4 GiB | 1,907 MiB | 64 MiB | 1,971 MiB | 3.5 GiB and 3 GiB |
+| 16 GiB | 7,616 MiB | 64 MiB | 7.5 GiB | 14 GiB and 12 GiB |
+
+Client producers and consumers add nothing to these budgets. A producer's credit is held in the
+`intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
+until the application settles them, so they wait for room there rather than being refused
+([Client Session Protocol](client-session-protocol.md)).
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--runtime-thread-stack-size`
@@ -156,19 +158,19 @@ processor's `MAX MEMORY` ([WASM Processor Guests](wasm-processor-guests.md)).
 
 ## What A Node Needs To Start
 
-Before it opens a store or binds a listener, a node adds up the ten pools, both client credits and
-the caches of its node database and consensus database, `--database-cache-bytes` and
+Before it opens a store or binds a listener, a node adds up the ten pools and the caches of its
+node database and consensus database, `--database-cache-bytes` and
 `--raft-database-cache-bytes`, 32 MiB each by default. With a known memory limit the total must fit
 it. When it does not, the node exits with status `1`, reporting
 `the startup preflight refused this node` above one of these causes:
 
 ```text
 the execution memory budgets of 229.27MiB exceed node memory 32MiB
-memory-limit (500MiB) cannot hold the node's memory budgets of 507.16MiB
+memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB
 ```
 
 The first judges the pools alone, the second everything the node checks. With every default, the
-smallest memory limit that holds the total is a little over 510 MiB. An explicit value is never
+smallest memory limit that holds the total is a little over 416 MiB. An explicit value is never
 reduced to fit: lower it, or give the node more memory.
 
 The node also measures the volumes of its database directory, `--db-path`, and its temporary
@@ -454,7 +456,7 @@ node=node-3 cluster parameters running=not installed
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
 | `replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
-| `local execution capacity:` | The answering node's own workers and pending jobs per class, memory pools, client credit and operation limits, such as `execution workers: class=data_cpu workers=2 pending_jobs=128` |
+| `local execution capacity:` | The answering node's own workers and pending jobs per class, memory pools and operation limits, such as `execution workers: class=data_cpu workers=2 pending_jobs=128` |
 
 Byte values print as byte counts: `memory-bytes=8589934592` is 8 GiB, and a byte parameter reads
 like `udf-code-bytes committed=65536B revision=4`. The consensus-floor prerequisite lines print in

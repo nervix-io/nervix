@@ -1,7 +1,7 @@
 //! The native emitter consumers attached to one client session.
 //!
 //! Layer: edges.
-//! - **Owns.** Consumer opens, session and node credit, one read stream per attachment,
+//! - **Owns.** Consumer opens, the session's consumer windows, one read stream per attachment,
 //!   application settlement, and detachment when the session or an attachment ends.
 //! - **Depends on.** The committed emitter schedule, node-local delivery owner and session wire.
 //! - **Must not know.** Arrow batch encoding, graph execution, or transport framing.
@@ -34,7 +34,7 @@ use tracing::debug;
 use super::{QueuedReply, SessionShared};
 use crate::{
     application::client_consumers::{ConsumerDelivery, ConsumerResponder},
-    runtime::{ClientEmitterAnswer, ClientEmitterGrant, ClientEmitterRefusal},
+    runtime::{ClientEmitterAnswer, ClientEmitterRefusal},
 };
 
 #[derive(Default)]
@@ -54,7 +54,6 @@ struct AttachedConsumer {
     deliveries: AsyncMutex<mpsc::UnboundedReceiver<ConsumerDelivery>>,
     closed: AtomicBool,
     _capacity: ConsumerCapacityReservation,
-    _grant: ClientEmitterGrant,
 }
 
 impl Drop for AttachedConsumer {
@@ -255,17 +254,6 @@ impl SessionConsumers {
         let capacity = self
             .reserve(open.limits.bytes.get(), maximum_bytes)
             .map_err(|why| (why, "session consumer budget is full".to_string()))?;
-        let Some(grant) = service
-            .inner
-            .runtime
-            .client_emitter_budget()
-            .try_grant(open.limits.bytes)
-        else {
-            return Err(refuse(
-                EmitterOpenRefusal::NodeCapacityExhausted,
-                "node consumer budget is full",
-            ));
-        };
         let attached = service
             .inner
             .client_consumers
@@ -291,7 +279,6 @@ impl SessionConsumers {
             deliveries: AsyncMutex::new(deliveries),
             closed: AtomicBool::new(false),
             _capacity: capacity,
-            _grant: grant,
         });
         let replaced = self.state.lock().open.insert(consumer, handle);
         if let Some(previous) = replaced {

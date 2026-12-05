@@ -446,7 +446,6 @@ impl Application {
             data_plane,
             properties,
             peer_receive,
-            client_endpoints,
             memory_pressure,
             restore_staging_max_bytes,
         } = match preflight {
@@ -571,7 +570,6 @@ impl Application {
                 RuntimeEnvironment {
                     interconnect_request_timeout: settings.interconnect.request_timeout(),
                     executor,
-                    client_endpoints,
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),

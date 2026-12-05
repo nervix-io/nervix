@@ -33,11 +33,11 @@ use crate::{
     CloseEmitterRequest, CloseIngestorRequest, CommandDisposition, CommandOutcome, CommandRequest,
     ConsumerId, DetachDomainClockRequest, Diagnostic, EmitterBatchDecision, EncodedFrame,
     InspectTransactionRequest, LeaderRedirect, NodeEndpoints, OpenEmitterRequest,
-    OpenIngestorRequest, OutcomeOrigin, ProducerId, ReadEmitterBatchRequest, RowBranch, RowSchema,
-    SelectDomainRequest, ServerFrame, SessionLimits, SettleEmitterBatchRequest, SourceSpan,
-    StatementDisposition, StatementOutcome, SubmitBatchRequest, SubscribeRequest,
-    SubscriptionHandle, SubscriptionRowsEncoder, SubscriptionType, SuggestRequest,
-    UnsubscribeRequest, WireEncodeError,
+    OpenIngestorRequest, OutcomeOrigin, ProducerCreditId, ProducerCreditRequest, ProducerId,
+    ReadEmitterBatchRequest, RowBranch, RowSchema, SelectDomainRequest, ServerFrame, SessionLimits,
+    SettleEmitterBatchRequest, SourceSpan, StatementDisposition, StatementOutcome,
+    SubmitBatchRequest, SubscribeRequest, SubscriptionHandle, SubscriptionRowsEncoder,
+    SubscriptionType, SuggestRequest, UnsubscribeRequest, WireEncodeError,
 };
 
 pub(crate) fn leader() -> NodeEndpoints {
@@ -203,6 +203,7 @@ pub(crate) fn client_messages() -> Vec<ClientMessage> {
         }),
         ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: producer(),
+            credit: credit(),
             batch: bytes::Bytes::from_static(b"\xff\xff\xff\xffARROW-IPC-BODY"),
         }),
         ClientRequest::CloseIngestor(CloseIngestorRequest {
@@ -235,6 +236,11 @@ pub(crate) fn client_messages() -> Vec<ClientMessage> {
             subscription_type: SubscriptionType::Row,
             expected_schema: Some(row_schema()),
         }),
+        // Request 27, the credit the sample batch names.
+        ClientRequest::ProducerCredit(ProducerCreditRequest {
+            producer: producer(),
+            bytes: non_zero(18),
+        }),
     ];
     requests
         .into_iter()
@@ -250,6 +256,11 @@ pub(crate) fn client_messages() -> Vec<ClientMessage> {
 /// The producer the samples name: the one request 19 opened.
 pub(crate) fn producer() -> ProducerId {
     ProducerId::opened_by(request(19))
+}
+
+/// The credit the sample batch uses: the one request 27 asked for.
+pub(crate) fn credit() -> ProducerCreditId {
+    ProducerCreditId::requested_by(request(27))
 }
 
 /// The input schema a sample producer submits: a required field and an optional sensitive one.

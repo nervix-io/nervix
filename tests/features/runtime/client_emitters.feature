@@ -152,7 +152,7 @@ Feature: Client emitters
       """
     And client "app" is connected to the leader node
     When client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
-    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64" with 1 batch and "32MiB" of credit
+    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64" with a window of 1 batch and "32MiB"
     Then client "app" cannot open a producer on ingestor "orders_in" expecting fields "id STRING, amount I64" because "session capacity exhausted"
     When client "app" executes these Plexus commands
       """
@@ -711,7 +711,7 @@ Feature: Client emitters
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to the leader node
-    When client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64" with 2 batches and "1MiB" of credit
+    When client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64" with a window of 2 batches and "1MiB"
     And client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "app" executes these Plexus commands
       """
@@ -869,6 +869,62 @@ Feature: Client emitters
       | cluster_size | session                     |
       | 1            | client "app"                |
       | 3            | WebSocket session "browser" |
+
+  # A node limited to 1 GiB of memory once allowed its consumers 32 MiB of windows in total, four
+  # default 8 MiB windows, and refused every consumer beyond that with "node capacity exhausted".
+  # A window reserves nothing now: each batch prepared for a consumer is charged when it is ready.
+  @client_emitter
+  Scenario Outline: Consumers whose windows together exceed what a small node once allowed all open, and the last one receives
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And node-1 starts with memory-limit = 1GiB
+    And node-2 starts with memory-limit = 1GiB
+    And node-3 starts with memory-limit = 1GiB
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in
+        FROM SCHEMA incoming
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        ON GENERAL ERROR LOG;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      START;
+      """
+    And <first> is connected to the leader node
+    And <second> is connected to the leader node
+    When <first> opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And <first> opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And <first> opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And <first> opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And <second> opens consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And consumer "one" closes
+    And consumer "two" closes
+    And consumer "three" closes
+    And consumer "four" closes
+    And <second> opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "for the fifth" with rows
+      | id  | amount |
+      | o-5 | 5      |
+    And consumer "fifth" reads output batch "received by the fifth"
+    Then output batch "received by the fifth" contains id "o-5" and cents 500
+    When output batch "received by the fifth" is acknowledged
+    Then batch "for the fifth" completes
+
+    Examples:
+      | cluster_size | first                     | second                     |
+      | 1            | client "first"            | client "second"            |
+      | 3            | WebSocket session "first" | WebSocket session "second" |
 
   @client_emitter
   Scenario: A killed client emitter owner restarts with a fresh consumer endpoint

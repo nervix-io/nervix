@@ -206,8 +206,6 @@ const SETTING_NAMES: [&str; 270] = [
     "runtime-worker-threads",
     "runtime-max-blocking-threads",
     "runtime-thread-stack-size",
-    "client-producer-node-bytes",
-    "client-consumer-node-bytes",
     "listener-max-connections",
     "listener-header-bytes",
     "listener-max-headers",

@@ -19,7 +19,8 @@ use bytes::Bytes;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     ClientRequest, OpenIngestorDisposition, OpenIngestorOutcome, ProducerAdmissionChanged,
-    ProducerId, ProducerOpened, ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
+    ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome, ProducerId, ProducerOpened,
+    ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
 };
 use nervix_models::{
     AckWindow, ClientAttachmentId, ClientEndpointContract, ClientProducerAdmission,
@@ -129,12 +130,34 @@ async fn open(loopback: &mut Loopback, batches: u32) -> Producer {
         .assured("an answered open attaches the producer")
 }
 
-/// The next batch the producer sends, with the identity of its request.
+/// The next batch the producer sends, with the identity of its request. The producer first asks
+/// for credit for the batch's exact bytes, which the server grants, and then sends the batch naming
+/// that credit.
 async fn next_batch(loopback: &mut Loopback) -> (RequestId, SubmitBatchRequest) {
+    let asked = loopback.next_request().await;
+    let ClientRequest::ProducerCredit(credit) = asked.request else {
+        panic!("a producer asks for credit before it sends a batch");
+    };
+    let granted = ProducerCreditOutcome {
+        disposition: ProducerCreditDisposition::Granted,
+        message: String::new(),
+    };
+    loopback
+        .answer(asked.request_id, ReplyBody::ProducerCredit(granted))
+        .await;
     let request = loopback.next_request().await;
     let ClientRequest::SubmitBatch(submit) = request.request else {
         panic!("a batch is sent as a SubmitBatch request");
     };
+    assert_eq!(
+        submit.credit,
+        ProducerCreditId::requested_by(asked.request_id)
+    );
+    assert_eq!(
+        u64::try_from(submit.batch.len()).assured("a test batch length fits u64"),
+        credit.bytes.get(),
+        "the credit asks for exactly the batch's bytes"
+    );
     (request.request_id, submit)
 }
 

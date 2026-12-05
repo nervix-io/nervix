@@ -26,7 +26,7 @@ use crate::{
     },
     producer::{
         ALL_OUTCOME_UNCERTAINTIES, ALL_PROCESSING_FAILURES, ALL_PRODUCER_ADMISSIONS,
-        ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
+        ALL_PRODUCER_CREDIT_REFUSALS, ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
     },
     reply::{
         ALL_CANCEL_STATES, ALL_CANCELLATION_STAGES, ALL_INSPECTION_REJECTIONS,
@@ -187,6 +187,10 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
     assert_exact_mapping(
         ALL_PRODUCER_END_REASONS,
         wire::ProducerEndReason::ENUM_VALUES,
+    );
+    assert_exact_mapping(
+        ALL_PRODUCER_CREDIT_REFUSALS,
+        wire::ProducerCreditRefusal::ENUM_VALUES,
     );
     assert_exact_mapping(ALL_RESTORE_MODES, wire::RestoreMode::ENUM_VALUES);
     assert_exact_mapping(ALL_RESTORE_STEP_KINDS, wire::RestoreStepKind::ENUM_VALUES);
@@ -415,6 +419,7 @@ fn traffic_labels_are_the_snake_case_names_of_their_variants() {
             "attach_domain_clock",
             "detach_domain_clock",
             "open_ingestor",
+            "producer_credit",
             "submit_batch",
             "close_ingestor",
             "open_emitter",

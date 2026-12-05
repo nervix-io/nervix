@@ -112,8 +112,9 @@ pub use frame::{
 pub use limits::{LimitsError, MAX_IN_FLIGHT_REQUESTS, SessionLimitSettings, SessionLimits};
 pub use producer::{
     CloseIngestorDisposition, CloseIngestorOutcome, CloseIngestorRequest, OpenIngestorDisposition,
-    OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerEnded, ProducerId,
-    ProducerOpened, SubmissionOutcome, SubmitBatchRequest,
+    OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition,
+    ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal, ProducerCreditRequest,
+    ProducerEnded, ProducerId, ProducerOpened, SubmissionOutcome, SubmitBatchRequest,
 };
 pub use progress::{ProgressInterval, RequestProgress};
 pub use reply::{

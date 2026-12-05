@@ -389,7 +389,8 @@ pub enum ClientSubmissionRefusal {
     Draining,
     /// The producer was closed or its attachment ended before the batch was admitted.
     ProducerEnded,
-    /// The batch exceeded the producer's granted credit, which also ends the producer.
+    /// The batch named no granted credit of its producer, a credit already used, or a credit smaller
+    /// than the batch, which also ends the producer.
     CreditExceeded,
 }
 
@@ -553,7 +554,8 @@ pub enum ClientProducerEndReason {
     /// The node that owns the ingestor's execution, or the connection to it, was lost.
     #[strum(serialize = "owner lost")]
     OwnerLost,
-    /// The producer sent a batch beyond its granted credit.
+    /// The producer sent a batch without granted credit or larger than its credit, or asked for
+    /// credit beyond its window.
     #[strum(serialize = "protocol violated")]
     ProtocolViolated,
 }

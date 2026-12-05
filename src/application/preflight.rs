@@ -68,8 +68,6 @@ pub enum PreflightError {
     ListenerLimits,
     #[error("the peer receive bounds do not fit the resolved executor")]
     PeerReceiveLimits,
-    #[error("the client endpoint capacities do not fit the node memory")]
-    ClientEndpointCapacity,
     #[error("the native runtime capacities do not fit the node")]
     RuntimeCapacity,
     #[error("the committed runtime deadlines exceed this node’s shutdown timeout")]
@@ -135,7 +133,6 @@ pub(in crate::application) struct PreflightOutcome {
     pub(in crate::application) data_plane: nervix_models::DataPlaneSettings,
     pub(in crate::application) properties: nervix_models::NodeProperties,
     pub(in crate::application) peer_receive: nervix_interconnect::PeerReceiveSettings,
-    pub(in crate::application) client_endpoints: crate::runtime::ClientEndpointSettings,
     pub(in crate::application) memory_pressure: crate::memory_pressure::MemoryPressureSettings,
     /// The restore staging the node's state store may hold, resolved against the database volume.
     pub(in crate::application) restore_staging_max_bytes: ByteUnit,
@@ -238,24 +235,10 @@ impl Preflight<'_> {
             memory_bytes,
         )
         .change_context(PreflightError::RuntimeCapacity)?;
-        let client_endpoints = crate::runtime::ClientEndpointSettings::resolve(
-            self.settings.client_endpoints,
-            memory_bytes,
-        )
-        .change_context(PreflightError::ClientEndpointCapacity)?;
-        let execution_bytes = config
+        let budgets = config
             .budgets
             .total()
-            .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?
-            .as_u64();
-        let endpoint_bytes = client_endpoints
-            .total_bytes()
             .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?;
-        let budgets = ByteUnit::Byte(
-            execution_bytes
-                .checked_add(endpoint_bytes)
-                .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?,
-        );
         drop(executor);
         let executor = Executor::new(config).change_context(PreflightError::ExecutionLimits)?;
         self.settings
@@ -376,7 +359,6 @@ impl Preflight<'_> {
             data_plane,
             properties,
             peer_receive,
-            client_endpoints,
             memory_pressure,
             restore_staging_max_bytes,
         })

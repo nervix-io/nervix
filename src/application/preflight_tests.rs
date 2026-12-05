@@ -256,22 +256,18 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
 }
 
 #[nervix_primitives::test]
-async fn the_complete_startup_total_includes_client_node_windows_and_database_caches() {
+async fn the_complete_startup_total_includes_every_pool_and_both_database_caches() {
     let scratch = scratch();
     let settings = NodeSettings {
         capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(1)), None, None)
             .assured("one GiB is a memory limit"),
-        client_endpoints: crate::runtime::ClientEndpointOverrides {
-            producer_node_bytes: Some(ByteUnit::Mebibyte(800)),
-            ..Default::default()
-        },
         node_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
-                cache_bytes: Some(ByteUnit::Mebibyte(1)),
+                cache_bytes: Some(ByteUnit::Mebibyte(600)),
                 ..Default::default()
             },
         )
-        .assured("one MiB is a valid node database cache"),
+        .assured("600 MiB is a valid node database cache"),
         consensus_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
                 cache_bytes: Some(ByteUnit::Mebibyte(2)),
@@ -283,10 +279,29 @@ async fn the_complete_startup_total_includes_client_node_windows_and_database_ca
     };
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     let PreflightError::MemoryBelowBudgets { budgets, .. } = refused.current_context() else {
-        panic!("all pools and client credit must fit together: {refused:?}");
+        panic!("all pools and both caches must fit together: {refused:?}");
     };
-    // The total includes the independent 128 MiB Intake pool as well as the existing pools.
-    assert_eq!(*budgets, ByteUnit::Mebibyte(1390));
+    // The ten pools of a 1 GiB node, 555 MiB including the 128 MiB intake pool, and both caches.
+    // Client producers and consumers add nothing: their memory is charged to those pools.
+    assert_eq!(*budgets, ByteUnit::Mebibyte(1157));
+    assert!(!scratch.path().join("db").exists());
+}
+
+/// The refusal Sizing A Node quotes: with every default, a 384 MiB node's ten pools come to
+/// 342 MiB, and both database caches, 32 MiB each, bring the total to 406 MiB.
+#[nervix_primitives::test]
+async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() {
+    let scratch = scratch();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Mebibyte(384)), None, None)
+            .assured("384 MiB is a memory limit"),
+        ..Default::default()
+    };
+    let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
+    assert_eq!(
+        refused.current_context().to_string(),
+        "memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB"
+    );
     assert!(!scratch.path().join("db").exists());
 }
 

@@ -25,15 +25,9 @@ use nervix_execution::{
 use nervix_models::SettingDefinition;
 
 use super::settings::CommandLine;
-use crate::{
-    application::{
-        RuntimeMaxBlockingThreads, RuntimeThreadOverrides, RuntimeThreadStackSize,
-        RuntimeWorkerThreads, cli_values::HumanBytes,
-    },
-    runtime::{
-        ClientConsumerNodeBytes, ClientEndpointCapacityError, ClientEndpointOverrides,
-        ClientEndpointSettings, ClientProducerNodeBytes,
-    },
+use crate::application::{
+    RuntimeMaxBlockingThreads, RuntimeThreadOverrides, RuntimeThreadStackSize,
+    RuntimeWorkerThreads, cli_values::HumanBytes,
 };
 
 #[derive(clap::Args, Debug, Clone, Default, PartialEq)]
@@ -45,10 +39,6 @@ pub struct ExecutionArgs {
     pub runtime_max_blocking_threads: Option<NonZeroUsize>,
     #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_RUNTIME_THREAD_STACK_SIZE", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
     pub runtime_thread_stack_size: Option<HumanBytes>,
-    #[arg(id = ClientProducerNodeBytes::NAME, long = ClientProducerNodeBytes::NAME, env = "NERVIX_CLIENT_PRODUCER_NODE_BYTES", help = "Node-wide producer byte credit; defaults to a share of node memory")]
-    pub client_producer_node_bytes: Option<HumanBytes>,
-    #[arg(id = ClientConsumerNodeBytes::NAME, long = ClientConsumerNodeBytes::NAME, env = "NERVIX_CLIENT_CONSUMER_NODE_BYTES", help = "Node-wide consumer byte credit; defaults to a share of node memory")]
-    pub client_consumer_node_bytes: Option<HumanBytes>,
     #[arg(id = ControlCpuWorkers::NAME, long = ControlCpuWorkers::NAME, env = "NERVIX_EXECUTION_CONTROL_CPU_WORKERS", help = "Maximum admitted workers for the control cpu class; omitted values derive from resolved node capacity")]
     pub control_cpu_workers: Option<NonZeroUsize>,
     #[arg(id = ControlCpuPendingJobs::NAME, long = ControlCpuPendingJobs::NAME, env = "NERVIX_EXECUTION_CONTROL_CPU_PENDING_JOBS", help = "Maximum pending jobs for the control cpu class; omitted values derive from resolved node capacity")]
@@ -121,16 +111,6 @@ impl ExecutionArgs {
             thread_stack_size: self.runtime_thread_stack_size.map(|bytes| bytes.0),
         }
     }
-    pub(super) fn client_endpoints(
-        &self,
-    ) -> Result<ClientEndpointOverrides, error_stack::Report<ClientEndpointCapacityError>> {
-        let overrides = ClientEndpointOverrides {
-            producer_node_bytes: self.client_producer_node_bytes.map(|bytes| bytes.0),
-            consumer_node_bytes: self.client_consumer_node_bytes.map(|bytes| bytes.0),
-        };
-        ClientEndpointSettings::resolve(overrides, None)?;
-        Ok(overrides)
-    }
     pub(super) fn overrides(&self) -> ExecutionOverrides {
         ExecutionOverrides {
             control_cpu_workers: self.control_cpu_workers,
@@ -169,15 +149,12 @@ impl ExecutionArgs {
 
     pub(super) fn from_overrides(
         settings: &ExecutionOverrides,
-        clients: &ClientEndpointOverrides,
         runtime: &RuntimeThreadOverrides,
     ) -> Self {
         Self {
             runtime_worker_threads: runtime.worker_threads,
             runtime_max_blocking_threads: runtime.max_blocking_threads,
             runtime_thread_stack_size: runtime.thread_stack_size.map(HumanBytes),
-            client_producer_node_bytes: clients.producer_node_bytes.map(HumanBytes),
-            client_consumer_node_bytes: clients.consumer_node_bytes.map(HumanBytes),
             control_cpu_workers: settings.control_cpu_workers,
             control_cpu_pending_jobs: settings.control_cpu_pending_jobs,
             credentials_cpu_workers: settings.credentials_cpu_workers,
@@ -219,14 +196,6 @@ impl ExecutionArgs {
             self.runtime_max_blocking_threads,
         );
         command_line.optional(RuntimeThreadStackSize::NAME, self.runtime_thread_stack_size);
-        command_line.optional(
-            ClientProducerNodeBytes::NAME,
-            self.client_producer_node_bytes,
-        );
-        command_line.optional(
-            ClientConsumerNodeBytes::NAME,
-            self.client_consumer_node_bytes,
-        );
         command_line.optional(ControlCpuWorkers::NAME, self.control_cpu_workers);
         command_line.optional(ControlCpuPendingJobs::NAME, self.control_cpu_pending_jobs);
         command_line.optional(CredentialsCpuWorkers::NAME, self.credentials_cpu_workers);

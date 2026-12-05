@@ -660,18 +660,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 None
             },
         };
-        let client_endpoints = crate::runtime::ClientEndpointOverrides {
-            producer_node_bytes: if self.entropy.flag() {
-                Some(self.positive_bytes())
-            } else {
-                None
-            },
-            consumer_node_bytes: if self.entropy.flag() {
-                Some(self.positive_bytes())
-            } else {
-                None
-            },
-        };
         let tls_cipher_suites = self
             .entropy
             .pick(["fips", "default", "TLS13_CHACHA20_POLY1305_SHA256"])
@@ -857,7 +845,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             peer_receive,
             execution,
             runtime_threads,
-            client_endpoints,
         };
         let args = super::SettingsArgs::from(&settings);
         settings.parameter_seeds = args.parameter_seeds();
