@@ -62,14 +62,29 @@ impl FaultInjection {
         .await;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "marks a scenario's handover observation as reached",
+            key = "one processor's armed CommandPausePoint",
+            bound = "one keyed read whose guard ends before the watch update; no await"
+        )
+    )]
     pub(crate) fn record_processor_restore_input_drain(
         &self,
         domain: &DomainName,
         processor: &NodeRef,
     ) {
         let point = CommandPausePoint::ProcessorRestoreInputDrain(processor.in_domain(domain));
-        if let Some(observation) = self.inner.command_pauses.get(&point) {
-            observation.reach();
-        }
+        let Some(observation) = self
+            .inner
+            .command_pauses
+            .get(&point)
+            .map(|entry| entry.value().clone())
+        else {
+            return;
+        };
+        observation.reach();
     }
 }

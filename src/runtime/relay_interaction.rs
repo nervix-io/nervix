@@ -1017,12 +1017,13 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         &self,
         result: BranchBufferTimingResult<()>,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
-        result
-            .map(|()| self.work(RelayInteractionEvent::Wake))
-            .map_err(|error| RelayInteractionFailure {
+        match result {
+            Ok(()) => Ok(self.work(RelayInteractionEvent::Wake)),
+            Err(error) => Err(RelayInteractionFailure {
                 error: error.change_context(RelayInteractionError::WakeTiming),
                 acks: self.inputs.pending_acks(),
-            })
+            }),
+        }
     }
 
     fn begin_work(&self) -> Option<NodeQuiesceWorkGuard> {
@@ -1192,8 +1193,11 @@ async fn recv_optional_command<C>(commands: &mut Option<mpsc::Receiver<C>>) -> O
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    // A closed watch also means shutdown. Release any watch guard before returning to the drain.
-    drop(shutdown.wait_for(|stopped| *stopped).await);
+    match shutdown.wait_for(|stopped| *stopped).await {
+        Ok(stopped) => drop(stopped),
+        // The sender closing also calls for the terminal drain.
+        Err(_) => {}
+    }
 }
 
 async fn cancelled_optional_stop(stop: &Option<CancellationToken>) {
