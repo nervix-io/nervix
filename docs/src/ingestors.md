@@ -3275,7 +3275,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
-| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`OverLimit`: transient |
+| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient<br>`OverLimit`: transient |
 | Buffers | messages gathered for one host read: set by 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10; when full, holds back what fills it |
 | Network waits | gathering further messages after the first under ACK PARALLEL; cancellation hands over every message already gathered: `BATCH TIMEOUT`<br>connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup, a deletion, a batch deletion and a batch visibility change: `timeout_ms`; unbounded when omitted<br>a receive, after the long poll of at most one second it asks the service to hold it for: `timeout_ms`; unbounded when omitted |
 | Driver limits | A request that stalls below 1 byte a second for 5 s is cancelled. |
@@ -3354,15 +3354,17 @@ The [SQS ingestor outcome table](connector-capabilities.md#sqs-queue-ingest) cla
 refusals of queue lookups, receives, deletes and visibility changes. A lookup recognizes a
 missing-queue code directly and names the queue, as in `SQS queue 'orders' does not exist`. For
 other refusals, Nervix treats a fault the service attributes to itself as transient, even if the
-code matches a row in the table. Unlisted codes are also transient. The table classifies denied
-access and a missing queue as misconfigurations. For example, an access refusal on a poll reports
+code matches a row in the table. Unlisted codes, throttling and `KMS.InvalidStateException` are
+also transient. The table classifies a missing queue, denied access to a queue or its encryption
+key, and refusals of a key's configuration or the client's credentials as misconfigurations.
+For example, an access refusal on a poll reports
 `SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
 also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
 queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
-`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operator
-provisions the queue or grants access. A missing-queue code in a refusal of a whole receive, delete
-or visibility change request also makes the instance look up its queue again before it receives
-anything more.
+`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operation
+succeeds. An `ExpiredToken` refusal calls for replacing the client's configured `session_token`.
+A missing-queue code in a refusal of a whole receive, delete or visibility change request also
+makes the instance look up its queue again before it receives anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
 which the service answers as soon as a message arrives or after a one-second wait without one.

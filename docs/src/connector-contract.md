@@ -997,10 +997,11 @@ the host runs once it has resumed, and keeps the queue's URL. A lookup that cann
 the queue exists, a lookup failure included, is the contract's `EntityVerificationError::Unavailable`,
 which the host shows as the instance's transient error and retries on its retry policy. A queue the
 service does not have is `EntityVerificationError::Missing`, which names it, whether the service
-answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ
-does, only with the JSON protocol's error type `QueueDoesNotExist`; a lookup the service denies is
-`EntityVerificationError::Refused`, and the host shows either as a misconfiguration. Any other
-failure to reach the service, including a certificate that does not name the configured host, is
+answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or the JSON
+error type `QueueDoesNotExist`, which the SDK reads from an ElasticMQ refusal. A lookup the service
+denies, including a refusal of the configured credentials, is `EntityVerificationError::Refused`.
+The host shows either failure as a misconfiguration. Any other failure to reach the service,
+including a certificate that does not name the configured host, is
 described by every cause of the driver's connection error, which describes the connection and never
 a record. An answer of the service itself is the typed `SqsAnswer`, which names the request and the
 service's code, such as `SQS ReceiveMessage failed: the queue service answered AccessDenied`, and

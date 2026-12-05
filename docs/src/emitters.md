@@ -3029,7 +3029,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | DELAY 5s<br>DEDUPLICATION ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | queue service error code: the error code the queue service names a refused entry or a failed request with; for example `InvalidMessageContents` |
-| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient |
+| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup at start and a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | A batch request holds at most 10 entries and 1 MiB; a record above 1 MiB is rejected. |
@@ -3073,13 +3073,18 @@ rejection. The error operation is `publish` and `error.external_code` carries th
 `MessageTooLong` gives `error.code = 'destination_limit'`. The other record rejections in the table
 give `error.code = 'refused'`.
 
-A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient. A
-refusal of a whole `SendMessageBatch` ends the write. A code the table lists as a record rejection
-is transient in that case because the response identifies no individual record. A batch reply
-also ends the write if it omits a result or returns an entry ID that is unknown or repeated. When
-a missing queue or denied access is classified as a misconfiguration, it appears on the
-`misconfigured:` line of `DESCRIBE EMITTER`. A misconfiguration makes the emitter use the retry
-policy's maximum delay, including when it occurs in just one unresolved batch entry.
+A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient.
+Throttling and `KMS.InvalidStateException` are also transient. The latter can report a temporary
+key state such as a replica key that AWS is still creating. A refusal of a whole
+`SendMessageBatch` ends the write. A code the table lists as a record rejection is transient in
+that case because the response identifies no individual record. A batch reply also ends the
+write if it omits a result or returns an entry ID that is unknown or repeated.
+
+A missing queue, denied access to a queue or its encryption key, and refusals of a key's
+configuration or the client's credentials appear on the `misconfigured:` line of
+`DESCRIBE EMITTER`. For example, `KMS.AccessDeniedException` means the configured AWS identity
+lacks permission to use the queue's encryption key. A misconfiguration makes the emitter use
+the retry policy's maximum delay, including when it occurs in just one unresolved batch entry.
 
 The retry sends records still awaiting an outcome, including ones the write had yet to send. If
 SQS accepts the first of three messages, refuses the second with `InvalidMessageContents` and

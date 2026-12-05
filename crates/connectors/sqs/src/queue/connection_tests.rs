@@ -150,6 +150,8 @@ pub(crate) enum QueueAnswer {
     /// A `SendMessageBatch` answer that refuses its one entry as [`Self::RefusedMessage`] refuses
     /// a whole request.
     RefusedEntry,
+    /// A batch the service partly accepted before refusing an entry over access to the key.
+    BatchKeyAccessDenied,
     /// A `SendMessage` answer that took the message.
     Sent,
     /// A `SendMessageBatch` answer that took its one entry.
@@ -218,6 +220,14 @@ impl QueueAnswer {
                 );
                 Self::http_response("200 OK", "", &body)
             }
+            Self::BatchKeyAccessDenied => Self::http_response(
+                "200 OK",
+                "",
+                concat!(
+                    r#"{"Successful":[{"Id":"m0","MessageId":"sent","MD5OfMessageBody":"unchecked"}],"#,
+                    r#""Failed":[{"Id":"m1","SenderFault":true,"Code":"KMS.AccessDeniedException"}]}"#
+                ),
+            ),
             Self::Sent => Self::http_response(
                 "200 OK",
                 "",
@@ -1853,6 +1863,45 @@ async fn a_message_the_service_takes_is_delivered_under_send_single_and_send_bat
         );
         service.await.expect("the stand-in does not panic");
     }
+}
+
+#[nervix_primitives::test]
+async fn a_batch_key_refusal_leaves_only_the_unaccepted_entry_for_retry() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::BatchKeyAccessDenied);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .assured("the fixture supplies each required SQS client key with a valid value");
+    let mut connector = emitter_of(client, port, SqsSend::Batch);
+    let outcome = connector
+        .publish(vec![the_record(), record_with_id(1)])
+        .await
+        .into_parts();
+
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    assert!(outcome.rejected.is_empty());
+    let Some(failure) = outcome.infrastructure_error else {
+        panic!("the key refusal should leave the second entry unresolved");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: SQS.keyword()
+        }
+    );
+    assert_eq!(
+        failure
+            .downcast_ref::<ExternalErrorCode>()
+            .map(ExternalErrorCode::as_str),
+        Some("KMS.AccessDeniedException")
+    );
+    service
+        .await
+        .assured("the fixture serves one completed request");
 }
 
 /// A send the service holds back for now, or whose one entry it fails on its own side, fails the
