@@ -6397,11 +6397,11 @@ mod http_receiver_tests {
             "nothing answers a held request before the release"
         );
 
-        receiver.release_held_responses(
+        receiver.set_held_response(Some(
             "respond 202; body released"
                 .parse()
                 .assured("the released response is valid"),
-        );
+        ));
         let released = nervix_primitives::time::timeout(WITHIN, held)
             .await
             .assured("the release answers the held request")

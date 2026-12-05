@@ -106,7 +106,8 @@ use nervix_server::{
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
 use nervix_test_environment::{
-    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs, workspace_root,
+    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
+    counting_redis::CountingRedis, workspace_root,
 };
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
@@ -829,6 +830,8 @@ struct ScenarioWorld {
     tcp_forwarders: Option<TcpForwarders>,
     /// The addresses a scenario holds where no connection completes, for as long as it runs.
     unaccepted_addresses: Vec<UnacceptedAddress>,
+    /// A Redis endpoint that makes its command connections stay busy for a known time.
+    counting_redis: Option<CountingRedis>,
     /// The HTTP receivers a scenario started, by the name its steps give them.
     http_receivers: BTreeMap<String, HttpReceiver>,
     /// The forward HTTP proxies a scenario started, by the name its steps give them.
@@ -2436,7 +2439,12 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
-    http_receiver(world, &name).release_held_responses(response);
+    http_receiver(world, &name).set_held_response(Some(response));
+}
+
+#[given(expr = "HTTP receiver {string} holds scripted responses again")]
+fn given_http_receiver_holds_responses_again(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).set_held_response(None);
 }
 
 #[then(expr = "HTTP receiver {string} eventually receives at least {int} request(s)")]
@@ -31283,6 +31291,34 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
 
 /// The user is the scenario's own, so no other scenario's access changes. Every command it sends
 /// runs, but the server answers each publish with a `NOPERM` error.
+#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
+async fn given_redis_with_delayed_publishes(
+    world: &mut ScenarioWorld,
+    name: String,
+    delay: String,
+) {
+    assert!(world.counting_redis.is_none(), "the endpoint starts once");
+    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
+    let server = CountingRedis::start_with_publish_delay(delay).await;
+    world.placeholders.insert(name, server.url());
+    world.counting_redis = Some(server);
+}
+
+#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
+async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+    let server = world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the delayed Redis endpoint");
+    let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
+    assert_eq!(observed, count, "Redis answers every publish exactly once");
+    assert_eq!(
+        server.counts().accepted,
+        1,
+        "both emitters share one live connection"
+    );
+}
+
 #[given(expr = "a Redis user that may publish to no channel connects at placeholder {string}")]
 async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholder: String) {
     initialize_scenario_identity(world);

@@ -209,14 +209,15 @@ fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits()
         emit.bounds.deadline_keys(),
         vec![DeadlineKey::ConnectTimeout]
     );
+    assert_eq!(emit.bounds.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
-        emit.bounds.waits[0].bound,
+        emit.bounds.waits[1].bound,
         WaitBound::Key {
             key: DeadlineKey::ConnectTimeout,
             omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
         }
     );
-    assert_eq!(emit.bounds.waits[1].bound, WaitBound::Driver("500 ms"));
+    assert_eq!(emit.bounds.waits[2].bound, WaitBound::Driver("500 ms"));
     assert_eq!(
         emit.bounds.driver_limits,
         &[
