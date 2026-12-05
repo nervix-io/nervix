@@ -259,6 +259,7 @@ mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
 mod listener_bounds;
+mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
 mod mongodb_pool;

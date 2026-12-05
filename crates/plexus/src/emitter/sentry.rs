@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], SentryEventPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(SentryEventPublishingMode)
+    request_mode!(SentryEventPublishingMode, SentryEventEmitter)
 }
 
 pub(super) fn event_body<'src>(

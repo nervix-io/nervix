@@ -2486,7 +2486,7 @@ What each failure gets:
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
 | A required field left unset, a value a connector or an admission check refuses, an invalid HTTP request field | `validation` |
 | A destination that refuses a record, a model that refuses a row, a guest's declared message error, an emitter publish that fails for good | `refused` |
-| The rows an emitter still holds when its `GIVE UP AFTER` passes, and the staged rows it drops then | `unavailable` |
+| The rows an emitter still holds when its `GIVE UP AFTER` passes, the staged rows it drops then, and under `ON LOST IN FLIGHT FAIL` the rows a broken transfer had written | `unavailable` |
 | Emitter work cut at a stop or shutdown deadline, and an ingested payload whose domain is not running or whose branch Nervix closed before it was routed | `interrupted` |
 | A model output of the wrong shape, a guest trap or invalid output, and every failure of Nervix's own processing | `internal` |
 
@@ -2515,7 +2515,14 @@ An emitter's retry policy produces `unavailable` once its [`GIVE UP AFTER`](./em
 passes: every row the given-up unit still holds fails with operation `publish`, a message that
 names the limit and the latest failure, and the outside system's code of that failure as
 `error.external_code` when the connector reported one. The staged rows of an emitter that stages
-writes for a commit fail without a record, through `ON GENERAL ERROR`, with the same class. At this
+writes for a commit fail without a record, through `ON GENERAL ERROR`, with the same class. An
+emitter whose statement writes [`ON LOST IN FLIGHT FAIL`](./emitters.md#lost-in-flight) produces
+`unavailable` too, with operation `publish`, for each row a transfer that broke had at least partly
+written: its message says the row's outcome is unknown and names no value of it, and it carries no
+`error.external_code`, because the destination never answered for the row. A connector that reports
+rows lost in flight where its emitter declares no `ON LOST IN FLIGHT` breaks the connector contract:
+the host fails the attempt with `UndeclaredLostInFlight`, a violation it does not retry, as it does
+for an answer about a record the write did not carry. At this
 stage `throttled` and `timeout` are defined but never produced: the rate-limit rework and the
 lost-work timeout of the [error handling](https://app.clickup.com/t/86bd54b3d) epic produce them.
 

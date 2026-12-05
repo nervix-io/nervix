@@ -359,7 +359,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX REQ LIMIT` archive signature identifies the current Model layout, including
+The registry's `NERVIX INFLT REQ` archive signature identifies the current Model layout, including
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
 the `parametrizer` kind text of the declared entity that defines a parametrization, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
@@ -377,7 +377,7 @@ that header state, inferencer state bindings with their initial expressions, an 
 required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
 declaration, the `DURATION` type with the duration literals expressions, subscription
 bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
-emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, and the error arms each route and
+emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the error arms each route and
 emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
 rule. Domain configuration contains its pace; named placement rules belong to the Model index.
@@ -389,12 +389,12 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_93df60be695030ca_` keyspaces and `ClusterState`
-metadata encoding 75 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_0133f76b1ff5800c_` keyspaces and `ClusterState`
+metadata encoding 76 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
 carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
 state-snapshot and WASM checkpoint deadlines and a fixed ingestor error retry, remote acknowledgement timing that carries only

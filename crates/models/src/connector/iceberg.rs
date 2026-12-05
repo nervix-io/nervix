@@ -573,6 +573,7 @@ impl EmitterDeclaration for IcebergTableEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: IcebergTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(IcebergTableName::DECLARATION),

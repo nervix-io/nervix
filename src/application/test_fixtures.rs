@@ -536,6 +536,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("syslog_forwarder"),

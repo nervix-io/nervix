@@ -36,13 +36,13 @@ use nervix_models::{
     EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
     EmitterValueMapping, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
     IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter,
-    KafkaTopicEmitter, Literal, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter,
-    MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter,
-    NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings,
-    OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter,
-    RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter,
-    RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter, SqsEmitter,
-    SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter,
+    MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
+    MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
+    OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
+    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
+    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
+    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
     ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
@@ -793,6 +793,9 @@ pub(super) struct EmitterStartPlan<Config = ResolvedClientConfig> {
     /// How long after a unit's first failed attempt the emitter gives up on it, absent when its
     /// `RETRY POLICY` declares no `GIVE UP AFTER` and the emitter retries without a limit.
     pub(super) give_up_after: Option<Duration>,
+    /// What the host does with the records a transfer that broke had already written, absent where
+    /// the entity, its mode and its client's transport cannot break a transfer partway.
+    pub(super) lost_in_flight: Option<LostInFlightAction>,
     pub(super) connector: EmitterConnectorPlan<Config>,
 }
 
@@ -824,6 +827,9 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         let decide_values = |mappings: &[EmitterValueMapping]| {
             MappedValuesPlan::decide(&emitter.name, &label, mappings)
         };
+        // The registry required the action where a transfer can break partway and refused it
+        // elsewhere, against the client this plan is decided with.
+        let lost_in_flight = policy.retry_policy().lost_in_flight;
         if let EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
             schema,
             mode,
@@ -841,6 +847,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 label: label.namespace,
                 retry_policy,
                 give_up_after,
+                lost_in_flight,
                 connector: EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(
                     ClientConsumerEmitterPlan {
                         schema: schema.clone(),
@@ -1272,6 +1279,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             label: label.namespace,
             retry_policy,
             give_up_after,
+            lost_in_flight,
             connector: emitter_plan,
         })
     }
@@ -1293,6 +1301,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             label: self.label,
             retry_policy: self.retry_policy,
             give_up_after: self.give_up_after,
+            lost_in_flight: self.lost_in_flight,
             connector,
         })
     }
