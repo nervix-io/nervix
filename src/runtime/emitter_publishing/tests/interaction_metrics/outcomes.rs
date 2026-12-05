@@ -392,7 +392,8 @@ async fn emitter_outcomes_classify_member_and_prepare_refusals_without_error_tex
         "refused".to_owned(),
         [],
     ));
-    RowAnswers::from(answers)
+    RowAnswers::of_rows(answers, None)
+        .expect("a write that names no record lost in flight needs no declared action")
         .apply(&context, &mut batches, DeliveredAcknowledgements::Host)
         .await
         .assured("member errors follow message policy");

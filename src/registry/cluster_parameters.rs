@@ -326,6 +326,7 @@ mod tests {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: ClientName::parse("api").assured("the fixture client name is valid"),

@@ -3190,6 +3190,9 @@ fn alter_emitter_operation_to_plexus(
         AlterEmitterOperation::SetInstances { instances } => {
             Ok(format!("SET INSTANCES {instances}"))
         }
+        AlterEmitterOperation::SetLostInFlight { action } => {
+            Ok(format!("SET {}", lost_in_flight_to_plexus(*action)))
+        }
         AlterEmitterOperation::SetBatch { policy } => {
             Ok(format!("SET {}", emitter_batch_policy_to_plexus(policy)))
         }
@@ -3522,13 +3525,23 @@ fn retry_policy_to_plexus(policy: &RetryPolicy) -> String {
 }
 
 /// An emitter's policy after its `RETRY POLICY` keywords: the shared pacing, then `GIVE UP AFTER`
-/// when the emitter stops retrying a unit at all.
+/// when the emitter stops retrying a unit at all, then `ON LOST IN FLIGHT` where the emitter says
+/// what happens to the messages of a transfer that broke partway.
 fn emitter_retry_policy_to_plexus(policy: &EmitterRetryPolicy) -> String {
     let pacing = retry_policy_to_plexus(&policy.pacing);
-    match &policy.give_up_after {
+    let limited = match &policy.give_up_after {
         Some(give_up_after) => format!("{pacing} GIVE UP AFTER {give_up_after}"),
         None => pacing,
+    };
+    match policy.lost_in_flight {
+        Some(action) => format!("{limited} {}", lost_in_flight_to_plexus(action)),
+        None => limited,
     }
+}
+
+/// `ON LOST IN FLIGHT <action>`, as a policy and its alteration write it.
+fn lost_in_flight_to_plexus(action: crate::LostInFlightAction) -> String {
+    format!("ON LOST IN FLIGHT {}", action.keywords())
 }
 
 fn ack_window_to_plexus(window: &AckWindow) -> String {
@@ -5048,6 +5061,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("kafka_main"),
@@ -5064,6 +5078,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("pulsar_main"),
@@ -5080,6 +5095,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5096,6 +5112,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5113,6 +5130,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("redis_main"),
@@ -5129,6 +5147,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mqtt_main"),
@@ -5146,6 +5165,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("nats_main"),
@@ -5162,6 +5182,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("zmq_main"),
@@ -5177,6 +5198,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sqs_main"),
@@ -5195,6 +5217,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sentry_main"),
@@ -5211,6 +5234,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("syslog_main"),
@@ -5299,6 +5323,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("sqs_main"),
@@ -5323,6 +5348,7 @@ mod tests {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("otel_main"),
@@ -5391,6 +5417,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("postgres_main"),
@@ -5455,6 +5482,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mysql_main"),
@@ -5516,6 +5544,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mongodb_main"),

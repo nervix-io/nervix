@@ -301,6 +301,7 @@ enum EmitterOperationForm {
     SetGeneralError,
     Envelope,
     SetInstances,
+    SetLostInFlight,
 }
 
 /// One targeted change an emitter's envelope takes.
@@ -1446,6 +1447,14 @@ impl Arbitrary<'_> {
         if !plexus || capabilities.instancing.refusal(kind).is_none() {
             forms.push(EmitterOperationForm::SetInstances);
         }
+        if !plexus
+            || capabilities
+                .lost_in_flight
+                .alteration_refusal(kind)
+                .is_none()
+        {
+            forms.push(EmitterOperationForm::SetLostInFlight);
+        }
         forms
     }
 
@@ -1520,6 +1529,9 @@ impl Arbitrary<'_> {
             },
             EmitterOperationForm::SetInstances => AlterEmitterOperation::SetInstances {
                 instances: self.emitter_instances_of(kind),
+            },
+            EmitterOperationForm::SetLostInFlight => AlterEmitterOperation::SetLostInFlight {
+                action: self.entropy.pick(nervix_models::LostInFlightAction::ALL),
             },
         }
     }

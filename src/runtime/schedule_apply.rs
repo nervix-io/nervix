@@ -373,6 +373,13 @@ impl Runtime {
         match delta {
             ExecutionDelta::Unchanged => Ok(ScheduleDeltaApplication::Incremental),
             ExecutionDelta::Dynamic(updates) => {
+                #[cfg(feature = "testing")]
+                if self
+                    .swap_window_for_relay_capacity_change(desired, updates)
+                    .await?
+                {
+                    return Ok(ScheduleDeltaApplication::Incremental);
+                }
                 Box::pin(self.apply_dynamic_schedule_update(
                     &desired.domain,
                     desired.clone(),
@@ -388,6 +395,43 @@ impl Runtime {
             }
             ExecutionDelta::Rebuild => Ok(ScheduleDeltaApplication::RebuildRequired),
         }
+    }
+
+    /// Runs the same local swap and retry as an entity change, for a scenario that needs to
+    /// replace a window processor while leaving the identities of its saved windows valid.
+    #[cfg(feature = "testing")]
+    async fn swap_window_for_relay_capacity_change(
+        &self,
+        desired: &Arc<ExecutionRevision>,
+        updates: &[DynamicExecutionUpdate],
+    ) -> error_stack::Result<bool, RuntimeError> {
+        let [DynamicExecutionUpdate::RelayCapacity { relay, capacity }] = updates else {
+            return Ok(false);
+        };
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return Ok(false);
+        };
+        let node = dispatcher.local_node_id();
+        let domain = &desired.domain;
+        let faults = &self.inner.fault_injection;
+        let Some(window) = faults.window_swap_for_relay_capacity_change(node, domain, relay) else {
+            return Ok(false);
+        };
+        let change = EntitySwapExecution {
+            entities: vec![window],
+            reassignments: Vec::new(),
+            dynamic_updates: vec![DynamicExecutionUpdate::RelayCapacity {
+                relay: relay.clone(),
+                capacity: *capacity,
+            }],
+            state_purges: BTreeMap::new(),
+            gate_relays: Vec::new(),
+            forced_recovery_relays: Vec::new(),
+            stop_order: crate::registry::SwapStopOrder::default(),
+        };
+        Box::pin(self.swap_scheduled_nodes(domain, desired.clone(), &change)).await?;
+        faults.complete_window_swap_for_relay_capacity_change(node, domain);
+        Ok(true)
     }
 
     /// The reassigned nodes whose runtime must change on this cluster node: those that started or

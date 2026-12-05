@@ -328,6 +328,19 @@ pub struct ConfiguredClientRef<'a, Version> {
 }
 
 impl<Version> ConfiguredClientRef<'_, Version> {
+    /// The value this client writes for `key`, where it writes one as a literal. A value that
+    /// still holds a mount or instance template is judged once rendered, before the change
+    /// commits, so it answers nothing here, as does a key the client does not write.
+    pub fn literal_value(&self, key: &str) -> Option<&str> {
+        // A client writes each key once, and only the keys its connector declares, so the scan is
+        // bounded by that declaration.
+        let entry = self.config.iter().find(|entry| entry.key == key)?;
+        if entry.value.contains("{{") {
+            return None;
+        }
+        Some(entry.value.as_str())
+    }
+
     /// Refuses a key only the other side of this client's connector reads.
     pub fn validate_side(
         &self,
