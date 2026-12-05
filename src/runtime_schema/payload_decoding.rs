@@ -615,7 +615,9 @@ impl PayloadDecoding {
             if let Err(growth) = charge.hold(value_bytes) {
                 return self.ran_short(input, messages, growth, at);
             }
-            let mut value_messages = Vec::new();
+            // The value's messages join the set as the program produces them; a value put back
+            // takes its own messages out again.
+            let value_first = messages.len();
             let mut value_message_bytes = 0_u64;
             for (output_index, output) in self.program.outputs(value).enumerate() {
                 let output_at = UnfoldPosition::Output {
@@ -625,7 +627,6 @@ impl PayloadDecoding {
                 let output = match output {
                     Ok(output) => output,
                     Err(error) => {
-                        messages.extend(value_messages);
                         let failed = self.evaluation_failure(position, error);
                         return input.stop(at.end, position, messages, SetEnd::Failed(failed));
                     }
@@ -633,7 +634,6 @@ impl PayloadDecoding {
                 let message = match JsonValue::try_from(output) {
                     Ok(message) => message,
                     Err(error) => {
-                        messages.extend(value_messages);
                         let cause = error.change_context(CodecError::JaqTransform {
                             codec: self.codec.name.as_str().to_string(),
                         });
@@ -645,12 +645,13 @@ impl PayloadDecoding {
                 if let Err(growth) = charge.hold(message_bytes) {
                     charge.release(value_message_bytes);
                     charge.release(value_bytes);
+                    messages.truncate(value_first);
                     return self.ran_short(input, messages, growth, at);
                 }
                 value_message_bytes = value_message_bytes
                     .checked_add(message_bytes)
                     .assured(BYTES_IN_MEMORY);
-                value_messages.push(UnfoldedMessage {
+                messages.push_back(UnfoldedMessage {
                     input: position,
                     output: output_index,
                     value: message,
@@ -658,7 +659,6 @@ impl PayloadDecoding {
             }
             // The program consumed the value, so only its messages stay held.
             charge.release(value_bytes);
-            messages.extend(value_messages);
             position = position
                 .checked_add(1)
                 .assured("a payload holds fewer values than it has bytes");
