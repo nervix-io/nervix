@@ -204,8 +204,13 @@ impl TransportState {
                 _ = self.admission_closed.cancelled() => return,
                 _ = sleep_until(retry_at) => {}
             }
-            backoff = backoff
-                .checked_mul(2)
+            let doubled = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "the relay retry backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                backoff.checked_mul(2)
+            );
+            backoff = doubled
                 .unwrap_or(self.options.max_reconnect_backoff)
                 .min(self.options.max_reconnect_backoff);
         }

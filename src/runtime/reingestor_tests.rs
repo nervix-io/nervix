@@ -20,7 +20,7 @@ use nervix_models::{
     ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
 };
 use nervix_primitives::{
-    sync::{Arc, mpsc, watch},
+    sync::{Arc, mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -203,8 +203,8 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
     );
     route_runtime.stop(RouteStop::Finish).await;
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -507,8 +507,8 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         assert_eq!(instances.states().len(), 64);
     }
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -885,8 +885,8 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
 
     parametrized_runtime.stop(RouteStop::Finish).await;
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1173,6 +1173,38 @@ impl BufferingReingestor {
     }
 }
 
+/// Drops `task`, the task of the reingestor `node` in `domain`, as a `DROP` does, within the test
+/// deadline, and answers what the task released as done. The drop returns only once the task has
+/// ended, and the task ends without a panic.
+async fn drop_reingestor_task(
+    runtime: &Runtime,
+    domain: &DomainName,
+    node: &NodeRef,
+    task: ReingestorTask,
+) -> entity_drop::DiscardedWorkCounts {
+    let dropped = task.into_task();
+    let (outcome, ended) = oneshot::channel();
+    // The drop waits for this watcher, which ends exactly when the dropped task does and tells how
+    // that task ended.
+    let watcher = ReingestorTask::standing_for(nervix_primitives::task::spawn(async move {
+        let joined = dropped.await;
+        outcome
+            .send(joined.is_ok())
+            .means_peer_left("the test stopped waiting for the dropped task");
+    }));
+    let released = timeout(
+        Duration::from_secs(10),
+        runtime.discard_reingestor_tasks(domain, node, vec![watcher], runtime.graceful_task_stop()),
+    )
+    .await
+    .expect("the drop's coordinator returns once the dropped task ended, within its test deadline");
+    let ended_cleanly = ended
+        .await
+        .expect("the watcher tells how the dropped task ended before the watcher ends");
+    assert!(ended_cleanly, "the dropped task does not panic");
+    released
+}
+
 /// A drop of a reingestor whose batch waits for a data worker on a full class is answered at
 /// once, while the class stays full: the drop ends the batch's wait and releases each of its
 /// messages as done once, and nothing of the batch reaches its route, even after the class
@@ -1195,14 +1227,14 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
     // The filler's queued job and the route program's.
     wait_until_data_jobs_wait(&executor, 2).await;
 
-    let released = timeout(
-        Duration::from_secs(10),
-        reingestor
-            .runtime
-            .discard_reingestor_tasks(&reingestor.domain, &reingestor.node(), 1),
+    let node = reingestor.node();
+    let released = drop_reingestor_task(
+        &reingestor.runtime,
+        &reingestor.domain,
+        &node,
+        reingestor.task,
     )
-    .await
-    .expect("the drop's coordinator returns within its test deadline");
+    .await;
     let mut expected = entity_drop::DiscardedWorkCounts::default();
     expected.add(DiscardedWorkKind::UnprocessedMessages, 3);
     assert_eq!(
@@ -1217,15 +1249,7 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
         AckOutcome::Ack,
         "the source hears its messages done"
     );
-    let BufferingReingestor {
-        mut output_rx,
-        task,
-        ..
-    } = reingestor;
-    timeout(Duration::from_secs(10), task.into_task())
-        .await
-        .expect("the dropped task ends")
-        .expect("the dropped task does not panic");
+    let BufferingReingestor { mut output_rx, .. } = reingestor;
     filled.release().await;
     assert!(
         output_rx.try_recv().is_err(),
@@ -1258,14 +1282,14 @@ async fn a_drop_ends_a_batch_waiting_for_required_state_and_releases_each_messag
     .await
     .expect("the batch parks on its required state within its test deadline");
 
-    let released = timeout(
-        Duration::from_secs(10),
-        reingestor
-            .runtime
-            .discard_reingestor_tasks(&reingestor.domain, &reingestor.node(), 1),
+    let node = reingestor.node();
+    let released = drop_reingestor_task(
+        &reingestor.runtime,
+        &reingestor.domain,
+        &node,
+        reingestor.task,
     )
-    .await
-    .expect("the drop's coordinator returns within its test deadline");
+    .await;
     let mut expected = entity_drop::DiscardedWorkCounts::default();
     expected.add(DiscardedWorkKind::UnprocessedMessages, 3);
     assert_eq!(
@@ -1283,13 +1307,8 @@ async fn a_drop_ends_a_batch_waiting_for_required_state_and_releases_each_messag
     let BufferingReingestor {
         mut output_rx,
         output_counters,
-        task,
         ..
     } = reingestor;
-    timeout(Duration::from_secs(10), task.into_task())
-        .await
-        .expect("the dropped task ends")
-        .expect("the dropped task does not panic");
     assert!(
         output_rx.try_recv().is_err(),
         "nothing of the dropped batch reaches its route"
@@ -1329,14 +1348,14 @@ async fn a_drop_ends_a_flush_waiting_for_room_in_the_entry_point_and_releases_it
     .await
     .expect("the force flush starts within its test deadline");
 
-    let released = timeout(
-        Duration::from_secs(10),
-        reingestor
-            .runtime
-            .discard_reingestor_tasks(&reingestor.domain, &reingestor.node(), 1),
+    let node = reingestor.node();
+    let released = drop_reingestor_task(
+        &reingestor.runtime,
+        &reingestor.domain,
+        &node,
+        reingestor.task,
     )
-    .await
-    .expect("the drop's coordinator returns within its test deadline");
+    .await;
     let mut expected = entity_drop::DiscardedWorkCounts::default();
     expected.add(DiscardedWorkKind::UnprocessedMessages, 1);
     assert_eq!(
@@ -1351,15 +1370,7 @@ async fn a_drop_ends_a_flush_waiting_for_room_in_the_entry_point_and_releases_it
         AckOutcome::Ack,
         "the source hears its message done"
     );
-    let BufferingReingestor {
-        mut output_rx,
-        task,
-        ..
-    } = reingestor;
-    timeout(Duration::from_secs(10), task.into_task())
-        .await
-        .expect("the dropped task ends")
-        .expect("the dropped task does not panic");
+    let BufferingReingestor { mut output_rx, .. } = reingestor;
     let blocking = output_rx
         .try_recv()
         .expect("the batch that filled the entry point stays");

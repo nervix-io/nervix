@@ -614,9 +614,9 @@ Feature: Kafka ingestion
   # forty-five-second default can spend most of that wait on just one rebalance. Heartbeats every
   # second keep these live members present. LeaveGroup still has its independent five-second wait.
   # Held heartbeats also lapse that six-second session, after which a consumer closes without a
-  # LeaveGroup. DROP returns only once every instance has stopped, and instances that overrun their
-  # stop grace can take that long. The worker observation therefore runs while DROP is retiring the
-  # consumers, not after it returns.
+  # LeaveGroup. DROP returns only once every instance has stopped, which an instance that waits on its
+  # consumer's close can take that long to do. The worker observation therefore runs while DROP is
+  # retiring the consumers, not after it returns.
   @kafka_consumer_retirement
   Scenario Outline: A Kafka ingestor dropped on <cluster_size> nodes retires its consumers on the connector workers while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_{{test_id}}"

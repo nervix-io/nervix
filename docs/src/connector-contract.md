@@ -3336,8 +3336,10 @@ injector's stall, replaces the connector's failure and with it the records lost 
 
 The host calls `close` only after it has received the terminal finish outcome, or after an ending
 without a finish deadline has been explicitly reported unfinished. Close ends the exact instance
-and marks it unready. The host bounds close by the existing task shutdown grace. A failed or
-expired stop drain retains the running instance; it does not close or replace its staged work.
+and marks it unready. It ends only what the connector holds, and any transport work it does
+ends within its client's own declared deadlines, so the host waits for it with no limit of its
+own. A failed or expired stop drain retains the running instance; it does not close or replace its
+staged work.
 
 
 Every emitter implements `finish`, and no emitter inherits a default. A publish reports a record
@@ -3363,10 +3365,12 @@ The host calls `finish` once the emitter will publish nothing more through the e
 the emitter's buffer, publishes and commits everything it holds, and then finishes the emitter by the
 stop's own deadline; an alteration, placement move or ownership handoff that replaces the emitter
 stops it this way. A failed finish fails that stop, so the emitter keeps running and the stop can be
-asked again. The host bounds the buffer drain by the stop deadline. It gives `finish` that same
-deadline, then uses half of the task supervisor's existing response grace to receive the finish's
-outcome and leaves the other half to deliver the stop answer. A finish that does not answer in that
-window fails with a stop deadline error. This reporting grace gives no emitter more time to send.
+asked again. The host bounds the buffer drain by the stop deadline and gives `finish` that same
+deadline, by which the emitter answers. The host waits for that answer with no limit of its own and
+judges it against the deadline: a finish that reports success only after it fails the stop with a
+stop deadline error, and one that reports its own failure keeps that failure and its count however
+late it answers. Either retains the running instance, as a failed finish does. Waiting gives no
+emitter more time to send.
 
 Terminal teardown of a domain execution, when the domain stops, its execution is
 rebuilt or the node shuts down, ends the emitter task wherever it is, including in the middle of a
@@ -4883,43 +4887,54 @@ scheduled, so a capped hint reads shorter there.
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
   store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
-  connections, for as long as it lives. It therefore has nothing to acquire, end or repair, and
-  keeps the contract's defaults for `resume`, `suspend`, `close`, `needs_resume` and
-  `verify_entity`: it is ready before ClickHouse has answered anything, a server it cannot reach
-  shows as failed writes, a failed write leaves it ready for the next, and a table it cannot write
-  to shows only in ClickHouse's answer to an insert, as
-  [Verification of provisioned entities](#verification-of-provisioned-entities) lists. `finish`
-  answers that it holds nothing, because each insert is answered before its publish returns.
+  connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
+  and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
+  instead: `needs_resume` holds until `verify_entity` has asked `EXISTS TABLE`, with each part of
+  the table quoted by the driver's identifier escaping and within `timeout_ms`, and found the table,
+  and again after an answer that the table or its database does not exist. An answer of `0` is the
+  missing table by its declared name. A lookup ClickHouse refuses with an exception the entity
+  declares a misconfiguration is a refused access, a missing client database is reported by the
+  name the client declares, and any other failure leaves the table undecided, beneath the declared
+  exception's name and never ClickHouse's text, as
+  [Verification of provisioned entities](#verification-of-provisioned-entities) lists. A confirmed
+  table stays confirmed through a lost connection. `finish` answers that it holds nothing, because
+  each insert is answered before its publish returns.
 
   A write encodes each of its rows once, as the `JSONEachRow` line the ClickHouse paragraph under
   [Emitter boundary](#emitter-boundary) describes, and divides them by the contract's rule for a row
   emitter's run, which that section also describes, measuring each candidate insert at the exact
-  body it would send. Each insert sends `INSERT INTO ... FORMAT JSONEachRow` with the table's parts
-  quoted, and as its body a slice of the write's lines, which the driver compresses with LZ4;
+  body it would send. Each insert sends `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, naming
+  every mapped column so that ClickHouse refuses a column its table lacks with
+  `NO_SUCH_COLUMN_IN_TABLE` rather than skipping the value, with the table's parts and the columns
+  quoted by the driver's identifier escaping, and as its body a slice of the write's lines, which the driver compresses with LZ4;
   `timeout_ms` bounds its send and its answer. The inserts go one at a time and in order. A row
   whose own insert exceeds `MAX SIZE` is rejected without reaching ClickHouse. An insert ClickHouse
   stores delivers its rows. An insert refused for a row rejects that row when it carried no other,
   and is sent again one row at a time when it carried more: each row stored alone is delivered, and
   each row refused alone is rejected, with ClickHouse's exception name as its
   `error.external_code`, or as over the destination's limit, with no code, where the HTTP interface
-  refused the body as too large. Any other answer, and an insert that got no answer, ends the write
-  beneath `EmitterWriteError::Publish`, which is transient, and leaves that insert's rows and every
-  later one unanswered for the host's retry policy, with a failed lookup as the typed
-  `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  refused the body as too large. Which answer refuses a row, and which refuses the setup, is the
+  exception table the entity declares in the vocabulary as `CLICKHOUSE_EXCEPTION_NAMES`, matched as
+  declared text: of the declared exceptions an answer names, the one it names last decides, since
+  ClickHouse names its exception after a message that can quote the refused row. An answer the table
+  declares a misconfiguration ends the write beneath `EmitterWriteError::Misconfigured`, with
+  `MissingExternalEntity` for its table beneath where the table or its database does not exist; any
+  other answer, and an insert that got no answer, ends it beneath `EmitterWriteError::Publish`,
+  which is transient. Either leaves that insert's rows and every later one unanswered for the host's
+  retry policy, with a declared exception attached as the external code, and a failed lookup as the
+  typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
 
-  The crate decides which answers refuse a row by its own list of exception names, found in the
-  answer's text, and not by outcomes its entity declares, as
-  [Failure and observation](#failure-and-observation) requires: the entity names ClickHouse's
-  exceptions as the code space of `error.external_code` and declares no outcome. An answer that refuses the client's login or names a missing table is
-  therefore transient rather than a misconfiguration. Reading the TLS files and the trust store
-  still runs on the host's asynchronous task rather than on the
-  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+  Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
+  on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
   `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `JSONEachRow`, a
   case-preserving `TABLE` of one or two parts, no options, envelope clauses or `PROPERTIES` keys, no
-  connector events, no buffer between its transport and the host, and one wait, for an insert with
-  its connection, TLS, upload and answer, which the required `timeout_ms` bounds.
+  connector events, no buffer between its transport and the host, and three waits: for room to run
+  a request when the client sets `MAX REQUESTS`, unbounded, and for an insert with its connection,
+  TLS, upload and answer and for the `EXISTS TABLE` verification with its connection, TLS and
+  answer, which the required `timeout_ms` bounds each; and the exception table
+  `CLICKHOUSE_EXCEPTION_NAMES` as its external outcomes.
   [ClickHouse emission](./emitters.md#clickhouse) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
@@ -5270,7 +5285,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | The emitter checks for the authorized collection at startup and checks again if a write answers with `NamespaceNotFound`. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
-| `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
+| `CLICKHOUSE TABLE` | The emitter asks `EXISTS TABLE` for its table before it first writes, and again after an answer that its table or database does not exist. | `SHOW TABLES` on the table, which the `INSERT` privilege the emitter writes with implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
+| `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
 | `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |

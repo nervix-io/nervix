@@ -371,6 +371,27 @@ impl Runtime {
         unit: Unit,
         route_stop: RouteStop,
     ) -> error_stack::Result<(), RuntimeError> {
+        self.stop_ingestor_unit_waiting(
+            domain,
+            ingestor,
+            unit,
+            route_stop,
+            self.graceful_task_stop(),
+        )
+        .await
+    }
+
+    /// Stops one locally running unit of `ingestor` as [`Self::stop_ingestor_unit`] does, waiting
+    /// for its sources as `source_wait` asks: gracefully, within the limit of the node's
+    /// termination for its terminal teardown.
+    pub(in crate::runtime) async fn stop_ingestor_unit_waiting(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        unit: Unit,
+        route_stop: RouteStop,
+        source_wait: TaskStopWait,
+    ) -> error_stack::Result<(), RuntimeError> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
             unit,
@@ -398,10 +419,14 @@ impl Runtime {
             );
         }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
-        // the time they have been awaited.
+        // the time they have been awaited. They are waited for with no limit of their own, also
+        // when an enforced stop ends the unit's routes at once: a source closes its client, which
+        // its own declared deadlines bound, and confirms there what its routes already settled,
+        // such as an offset commit. Ending it before that would repeat records nothing cut. Only
+        // the limit of the node's termination ends one sooner.
         for task in tasks {
-            self.await_shutdown_task(task, domain, Some(ingestor), "ingestor")
-                .await;
+            nervix_primitives::task::consume_budget().await;
+            Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
         for parametrized in parametrized {
             parametrized.stop(route_stop).await;
