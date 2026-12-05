@@ -23835,6 +23835,40 @@ async fn when_held_window_processor_branch_restore_is_released(
         .release_processor_branch_restore(&processor);
 }
 
+#[given(expr = "the next input drain during the restore of window processor {string} is observed")]
+fn given_window_processor_restore_input_drain_is_observed(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = window_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .observe_processor_restore_input_drain(processor);
+}
+
+#[then(
+    expr = "within {string} the handover reaches queued input while window processor {string} is \
+            restoring"
+)]
+async fn then_restoring_window_processor_receives_drained_input(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the step declares a valid duration");
+    let processor = window_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_processor_restore_input_drain(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the handover of {processor:?} did not reach queued input within {duration:?}")
+    });
+}
+
 /// The window processor's next claim of a moved key stops once the key's holder released it and
 /// before the claiming unit installs its state, wherever that unit runs.
 #[when(expr = "the next partition install of window processor {string} is held")]
