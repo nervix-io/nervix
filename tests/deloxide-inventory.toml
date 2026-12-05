@@ -3935,6 +3935,46 @@ scenario = "A relocated MQTT input retires the session its altered topic still o
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Starts a graph, publishes a failed initial connection on the ingestor and starts reading when Pulsar returns. The graph lifecycle and ingestor status paths use tracked locks. The Pulsar driver and its async connection and subscribe waits are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/pulsar_client_authentication.feature"
+id = "scenario.pulsar-ingestor-offline-start"
+invariant = "START succeeds while the broker cannot answer, and a new LATEST subscription reads the message sent after it joins, on one and three nodes."
+invocation = "scenarios"
+scenario = "START succeeds while a new Pulsar subscription waits for its broker"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress, the graph starts and publishes the connection error before the Pulsar consumer joins. Graph lifecycle and ingestor status locks are tracked. The driver's async waits are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/pulsar_client_authentication.feature"
+id = "stress.pulsar-ingestor-offline-start"
+invariant = "START succeeds while the broker cannot answer, and a new LATEST subscription reads the message sent after it joins, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "START succeeds while a new Pulsar subscription waits for its broker"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Adds an ingestor to a running graph, observes its connection error and reads the retained message after the broker returns. The graph update and ingestor statuses reach tracked locks. Driver and broker waits are async."
+examples = 2
+feature = "tests/features/runtime/pulsar_ingestion.feature"
+id = "scenario.pulsar-ingestor-offline-create"
+invariant = "CREATE INGESTOR succeeds before Pulsar answers and the installed ingestor later reads from its EARLIEST subscription, on one and three nodes."
+invocation = "scenarios"
+scenario = "A Pulsar ingestor can be added to a running graph while its broker is unreachable"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress, the graph adds an ingestor, publishes its connection error and reads a retained message when Pulsar returns. The graph update and ingestor statuses reach tracked locks. Driver and broker waits are async."
+examples = 2
+feature = "tests/features/runtime/pulsar_ingestion.feature"
+id = "stress.pulsar-ingestor-offline-create"
+invariant = "CREATE INGESTOR succeeds before Pulsar answers and the installed ingestor later reads from its EARLIEST subscription, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "A Pulsar ingestor can be added to a running graph while its broker is unreachable"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "The ingestor loop's failed read, its resume on the declared retry policy and the consumer it opens again, with no driver retry between a lost broker and the host. Broker I/O, TLS and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_client_authentication.feature"
@@ -3975,7 +4015,7 @@ scenario = "Dropping a Pulsar ingestor removes the subscription it owns"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "An owned EXCLUSIVE Pulsar join the broker refuses at open, on one and three nodes: the source host starts the ingestor with no consumer, publishes the refusal through its tracked status and resume paths, and retries until the other consumer leaves. The connector holds no tracked lock; broker I/O and async waits are outside tracked-lock detection."
+coverage = "The first resume of an owned EXCLUSIVE Pulsar consumer is refused on one and three nodes. The host publishes the refusal through its tracked status and resume paths and retries until the other consumer leaves. Broker I/O and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_subscription_types.feature"
 id = "scenario.pulsar-subscription-join-refused"
@@ -3985,7 +4025,7 @@ scenario = "A subscription another consumer holds is the ingestor's transient st
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: an owned EXCLUSIVE Pulsar join the broker refuses at open, on one and three nodes, with the source host publishing the refusal through its tracked status and resume paths until the other consumer leaves. The connector holds no tracked lock; broker I/O and async waits are outside tracked-lock detection."
+coverage = "Under scheduling stress, the first resume of an owned EXCLUSIVE Pulsar consumer is refused on one and three nodes. The host publishes the refusal through its tracked status and resume paths until the other consumer leaves. Broker I/O and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_subscription_types.feature"
 id = "stress.pulsar-subscription-join-refused"
@@ -5386,6 +5426,10 @@ workloads = [
   "stress.pulsar-subscription-replacement",
   "scenario.pulsar-subscription-retention",
   "stress.pulsar-subscription-retention",
+  "scenario.pulsar-ingestor-offline-start",
+  "stress.pulsar-ingestor-offline-start",
+  "scenario.pulsar-ingestor-offline-create",
+  "stress.pulsar-ingestor-offline-create",
   "scenario.pulsar-ingestor-reconnect",
   "stress.pulsar-ingestor-reconnect",
   "scenario.pulsar-subscription-join-refused",

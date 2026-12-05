@@ -50,8 +50,8 @@ For MQTT retained publication, typed publish properties and user-property header
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
 emitter before changing the record, the broker settings or the retry policy.
-For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
-[Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
+For Pulsar topic names, subscription ownership, creation position, startup readiness, `TYPE` and
+instances, read [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar). Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
 keys, redelivery and event-time windows. Choose
 `TIMESTAMP AT metadata.event_time` or `TIMESTAMP AT metadata.publish_time` deliberately: an absent
