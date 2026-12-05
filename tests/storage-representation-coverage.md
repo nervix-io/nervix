@@ -72,8 +72,10 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX IN FLIGHT` registry signature and `raft_f84e75fe2c675ce4_`
-consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
+The `NERVIX INFLT REQ` registry signature and `raft_0133f76b1ff5800c_`
+consensus namespace identify the current Model layout before decoding. The Model and canonical
+Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
+properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
 response timing of each endpoint pause buffer, the `DURATION` type with the duration literals
@@ -94,7 +96,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_f84e75fe2c675ce4_` consensus namespace identifies the
+and the `raft_0133f76b1ff5800c_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -102,7 +104,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_f84e75fe2c675ce4_` namespace and `ClusterState` encoding 75
+`raft_0133f76b1ff5800c_` namespace and `ClusterState` encoding 76
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

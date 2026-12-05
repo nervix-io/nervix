@@ -819,6 +819,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
+- Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
+  requests through that named client on each node. Local emitters share the places, and waiting for
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
+  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted

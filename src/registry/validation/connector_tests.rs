@@ -2286,6 +2286,7 @@ fn sentry_emitter_rejects_http_client() {
                 codec("event_codec", "event_schema"),
                 Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: named("sentry_main"),
                     mount: None,
                     config: vec![

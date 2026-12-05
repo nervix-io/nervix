@@ -230,8 +230,12 @@ const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "checking out a connection, the PING that tests it and a new one's name \
-                   resolution, connection, TLS and Redis setup included",
+            wait: "room in the command pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "opening or testing a command connection after a pool place is granted: PING, \
+                   name resolution, connection, TLS and Redis setup",
             bound: WaitBound::Key {
                 key: DeadlineKey::ConnectTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),

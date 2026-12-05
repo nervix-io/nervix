@@ -246,6 +246,7 @@ impl EmitterKind {
                 })),
                 client: Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: client(),
                     mount: client_mount(),
                     config: http_client_config("https://orders.example.com:8443"),
@@ -534,6 +535,7 @@ impl EmitterKind {
                 )),
                 client: Model::ClientClickHouse(CreateClientClickHouse {
                     labels: Default::default(),
+                    max_requests: None,
                     name: client(),
                     mount: client_mount(),
                     config: client_config(),
@@ -948,6 +950,7 @@ fn an_http_client_without_an_origin_endpoint_is_not_planned() {
         let mut case = EmitterKind::Http.case();
         case.client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: named("upstream"),
             mount: None,
             config,

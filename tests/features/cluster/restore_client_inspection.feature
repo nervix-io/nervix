@@ -18,7 +18,7 @@ Feature: Accepted restores wait for client inspection capacity
     Given command admission on node "{{leader}}" pauses before proposal
     When restore "DOMAIN {{domain}} AS {{domain}}_copy" of backup archive "client.nvxb" is streamed to node "{{leader}}" under execution reference "{{test_id}}-inspection" in the background
     Then the restoring model batch pauses on node "{{leader}}"
-    Given client inspection storage admission for domain "{{domain}}_copy" is observed
+    Given client inspection of domain "{{domain}}_copy" is held at its blocking dispatch
     When the command admission pause on node "{{leader}}" is released
     Then client inspection of domain "{{domain}}_copy" reaches its blocking dispatch
     When client inspection of domain "{{domain}}_copy" is released

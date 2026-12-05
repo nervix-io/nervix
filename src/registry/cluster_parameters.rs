@@ -528,6 +528,7 @@ mod tests {
         for (value, minimum_bytes) in [("bb", 7), ("{{ token }}", 5)] {
             let client = Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: ClientName::parse("api").assured("the fixture client is valid"),
                 mount: None,
                 config: vec![
@@ -574,6 +575,7 @@ mod tests {
         }]);
         let client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("api").assured("the fixture client is valid"),
             mount: None,
             config: vec![

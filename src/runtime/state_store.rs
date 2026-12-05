@@ -1061,7 +1061,7 @@ impl LatestSnapshotWriter {
             }
             let placement_key = namespace.key(placement)?;
             // A periodic encode can finish after the backup's forced publication. Preserve the
-            // greater revision even when storage workers complete in the opposite order.
+            // greater revision even when their blocking calls complete in the opposite order.
             let current_lsm = self.latest_lsm(placement)?;
             if current_lsm.is_some_and(|current| current > lsm || require_newer && current == lsm) {
                 return Ok(false);
@@ -2119,8 +2119,8 @@ impl RuntimeStateStore {
     }
 
     /// Keep the caller's complete snapshot reservation until its owned payload and storage write
-    /// finish. This periodic/final work may wait for a storage worker; dropping the caller
-    /// cancels admission or the next bounded unit of an admitted job.
+    /// finish. This periodic/final work may wait for memory admission or a blocking thread;
+    /// dropping the caller cancels admission or the next bounded unit of an admitted job.
     pub(in crate::runtime) async fn persist_owned_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2147,10 +2147,10 @@ impl RuntimeStateStore {
     /// Write the guest state a WASM processor branch checkpointed under `placement`, and return
     /// once it is on stable storage.
     ///
-    /// A branch checkpoints after every guest callback, so the write runs on the storage workers
-    /// instead of the async worker driving the branch, and shares the saved buffer rather than
-    /// receiving a copy of it. Its synchronization is shared with every other durable write in
-    /// flight on this node.
+    /// A branch checkpoints after every guest callback, so the write runs as an ordinary blocking
+    /// call instead of on the async worker driving the branch, and shares the saved buffer rather
+    /// than receiving a copy of it. Its synchronization is shared with every other durable write
+    /// in flight on this node.
     pub(in crate::runtime) async fn persist_wasm_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2288,8 +2288,8 @@ impl RuntimeStateStore {
 
     /// Persist a replicated checkpoint unless the stored one is at least as new, and hand back the
     /// checkpoint when it was written, once it is on stable storage. The comparison and the write
-    /// run together on the storage workers; the synchronization is shared with every other durable
-    /// write in flight on this node.
+    /// run together in one ordinary blocking call; the synchronization is shared with every other
+    /// durable write in flight on this node.
     pub(in crate::runtime) async fn persist_replica_snapshot_if_newer(
         &self,
         placement: &RuntimeStatePlacement,

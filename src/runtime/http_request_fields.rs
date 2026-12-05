@@ -1095,6 +1095,7 @@ mod tests {
         .expect("the test request fields must lower");
         HttpRequestEmitterTestPlan {
             connector: HttpRequestEmitterPlan {
+                max_requests: None,
                 client: EmitterClientSpec {
                     name: named("api"),
                     config: ResolvedClientConfig::default(),

@@ -46,7 +46,7 @@ use crate::{
     PollIntakeBatch, PositionClass,
 };
 
-configured_client!(Http: unpooled, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
+configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
 
 /// The HTTP client's declared transport rules. The CONFIG schema below names the settings that
 /// opt into redirects or a proxy.
@@ -376,16 +376,22 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What the connector of a HTTP REQUEST emitter holds and how long it waits.
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[],
-    waits: &[DeclaredWait {
-        wait: "a request and the redirects it follows: for each, name resolution within half of \
-               what is left, each address's connection within an equal share of what is left \
-               after it, the proxy's TLS and tunnel, TLS, writing it and its final response \
-               headers",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+    waits: &[
+        DeclaredWait {
+            wait: "room to run a request when the client sets MAX REQUESTS",
+            bound: WaitBound::Unbounded,
         },
-    }],
+        DeclaredWait {
+            wait: "a request and the redirects it follows: for each, name resolution within half \
+                   of what is left, each address's connection within an equal share of what is \
+                   left after it, the proxy's TLS and tunnel, TLS, writing it and its final \
+                   response headers",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[
         "HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of \
          16,384 bytes or more as HTTP/2 counts them, are refused.",
@@ -854,6 +860,7 @@ mod tests {
         }
         CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("source").assured("a valid client name"),
             mount: None,
             config,

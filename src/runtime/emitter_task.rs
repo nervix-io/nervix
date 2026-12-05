@@ -27,7 +27,7 @@
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
     EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError, HostServiceError,
-    MissingExternalEntity, PooledClient, PooledClientLease,
+    MissingExternalEntity, PooledClient, PooledClientLease, measure_client_capacity_wait,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -1905,35 +1905,31 @@ impl EmitterTaskLoop<'_> {
                     {
                         let acks = self.state.connector.pending_acks(&self.state.buffer);
                         let context = self.context;
-                        context
-                            .remote_ack_timing
-                            .keep_alive_while(&acks, async {
-                                if self.state.connector.retries_installation() {
-                                    self.state.connector =
-                                        EmitterConnectorState::open_until_cancelled(
-                                            self.plan,
-                                            self.context,
-                                            self.input_schema,
-                                            self.output_schema,
-                                            self.codec,
-                                            &mut *self.work_cancel_rx,
-                                        )
-                                        .await;
-                                } else {
-                                    self.state
-                                        .connector
-                                        .resume_until_cancelled(
-                                            self.context,
-                                            &mut *self.work_cancel_rx,
-                                        )
-                                        .await
-                                        .discarded(
-                                            "the retained connector records its resume failure \
-                                             for the host retry",
-                                        );
-                                }
-                            })
-                            .await;
+                        let measure_wait = self.state.give_up.measures_client_wait();
+                        let reopen = context.remote_ack_timing.keep_alive_while(&acks, async {
+                            if self.state.connector.retries_installation() {
+                                self.state.connector = EmitterConnectorState::open_until_cancelled(
+                                    self.plan,
+                                    self.context,
+                                    self.input_schema,
+                                    self.output_schema,
+                                    self.codec,
+                                    &mut *self.work_cancel_rx,
+                                )
+                                .await;
+                            } else {
+                                self.state
+                                    .connector
+                                    .resume_until_cancelled(self.context, &mut *self.work_cancel_rx)
+                                    .await
+                                    .discarded(
+                                        "the retained connector records its resume failure for \
+                                         the host retry",
+                                    );
+                            }
+                        });
+                        let ((), waited) = measure_client_capacity_wait(measure_wait, reopen).await;
+                        self.state.buffer.exclude_client_wait(waited);
                         self.state
                             .buffer
                             .report_staged_messages(self.state.connector.staged_messages());
