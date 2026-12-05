@@ -29,7 +29,7 @@ use crate::{
     EmitterValueMappings, LocatorDeclaration, LocatorName,
 };
 
-configured_client!(ClickHouse: unpooled, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
+configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
@@ -273,6 +273,10 @@ pub const CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE: &str = "413 Request Entity Too La
 const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[],
     waits: &[
+        DeclaredWait {
+            wait: "room to run a request when the client sets MAX REQUESTS",
+            bound: WaitBound::Unbounded,
+        },
         DeclaredWait {
             wait: "an insert: connection, TLS, upload and the response",
             bound: WaitBound::Key {

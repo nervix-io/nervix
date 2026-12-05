@@ -1578,6 +1578,10 @@ response. A hold that begins or ends during a poll therefore leaves a gap of one
 
 #### `HTTP CLIENT`
 
+The optional `MAX REQUESTS` clause sets how many emitted requests can run through the named client
+at once on each node. Polling ingestors keep their own cadence. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
+
 Every key of an `HTTP CLIENT`'s `CONFIG` is Nervix's own. One client serves `HTTP REQUEST`
 ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 

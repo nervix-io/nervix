@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AlterClient, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
+    AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
     AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
     AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
@@ -693,14 +693,19 @@ impl Arbitrary<'_> {
             }
             StatementVariant::AlterClient => {
                 let client = self.name();
-                let mut config = self.config_entries();
-                if config.is_empty() {
-                    config.push(nervix_models::ClientConfigEntry {
-                        key: self.string(),
-                        value: self.string(),
-                    });
-                }
-                Statement::AlterClient(AlterClient { client, config })
+                let operation = if self.entropy.flag() {
+                    AlterClientOperation::SetMaxRequests(self.client_request_count())
+                } else {
+                    let mut config = self.config_entries();
+                    if config.is_empty() {
+                        config.push(nervix_models::ClientConfigEntry {
+                            key: self.string(),
+                            value: self.string(),
+                        });
+                    }
+                    AlterClientOperation::SetConfig(config)
+                };
+                Statement::AlterClient(AlterClient { client, operation })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);

@@ -331,12 +331,20 @@ answered, fails or is abandoned, and `begin_wait` publishes a wait a connector b
 checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows the wait, and its
 duration is recorded in the emitter's pool-wait family when it ends.
 
+Postgres, MySQL and Redis reserve a borrower place before starting the timed driver checkout. HTTP
+and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`. The
+runtime leases one set of request places per domain and named client on each node. The connector
+holds its place through the outbound request. A dropped or cancelled operation releases its place
+for the next request in arrival order. The host excludes time waiting for places from the retry
+clock of buffered batches.
+
 The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
 success and failure synchronously to the operation requesting the connection. The emitter scopes
 these callbacks to each collection lookup, insert and bulk write, and calls `begin_wait` when the
 operation yields with a checkout outstanding. The wait guard is dropped on success, failure or
 cancellation. The scope attributes the wait to the borrowing emitter even when several emitters
-share the same client. The driver still owns its checkout queue and connection limits.
+share the same client and excludes the observed checkout wait from the emitter's retry clock.
+The driver owns its checkout queue and connection limits.
 
 The Postgres table emitter uses this service. The server leases the named client's `PostgresPool`
 and builds the connector's typed plan with its table name, conflict action and batch limits before
@@ -874,8 +882,9 @@ within its `connect_timeout_ms`. No connection is opened with the driver's `#ins
 fragment, which the network-free address check accepts: the owner refuses it when a connection is
 asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
 
-The pool waits no longer than `connect_timeout_ms` for a connection to check out. Missing names, empty
-answers, silence and transport failures are connection outcomes. They do not
+The command pool waits for an available place. Its `connect_timeout_ms` starts when it grants the
+place and bounds checking out the connection. Missing names, empty answers, silence and transport
+failures are connection outcomes. They do not
 reject a record or confirm a publish; the host resumes the ingestor and retries failed emitter work
 according to its existing policy. A Pub/Sub connection broken by the broker or network is dropped
 and reopened with a new lookup, while an established connection is not interrupted solely because
@@ -1232,15 +1241,16 @@ wait follows from the key and what applies where the client leaves the key out. 
 not one either: it belongs to the node, an operator chooses it when the node starts, no statement or
 client changes it, and the entity declares what ending the wait does. Every node setting a
 declaration names, whether it bounds a buffer or a wait, is one the node declares, by the name its
-definition gives it, which the server's settings tests check. A wait that only the host's stop ends
-is declared unbounded. The deadline keys mean the same thing for every connector:
+definition gives it, which the server's settings tests check. A wait for client capacity is declared
+unbounded and can end when a place opens or the host cancels the operation. It uses no time from an
+operation deadline or `GIVE UP AFTER`. The deadline keys mean the same thing for every connector:
 
 | Key | What it bounds |
 | --- | --- |
 | `timeout_ms` | The whole of one request or operation: name resolution, connection setup, TLS and the answer. |
 | `connect_timeout_ms` | Establishing a connection: name resolution, the address attempts, TLS and the protocol's own handshake. |
 | `idle_timeout_ms` | Silence while waiting for peer activity on an established connection, including its liveness probe; expiry closes the connection. Each entity declares its activity and whether cancellation or handoff backpressure retains the activity deadline. |
-| `pool_acquire_timeout_ms` | One checkout from a connection pool: the wait for the pool, then opening or testing the connection it hands over, with name resolution, TLS and authentication. How long an accepted operation then runs is outside it. |
+| `pool_acquire_timeout_ms` | Opening or testing a connection after a borrower receives a place in the pool, including name resolution, TLS and authentication. The accepted operation has its own deadline. |
 
 A read that waits for whatever the peer sends next is bounded by the protocol's keep-alive or by
 `idle_timeout_ms`, and a write by `timeout_ms` or the retry policy. A key's value is a positive whole
@@ -4875,9 +4885,10 @@ scheduled, so a capped hint reads shorter there.
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
   `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `JSONEachRow`, a
   case-preserving `TABLE` of one or two parts, no options, envelope clauses or `PROPERTIES` keys, no
-  connector events, no buffer between its transport and the host, two waits, for an insert with
-  its connection, TLS, upload and answer and for the `EXISTS TABLE` verification with its
-  connection, TLS and answer, which the required `timeout_ms` bounds each, and the exception table
+  connector events, no buffer between its transport and the host, and three waits: for room to run
+  a request when the client sets `MAX REQUESTS`, unbounded, and for an insert with its connection,
+  TLS, upload and answer and for the `EXISTS TABLE` verification with its connection, TLS and
+  answer, which the required `timeout_ms` bounds each; and the exception table
   `CLICKHOUSE_EXCEPTION_NAMES` as its external outcomes.
   [ClickHouse emission](./emitters.md#clickhouse) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix

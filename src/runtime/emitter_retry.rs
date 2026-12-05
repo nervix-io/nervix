@@ -405,6 +405,10 @@ impl EmitterGiveUp {
         self.limit.map(GiveUpClock::started)
     }
 
+    pub(super) fn measures_client_wait(&self) -> bool {
+        self.limit.is_some()
+    }
+
     /// Records an attempt that failed while `buffer` held its batches: their clocks start unless
     /// an earlier failed attempt already started them.
     pub(super) fn record_failure(
@@ -722,6 +726,40 @@ mod tests {
             .assured("the later batch has now been retried for its whole limit");
         assert_eq!(second.batches.len(), 1);
         assert!(buffer.is_empty());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_retry_counts_request_work_but_excludes_waiting_for_a_client_place() {
+        let limit = Duration::from_secs(5);
+        let queued_for = Duration::from_secs(9);
+        let request_time = Duration::from_secs(2);
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(limit));
+        give_up.record_failure(&mut buffer, &destination_failure());
+
+        let client = nervix_connector::ClientPlaces::new(std::num::NonZeroU32::MIN);
+        let held = client.acquire().await;
+        let release = nervix_primitives::task::spawn(async move {
+            nervix_primitives::time::sleep(queued_for).await;
+            drop(held);
+        });
+        let ((), waited) = nervix_connector::measure_client_capacity_wait(true, async {
+            let _place = client.acquire().await;
+            nervix_primitives::time::sleep(request_time).await;
+        })
+        .await;
+        buffer.exclude_client_wait(waited);
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+        assert!(give_up.take_given_up().is_none());
+
+        nervix_primitives::time::advance(Duration::from_secs(3)).await;
+        give_up.collect(&mut buffer).await;
+        assert!(give_up.take_given_up().is_some());
+        assert!(buffer.is_empty());
+        release
+            .await
+            .assured("the previous request releases its place");
     }
 
     /// A payload the emitter already wrote is retried whole, so a batch whose rows it carries

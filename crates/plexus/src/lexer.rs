@@ -368,6 +368,7 @@ pub enum Identifier {
     Channel,
     Pattern,
     Request,
+    Requests,
     Connection,
     Listener,
     Producer,

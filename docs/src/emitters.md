@@ -391,6 +391,8 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   no open connection. A batch that only waits for a retry already scheduled has not been attempted
   and has no clock yet. An encoding the node's bounded execution could not take yet judged nothing
   about the destination, so it neither starts nor ends a clock.
+- Waiting for a place in a client pool or under `MAX REQUESTS` pauses the clocks of the batches
+  held by the attempt. Work after admission and the retry backoff still count.
 - A payload the emitter already wrote once, with its exact bytes and members, is retried as one
   unit, so every batch whose rows that payload carries gives up together with the batch whose limit
   passed first.
@@ -598,7 +600,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
 | External outcomes | `403`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
@@ -769,6 +771,10 @@ or response body.
 
 #### HTTP client transport
 
+With `MAX REQUESTS` on the client, every local emitter waits for a place before sending a request.
+`timeout_ms` starts when the request gets its place and runs through redirects. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
+
 An `HTTP CLIENT` means the same transport for HTTP polling and for the HTTP emitter. Both speak
 HTTP through maintained implementations, Reqwest for polling and hyper for the emitter, over
 HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
@@ -804,7 +810,7 @@ HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
   request was sent, which no endpoint sees.
 
 ```plexus
-CREATE HTTP CLIENT partner CONFIG {
+CREATE HTTP CLIENT partner MAX REQUESTS 4 CONFIG {
   'endpoint' = 'https://partner.example.com',
   'timeout_ms' = 5000,
   'follow_redirects' = true,
@@ -2364,7 +2370,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
 | External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
+| Network waits | room in the command pool: unbounded<br>opening or testing a command connection after a pool place is granted: PING, name resolution, connection, TLS and Redis setup: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
@@ -2394,7 +2400,8 @@ connection out of the client's pool and returns it once Redis answers. The pool 
 connection it hands over with a `PING`, so each publish takes two round trips; a connection that
 fails the test is closed, and the checkout takes another one or opens a new one. Checking out,
 that test and opening a new connection share the client's `connect_timeout_ms`, 30 seconds by
-default. The pool tries again by itself to open a connection that failed, after 400 ms and then
+default. The deadline starts after the publish obtains a place in the pool. The pool tries again
+by itself to open a connection that failed, after 400 ms and then
 twice as long each time, at most half of `connect_timeout_ms`, and stops at the first failure
 after `connect_timeout_ms` has passed since its first try. Those tries happen while a checkout
 waits within the same deadline, so a short outage can end before the publish fails; a checkout
@@ -3705,7 +3712,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row or the write with; for example `VIOLATED_CONSTRAINT` |
 | External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
@@ -3728,7 +3735,7 @@ CREATE CLICKHOUSE TABLE EMITTER to_ch
 ClickHouse clients use the HTTP endpoint:
 
 ```plexus
-CREATE CLICKHOUSE CLIENT ch
+CREATE CLICKHOUSE CLIENT ch MAX REQUESTS 4
   CONFIG {
     'addr' = 'http://127.0.0.1:8123',
     'user' = 'default',
@@ -3741,7 +3748,8 @@ CREATE CLICKHOUSE CLIENT ch
 `'database'`, `'tls_ca_file'`, `'tls_cert_file'`, `'tls_key_file'`, `'tcp_keepalive_ms'`, and
 `'pool_idle_timeout_ms'`; unknown keys are refused.
 The timeout bounds both sending an insert body and waiting for ClickHouse to finish the insert and
-return its result.
+return its result. When `MAX REQUESTS` is set, the timeout starts after the insert gets one of the
+named client's [request places](database-client-pools.md#limiting-active-requests) on its node.
 
 `'addr'` is the `http` or `https` URL of ClickHouse's HTTP interface. Every insert goes to its host,
 port and path with a query string the client composes itself: the `INSERT` statement, `'database'`
@@ -3856,7 +3864,8 @@ being dropped. Before it first writes, and again after an answer that its table 
 exist, the emitter asks `EXISTS TABLE` for its table within `timeout_ms`. A missing table shows as
 `misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it;
 Nervix never creates it. The lookup needs the `SHOW TABLES` privilege on the table, which the
-`INSERT` privilege the emitter writes with implies.
+`INSERT` privilege the emitter writes with implies, and it takes a place under the client's
+`MAX REQUESTS` like an insert.
 
 For ClickHouse,
 Postgres, and MySQL, a failed multi-row insert is classified first as record-specific or
@@ -3984,7 +3993,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | SQLSTATE: five characters, as PostgreSQL documents them; for example `23505` |
 | External outcomes | `3D000`: misconfigured<br>`3F000`: misconfigured<br>`42501`: misconfigured<br>`42P01`: misconfigured<br>`42703`: misconfigured<br>`class 21`: record rejection<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 28`: misconfigured<br>`class 08`: transient<br>`class 40`: transient<br>`class 53`: transient<br>`class 57`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | a pool checkout: the wait for the pool, name resolution, connection, TLS, authentication and the borrow test: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
+| Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
 
@@ -4091,8 +4100,8 @@ three keys take precedence over the URL's `sslrootcert`, `sslcert` and `sslkey` 
 out.
 
 Four more Nervix-owned keys set how the client's pool treats a connection.
-`pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout, independent of how long an
-accepted query then runs. `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, 10 and 30 minutes by
+`pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout after the pool grants a
+place. The accepted query has its own deadline. `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, 10 and 30 minutes by
 default, retire a connection, and `pool_test_before_acquire`, `true` by default, has each checkout
 test an idle connection before handing it over. `DESCRIBE CLIENT` reports all four, and
 [Connection lifetimes](database-client-pools.md#connection-lifetimes) states what each one does.
@@ -4167,7 +4176,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MySQL server error number and SQLSTATE: the error number, then the SQLSTATE in parentheses, as MySQL writes an error; for example `1062 (23000)` |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | pool checkout, including connection and authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds each pool checkout when shorter: `timeout_ms`; unbounded when omitted |
+| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
 
@@ -4239,7 +4248,7 @@ variants. Unknown standalone CONFIG keys are refused. The generated
 type and confidentiality. `DESCRIBE CLIENT` shows effective defaults; `SHOW CREATE CLIENT`
 preserves authored configuration.
 
-`pool_acquire_timeout_ms` bounds each checkout, including connection establishment and
+`pool_acquire_timeout_ms` bounds each checkout after the pool grants a place, including connection establishment and
 authentication, and defaults to 30 seconds. `timeout_ms`, when configured, also bounds checkout,
 initial validation and each insert as separate operations. Checkout uses the shorter applicable
 bound, including in the minimum keeper. An insert's operation bound starts after checkout, and

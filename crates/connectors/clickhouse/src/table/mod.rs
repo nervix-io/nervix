@@ -57,6 +57,7 @@
     nervix::host_services(
         dns,
         metrics,
+        pool,
         tls_policy,
         reason = "the ClickHouse table emitter dials through its node's resolver under the node's \
                   outward TLS policy and records the insert bodies it prepares"
@@ -78,12 +79,12 @@ use nervix_columnar_json::{
     NestedNulls,
 };
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecordPosition, EmitterStartResult, EmitterWriteError,
-    EntityVerification, EntityVerificationError, MappedEmitterMember, MappedEmitterRows,
-    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, RejectedEmitterMember, RowEmitter,
-    RowRequest, RowRequestLimits, RustlsClientConfigProvider, client_config_value,
-    optional_client_config_value,
+    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    EmitterWriteError, EntityVerification, EntityVerificationError, MappedEmitterMember,
+    MappedEmitterRows, MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClientLease,
+    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, RustlsClientConfigProvider,
+    client_config_value, optional_client_config_value,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
@@ -112,6 +113,7 @@ pub struct ClickHouseTableEmitterConfig {
 /// The ClickHouse emitter, which encodes each mapped row as one `JSONEachRow` line.
 pub struct ClickHouseTableEmitter {
     host: EmitterHost,
+    places: Option<PooledClientLease<ClientPlaces>>,
     client: ClickHouseClient,
     request_timeout: Duration,
     table: ClickHouseTableName,
@@ -499,6 +501,7 @@ impl ClickHouseTableEmitter {
             database,
             limits: RowRequestLimits::from(batch),
             verified: false,
+            places: host.client_places(),
             host,
         })
     }
@@ -611,6 +614,16 @@ impl ClickHouseTableEmitter {
         ClickHouseWriteError::into_report(error, &self.table)
     }
 
+    /// Holds one place under the client's `MAX REQUESTS` while `request` runs, for each actual
+    /// request: an insert, an insert that isolates one refused row, and the table's lookup.
+    async fn in_client_place<T>(&self, request: impl Future<Output = T>) -> T {
+        let _place = match &self.places {
+            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
+            None => None,
+        };
+        request.await
+    }
+
     /// The statement every insert of `columns`, the mapped columns in the order their rows'
     /// lines write them, sends: `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, each part of
     /// the table and each column quoted by the driver's identifier escaping.
@@ -688,8 +701,13 @@ impl ClickHouseTableEmitter {
         for part in parts {
             lookup = lookup.bind(Identifier(part));
         }
-        let answered =
-            nervix_primitives::time::timeout(self.request_timeout, lookup.fetch_one::<u8>()).await;
+        // The wait for a place under MAX REQUESTS is no part of the lookup's timeout_ms.
+        let answered = self
+            .in_client_place(nervix_primitives::time::timeout(
+                self.request_timeout,
+                lookup.fetch_one::<u8>(),
+            ))
+            .await;
         let exists = match answered {
             Ok(Ok(exists)) => exists,
             Ok(Err(error)) => return Err(self.undecided_lookup(error)),
@@ -864,13 +882,14 @@ impl RowEmitter for ClickHouseTableEmitter {
                     continue;
                 }
             };
-            let inserted = Self::insert(
-                &self.client,
-                &statement,
-                lines.body(written.clone()),
-                self.request_timeout,
-            )
-            .await;
+            let inserted = self
+                .in_client_place(Self::insert(
+                    &self.client,
+                    &statement,
+                    lines.body(written.clone()),
+                    self.request_timeout,
+                ))
+                .await;
             match inserted {
                 Ok(()) => {
                     for index in written {
@@ -887,13 +906,14 @@ impl RowEmitter for ClickHouseTableEmitter {
                         let alone = index
                             .checked_add(1)
                             .assured("a row of the write is followed by at most its end");
-                        let inserted = Self::insert(
-                            &self.client,
-                            &statement,
-                            lines.body(index..alone),
-                            self.request_timeout,
-                        )
-                        .await;
+                        let inserted = self
+                            .in_client_place(Self::insert(
+                                &self.client,
+                                &statement,
+                                lines.body(index..alone),
+                                self.request_timeout,
+                            ))
+                            .await;
                         match inserted {
                             Ok(()) => outcome.deliver(rows.position(member)),
                             Err(error) if error.current_context().is_record_error() => {

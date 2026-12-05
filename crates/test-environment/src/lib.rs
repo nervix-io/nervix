@@ -54,6 +54,7 @@ use thiserror::Error;
 
 pub mod collector_exports;
 pub mod collector_output;
+pub mod counting_redis;
 pub mod dns_authority;
 mod http_readiness;
 mod postgres_clients;
