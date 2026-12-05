@@ -16,12 +16,13 @@ const PARAMETRIZED_INPUTS: [(usize, usize); 3] = [(1_024, 1), (1_024, 16), (1_02
 const ENCODED_ROWS: [usize; 2] = [64, 1_024];
 
 /// Records of one JSON payload, held one per line or as one array, and the rows at which its ingest
-/// groups close: the default group bound, and one group that holds the whole payload.
+/// groups close: the default group bound, and a bound of the payload's records, so one group holds
+/// the whole payload.
 const DECODED_PAYLOADS: [(usize, usize); 4] = [
     (1_000, 1_024),
     (100_000, 1_024),
-    (1_000, usize::MAX),
-    (100_000, usize::MAX),
+    (1_000, 1_000),
+    (100_000, 100_000),
 ];
 
 fn admitted_work_benches(criterion: &mut Criterion) {
@@ -50,7 +51,7 @@ fn admitted_work_benches(criterion: &mut Criterion) {
         for (values, row_bound) in DECODED_PAYLOADS {
             let benchmark = JaqDecodingBenchmark::new(shape, values, row_bound);
             decoding.throughput(Throughput::Bytes(benchmark.payload_bytes().arch_into()));
-            let groups = if row_bound == usize::MAX {
+            let groups = if row_bound == values {
                 "one_group".to_string()
             } else {
                 format!("groups_of_{row_bound}")
