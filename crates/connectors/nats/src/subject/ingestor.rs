@@ -883,8 +883,9 @@ mod tests {
     }
 
     /// An instance keeps the executor its host handle hands it when it opens, and the client a
-    /// resume connects runs its credential work there: the read is admitted to that executor's
-    /// filesystem class and refused by its credentials class, which the fixture holds full.
+    /// resume connects runs its credential work there: the read is one ordinary blocking call on
+    /// that executor, and the credentials memory class, which the fixture holds full, refuses the
+    /// bytes it read.
     #[nervix_primitives::test]
     async fn an_instance_runs_its_credential_work_on_the_executor_its_host_handle_hands_over() {
         use nervix_execution::{AdmissionError, Executor, MemoryClass};
