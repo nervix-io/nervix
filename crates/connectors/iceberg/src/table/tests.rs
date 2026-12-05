@@ -419,35 +419,8 @@ async fn iceberg_catalog_sends_a_request_its_connection_closes_unanswered_only_o
             }
         }),
     );
-    let catalog_config = [ClientConfigEntry {
-        key: "uri".to_string(),
-        value: format!("http://127.0.0.1:{catalog_port}"),
-    }];
-    let tls = IcebergClientTlsError::Catalog
-        .client_config(&catalog_config, &Default::default())
-        .assured("a catalog client without TLS files trusts the default roots");
-    let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
-    let storage =
-        DnsStorageFactory::new(IcebergStorageBackend::S3, &dns, &storage_root, None, &tls)
-            .assured("the object-store client can be built without a request");
-    let properties: BTreeMap<String, String> =
-        IcebergCatalogProperties::pair(IcebergStorageBackend::S3, &[], &catalog_config)
-            .assured("a catalog paired with an empty storage client sets no shared property")
-            .iter()
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect();
-    let connection = IcebergCatalogConnection {
-        name: "fixture",
-        properties: &properties,
-        tls: &tls,
-        storage,
-    };
-
     // The catalog fetches its configuration before its first operation, not when it is built.
-    let catalog = connection
-        .open(&dns)
-        .await
-        .assured("building the REST catalog sends no request");
+    let catalog = fixture_catalog(&dns, format!("http://127.0.0.1:{catalog_port}")).await;
     let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
 
     let loaded =
@@ -465,6 +438,78 @@ async fn iceberg_catalog_sends_a_request_its_connection_closes_unanswered_only_o
         "the emitter's retry policy owns the next attempt"
     );
     catalog_server.abort();
+}
+
+#[nervix_primitives::test]
+async fn a_catalog_request_whose_connection_is_refused_carries_no_external_code_and_stays_transient()
+ {
+    use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    // A loopback port whose listener is gone refuses every connection, so no catalog answers the
+    // request.
+    let closed = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .assured("a loopback port can be bound");
+    let catalog_port = closed
+        .local_addr()
+        .assured("the bound port has an address")
+        .port();
+    drop(closed);
+    let catalog = fixture_catalog(&dns, format!("http://127.0.0.1:{catalog_port}")).await;
+    let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
+
+    let loaded =
+        nervix_primitives::time::timeout(Duration::from_secs(10), catalog.load_table(&table))
+            .await
+            .assured("a table load whose connection is refused ends");
+    let refused = match loaded {
+        Ok(_) => panic!("no catalog listens on the port"),
+        Err(error) => error,
+    };
+    let (outcome, report) = outcomes::classify(refused);
+
+    assert_eq!(outcome, ConnectorOutcome::Transient);
+    assert!(
+        report.downcast_ref::<ExternalErrorCode>().is_none(),
+        "a request no catalog answered carries no external code: {report:#}"
+    );
+}
+
+/// The REST catalog of an emitter whose catalog client's `uri` is `uri`, paired with an empty S3
+/// storage client and built as `resume` builds it. Building it sends no request.
+async fn fixture_catalog(dns: &DnsResolver, uri: String) -> RestCatalog {
+    let catalog_config = [ClientConfigEntry {
+        key: "uri".to_string(),
+        value: uri,
+    }];
+    let tls = IcebergClientTlsError::Catalog
+        .client_config(&catalog_config, &Default::default())
+        .assured("a catalog client without TLS files trusts the default roots");
+    let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
+    let storage = DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)
+        .assured("the object-store client can be built without a request");
+    let properties: BTreeMap<String, String> =
+        IcebergCatalogProperties::pair(IcebergStorageBackend::S3, &[], &catalog_config)
+            .assured("a catalog paired with an empty storage client sets no shared property")
+            .iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+    let connection = IcebergCatalogConnection {
+        name: "fixture",
+        properties: &properties,
+        tls: &tls,
+        storage,
+    };
+    connection
+        .open(dns)
+        .await
+        .assured("building the REST catalog sends no request")
 }
 
 fn commit_policy(interval_millis: u64, max_size: u64) -> IcebergCommitPolicy {

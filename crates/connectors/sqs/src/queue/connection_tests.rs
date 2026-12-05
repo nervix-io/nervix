@@ -35,12 +35,14 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
+use rustls_pki_types::pem::Error as PemError;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::queue::{
-    EmptyCaFile, InvalidSqsClientKey, SQS, SqsQueueEmitter, SqsQueueEmitterConfig,
-    SqsQueueIngestor, SqsQueueIngestorError, SqsQueueIngestorPlan,
+    BatchEntryFailure, EmptyCaFile, InvalidSqsClientKey, SQS, SqsPublishError, SqsQueueEmitter,
+    SqsQueueEmitterConfig, SqsQueueIngestor, SqsQueueIngestorError, SqsQueueIngestorPlan,
+    UnresolvedBatch,
     address::{MissingSqsQueueUrl, QueueAddress, SQS_QUEUE},
     answer::SqsAnswer,
     connection::{SqsClientConfig, SqsRequest, SqsServiceClient},
@@ -148,6 +150,8 @@ pub(crate) enum QueueAnswer {
     /// A `SendMessageBatch` answer that refuses its one entry as [`Self::RefusedMessage`] refuses
     /// a whole request.
     RefusedEntry,
+    /// A batch the service partly accepted before refusing an entry over access to the key.
+    BatchKeyAccessDenied,
     /// A `SendMessage` answer that took the message.
     Sent,
     /// A `SendMessageBatch` answer that took its one entry.
@@ -156,6 +160,8 @@ pub(crate) enum QueueAnswer {
     Throttled,
     /// A `SendMessageBatch` answer that fails its one entry on the service's own side.
     EntryFailedByService,
+    /// A batch answer with one success, one refusal, one temporary failure and one omission.
+    PartialBatch,
 }
 
 /// What the service's message repeats of the request, which no report may show.
@@ -214,6 +220,14 @@ impl QueueAnswer {
                 );
                 Self::http_response("200 OK", "", &body)
             }
+            Self::BatchKeyAccessDenied => Self::http_response(
+                "200 OK",
+                "",
+                concat!(
+                    r#"{"Successful":[{"Id":"m0","MessageId":"sent","MD5OfMessageBody":"unchecked"}],"#,
+                    r#""Failed":[{"Id":"m1","SenderFault":true,"Code":"KMS.AccessDeniedException"}]}"#
+                ),
+            ),
             Self::Sent => Self::http_response(
                 "200 OK",
                 "",
@@ -236,6 +250,15 @@ impl QueueAnswer {
                 "200 OK",
                 "",
                 r#"{"Successful":[],"Failed":[{"Id":"m0","SenderFault":false,"Code":"InternalError","Message":"We encountered an internal error."}]}"#,
+            ),
+            Self::PartialBatch => Self::http_response(
+                "200 OK",
+                "",
+                concat!(
+                    r#"{"Successful":[{"Id":"m0","MessageId":"message-1","MD5OfMessageBody":"unchecked"}],"#,
+                    r#""Failed":[{"Id":"m1","SenderFault":true,"Code":"InvalidMessageContents"},"#,
+                    r#"{"Id":"m2","SenderFault":false,"Code":"ServiceUnavailable","Message":"payload-7f3a"}]}"#
+                ),
             ),
         }
     }
@@ -407,8 +430,12 @@ fn emitter_of(client: SqsServiceClient, port: u16, send: SqsSend) -> SqsQueueEmi
 
 /// The one record every publish check sends.
 fn the_record() -> EmitterRecord {
+    record_with_id(0)
+}
+
+fn record_with_id(id: usize) -> EmitterRecord {
     EmitterRecord::new(
-        EmitterRecordId::new(0),
+        EmitterRecordId::new(id),
         None,
         b"{\"user_id\":42}".to_vec(),
         Vec::new(),
@@ -560,14 +587,20 @@ async fn a_refused_connection_is_described_by_its_causes() {
 
     assert_eq!(report.current_context(), &undecided());
     assert!(report.downcast_ref::<DnsLookupError>().is_none());
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError>>(),
+            Some(SdkError::DispatchFailure(_))
+        ),
+        "the report keeps the original dispatch failure"
+    );
     let message = message_of(&report).expect("the failure carries its description");
     assert!(
         message.starts_with("SQS GetQueueUrl failed: dispatch failure: "),
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
-    // No typed cause says what failed, so the verification reads with the request's description,
-    // as `DESCRIBE` shows it for either direction.
+    // Verification uses the request's safe description for the diagnosis shown by `DESCRIBE`.
     assert_eq!(
         EntityVerificationError::description(&report),
         Some(format!("could not verify SQS queue '{QUEUE}': {message}"))
@@ -589,7 +622,7 @@ async fn a_service_response_keeps_its_short_description() {
         (),
     );
 
-    let failure = client.failed(SqsRequest::QueueLookup, &error);
+    let failure = client.failed(SqsRequest::QueueLookup, error);
 
     assert!(failure.lookup_failure().is_none());
     assert_eq!(failure.description(), "service error");
@@ -612,15 +645,25 @@ async fn a_service_answer_is_the_typed_cause_of_the_failure_and_its_code_stays_b
         (),
     );
 
-    let failure = client.failed(SqsRequest::QueueLookup, &denied);
-    let answer = failure.answer().verified("the service named a code");
+    let failure = client.failed(SqsRequest::QueueLookup, denied);
+    let answer = failure
+        .answer()
+        .verified("the service named a code")
+        .clone();
     let report = failure.report(EntityVerificationError::Refused {
         kind: SQS_QUEUE,
         name: QUEUE.to_string(),
     });
 
     assert_eq!(answer.external_code().as_str(), "AccessDenied");
-    assert_eq!(report.downcast_ref::<SqsAnswer>(), Some(answer));
+    assert_eq!(report.downcast_ref::<SqsAnswer>(), Some(&answer));
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError, ()>>(),
+            Some(SdkError::ServiceError(_))
+        ),
+        "the report keeps the original SDK refusal without rendering it"
+    );
     assert_eq!(
         report
             .downcast_ref::<ExternalErrorCode>()
@@ -642,11 +685,41 @@ async fn a_service_answer_is_the_typed_cause_of_the_failure_and_its_code_stays_b
     );
     assert!(
         client
-            .failed(SqsRequest::QueueLookup, &unanswered)
+            .failed(SqsRequest::QueueLookup, unanswered)
             .answer()
             .is_none(),
         "a request no response answered has no answer"
     );
+}
+
+#[nervix_primitives::test]
+async fn an_undecodable_response_keeps_its_cause_without_printing_its_body() {
+    let fixture = Fixture::start().await;
+    let client = SqsClientConfig::parse(&client_config("http://127.0.0.1:9324"))
+        .expect("the client configuration is valid")
+        .client(fixture.dns())
+        .await;
+    let raw = SdkError::<GetQueueUrlError, &str>::response_error(
+        std::io::Error::other(REPEATED_PAYLOAD),
+        REPEATED_PAYLOAD,
+    );
+    let report = client
+        .failed(SqsRequest::QueueLookup, raw)
+        .report(undecided());
+
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError, &str>>(),
+            Some(SdkError::ResponseError(_))
+        ),
+        "the original SDK error is still available by type"
+    );
+    assert_eq!(
+        message_of(&report),
+        Some("SQS GetQueueUrl failed: response error")
+    );
+    assert!(!format!("{report:#}").contains(REPEATED_PAYLOAD));
+    assert!(!format!("{report:?}").contains(REPEATED_PAYLOAD));
 }
 
 /// A bound endpoint that refuses connections and keeps its address reserved for this check.
@@ -727,11 +800,108 @@ async fn a_send_that_cannot_connect_fails_the_publish_without_answering_a_record
             .expect("a refused connection fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: SQS }
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            }
         );
         let message = message_of(&failure).expect("the failure carries its description");
         assert!(message.starts_with(operation), "{message}");
         assert!(message.contains("tcp connect error"), "{message}");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_partial_batch_publish_settles_only_the_answered_records() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::PartialBatch);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .expect("the emitter client configuration is valid");
+    let mut connector = emitter_of(client, port, SqsSend::Batch);
+    let records = (0..4).map(record_with_id).collect();
+
+    let outcome = connector.publish(records).await.into_parts();
+
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    assert_eq!(outcome.rejected.len(), 1);
+    assert_eq!(outcome.rejected[0].id, EmitterRecordId::new(1));
+    assert_eq!(
+        outcome.rejected[0].error.external_code,
+        ExternalErrorCode::new("InvalidMessageContents")
+    );
+    assert_eq!(
+        outcome.rejected[0].error.message,
+        "the queue service refused the message with InvalidMessageContents"
+    );
+    let report = outcome
+        .infrastructure_error
+        .expect("a temporary failure and an omitted result leave the publish unresolved");
+    assert_eq!(
+        report.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("ServiceUnavailable").as_ref()
+    );
+    assert_eq!(
+        report
+            .downcast_ref::<SqsAnswer>()
+            .map(SqsAnswer::external_code),
+        ExternalErrorCode::new("ServiceUnavailable")
+    );
+    let batch = report
+        .downcast_ref::<UnresolvedBatch>()
+        .expect("the publish failure keeps the typed per-entry reasons");
+    assert!(matches!(
+        batch.reasons.as_slice(),
+        [
+            BatchEntryFailure::Failed { index: 2, answer },
+            BatchEntryFailure::Omitted { index: 3 },
+        ] if answer.code() == "ServiceUnavailable"
+    ));
+    let description = format!("{report:#}");
+    assert!(
+        description.contains("SQS batch entry m2 failed with ServiceUnavailable"),
+        "{description}"
+    );
+    assert!(
+        description.contains("SQS omitted a result for batch entry m3"),
+        "{description}"
+    );
+    assert!(!description.contains(REPEATED_PAYLOAD));
+    assert!(!format!("{report:?}").contains(REPEATED_PAYLOAD));
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
+async fn a_publish_without_a_verified_queue_url_returns_an_unresolved_record() {
+    let fixture = Fixture::start().await;
+    let endpoint = RefusedEndpoint::reserve();
+    let port = endpoint.port();
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .expect("the emitter client configuration is valid");
+    for send in [SqsSend::Single, SqsSend::Batch] {
+        let mut connector = emitter_of(client.clone(), port, send);
+        connector.address = QueueAddress::Unresolved;
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let report = outcome
+            .infrastructure_error
+            .expect("the write has no queue URL");
+        assert!(matches!(
+            report.downcast_ref::<SqsPublishError>(),
+            Some(SqsPublishError::UnresolvedQueueUrl)
+        ));
+        assert!(format!("{report:#}").contains("the SQS queue URL has not been resolved"));
+        assert!(connector.needs_resume());
     }
 }
 
@@ -750,7 +920,9 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
 
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::InvalidConfiguration { connector: SQS }
+        &EmitterOpenError::InvalidConfiguration {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -1105,7 +1277,7 @@ async fn a_lookup_answered_without_a_url_decides_nothing_about_the_queue() {
 
 /// The content of a CA file Smithy's TLS context cannot take as a trust store, and what the client
 /// configuration reports for it.
-const UNTRUSTABLE_CA_FILES: [(&str, &str); 3] = [
+const UNTRUSTABLE_CA_FILES: [(&str, &str); 5] = [
     (
         "a certificate section that is not base64",
         "-----BEGIN CERTIFICATE-----\n!this is not base64!\n-----END CERTIFICATE-----\n",
@@ -1113,6 +1285,14 @@ const UNTRUSTABLE_CA_FILES: [(&str, &str); 3] = [
     (
         "base64 that is not a certificate",
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    ),
+    (
+        "a malformed certificate header",
+        "-----BEGIN CERTIFICATE private-header\n",
+    ),
+    (
+        "a certificate section without an end marker",
+        "-----BEGIN PRIVATE-MARKER-----\nAAAA\n",
     ),
     ("no certificate", "no certificate is written here\n"),
 ];
@@ -1150,7 +1330,9 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
         };
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SQS },
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SQS.keyword()
+            },
             "{case}"
         );
         assert_untrusted_ca_file(&report, case);
@@ -1194,6 +1376,29 @@ fn assert_untrusted_ca_file<C>(report: &error_stack::Report<C>, case: &str) {
     );
     let empty = report.downcast_ref::<EmptyCaFile>().is_some();
     assert!(refused_by_tls || empty, "{case}: {report:?}");
+    let parser_error = report.downcast_ref::<PemError>();
+    if case == "a certificate section that is not base64" {
+        assert!(matches!(parser_error, Some(PemError::Base64Decode(_))));
+        assert!(!format!("{report:#}").contains("!this is not base64!"));
+    }
+    if case == "base64 that is not a certificate" {
+        assert!(report.downcast_ref::<rustls::Error>().is_some());
+        assert!(!format!("{report:#}").contains("AAAA"));
+    }
+    let delimiter = match (case, parser_error) {
+        ("a malformed certificate header", Some(PemError::IllegalSectionStart { line })) => line,
+        (
+            "a certificate section without an end marker",
+            Some(PemError::MissingSectionEnd { end_marker }),
+        ) => end_marker,
+        ("a malformed certificate header" | "a certificate section without an end marker", _) => {
+            panic!("{case} should keep the original parser error");
+        }
+        _ => return,
+    };
+    let delimiter_bytes = format!("{delimiter:?}");
+    assert!(!format!("{report:#}").contains(&delimiter_bytes));
+    assert!(!format!("{report:?}").contains(&delimiter_bytes));
 }
 
 /// How long a check waits for a request that a deadline must end. Generous, because the deadline
@@ -1349,7 +1554,9 @@ async fn a_client_must_name_its_region_and_credentials_in_both_directions() {
         };
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SQS },
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SQS.keyword()
+            },
             "{missing}"
         );
         let opened =
@@ -1410,7 +1617,9 @@ async fn an_ingestor_opened_on_a_node_without_its_resolver_names_the_resolver() 
 
         assert_eq!(
             report.current_context(),
-            &IngestorError::Open { connector: SQS },
+            &IngestorError::Open {
+                connector: SQS.keyword()
+            },
             "{case}"
         );
         assert_eq!(
@@ -1546,7 +1755,9 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
             .expect("a send the service never answers fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: SQS }
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            }
         );
         assert_eq!(
             failure.downcast_ref::<DeadlineElapsed>().map(|elapsed| (
@@ -1654,6 +1865,45 @@ async fn a_message_the_service_takes_is_delivered_under_send_single_and_send_bat
     }
 }
 
+#[nervix_primitives::test]
+async fn a_batch_key_refusal_leaves_only_the_unaccepted_entry_for_retry() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::BatchKeyAccessDenied);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .assured("the fixture supplies each required SQS client key with a valid value");
+    let mut connector = emitter_of(client, port, SqsSend::Batch);
+    let outcome = connector
+        .publish(vec![the_record(), record_with_id(1)])
+        .await
+        .into_parts();
+
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    assert!(outcome.rejected.is_empty());
+    let Some(failure) = outcome.infrastructure_error else {
+        panic!("the key refusal should leave the second entry unresolved");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: SQS.keyword()
+        }
+    );
+    assert_eq!(
+        failure
+            .downcast_ref::<ExternalErrorCode>()
+            .map(ExternalErrorCode::as_str),
+        Some("KMS.AccessDeniedException")
+    );
+    service
+        .await
+        .assured("the fixture serves one completed request");
+}
+
 /// A send the service holds back for now, or whose one entry it fails on its own side, fails the
 /// publish for the host to retry, keeping the code the service answered with, and the emitter
 /// keeps the queue's URL.
@@ -1688,7 +1938,9 @@ async fn a_send_the_service_holds_back_fails_the_publish_for_a_retry_in_both_mod
             .expect("a send the service holds back fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: SQS },
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            },
             "{send:?} {answer:?}"
         );
         assert_eq!(
@@ -1732,7 +1984,9 @@ async fn a_send_the_service_denies_fails_the_publish_as_misconfigured_in_both_mo
             .expect("a denied send fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: SQS },
+            &EmitterWriteError::Misconfigured {
+                connector: SQS.keyword()
+            },
             "{send:?}"
         );
         assert_eq!(
@@ -1777,7 +2031,9 @@ async fn a_send_to_a_queue_the_service_does_not_have_leaves_the_emitter_to_look_
             .expect("a send to a missing queue fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: SQS },
+            &EmitterWriteError::Misconfigured {
+                connector: SQS.keyword()
+            },
             "{send:?}"
         );
         assert_eq!(

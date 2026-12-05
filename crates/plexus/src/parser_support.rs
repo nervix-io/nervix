@@ -639,7 +639,7 @@ pub fn route_parametrization<'src>()
             {
                 return Err(Rich::custom(
                     span,
-                    "branch construction accepts SET assignments with bare or branch targets only",
+                    "parametrization accepts SET assignments with bare or branch targets only",
                 ));
             }
             Ok(RouteParametrization::ParametrizedBy {

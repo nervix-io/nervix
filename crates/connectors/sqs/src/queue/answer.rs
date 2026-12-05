@@ -133,6 +133,11 @@ impl SqsAnswer {
         self.code.clone()
     }
 
+    /// The service's code without the response text that may quote a message.
+    pub(crate) fn code(&self) -> &str {
+        self.code.as_str()
+    }
+
     /// A report of `context` whose typed cause is this answer, which its message names, with the
     /// answer's code beside it as `error.external_code`.
     pub(crate) fn report<C: Context>(&self, context: C) -> Report<C> {

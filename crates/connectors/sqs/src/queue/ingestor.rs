@@ -48,20 +48,17 @@ use nervix_connector::{
     IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
     IngestorResult,
 };
-use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, SqsQueueName, SqsReceiveMax, Timestamp,
-};
+use nervix_models::{ClientConfigEntry, ConnectorOutcome, SqsQueueName, SqsReceiveMax, Timestamp};
 use nervix_primitives::time::{Instant, timeout};
 use thiserror::Error;
 
-use super::SQS_MAX_BATCH_ENTRIES;
+use super::{SQS, SQS_MAX_BATCH_ENTRIES};
 use crate::queue::{
     address::QueueAddress,
     answer::SqsAnswer,
     connection::{SqsClientConfig, SqsRequest, SqsServiceClient},
 };
 
-const SQS: &str = "sqs";
 /// How long one receive request waits for a message before the service answers empty, in the whole
 /// seconds the request carries.
 #[cfg_attr(
@@ -132,7 +129,7 @@ pub enum SqsQueueIngestorError {
     /// be neither deleted nor made visible again. It reappears once its visibility timeout ends.
     #[error("SQS returned a message without the receipt handle that settles it")]
     MissingReceiptHandle { message_id: Option<String> },
-    #[error("invalid {} system attribute '{attribute}'", ConnectorKind::Sqs)]
+    #[error("invalid {} system attribute '{attribute}'", SQS)]
     SystemAttribute {
         attribute: MessageSystemAttributeName,
     },
@@ -540,7 +537,7 @@ impl SqsQueueIngestor {
         if let Err(error) = deleted {
             return Err(self
                 .client
-                .failed(SqsRequest::Delete, &error)
+                .failed(SqsRequest::Delete, error)
                 .report(SqsQueueIngestorError::Delete));
         }
         Ok(())
@@ -575,7 +572,7 @@ impl SqsQueueIngestor {
             Err(error) => {
                 return Err(self
                     .client
-                    .failed(SqsRequest::DeleteBatch, &error)
+                    .failed(SqsRequest::DeleteBatch, error)
                     .report(SqsQueueIngestorError::Delete));
             }
         };
@@ -604,7 +601,9 @@ impl SqsQueueIngestor {
         }
         match outcome {
             ConnectorOutcome::Misconfiguration => {
-                failure.change_context(IngestorError::Misconfigured { connector: SQS })
+                failure.change_context(IngestorError::Misconfigured {
+                    connector: SQS.keyword(),
+                })
             }
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => failure,
         }
@@ -634,7 +633,9 @@ impl SqsQueueIngestor {
             let receive = ReceiveRequest::new(wanted, ReceiveWait::LongPoll);
             let received = Self::complete_receive(queue.receive(receive), cancellation)
                 .await
-                .change_context(IngestorError::Read { connector: SQS })?;
+                .change_context(IngestorError::Read {
+                    connector: SQS.keyword(),
+                })?;
             if !received.is_empty() {
                 break received;
             }
@@ -645,7 +646,9 @@ impl SqsQueueIngestor {
             let failure = batch
                 .deferred
                 .verified("an answer with messages, none of which joined the batch, left why");
-            return Err(failure.change_context(IngestorError::Read { connector: SQS }));
+            return Err(failure.change_context(IngestorError::Read {
+                connector: SQS.keyword(),
+            }));
         }
         if let Some(window) = request.batch_timeout {
             Self::top_up(queue, &mut batch, window, cancellation).await;
@@ -787,7 +790,7 @@ impl QueueReceive for SdkQueue<'_> {
             match request.await {
                 Ok(response) => Ok(response.messages.unwrap_or_default()),
                 Err(error) => Err(client
-                    .failed(SqsRequest::Receive, &error)
+                    .failed(SqsRequest::Receive, error)
                     .report(SqsQueueIngestorError::Receive)),
             }
         }
@@ -814,7 +817,9 @@ impl IngestorConnector for SqsQueueIngestor {
             // The missing host service takes precedence over a configuration error. Opening
             // only prepares the client. The host's verification after the first resume looks the
             // queue up.
-            let opening = IngestorError::Open { connector: SQS };
+            let opening = IngestorError::Open {
+                connector: SQS.keyword(),
+            };
             let dns = host
                 .dns()
                 .change_context(SqsQueueIngestorError::NodeResolverUnavailable)
@@ -870,7 +875,9 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
         if let Some(failure) = self.failure.take() {
-            let failure = failure.change_context(IngestorError::Read { connector: SQS });
+            let failure = failure.change_context(IngestorError::Read {
+                connector: SQS.keyword(),
+            });
             return Err(self.classified(failure));
         }
         let Some(url) = self.address.resolved() else {
@@ -902,14 +909,17 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
             );
             if let [position] = batch {
                 if let Err(failure) = self.delete(queue_url, position).await {
-                    let failure =
-                        failure.change_context(IngestorError::Acknowledge { connector: SQS });
+                    let failure = failure.change_context(IngestorError::Acknowledge {
+                        connector: SQS.keyword(),
+                    });
                     return Err(self.classified(failure));
                 }
                 continue;
             }
             if let Err(failure) = self.delete_batch(queue_url, batch).await {
-                let failure = failure.change_context(IngestorError::Acknowledge { connector: SQS });
+                let failure = failure.change_context(IngestorError::Acknowledge {
+                    connector: SQS.keyword(),
+                });
                 return Err(self.classified(failure));
             }
         }
@@ -953,9 +963,11 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
                 Err(error) => {
                     let failure = self
                         .client
-                        .failed(SqsRequest::ChangeVisibilityBatch, &error)
+                        .failed(SqsRequest::ChangeVisibilityBatch, error)
                         .report(SqsQueueIngestorError::ChangeVisibility)
-                        .change_context(IngestorError::Reject { connector: SQS });
+                        .change_context(IngestorError::Reject {
+                            connector: SQS.keyword(),
+                        });
                     return Err(self.classified(failure));
                 }
             };
@@ -971,7 +983,9 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
                     requested: batch.len(),
                     code: failed.first_code,
                 });
-                return Err(failure.change_context(IngestorError::Reject { connector: SQS }));
+                return Err(failure.change_context(IngestorError::Reject {
+                    connector: SQS.keyword(),
+                }));
             }
         }
         Ok(())

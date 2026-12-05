@@ -30,14 +30,21 @@ use super::{
     entity_drop,
     materialized_read::MaterializedStateWait,
     processor_partition_moves::{
-        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStep, ProcessorBranchSlot,
-        ProcessorBranches, ProcessorPartitionMoves, answer_partition_key,
+        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
+        ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
+        finish_forget, finish_release,
+    },
+    processor_unit_steps::{
+        StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops, finish_checkpoint,
+        over_branch_limit, start_checkpoint,
     },
     processor_wasm_state_reset::{
-        ProcessorWasmStateResetContext, abort_processor_wasm_state_reset,
-        complete_processor_wasm_state_reset,
+        AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
+        abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
     },
-    relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
+    relay_interaction::{
+        RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteractionFailure, RelayInteractionWork,
+    },
     *,
 };
 
@@ -206,12 +213,31 @@ pub(super) enum ProcessorNodeCommand {
     /// The partition transition of the unit's branch retired: every key lies in its partition, so
     /// the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
+}
+
+/// A read of a processor unit, answered from the unit's own state at once, beside whatever its
+/// lifecycle commands and its data work wait for.
+pub(super) enum ProcessorUnitRead {
     /// Names the branch tasks an operator inspection reads, without waiting for any of them.
     SelectStateBranches {
         selection: nervix_models::StateInspectionBranchSelection,
         response: oneshot::Sender<error_stack::Result<SelectedStateBranches, BranchStateReadError>>,
     },
 }
+
+/// How many reads a unit's read channel queues. A reader waits for room, and every read awaits
+/// its answer, so one queued read keeps the unit answering without letting readers run ahead of
+/// it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a single queued read is the unit's backpressure contract: every read awaits its \
+                  answer, so one queued read keeps the unit answering without letting readers run \
+                  ahead"
+    )
+)]
+pub(super) const PROCESSOR_UNIT_READ_CAPACITY: usize = 1;
 
 impl RelayInteractionCommand for ProcessorNodeCommand {
     fn drain_inputs_before_handling(&self) -> bool {
@@ -232,6 +258,8 @@ impl RelayInteractionCommand for ProcessorNodeCommand {
 /// The command channels of one processor unit's supervisor.
 pub(super) struct ProcessorNodeChannels {
     pub(super) commands: mpsc::Receiver<ProcessorNodeCommand>,
+    /// The unit's reads, which it answers beside its lifecycle commands and its data work.
+    pub(super) reads: mpsc::Receiver<ProcessorUnitRead>,
     /// A sender into `commands` the supervisor hands its claim tasks, present while its branch's
     /// keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
@@ -280,6 +308,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 ) -> ScheduledNodeTask {
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
+    let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
     // While its branch's keys move between units, the supervisor's claim tasks report through its
     // own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
@@ -289,6 +318,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     };
     let channels = ProcessorNodeChannels {
         commands: command_rx,
+        reads: read_rx,
         claim_reports,
     };
     let task = if template.owner.node.kind == ModelKind::Inferencer {
@@ -321,7 +351,11 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
             expiration_scan_interval,
         ))
     };
-    ScheduledNodeTask { commands, task }
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
 }
 
 #[cfg_attr(
@@ -342,6 +376,7 @@ pub(super) async fn run_processor_node_runtime(
 ) {
     let ProcessorNodeChannels {
         commands: command_rx,
+        mut reads,
         mut claim_reports,
     } = channels;
     let ProcessorRuntimeContext {
@@ -433,40 +468,50 @@ pub(super) async fn run_processor_node_runtime(
     let mut prepared_reset = None::<PreparedWasmStateReset>;
     let mut moves = None::<ProcessorPartitionMoves>;
     // The first batch of a key the unit had not seen, waiting for its branch's build, which goes on
-    // beside the unit's state inspections and maintenance; every other event follows it.
+    // beside the unit's reads, its maintenance and its running steps; every other event follows it.
     let mut pending_build = None::<PendingBranchBuild>;
-
-    /// What the task woke for while a key's first branch waits to be built.
-    enum BesideBuild<E> {
-        /// The build ended, or the runtime ended it as it shut down. Boxed, since a prepared
-        /// branch is far larger than an event.
-        Built(Option<Box<NewBranchBuild>>),
-        /// The unit's relays or commands delivered an event.
-        Event(E),
-    }
-
-    let mut handoff_response = None;
-    let mut discard_response = None;
+    // The heavy lifecycle steps that run on tasks of their own beside this loop.
+    let mut steps = UnitSteps::new();
+    // The one event that waits for what came before it: an event that follows a new key's build, a
+    // batch whose branch a step changes or that a step holds back, or a command that needs what a
+    // running step holds. While one waits the loop takes nothing further from its relays or its
+    // commands, so nothing overtakes it. It is tried again once the unit has made progress since.
+    let mut waiting = None::<ParkedEvent>;
+    // How many steps and builds have ended, so a waiting event is tried again only after one did.
+    let mut progress = 0_u64;
+    // The end a stop, a handoff or a drop asked for, taken once every running step has ended and no
+    // event waits.
+    let mut ending = None::<UnitEnding>;
+    // Whether the unit restored its branches or began a key's branch since it was last within its
+    // branch limit: it then evicts down to the limit before it takes more input.
+    let mut eviction_due = false;
+    let mut reads_open = true;
     loop {
         nervix_primitives::task::consume_budget().await;
         let ownership_frozen = ownership_freeze.observe().is_frozen();
-        let snapshot = match domain_clock.snapshot() {
-            Ok(snapshot) => snapshot,
+        let now = match domain_clock.snapshot() {
+            Ok(snapshot) => Some(snapshot.now()),
             Err(error) => {
                 // The clock of a domain whose stop ended it stops before its tasks end, so the
-                // processor ends with it, and each branch reports what it could not publish. Any
-                // other loss of the clock is a failure.
-                if !error.current_context().is_stopped() {
-                    runtime_handle.events().report_error(format!(
-                        "processor '{}' in domain '{}' lost its clock: {error:#}",
-                        processor.as_str(),
-                        domain.as_str(),
-                    ));
+                // processor ends with it once its running steps have, and each branch reports what
+                // it could not publish. Any other loss of the clock is a failure.
+                if ending.is_none() {
+                    if !error.current_context().is_stopped() {
+                        runtime_handle.events().report_error(format!(
+                            "processor '{}' in domain '{}' lost its clock: {error:#}",
+                            processor.as_str(),
+                            domain.as_str(),
+                        ));
+                    }
+                    ending = Some(UnitEnding::Stopped);
                 }
-                break;
+                None
             }
         };
-        let now = snapshot.now();
+        // A stop, a handoff or a drop is taken once every step it waits for has ended.
+        if ending.is_some() && steps.is_idle() && waiting.is_none() {
+            break;
+        }
         let mut did_scheduled_work = false;
         if let Some(restore) = pending_restore.as_ref()
             && restore_attempt.is_none()
@@ -513,16 +558,9 @@ pub(super) async fn run_processor_node_runtime(
             match installed {
                 Ok(()) => {
                     pending_restore = None;
-                    if let Some(max_branches) = template.branch_max_branches {
-                        evict_processor_branches_to_capacity(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                            max_branches,
-                            &mut instances,
-                        )
-                        .await;
-                    }
+                    // A unit over its branch limit evicts its least recently active branches
+                    // before it takes input: the eviction below starts at once.
+                    eviction_due = true;
                     if let (Some(transition), Some(reports)) =
                         (template.partition_transition.clone(), claim_reports.clone())
                     {
@@ -559,23 +597,54 @@ pub(super) async fn run_processor_node_runtime(
             }
             did_scheduled_work = true;
         }
-        // An expiry scan changes the branch registry, which a pending build's lifetime was
-        // allocated from, so it waits for the build.
-        if pending_restore.is_none()
+        // A unit that restored its branches or began a key's branch, and is over its branch limit,
+        // stops its least recently active branches as a step and takes no input until they have
+        // stopped. One step changes single branches at a time, a checkpoint visits every branch,
+        // and a pending build's lifetime was allocated from the branch registry, so the eviction
+        // waits for each of them.
+        if eviction_due && !over_branch_limit(&template, &instances) {
+            eviction_due = false;
+        }
+        if eviction_due
+            && let Some(max_branches) = template.branch_max_branches
+            && pending_restore.is_none()
             && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+            && begin_eviction(
+                &restore_context,
+                &template,
+                max_branches,
+                &mut instances,
+                &mut steps,
+            )
+        {
+            if let Some(moves) = moves.as_mut() {
+                moves.retain_held(&instances);
+            }
+            did_scheduled_work = true;
+        }
+        // An expiry scan changes the branch registry, which a pending build's lifetime was
+        // allocated from, so it waits for the build, and for a running step that changes single
+        // branches or visits every branch.
+        if let Some(now) = now
+            && pending_restore.is_none()
+            && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+            && ending.is_none()
             && !ownership_frozen
             && Instant::now() >= next_expiration_scan
         {
             if let Some(branch_ttl) = template.branch_ttl {
-                expire_processor_branches(
-                    &runtime_handle,
-                    &domain,
+                begin_expiry(
+                    &restore_context,
                     &template,
                     now,
                     branch_ttl,
                     &mut instances,
-                )
-                .await;
+                    &mut steps,
+                );
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
                 }
@@ -591,9 +660,12 @@ pub(super) async fn run_processor_node_runtime(
             moves.retry_due(&runtime_handle, &domain, &template);
             did_scheduled_work = true;
         }
+        // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
+        // until it is complete.
         if pending_restore.is_none()
             && Instant::now() >= next_lru_snapshot
             && prepared_reset.is_none()
+            && steps.reset_scope().is_none()
         {
             if let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -630,8 +702,15 @@ pub(super) async fn run_processor_node_runtime(
         } else {
             let mut next_maintenance = match pending_restore.as_ref() {
                 Some(restore) => restore.retry_at(),
-                // The build's end wakes the task, and the expiry scan waits for it.
-                None if pending_build.is_some() => next_lru_snapshot,
+                // The end of the build or of the step wakes the task, and the expiry scan waits
+                // for it, as it does for the unit's end.
+                None if pending_build.is_some()
+                    || steps.branch_step_runs()
+                    || steps.visits_whole_unit()
+                    || ending.is_some() =>
+                {
+                    next_lru_snapshot
+                }
                 None => next_expiration_scan.min(next_lru_snapshot),
             };
             if let Some(retry_at) = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry) {
@@ -659,72 +738,160 @@ pub(super) async fn run_processor_node_runtime(
             None => RuntimeWake::never(),
         };
         // A pending restore keeps new input in the relays; only a drain still delivers it. A unit
-        // whose parked input fills its bound takes no more until a claim releases some.
+        // whose parked input fills its bound takes no more until a claim releases some, and a step
+        // that holds the unit's input back, or an eviction to the branch limit that is due, takes
+        // none until the step or the eviction has ended.
         let parked_full = match moves.as_ref() {
             Some(moves) => moves.is_full(),
             None => false,
         };
-        let next = match (restore_attempt.as_mut(), pending_build.as_mut()) {
-            // While its restore waits for capacity the task answers its commands beside it, as
-            // unrestored, and runs the attempt alone again once it no longer waits. Dropping the
-            // interaction's wait loses nothing: what it collected and every pending command stay
-            // in the interaction for its next call.
-            (Some(attempt), _) => nervix_primitives::select! {
-                biased;
-                () = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the processor task builds the branch lifetimes it restores while their \
-                     opening waits for capacity",
-                    attempt.until_no_longer_waiting()
-                ) => None,
-                next = interaction.next_with_input(wake, false) => Some(next),
-            },
-            // While a key's first branch waits to be built the task takes no new input. It answers
-            // what goes beside the build, and installs the build once it ends.
-            (None, Some(pending)) => {
-                let woke = nervix_primitives::select! {
+        let receive_input = pending_restore.is_none()
+            && pending_build.is_none()
+            && !parked_full
+            && !steps.pauses_input()
+            && !eviction_due;
+        // While an event waits, or the unit ends, nothing further is taken from the relays or the
+        // commands. Dropping the interaction's wait loses nothing: what it collected and every
+        // pending command stay in the interaction for its next call.
+        let takes_events = waiting.is_none() && ending.is_none();
+        let event = match waiting.take() {
+            Some(parked) if parked.at != progress => UnitEvent::Resumed(parked.event),
+            parked => {
+                waiting = parked;
+                nervix_primitives::select! {
                     biased;
-                    built = nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "a key's first batch waits for the build of its branch once",
-                        pending.ended()
-                    ) => BesideBuild::Built(built.map(Box::new)),
-                    next = interaction.next_with_input(wake, false) => BesideBuild::Event(next),
-                };
-                match woke {
-                    BesideBuild::Built(built) => {
-                        let pending = pending_build
-                            .take()
-                            .verified("the build that just ended is the pending one");
-                        let dispatch = ProcessorNodeDispatchContext {
-                            runtime_handle: &runtime_handle,
-                            domain: &domain,
-                            template: &template,
-                            domain_clock: &domain_clock,
-                        };
-                        nervix_primitives::expect_lint!(
-                            nervix::lifecycle_call,
-                            "a key's first batch installs the branch built for it once",
-                            pending.finish(&dispatch, &mut instances, built.map(|built| *built))
-                        )
-                        .await;
-                        None
+                    read = reads.recv(), if reads_open => UnitEvent::Read(read),
+                    done = steps.next_done(), if !steps.is_idle() && pending_build.is_none() => {
+                        UnitEvent::Step(done)
                     }
-                    BesideBuild::Event(next) => Some(next),
+                    () = until_restore_progresses(&mut restore_attempt),
+                        if restore_attempt.is_some() => UnitEvent::Progressed,
+                    built = until_built(&mut pending_build), if pending_build.is_some() => {
+                        UnitEvent::Built(built.map(Box::new))
+                    }
+                    next = interaction.next_with_input(wake.clone(), receive_input),
+                        if takes_events => UnitEvent::Relay(next),
+                    woke = wake.wait(), if !takes_events => match woke {
+                        Ok(()) => UnitEvent::Progressed,
+                        Err(error) => {
+                            runtime_handle.events().report_error(format!(
+                                "processor '{}' in domain '{}' could not wait for its next \
+                                 maintenance scan: {error:#}",
+                                processor.as_str(),
+                                domain.as_str(),
+                            ));
+                            break;
+                        }
+                    },
                 }
             }
-            (None, None) => Some(
-                interaction
-                    .next_with_input(wake, pending_restore.is_none() && !parked_full)
-                    .await,
-            ),
         };
-        let Some(next) = next else {
-            continue;
-        };
-        let work = match next {
-            Ok(work) => work,
-            Err(failure) => {
+        let taken = match event {
+            UnitEvent::Read(Some(ProcessorUnitRead::SelectStateBranches {
+                selection,
+                response,
+            })) => {
+                SelectedStateBranches::answer(
+                    response,
+                    &instances,
+                    selection,
+                    pending_restore.is_some(),
+                );
+                continue;
+            }
+            UnitEvent::Read(None) => {
+                reads_open = false;
+                continue;
+            }
+            // The runtime ended the step's task as it shut down, and ends this one with it.
+            UnitEvent::Step(None) => continue,
+            UnitEvent::Step(Some(done)) => {
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
+                match done {
+                    StepDone::Checkpointed(checkpointed) => {
+                        finish_checkpoint(&instances, checkpointed);
+                    }
+                    StepDone::Prepared(prepared) => {
+                        let reset_context = ProcessorWasmStateResetContext::new(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                        );
+                        let end = reset_context
+                            .finish_prepare(&mut instances, &mut prepared_reset, prepared)
+                            .await;
+                        reset_context
+                            .apply_preparation_end(
+                                &mut instances,
+                                &mut steps,
+                                &mut last_persisted_lru_lsm,
+                                &mut prepared_reset,
+                                &mut reset_fence,
+                                end,
+                            )
+                            .await;
+                    }
+                    StepDone::Confirmed(confirmed) => {
+                        ProcessorWasmStateResetContext::finish_commit(
+                            &mut prepared_reset,
+                            confirmed,
+                        );
+                    }
+                    StepDone::Released(released) => {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a holder releases each key it holds outside its partition once per \
+                             claim",
+                            finish_release(&mut instances, released)
+                        );
+                    }
+                    StepDone::Forgotten(forgotten) => {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a holder forgets each key it holds outside its partition once per \
+                             claim",
+                            finish_forget(&restore_context, &template, &mut instances, forgotten)
+                        );
+                    }
+                    StepDone::Stopped(stopped) => {
+                        finish_branch_stops(&restore_context, &template, &mut instances, stopped);
+                    }
+                }
+                if let Some(moves) = moves.as_mut() {
+                    moves.retain_held(&instances);
+                }
+                continue;
+            }
+            UnitEvent::Progressed => continue,
+            UnitEvent::Built(built) => {
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
+                let pending = pending_build
+                    .take()
+                    .verified("the build that just ended is the pending one");
+                let dispatch = ProcessorNodeDispatchContext {
+                    runtime_handle: &runtime_handle,
+                    domain: &domain,
+                    template: &template,
+                    domain_clock: &domain_clock,
+                };
+                let branches = instances.len();
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a key's first batch installs the branch built for it once",
+                    pending.finish(&dispatch, &mut instances, built.map(|built| *built))
+                )
+                .await;
+                // The key's branch, once its build succeeded, may take the unit over its limit.
+                if instances.len() > branches {
+                    eviction_due = true;
+                }
+                continue;
+            }
+            UnitEvent::Relay(Err(failure)) => {
                 runtime_handle.handle_internal_processor_error_for_acks(
                     &domain,
                     template.owner.node.kind,
@@ -735,34 +902,28 @@ pub(super) async fn run_processor_node_runtime(
                 );
                 continue;
             }
+            UnitEvent::Relay(Ok(work)) => {
+                let (event, work) = work.into_parts();
+                WaitingEvent::Relay { event, work }
+            }
+            UnitEvent::Resumed(waiting_event) => waiting_event,
         };
-        let (event, work) = work.into_parts();
-        // A key's first branch that waits to be built goes on beside the unit's state inspections
-        // and maintenance. Every other event follows it, in the order it arrived: input a drain
-        // delivers, and every command that drains input, changes the unit's branches or
-        // dispatches input.
-        let beside_a_build = matches!(
-            &event,
-            RelayInteractionEvent::Command(ProcessorNodeCommand::SelectStateBranches { .. })
-                | RelayInteractionEvent::Wake
-                | RelayInteractionEvent::ForceFlush(_)
-        );
-        if !beside_a_build && let Some(pending) = pending_build.take() {
-            let dispatch = ProcessorNodeDispatchContext {
-                runtime_handle: &runtime_handle,
-                domain: &domain,
-                template: &template,
-                domain_clock: &domain_clock,
-            };
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a key's first batch waits for and installs the branch built for it once",
-                pending.complete(&dispatch, &mut instances)
-            )
-            .await;
+        // A key's first branch that waits to be built goes on beside the unit's reads, its
+        // maintenance and its running steps. Every other event follows it, in the order it
+        // arrived: input a drain delivers, and every command that drains input, changes the unit's
+        // branches or dispatches input.
+        if pending_build.is_some() && !taken.goes_beside_a_build() {
+            waiting = Some(ParkedEvent {
+                at: progress,
+                event: taken,
+            });
+            continue;
         }
-        match event {
-            RelayInteractionEvent::Batch { relay, batch } => {
+        let item = match taken {
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Batch { relay, batch },
+                work,
+            } => {
                 let work = work.verified(
                     "a batch event always carries the quiesce work the interaction recorded for it",
                 );
@@ -780,45 +941,107 @@ pub(super) async fn run_processor_node_runtime(
                     drop(work);
                     continue;
                 }
-                let branch = batch.key.as_ref().map(BranchKey::fingerprint);
+                UnitItem::Input(ProcessorBranchInput { relay, batch, work })
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Wake,
+                ..
+            } => continue,
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::ForceFlush(completion),
+                ..
+            } => {
+                // The supervisor never registers as a participant; keep the exhaustive arm from
+                // stranding an obligation if that ownership changes in the future.
+                completion.complete();
+                continue;
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Stopped(reason),
+                ..
+            } => {
+                debug!(
+                    domain = domain.as_str(),
+                    processor = processor.as_str(),
+                    ?reason,
+                    "processor relay interaction stopped"
+                );
+                if ending.is_none() {
+                    ending = Some(UnitEnding::Stopped);
+                }
+                continue;
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Command(command),
+                ..
+            }
+            | WaitingEvent::Command(command) => UnitItem::Command(command),
+            WaitingEvent::Input(input) => UnitItem::Input(input),
+            WaitingEvent::Inputs(inputs) => UnitItem::Inputs(inputs),
+        };
+        let released = match item {
+            UnitItem::Input(input) => {
+                let branch = input.batch.key.as_ref().map(BranchKey::fingerprint);
                 if reset_fence
                     .as_ref()
                     .is_some_and(|reset| reset.scope().contains(branch.as_ref()))
                 {
-                    for ack in batch.acks.iter() {
+                    for ack in input.batch.acks.iter() {
                         ack.no_ack("WASM guest-state reset is not ready for this branch");
                     }
-                    drop(work);
+                    drop(input.work);
                     continue;
                 }
-                let input = ProcessorBranchInput { relay, batch, work };
-                let input = match moves.as_mut() {
+                let admitted = match moves.as_mut() {
                     Some(moves) => {
                         moves.admit(&runtime_handle, &domain, &template, &instances, input)
                     }
                     None => Some(input),
                 };
-                if let Some(input) = input {
-                    let dispatched = dispatch_processor_node_input_beside_builds(
-                        &ProcessorNodeDispatchContext {
-                            runtime_handle: &runtime_handle,
-                            domain: &domain,
-                            template: &template,
-                            domain_clock: &domain_clock,
-                        },
-                        &mut instances,
-                        input.relay,
-                        input.batch,
-                        input.work,
-                    )
-                    .await;
-                    if let DispatchedInput::Building(pending) = dispatched {
-                        pending_build = Some(pending);
+                let Some(input) = admitted else {
+                    continue;
+                };
+                // A step that holds the input back, or an eviction that is due, keeps the batch
+                // waiting; so does a step changing the batch's branch.
+                if steps.holds_back(&input.batch.key) || eviction_due {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Input(input),
+                    });
+                    continue;
+                }
+                let branches = instances.len();
+                let dispatched = dispatch_processor_node_input_beside_builds(
+                    &ProcessorNodeDispatchContext {
+                        runtime_handle: &runtime_handle,
+                        domain: &domain,
+                        template: &template,
+                        domain_clock: &domain_clock,
+                    },
+                    &mut instances,
+                    input.relay,
+                    input.batch,
+                    input.work,
+                )
+                .await;
+                // A batch that began its key's branch may take the unit over its limit.
+                if instances.len() > branches {
+                    eviction_due = true;
+                }
+                match dispatched {
+                    DispatchedInput::Done => {}
+                    DispatchedInput::Building(pending) => pending_build = Some(pending),
+                    DispatchedInput::Changing(input) => {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Input(input),
+                        });
                     }
                 }
+                continue;
             }
-            RelayInteractionEvent::Wake => {}
-            RelayInteractionEvent::Command(command) => match command {
+            UnitItem::Inputs(inputs) => inputs,
+            UnitItem::Command(command) => match command {
                 // The branches the processor has not restored exist only in its lifecycle, so it
                 // cannot checkpoint them or reset their guest state yet.
                 ProcessorNodeCommand::Checkpoint { response, .. } if pending_restore.is_some() => {
@@ -830,6 +1053,7 @@ pub(super) async fn run_processor_node_runtime(
                             },
                         )))
                         .means_peer_left("processor lifecycle checkpoint requester");
+                    continue;
                 }
                 ProcessorNodeCommand::PrepareWasmStateReset { response, .. }
                     if pending_restore.is_some() =>
@@ -841,6 +1065,7 @@ pub(super) async fn run_processor_node_runtime(
                             },
                         )))
                         .means_peer_left("WASM state reset preparation requester");
+                    continue;
                 }
                 ProcessorNodeCommand::ApplyWasmStateReset { reset, response }
                     if pending_restore.is_some()
@@ -853,61 +1078,86 @@ pub(super) async fn run_processor_node_runtime(
                             },
                         )))
                         .means_peer_left("WASM state reset schedule application requester");
+                    continue;
                 }
-                ProcessorNodeCommand::SelectStateBranches {
-                    selection,
-                    response,
-                } => SelectedStateBranches::answer(
-                    response,
-                    &instances,
-                    selection,
-                    pending_restore.is_some(),
-                ),
+                // A checkpoint visits every branch, so it waits for every running step and for
+                // an eviction the branch limit asks for.
                 ProcessorNodeCommand::Checkpoint { purpose, response } => {
-                    let result = nervix_primitives::expect_lint!(
+                    if !steps.is_idle() || eviction_due {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(ProcessorNodeCommand::Checkpoint {
+                                purpose,
+                                response,
+                            }),
+                        });
+                        continue;
+                    }
+                    nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "the explicit checkpoint command captures the retained branch generations",
-                        checkpoint_all_processor_branches(processor.clone(), &instances, purpose)
-                    )
-                    .await;
-                    response
-                        .send(result)
-                        .means_peer_left("processor lifecycle checkpoint requester");
+                        start_checkpoint(
+                            &ModelName::from(&processor),
+                            &instances,
+                            &mut steps,
+                            purpose,
+                            response
+                        )
+                    );
+                    continue;
                 }
                 ProcessorNodeCommand::Handoff { response } => {
-                    handoff_response = Some(response);
-                    break;
+                    ending = Some(UnitEnding::Handoff(response));
+                    continue;
                 }
                 ProcessorNodeCommand::Discard { response } => {
-                    discard_response = Some(response);
-                    break;
+                    ending = Some(UnitEnding::Discard(response));
+                    continue;
                 }
                 ProcessorNodeCommand::PartitionKey(request) => {
-                    let outcome = nervix_primitives::expect_lint!(
+                    let started = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "a claimant's release or forget moves one key's branch out of this unit \
                          once per claim",
-                        answer_partition_key(
+                        begin_holder_step(
                             &restore_context,
                             &template,
                             &mut instances,
+                            &mut steps,
                             pending_restore.is_some(),
                             &domain_clock,
-                            HolderStep {
-                                epoch: request.epoch,
-                                key: request.key,
-                                step: request.step,
-                            },
+                            request
                         )
-                    )
-                    .await;
-                    if let Some(moves) = moves.as_mut() {
-                        moves.retain_held(&instances);
+                    );
+                    match started {
+                        HolderStepStart::Answered => {
+                            if let Some(moves) = moves.as_mut() {
+                                moves.retain_held(&instances);
+                            }
+                        }
+                        HolderStepStart::Started => {}
+                        HolderStepStart::Waits(request) => {
+                            waiting = Some(ParkedEvent {
+                                at: progress,
+                                event: WaitingEvent::Command(ProcessorNodeCommand::PartitionKey(
+                                    request,
+                                )),
+                            });
+                        }
                     }
-                    request
-                        .response
-                        .send(outcome)
-                        .means_peer_left("partition claimant");
+                    continue;
+                }
+                // A claim's progress and a retired transition change the unit's branches and
+                // hand input to them, so they wait for a checkpoint that visits every branch and
+                // for a reset that owns some of them.
+                ProcessorNodeCommand::PartitionTransitionRetired if steps.unit_step_runs() => {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(
+                            ProcessorNodeCommand::PartitionTransitionRetired,
+                        ),
+                    });
+                    continue;
                 }
                 ProcessorNodeCommand::PartitionTransitionRetired => {
                     // The leader retires a transition once no unit holds or claims a key outside
@@ -921,24 +1171,16 @@ pub(super) async fn run_processor_node_runtime(
                     let Some(mut retired) = moves.take() else {
                         continue;
                     };
-                    for input in retired.drain_parked() {
-                        nervix_primitives::task::consume_budget().await;
-                        dispatch_processor_node_input(
-                            ProcessorNodeDispatchContext {
-                                runtime_handle: &runtime_handle,
-                                domain: &domain,
-                                template: &template,
-                                domain_clock: &domain_clock,
-                            },
-                            &mut instances,
-                            input.relay,
-                            input.batch,
-                            input.work,
-                        )
-                        .await;
-                    }
+                    VecDeque::from(retired.drain_parked())
                 }
-                ProcessorNodeCommand::PartitionClaim(progress) => {
+                ProcessorNodeCommand::PartitionClaim(claim) if steps.unit_step_runs() => {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::PartitionClaim(claim)),
+                    });
+                    continue;
+                }
+                ProcessorNodeCommand::PartitionClaim(claim) => {
                     let Some(moves_in_progress) = moves.as_mut() else {
                         continue;
                     };
@@ -953,7 +1195,7 @@ pub(super) async fn run_processor_node_runtime(
                             &restore_context,
                             &template,
                             &mut instances,
-                            progress
+                            claim
                         )
                     );
                     // A claim or a confirmed origin that brings a key's state builds the key's
@@ -966,14 +1208,14 @@ pub(super) async fn run_processor_node_runtime(
                             "an installed claim builds its key's branch once",
                             install.begin(&restore_context, &template)
                         );
-                        let progress = nervix_primitives::expect_lint!(
+                        let attempted = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "an installed claim builds its key's branch once, and the unit \
                              answers nothing while the build makes progress",
                             attempt.run_until_waiting()
                         )
                         .await;
-                        match progress {
+                        match attempted {
                             AttemptProgress::Ended => {
                                 let built = attempt.into_outcome().verified(
                                     "the attempt whose build just ended holds its outcome",
@@ -1001,43 +1243,56 @@ pub(super) async fn run_processor_node_runtime(
                             }
                         }
                     }
-                    for input in released {
-                        nervix_primitives::task::consume_budget().await;
-                        dispatch_processor_node_input(
-                            ProcessorNodeDispatchContext {
-                                runtime_handle: &runtime_handle,
-                                domain: &domain,
-                                template: &template,
-                                domain_clock: &domain_clock,
-                            },
-                            &mut instances,
-                            input.relay,
-                            input.batch,
-                            input.work,
-                        )
-                        .await;
-                    }
+                    VecDeque::from(released)
                 }
+                // A reset's preparation and its commit wait for the unit's other step that needs
+                // the whole unit or a reset's scope.
                 ProcessorNodeCommand::PrepareWasmStateReset {
                     preparation,
                     response,
                 } => {
+                    let asked = PreparationAsked {
+                        preparation,
+                        then: AfterPreparation::Answer(response),
+                    };
+                    if steps.unit_step_runs() {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(asked.into_command()),
+                        });
+                        continue;
+                    }
                     let reset_context =
                         ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
-                    let request = preparation.request.clone();
-                    let scope = preparation.scope;
-                    let reason = preparation.reason;
-                    let result = reset_context
-                        .prepare(&mut instances, preparation, &mut prepared_reset)
-                        .await;
-                    if result.is_ok() {
-                        reset_fence = Some(nervix_models::WasmStateReset::publishing(
-                            request, scope, reason,
-                        ));
+                    if let Some(command) = reset_context
+                        .start_preparation(
+                            &mut instances,
+                            &mut steps,
+                            &mut last_persisted_lru_lsm,
+                            &mut prepared_reset,
+                            &mut reset_fence,
+                            asked,
+                        )
+                        .await
+                    {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(command),
+                        });
                     }
-                    response
-                        .send(result)
-                        .means_peer_left("WASM state reset preparation requester");
+                    continue;
+                }
+                ProcessorNodeCommand::AbortWasmStateReset { request, response }
+                    if steps.unit_step_runs() =>
+                {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::AbortWasmStateReset {
+                            request,
+                            response,
+                        }),
+                    });
+                    continue;
                 }
                 ProcessorNodeCommand::AbortWasmStateReset { request, response } => {
                     let result = abort_processor_wasm_state_reset(
@@ -1057,49 +1312,121 @@ pub(super) async fn run_processor_node_runtime(
                     response
                         .send(result)
                         .means_peer_left("WASM state reset abort requester");
+                    continue;
+                }
+                ProcessorNodeCommand::ApplyWasmStateReset { reset, response }
+                    if steps.unit_step_runs() =>
+                {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::ApplyWasmStateReset {
+                            reset,
+                            response,
+                        }),
+                    });
+                    continue;
                 }
                 ProcessorNodeCommand::ApplyWasmStateReset { reset, response } => {
-                    let result = match reset.phase() {
+                    match reset.phase() {
                         nervix_models::WasmStateResetPhase::Publishing => {
                             reset_fence = Some(reset.clone());
-                            ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template)
-                                .commit(
+                            let reset_context = ProcessorWasmStateResetContext::new(
+                                &runtime_handle,
+                                &domain,
+                                &template,
+                            );
+                            let started = reset_context
+                                .begin_commit(
                                     &mut instances,
+                                    &mut steps,
                                     &mut last_persisted_lru_lsm,
-                                    &reset,
+                                    reset,
                                     &mut prepared_reset,
+                                    response,
                                 )
-                                .await
+                                .await;
+                            if let CommitStart::Prepare(asked) = started
+                                && let Some(command) = reset_context
+                                    .start_preparation(
+                                        &mut instances,
+                                        &mut steps,
+                                        &mut last_persisted_lru_lsm,
+                                        &mut prepared_reset,
+                                        &mut reset_fence,
+                                        asked,
+                                    )
+                                    .await
+                            {
+                                waiting = Some(ParkedEvent {
+                                    at: progress,
+                                    event: WaitingEvent::Command(command),
+                                });
+                            }
                         }
                         nervix_models::WasmStateResetPhase::Ready => {
-                            complete_processor_wasm_state_reset(
+                            let result = complete_processor_wasm_state_reset(
                                 &ModelName::from(&processor),
                                 &reset,
                                 &mut reset_fence,
                                 &mut prepared_reset,
-                            )
+                            );
+                            response
+                                .send(result)
+                                .means_peer_left("WASM state reset schedule application requester");
                         }
-                    };
-                    response
-                        .send(result)
-                        .means_peer_left("WASM state reset schedule application requester");
+                    }
+                    continue;
                 }
             },
-            RelayInteractionEvent::ForceFlush(completion) => {
-                // The supervisor never registers as a participant; keep the exhaustive arm from
-                // stranding an obligation if that ownership changes in the future.
-                completion.complete();
+        };
+        // Input a claim or a retired transition released runs in the order it was parked. Input
+        // whose branch a step changes, or that a step holds back, waits with the rest behind it.
+        let mut released = released;
+        while let Some(input) = released.pop_front() {
+            nervix_primitives::task::consume_budget().await;
+            if steps.holds_back(&input.batch.key) || eviction_due {
+                released.push_front(input);
+                waiting = Some(ParkedEvent {
+                    at: progress,
+                    event: WaitingEvent::Inputs(released),
+                });
+                break;
             }
-            RelayInteractionEvent::Stopped(reason) => {
-                debug!(
-                    domain = domain.as_str(),
-                    processor = processor.as_str(),
-                    ?reason,
-                    "processor relay interaction stopped"
-                );
+            let branches = instances.len();
+            let held = dispatch_processor_node_input(
+                ProcessorNodeDispatchContext {
+                    runtime_handle: &runtime_handle,
+                    domain: &domain,
+                    template: &template,
+                    domain_clock: &domain_clock,
+                },
+                &mut instances,
+                input.relay,
+                input.batch,
+                input.work,
+            )
+            .await;
+            // A batch that began its key's branch may take the unit over its limit.
+            if instances.len() > branches {
+                eviction_due = true;
+            }
+            if let Some(input) = held {
+                released.push_front(input);
+                waiting = Some(ParkedEvent {
+                    at: progress,
+                    event: WaitingEvent::Inputs(released),
+                });
                 break;
             }
         }
+    }
+
+    let mut handoff_response = None;
+    let mut discard_response = None;
+    match ending {
+        Some(UnitEnding::Handoff(response)) => handoff_response = Some(response),
+        Some(UnitEnding::Discard(response)) => discard_response = Some(response),
+        Some(UnitEnding::Stopped) | None => {}
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every
@@ -1230,6 +1557,108 @@ pub(super) async fn run_processor_node_runtime(
     }
 }
 
+/// An event the unit took that waits for what came before it.
+enum WaitingEvent {
+    /// An event of the unit's relays or commands, with the quiesce work recorded for it.
+    Relay {
+        event: RelayInteractionEvent<ProcessorNodeCommand>,
+        work: Option<NodeQuiesceWorkGuard>,
+    },
+    /// A batch for one branch, offered again from the unit's reset fence on.
+    Input(ProcessorBranchInput),
+    /// Input a claim or a retired transition released, in the order it was parked.
+    Inputs(VecDeque<ProcessorBranchInput>),
+    /// A command, offered again as it arrived.
+    Command(ProcessorNodeCommand),
+}
+
+impl WaitingEvent {
+    /// Whether the event goes on beside a key's first branch that waits to be built: a due
+    /// maintenance wake, or a force-flush the supervisor never takes part in.
+    fn goes_beside_a_build(&self) -> bool {
+        match self {
+            Self::Relay {
+                event: RelayInteractionEvent::Wake | RelayInteractionEvent::ForceFlush(_),
+                ..
+            } => true,
+            Self::Relay { .. } | Self::Input(_) | Self::Inputs(_) | Self::Command(_) => false,
+        }
+    }
+}
+
+/// The event that waits, and how many steps and builds had ended when it began to wait.
+struct ParkedEvent {
+    at: u64,
+    event: WaitingEvent,
+}
+
+/// What a processor unit's supervisor woke for.
+enum UnitEvent {
+    /// A read of the unit, or nothing once every reader handle has gone.
+    Read(Option<ProcessorUnitRead>),
+    /// A step ended, or the runtime ended its task as it shut down.
+    Step(Option<StepDone>),
+    /// A key's first branch build ended, or the runtime ended it as it shut down. Boxed, since a
+    /// prepared branch is far larger than an event.
+    Built(Option<Box<NewBranchBuild>>),
+    /// The unit's relays or commands delivered an event.
+    Relay(Result<RelayInteractionWork<ProcessorNodeCommand>, RelayInteractionFailure>),
+    /// The event that waited, offered again once the unit has made progress since.
+    Resumed(WaitingEvent),
+    /// A restore attempt no longer waits for capacity, or a maintenance deadline passed while the
+    /// unit took no events.
+    Progressed,
+}
+
+/// How a processor unit ends once no step runs and no event waits.
+enum UnitEnding {
+    /// Its relays stopped, or its domain's clock did: its branches stop with it.
+    Stopped,
+    /// An ownership handoff moves its branches to its successor.
+    Handoff(oneshot::Sender<Vec<ProcessorBranchHandoff>>),
+    /// The drop that destroys the processor releases what the unit holds as done.
+    Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
+}
+
+/// What the supervisor handles once an event no longer follows a build.
+enum UnitItem {
+    Input(ProcessorBranchInput),
+    Inputs(VecDeque<ProcessorBranchInput>),
+    Command(ProcessorNodeCommand),
+}
+
+/// Waits until the restore attempt in progress no longer waits for capacity; pending while no
+/// attempt is in progress.
+async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAttempt>) {
+    match attempt {
+        Some(attempt) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the processor task builds the branch lifetimes it restores while their opening \
+                 waits for capacity",
+                attempt.until_no_longer_waiting()
+            )
+            .await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The end of the build a key's first batch waits for; pending while no build waits.
+async fn until_built(pending: &mut Option<PendingBranchBuild>) -> Option<NewBranchBuild> {
+    match pending {
+        Some(pending) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a key's first batch waits for the build of its branch once",
+                pending.ended()
+            )
+            .await
+        }
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) struct ProcessorNodeDispatchContext<'a> {
     pub(super) runtime_handle: &'a Runtime,
     pub(super) domain: &'a DomainName,
@@ -1244,6 +1673,8 @@ pub(super) enum DispatchedInput {
     /// The batch's key had no branch, and the branch's build waits for capacity on a task of its
     /// own. The batch follows the build.
     Building(PendingBranchBuild),
+    /// A step of the unit is changing the batch's branch, so the batch waits for the step.
+    Changing(ProcessorBranchInput),
 }
 
 /// The first batch of a key the unit had not seen, waiting for the build of its branch.
@@ -1268,13 +1699,14 @@ type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBran
 
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for
 /// that build however long it waits for capacity, as input that other input follows in order does.
+/// Returns the batch when a step of the unit is changing its branch, so that it waits for the step.
 pub(super) async fn dispatch_processor_node_input(
     context: ProcessorNodeDispatchContext<'_>,
     instances: &mut ProcessorBranches,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
-) {
+) -> Option<ProcessorBranchInput> {
     let dispatched = dispatch_processor_node_input_beside_builds(
         &context,
         instances,
@@ -1283,13 +1715,18 @@ pub(super) async fn dispatch_processor_node_input(
         dequeued_work,
     )
     .await;
-    if let DispatchedInput::Building(pending) = dispatched {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a key's first batch waits for the build of its branch once",
-            pending.complete(&context, instances)
-        )
-        .await;
+    match dispatched {
+        DispatchedInput::Done => None,
+        DispatchedInput::Building(pending) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a key's first batch waits for the build of its branch once",
+                pending.complete(&context, instances)
+            )
+            .await;
+            None
+        }
+        DispatchedInput::Changing(input) => Some(input),
     }
 }
 
@@ -1310,6 +1747,17 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         domain_clock,
     } = *context;
     let key = batch.key.clone();
+    // A step running beside the unit is stopping the key's branch or replacing it: the batch waits
+    // for the step's outcome, and is dispatched once it has applied.
+    if let Some(state) = instances.get(&key)
+        && state.is_changing()
+    {
+        return DispatchedInput::Changing(ProcessorBranchInput {
+            relay,
+            batch,
+            work: dequeued_work,
+        });
+    }
     // Branch activity is the domain time at which this input was accepted. The supervisor reads it
     // here, after the wait that delivered the batch, so an idle supervisor never records the
     // activity of a live branch at the instant it started waiting.
@@ -1558,16 +2006,8 @@ impl FirstBatch {
             scope = %BranchScope::from(&key),
             "created processor branch task"
         );
-        if let Some(max_branches) = template.branch_max_branches {
-            evict_processor_branches_to_capacity(
-                runtime_handle,
-                domain,
-                template,
-                max_branches,
-                instances,
-            )
-            .await;
-        }
+        // A unit the new branch takes over its branch limit evicts its least recently active
+        // branches as a step of its own, which its supervisor starts before it takes more input.
         // A replica installs a branch's checkpoint only once it knows the branch, and a WASM
         // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
         // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
@@ -2345,51 +2785,6 @@ pub(super) async fn stop_processor_branch_task(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "explicit checkpoint cadence captures the branch generation"
-    )
-)]
-pub(super) async fn checkpoint_all_processor_branches(
-    processor: impl Into<ModelName>,
-    instances: &ProcessorBranches,
-    purpose: ProcessorCheckpointPurpose,
-) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let processor = processor.into();
-    let states = instances.states();
-    for entry in states {
-        nervix_primitives::task::consume_budget().await;
-        // A released key's branch already stopped with its final state persisted.
-        let Some(task) = entry.live() else {
-            continue;
-        };
-        let (response, receiver) = oneshot::channel();
-        task.commands
-            .send(ProcessorBranchCommand::Checkpoint { purpose, response })
-            .await
-            .map_err(|_| {
-                OwnershipHandoffError::checkpoint(format!(
-                    "processor '{}' branch task is unavailable for checkpoint",
-                    processor.as_str()
-                ))
-            })?;
-        receiver.await.map_err(|_| {
-            OwnershipHandoffError::checkpoint(format!(
-                "processor '{}' branch task dropped its checkpoint response",
-                processor.as_str()
-            ))
-        })??;
-    }
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
-        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
-    Ok(PersistedRuntimeStateEntry {
-        lsm: instances.version(),
-        payload,
-    })
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
         reason = "ownership transfer checkpoints and detaches branch lifetimes"
     )
 )]
@@ -2417,6 +2812,9 @@ pub(super) async fn handoff_all_processor_branches(
                 });
                 continue;
             }
+            // A unit hands its branches over once no step runs, so a changing slot remains only
+            // when the runtime ended its step's task as it shut down, and the branch with it.
+            ProcessorBranchSlot::Changing => continue,
         };
         let (response, receiver) = oneshot::channel();
         stop_processor_branch_task(
@@ -2433,114 +2831,6 @@ pub(super) async fn handoff_all_processor_branches(
         }
     }
     handoffs
-}
-
-pub(super) async fn expire_processor_branches(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    now: Timestamp,
-    expiration_after: Duration,
-    instances: &mut ProcessorBranches,
-) {
-    let processor = ModelName::from(&template.owner.node.identifier);
-    for (key, entry) in instances.expire(now, expiration_after) {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "the branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_removed(
-                domain,
-                template.parametrizer.as_ref(),
-                &key,
-                Some(BranchEvictionReason::Ttl),
-            )
-        );
-        if let Some(task) = entry.live() {
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the eviction, reset or ownership transfer transition ends its exact retained \
-                 branch task lifetime",
-                stop_processor_branch_task(
-                    domain,
-                    processor.clone(),
-                    &key,
-                    task,
-                    ProcessorBranchStopMode::Evict,
-                    runtime.planned_task_stop()
-                )
-            )
-            .await;
-        }
-        if template.owner.node.kind == ModelKind::WindowProcessor
-            && let Err(error) = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the branch eviction withdraws its exact retained window placement",
-                runtime.release_evicted_window_state(domain, &processor, template.owner.unit, &key)
-            )
-        {
-            warn!(error = %format_args!("{error:#}"), "failed to release evicted window state");
-        }
-        debug!(
-            domain = domain.as_str(),
-            processor = processor.as_str(),
-            scope = %BranchScope::from(&key),
-            "expired processor branch task"
-        );
-    }
-}
-
-pub(super) async fn evict_processor_branches_to_capacity(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    max_branches: NonZeroUsize,
-    instances: &mut ProcessorBranches,
-) {
-    let processor = ModelName::from(&template.owner.node.identifier);
-    for (key, entry) in instances.evict_lru_to_capacity(max_branches) {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "the branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_removed(
-                domain,
-                template.parametrizer.as_ref(),
-                &key,
-                Some(BranchEvictionReason::Lru),
-            )
-        );
-        if let Some(task) = entry.live() {
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the eviction, reset or ownership transfer transition ends its exact retained \
-                 branch task lifetime",
-                stop_processor_branch_task(
-                    domain,
-                    processor.clone(),
-                    &key,
-                    task,
-                    ProcessorBranchStopMode::Evict,
-                    runtime.planned_task_stop()
-                )
-            )
-            .await;
-        }
-        if template.owner.node.kind == ModelKind::WindowProcessor
-            && let Err(error) = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the branch eviction withdraws its exact retained window placement",
-                runtime.release_evicted_window_state(domain, &processor, template.owner.unit, &key)
-            )
-        {
-            warn!(error = %format_args!("{error:#}"), "failed to release evicted window state");
-        }
-        debug!(
-            domain = domain.as_str(),
-            processor = processor.as_str(),
-            scope = %BranchScope::from(&key),
-            max_branches,
-            "evicted processor branch task by lru"
-        );
-    }
 }
 
 /// Destroys every branch of a processor the drop removes: each releases what it holds as done and

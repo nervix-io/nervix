@@ -55,6 +55,13 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    pub(in crate::runtime) async fn pause_wasm_state_reset_preparation_if_armed(
+        &self,
+        _domain: &DomainName,
+        _processor: &NodeRef,
+    ) {
+    }
+
     pub(in crate::runtime) async fn pause_materialized_row_release_if_armed(
         &self,
         _domain: &DomainName,

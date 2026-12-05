@@ -972,10 +972,11 @@ not base64 or on a certificate rustls does not take as a trust anchor, so the co
 `tls_ca_file` first, with the same parser and root store. A section it cannot parse is
 `TlsClientConfigError::ParseCaCertificate`, a certificate rustls refuses is `AddCaCertificate`, and
 a file without a certificate, which would trust no service, is `EmptyCaFile`, each beneath
-`InvalidSqsClientKey` naming `tls_ca_file`. The same parse runs offline when `CREATE SQS CLIENT`
-admits the client. The SDK signs each request with SigV4 for the configured endpoint before the
-connector resolves its host, so the signature, the `Host` header and the certificate check all name
-that host, whichever address accepted the connection. The SDK's default 3.1-second connect timeout,
+`InvalidSqsClientKey` naming `tls_ca_file`. The report retains the original parser or trust-store
+error by type without exposing certificate file contents. The same parse runs offline when
+`CREATE SQS CLIENT` admits the client. The SDK signs each request with SigV4 for the configured
+endpoint before the connector resolves its host, so the signature, the `Host` header and the
+certificate check all name that host, whichever address accepted the connection. The SDK's default 3.1-second connect timeout,
 and the operation and attempt timeouts `timeout_ms` sets for every request of both directions,
 include the lookup; a receive's start after the long poll of at most one second it asks the service
 to hold it for. The client names static credentials, with `session_token` where they are temporary ones, and its
@@ -996,14 +997,16 @@ the host runs once it has resumed, and keeps the queue's URL. A lookup that cann
 the queue exists, a lookup failure included, is the contract's `EntityVerificationError::Unavailable`,
 which the host shows as the instance's transient error and retries on its retry policy. A queue the
 service does not have is `EntityVerificationError::Missing`, which names it, whether the service
-answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ
-does, only with the JSON protocol's error type `QueueDoesNotExist`; a lookup the service denies is
-`EntityVerificationError::Refused`, and the host shows either as a misconfiguration. Any other
-failure to reach the service, including a certificate that does not name the configured host, is
+answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or the JSON
+error type `QueueDoesNotExist`, which the SDK reads from an ElasticMQ refusal. A lookup the service
+denies, including a refusal of the configured credentials, is `EntityVerificationError::Refused`.
+The host shows either failure as a misconfiguration. Any other failure to reach the service,
+including a certificate that does not name the configured host, is
 described by every cause of the driver's connection error, which describes the connection and never
 a record. An answer of the service itself is the typed `SqsAnswer`, which names the request and the
 service's code, such as `SQS ReceiveMessage failed: the queue service answered AccessDenied`, and
-never the service's message, which can repeat what the request carried. None of these failures
+never the service's message, which can repeat what the request carried. The original SDK failure
+is retained for diagnosis without rendering its raw service response. None of these failures
 rejects a record or acknowledges input. Both
 directions keep the SDK's own retries disabled, so the SDK makes each request once. The host owns
 retry scheduling for resume, read, acknowledgement and publish failures. A request that runs out of
@@ -1305,7 +1308,7 @@ declaration, including an empty set. Event names are observations, not Plexus op
 error strings.
 
 An ingestor with enumerable external partitions declares that capability and the typed native
-metadata field that carries its coordinate. Inherited branch construction consumes this
+metadata field that carries its coordinate. Parametrization for inherited partitions consumes this
 declaration; it cannot obtain a partition from an expression or manufacture an unobserved count.
 The control plane observes source topology and commits the coherent set, grouping and epoch
 before the host installs its connector plans. A connector executes that committed read set and
@@ -1547,6 +1550,10 @@ the connection and deadline contract.
 The host owns intake and retry scheduling. On emission it evaluates the planned `FIFO GROUP`,
 message attributes and envelope values and passes them with the record. The emitter validates
 those values against SQS limits, sends the selected request shape and reports per-record outcomes.
+In a batch answer, the first recognized result for each entry decides its outcome. Nervix settles
+confirmed or definitively refused records once and leaves the rest for the host to retry. A
+temporary failure names the affected entry and the service's code. Repeated results, unknown
+entries and omitted results have distinct diagnostics.
 The ingestor keeps the receipt handle SQS assigns to each received message. It uses that handle to
 delete an acknowledged message or to make a rejected message visible again.
 
@@ -1583,8 +1590,11 @@ are cleared. Cancellation is checked before and after the bounded file read. Adm
 refusal judges no credential and remains a retryable initialization failure, distinct from invalid
 configuration. Decoded seed bytes and temporary file bytes are cleared on drop. Reading preserves
 the filesystem's typed I/O cause without rendering the path; parsing
-preserves a value-free typed authentication cause. A broker's authentication refusal remains a
-typed connection failure. The cryptography chapter records the signing owner and its FIPS limits.
+preserves a value-free typed authentication cause. A server's refusal of the login, its
+`-ERR 'Authorization Violation'`, is the typed answer `NatsAnswer::LoginRefused` beneath the
+connection failure, a misconfiguration of every NATS entity; see [NATS server
+refusals](#nats-server-refusals). The cryptography chapter records the signing owner and its FIPS
+limits.
 The address's userinfo and query options belong to the driver and are masked in inspection. The
 NATS-specific declaration tests, generated grammar conformance and one-/three-node public
 declaration scenarios qualify these facts together.
@@ -1605,7 +1615,11 @@ and replay. A requested invalid field refuses its row through every route's erro
 visit borrows and parses the acknowledgement once, only if a requested stream field needs it;
 no metadata is persisted.
 Its connector looks the consumer up when an instance resumes, never creates it,
-and refuses a push consumer and one whose acknowledgement policy is not explicit. One pull request
+and refuses a push consumer and one whose acknowledgement policy is not explicit. That lookup is the
+instance's verification, so it performs no separate one: a stream or consumer JetStream does not
+have is `EntityVerificationError::Missing` naming it, a lookup the server refuses is `Refused`, a
+lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or policy is the
+setup's too. Each but `Unavailable` makes the resume a misconfiguration. One pull request
 at a time asks for at most the host's window, and at most the consumer's `MaxRequestBatch`, and
 waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
 the host stay within one window. Each delivery is settled individually: acknowledging sends `+ACK`
@@ -1627,8 +1641,13 @@ to JetStream. The scripted owner tests and one- and three-node JetStream scenari
 redelivery, suspension, the release deadline, missing entities and failover.
 
 A `NATS STREAM` emitter names an operator-provisioned stream and one literal publication subject.
-Resuming looks up the stream and reports the missing external entity if it is absent. Every record
-carries the expected-stream header; a subject the stream does not capture is rejected per record.
+Its `verify_entity` looks the stream up after each connection, and reports the missing external
+entity if it is absent. Every record carries the expected-stream header. The stream and the subject
+are the same for every record, so a publish no stream answers, because no stream captures the
+subject, and one JetStream refuses with error code 10060, because another stream captures it, are
+misconfigurations: the records stay pending, and the emitter looks its stream up again before it
+publishes more. A record larger than the stream's maximum message size (error code 10054) or the
+server's `max_payload` is a `destination_limit` rejection.
 `MESSAGE ID` writes `Nats-Msg-Id` from the host's once-evaluated envelope, so an uncertain retry
 keeps the same ID and JetStream can deduplicate it. The emitter bounds in-flight publishes by the
 ACK window and each PubAck by `ACK TIMEOUT`, settling confirmed records through the shared
@@ -2490,9 +2509,10 @@ publish, and the driver's poll never stops for it.
 
 ### MQTT ingestor connections
 
-An ingestor subscribes when its broker starts a new session, with Retain As Published set so that a
-delivered publish keeps the retain flag its publisher wrote. A resumed session keeps the
-subscription its broker already holds, with the options that created it.
+An ingestor instance subscribes at startup, even when its broker kept a persistent session. It
+reports ready after the broker grants the declared QoS. When that instance later reconnects to the
+same session, it reuses its confirmed subscription. The subscription sets Retain As Published so
+that a delivered publish keeps the retain flag its publisher wrote.
 
 Once an MQTT ingestor instance has established its subscription, a task the connector owns drives
 its connection until the connection ends or the ingestor drops it. The task is the only owner of the
@@ -2542,17 +2562,18 @@ also reports a misconfiguration. Each misconfiguration retries at the applicable
 Every MQTT subscription checks the successful `SUBACK` grant against its declared QoS before
 publishing readiness, including under `NO ACK`. A lower grant is
 `MqttTopicIngestorError::SubscriptionDowngraded`, carrying the requested and granted levels, beneath
-the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`; an empty
-persistent session retained after that refusal is not an accepted subscription. Both refusals
-retain the connector's `RetiringSubscription` phase. Before another
-subscription attempt, it runs the existing retirement exchange: clean CONNECT, UNSUBSCRIBE and
+the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`, even if the
+broker keeps an empty persistent session. On a fresh session, a refusal or downgrade leaves the
+connector in its `RetiringSubscription` phase. Before another subscription attempt, it runs the
+retirement exchange: clean CONNECT, UNSUBSCRIBE and
 DISCONNECT with session expiry zero, bounded by the client's connection budget. A failed or
 cancelled retirement keeps that phase, including across suspension. The phase also survives
 cancellation while connecting its replacement, until that connection reaches its subscription
-exchange; successful cleanup allows another attempt. The retirement helper carries the recurring execution contract because
-`resume` can retry it; teardown also uses it to release stopped inputs. A successfully retained
-session uses its original accepted grant and needs no new `SUBACK`; filter and QoS alterations
-retire it.
+exchange; successful cleanup allows another attempt. The retirement helper carries the recurring
+execution contract because `resume` can retry it, and teardown also uses it to release stopped
+inputs. If the broker refuses or downgrades a subscription on a resumed session, the ingestor keeps
+that session and its queued publishes and asks for a grant again on its next attempt. Filter and QoS
+alterations retire the session of the preceding subscription.
 
 After DNS, transport setup and CONNACK complete, the connector owns the fresh session's
 SUBSCRIBE/SUBACK exchange. `resume` borrows that exchange's wait: cancelling the caller preserves
@@ -3489,8 +3510,11 @@ milliseconds librdkafka holds refuses the emitter when it starts. In `MODE NO AC
 delivers it, and the client's own delivery bound applies.
 
 The NATS STREAM emitter awaits its `PubAck`s through the window: a `PubAck` confirms a record, a
-message above the server's `max_payload` or outside the named stream is refused for good, and any other ending of the wait
-leaves the record unresolved with the driver's typed cause. A client that does not take a record
+message above the server's `max_payload` or its stream's maximum message size is rejected for good
+as `destination_limit`, an answer that the emitter's setup prevents every message, because no
+stream or another stream captures its subject, and the server's notice that it refused the publish
+end the publish as a misconfiguration with the unanswered records pending, and any other ending of
+the wait leaves the record unresolved with the driver's typed cause. A client that does not take a record
 within `ACK TIMEOUT`, because its connection stopped draining what it queued, ends the publish
 through the window, so the retry resends none of the records JetStream confirmed before it.
 
@@ -4213,7 +4237,9 @@ scheduled, so a capped hint reads shorter there.
   not its start. Its `resume` connects the client, joins the queue group on the subject and flushes
   the subscription to the connection, and is ready once that local flush completes; `suspend` and
   `close` drop the subscription with its client. A read takes one message at a time, and a cancelled
-  read takes nothing. `acknowledge` and `reject` do nothing: the entity declares `NO ACK` alone,
+  read takes nothing. A login the server refuses fails the resume as a misconfiguration, and the
+  server's notice that it refused the subscription ends a read as one once every message received
+  before it was read; the instance subscribes again at the `MAX` of its retry cadence. `acknowledge` and `reject` do nothing: the entity declares `NO ACK` alone,
   `none` as its position class and its acknowledgement confirmation, and `BUFFER` and `DROP` as its
   quiesce modes, because Core NATS keeps no backlog, position or acknowledgement for a subscriber,
   so a message published while an instance reconnects never reaches it. The `NATS STREAM` ingestor
@@ -4221,9 +4247,11 @@ scheduled, so a capped hint reads shorter there.
   `resume` connects the client, looks the stream and the durable consumer up through the JetStream
   API, never creating either, refuses a push consumer and one whose acknowledgement policy is not
   explicit, and subscribes the inbox its pull requests deliver to. That lookup is the entity's
-  check, so the ingestor implements no `verify_entity`: a stream or a consumer that does not exist
-  fails the resume with its name beneath, which the host shows as the instance's transient error and
-  retries on the retry cadence. The ingestor settles each delivery on its own, declares
+  check, so the ingestor implements no `verify_entity`. A stream or a consumer that does not exist
+  fails the resume as a missing external entity, with its name beneath, a lookup the server refuses
+  as a refused one, and a consumer the ingestor cannot read as its own; the host shows each as the
+  instance's misconfiguration and resumes it at the `MAX` of the retry cadence. A lookup that learns
+  nothing is the instance's transient error. The ingestor settles each delivery on its own, declares
   `broker_redelivered` as its position class and `answered` as its acknowledgement confirmation,
   and declares `SUSPEND`, `BUFFER` and `DROP`. A stream keeps what it holds for its consumer while
   an instance reconnects, as long as the stream's retention and limits allow. [Entity
@@ -4234,29 +4262,41 @@ scheduled, so a capped hint reads shorter there.
   Both emitters implement `RecordEmitter`. `open` prepares the client's connection options and
   connects nothing: an entry it cannot read, a mounted credentials file included, is a configuration
   failure, and credential work the executor does not take an initialization failure. `resume`
-  connects the client when the emitter has none, and the default `suspend` keeps it, so the
-  background reconnection repairs a lost connection. The `NATS SUBJECT` emitter also reads
+  connects the client when the emitter has none, and a login the server refuses fails it as a
+  misconfiguration. The default `suspend` keeps the client, so the background reconnection repairs
+  a lost connection. The `NATS SUBJECT` emitter also reads
   `timeout_ms` in `open` and implements no `verify_entity`, since a subject is nothing an operator
   provisions. A write completes once the connection's local flush has drained the records it handed
   over, within `timeout_ms` when the client sets it, and `finish` flushes on their connection the
   records a cut-short write left with the client, as [Finishing an emitter](#finishing-an-emitter)
   describes. The client's refusal of a payload above the server's `max_payload` rejects its record
   as `destination_limit`, and a reply subject the publication rule refuses rejects its record. The
-  `NATS STREAM` emitter's `resume` also builds the JetStream context, whose requests and
+  server's notice that it refused a publish on the emitter's subject fails the next write as a
+  misconfiguration, so its records wait, as [NATS server refusals](#nats-server-refusals)
+  describes. The `NATS STREAM` emitter's `resume` also builds the JetStream context, whose requests and
   acknowledgements each wait at most `ACK TIMEOUT` and which keeps at most the ACK window's
-  publishes in flight, and looks the stream up within `ACK TIMEOUT`. That lookup is the entity's
-  check, so the emitter implements no `verify_entity`: a stream the server does not have fails the
-  resume, named as a missing external entity, and the host retries it on the transient schedule. A
-  write awaits each record's `PubAck` through the shared `ConfirmationWindow`, so `finish` answers
-  that nothing is held. A JetStream answer that refuses a publish carries the server's `err_code` as
-  `error.external_code`, and a message above `max_payload` or outside the named stream is rejected
-  for good.
+  publishes in flight. Its `verify_entity` looks the stream up within `ACK TIMEOUT` after each
+  connection, and again after a publish its setup prevented, never creating it. A stream the server
+  does not have is a missing external entity, and a lookup the server refuses a refused one, which
+  the host shows as the emitter's misconfiguration and retries at `MAX`; a lookup that learns nothing
+  leaves the stream unverified, which the host retries as transient. A write awaits each record's
+  `PubAck` through the shared `ConfirmationWindow`, so `finish` answers that nothing is held. A
+  JetStream answer that refuses a publish carries the server's `err_code` as `error.external_code`.
+  A message above the server's `max_payload`, or above its stream's maximum message size (10054),
+  is rejected for good as `destination_limit`. A publish no stream answers, or one another stream
+  captures (10060), is a misconfiguration: the records stay pending, and the emitter looks its
+  stream up again before it publishes more.
 
-  The NATS vocabulary declares no table of the server's answers, so none of them is a
-  misconfiguration: every failure of a connection, a lookup, a read, a settlement or a write is
-  transient, an authorization violation and a missing stream or consumer included. Only what an
-  entity cannot read when it opens is a misconfiguration: an emitter's configuration and a
-  `NATS STREAM` ingestor's `timeout_ms`.
+  The NATS vocabulary declares each entity's table of its server's answers, which the capability
+  matrix shows as its `External outcomes`. A refused login (`Authorization Violation`) is a
+  misconfiguration of all four entities, and so is the server's notice that it refused a publish or
+  a subscription (`Permissions Violation for …`) of each entity that publishes or subscribes. A
+  stream (10059) or consumer (10014) JetStream does not have is a misconfiguration of the
+  `NATS STREAM` entities that look it up, and a publish no stream answers, or one another stream
+  captures (10060), of the `NATS STREAM` emitter. A message above the server's `max_payload`, or
+  above its stream's maximum (10054), is a record rejection. Every other failure of a connection, a
+  lookup, a read, a settlement or a write is transient. What an entity cannot read when it opens is
+  a misconfiguration too: an emitter's configuration and a `NATS STREAM` ingestor's `timeout_ms`.
 - **Syslog stream listener.** Each accepted TCP or TLS connection has one task that owns its frame
   buffer and reads into it directly, at most the node's `syslog-read-chunk-bytes` per read and never
   beyond the connection's frame bound of `max_message_size` plus the eleven bytes of the longest octet count and its
@@ -4355,12 +4395,18 @@ scheduled, so a capped hint reads shorter there.
   OpenDAL error across Iceberg's storage interface.
 
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
-  store's permission, signing credential or configuration failure as misconfiguration. The
+  store's permission, signing credential or configuration answer as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store and a
-  store that reaches its deadline use the transient class. The emitter keeps the typed driver
-  cause beneath its report and leaves the retry schedule to the host. A commit failure applies
-  to the staged work it covers. It has no per-record rejection.
+  with the response diagnostics still attached. A commit conflict, an unavailable store and every
+  answer the declaration does not name use the transient class. The entity declares
+  `ExternalAnswers::WholeOperation`: every answer judges a table check or a commit as a whole, so
+  a commit failure applies to the staged work it covers and no answer rejects a record. Only an
+  answer the declaration names carries an external code. A failure the drivers name only
+  `Unexpected` carries none and is transient: a request that got no answer, one past its
+  deadline, a server error whose status the drivers do not keep, or an answer they could not read.
+  A storage configuration OpenDAL refuses before it sends a request carries none either, and is a
+  misconfiguration. The emitter keeps the typed driver cause beneath its report and leaves the
+  retry schedule to the host.
 
   The emitter stages its writes and commits them later through the staged-commit hooks of the
   shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
@@ -4419,12 +4465,14 @@ scheduled, so a capped hint reads shorter there.
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
   with no protocol maximum and no batch transformation, `VALUES` as its body, no headers,
-  envelope, `PROPERTIES`, events or external code, one buffer, the rows staged on disk until a
-  commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what fills it, and three
-  waits: catalog requests, which nothing bounds, and the object store's metadata operations and its
-  reads, writes, lists, copies and deletes, which the storage client's `timeout_ms` bounds, 60 and
-  10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg) defines the public
-  behavior and the external commit and duplicate limits.
+  envelope, `PROPERTIES` or events, an external code, which is the catalog's HTTP status, an OAuth
+  error code of the catalog's token endpoint or the name the catalog library, the object store or
+  its request signer gives a failure, with the outcome it declares for each, one buffer, the rows
+  staged on disk until a commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what
+  fills it, and three waits: catalog requests, which nothing bounds, and the object store's
+  metadata operations and its reads, writes, lists, copies and deletes, which the storage client's
+  `timeout_ms` bounds, 60 and 10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg)
+  defines the public behavior and the external commit and duplicate limits.
 - **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
   in one crate. The three share no connection. They share the owner that opens every connection of a
   client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the
@@ -5078,16 +5126,20 @@ affected work.
 
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
-reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-a SQLSTATE or a Prometheus `errorType`, a class of named codes that every code beginning with it
-belongs to, such as SQLSTATE class `23`, which a code the entity declares on its own row precedes,
-the name an entity gives a failure that carries no code, such as a WebSocket client's
-`TLS failure`, or identified text where a driver provides only text, as AMQP does for a message
-above RabbitMQ's `max_message_size`. A row may also name a code together with identified text,
-matched in any letter case, where one code covers refusals that only the answer's text tells
-apart, as SQS's `InvalidParameterValue` names a message's body, attributes or group; a row naming
-the code alone, or its class, covers every answer of that code whatever its text. The capability
-matrix projects these mappings as `External outcomes`. The connector classifies the answer where it still has the
+reads, and an ingestor as its `EXTERNAL_OUTCOMES`. An emitter whose outside system answers with no
+code an error route could read, such as Core NATS, declares its outcomes as its own
+`EXTERNAL_OUTCOMES` instead and keeps no external code; the declaration checks at compile time that
+an emitter declares its outcomes in one place. `EmitterEntityKind::external_outcomes` and
+`IngestorEntityKind::external_outcomes` read them wherever they are declared. A row maps a numeric
+status, a named code such as a SQLSTATE or a Prometheus `errorType`, a class of named codes that
+every code beginning with it belongs to, such as SQLSTATE class `23`, which a code the entity
+declares on its own row precedes, the name an entity gives a failure that carries no code, such as
+a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
+does for a message above RabbitMQ's `max_message_size`. A row may also name a code together with
+identified text, matched in any letter case, where one code covers refusals that only the answer's
+text tells apart, as SQS's `InvalidParameterValue` names a message's body, attributes or group; a
+row naming the code alone, or its class, covers every answer of that code whatever its text. The
+capability matrix projects these mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
 An entity whose transport carries no answer at all declares `ExternalAnswers::None` as its
@@ -5096,8 +5148,37 @@ Such an entity has nothing to classify, so it declares no outcome and no externa
 declaration checks when it compiles. Every failed send or receive is transient, no record is
 rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
 it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm. Every other entity keeps the default,
-`ExternalAnswers::Classified`.
+table that a lookup could confirm.
+
+An entity whose outside system answers, but whose every answer judges a whole operation, never a
+single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
+they name, none of them a record rejection, which its declaration checks when it compiles, and
+every answer they do not name is transient. The capability matrix states it in the same `External
+outcomes` row, after the declared outcomes. `ICEBERG TABLE` declares it: the catalog answers a table
+check or a commit, and the object store a file operation of a commit, so each answer applies to
+every row the operation covers. Every other entity keeps the default, `ExternalAnswers::Classified`.
+
+### NATS server refusals
+
+A NATS server refuses a client's login with `-ERR 'Authorization Violation'` before the client is
+connected, which the driver reports as a typed connection failure. A logged-in client's publish or
+subscription on a subject its user may not use gets no answer of its own: the server drops the
+message, or ignores the subscription, and sends a separate `-ERR` notice naming the subject, which
+the driver hands to its event callback on a task of its own and gives no code. The NATS outcomes
+therefore declare the refused login by the protocol's name and each notice by the text it begins
+with, `Permissions Violation for Publish to` or `Permissions Violation for Subscription to`, as
+misconfigurations of each entity that publishes or subscribes that way.
+
+Each NATS entity's client leaves every notice the entity declares a misconfiguration in a watch the
+entity owns (`NatsRefusals` and `NatsRefusalWatch` in the connector's `answer` module). The entity's
+next step that waits on its server, or checks before it sends, ends on it: a `NATS SUBJECT`
+ingestor's read, which then lets its subscription go; a `NATS STREAM` ingestor's consumer lookup,
+pull or settlement; a `NATS STREAM` emitter's stream lookup, as refused access, and each record's
+`PubAck`, which the refusal answers before `ACK TIMEOUT`. A `NATS SUBJECT` emitter checks before
+each core write and once its flush completed. A core publish has no answer to wait for, so the
+records of a write flushed before its refusal arrived count as delivered, as every flushed core
+write's do, and the next write is the first the emitter holds. A misconfigured `NATS STREAM` emitter
+looks its stream up again before it publishes more.
 
 ### Verification of provisioned entities
 
@@ -5122,8 +5203,9 @@ applies to the work it holds.
 An ingestor or an emitter whose `resume` is itself the lookup performs no separate one, and keeps
 the same typed cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer
 there, which the broker answers with the missing queue or the refused access. A `NATS STREAM`
-ingestor looks its stream and consumer up there, and a `NATS STREAM` emitter its stream. Neither
-reports a missing one as a misconfiguration, so the host retries it on the transient schedule.
+ingestor looks its stream and consumer up there, and the host shows a missing one, a lookup the
+server refuses and a consumer the ingestor cannot read as a misconfiguration, as for any other
+check. A `NATS STREAM` emitter looks its stream up in a `verify_entity` of its own.
 
 If a write reports that an entity disappeared, the connector retains a typed
 `MissingExternalEntity` cause in the failure report. The next attempt runs through readiness
@@ -5138,7 +5220,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | --- | --- | --- |
 | `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
 | `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
-| `NATS STREAM` | The ingestor reads its durable pull consumer, including its stream and pull configuration. The emitter reads its destination stream. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
+| `NATS STREAM` | The ingestor's resume reads its durable pull consumer, including its stream and pull configuration, and performs no separate lookup. The emitter reads its destination stream after each connection, and again after an answer that no stream of its takes its subject. A lookup the server refuses is refused access. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
