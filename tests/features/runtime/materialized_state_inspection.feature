@@ -345,10 +345,13 @@ Feature: Bounded typed materialized relay inspection
     Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
     # Each record carries its 1 MiB message. A page another node reads sets aside, for every row
     # it selects, what encoding that row into the page's container adds, by the container
-    # encoder's own charges. With 8 MiB left on the relay's owner, every other node's reads return
-    # two rows a page, each page ending where the next row no longer fits, and the rest follow on
-    # the next pages.
-    When bulk memory on the owner of the last read relay keeps only "8388608" bytes free
+    # encoder's own charges: a column section of n such rows holds their projection, the IPC
+    # writer's growing copy of the body, which holds up to three times the body while it moves,
+    # and the section itself, about 5 MiB for each row, and the container then copies the
+    # section. With 12 MiB left on the relay's owner, every other node's reads return two rows a
+    # page, each page ending where the third row no longer fits, and the rest follow on the next
+    # pages.
+    When bulk memory on the owner of the last read relay keeps only "12582912" bytes free
     Then a client of every other node reads relay "events" materialized state at the default limit in more than one page with unchanged complete counts
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds

@@ -44,7 +44,7 @@ use arrow_array::{
     },
     make_array, new_empty_array,
 };
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     TimeUnit as ArrowTimeUnit,
@@ -86,6 +86,7 @@ use simd_json::{BorrowedValue, KnownKey, prelude::*};
 use thiserror::Error;
 
 mod arrow_body;
+mod representation_memory;
 #[cfg(test)]
 mod arrow_body_properties;
 mod batch_container;
@@ -105,7 +106,14 @@ mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-pub(crate) use arrow_body::ArrowBodyError;
+pub(crate) use arrow_body::{ArrowBodyError, SectionDecoding, SectionEncoding};
+pub(crate) use representation_memory::{
+    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, RemoteFootprint,
+    RowsLayout, alignment_padding, grown_text_capacity, inline_conversion_bound,
+    json_string_length,
+};
+#[cfg(test)]
+pub(crate) use arrow_body::write_ipc_stream;
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
@@ -1285,6 +1293,7 @@ impl fmt::Display for PayloadLimitExceeded {
     }
 }
 
+
 /// The bytes a batch's columns actually hold.
 ///
 /// Every relay size limit is written in these terms: `MAX BATCH SIZE`, the relay metrics, and the
@@ -1349,6 +1358,33 @@ impl RuntimeRecordBatch {
         expected_schema: StdArc<ArrowSchema>,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
     ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        Self::gather_rows(expected_schema, rows, None)
+    }
+
+    /// Projects `rows` as [`Self::from_rows`] does, into arrays allocated at exactly the sizes
+    /// `layout` counted for these rows, so the projection holds no more than the layout's charge
+    /// names.
+    pub(crate) fn from_rows_in_layout<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: &RowsLayout,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let counted: u64 = rows.len().arch_into();
+        debug_assert_eq!(
+            layout.rows(),
+            counted,
+            "a projection's layout counts the rows it projects"
+        );
+        Self::gather_rows(expected_schema, rows, Some(layout))
+    }
+
+    /// Gathers `rows` into one batch, each array sized for every row as it is, or exactly as
+    /// `layout` counted them.
+    fn gather_rows<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: Option<&RowsLayout>,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
         let row_count = rows.len();
         if row_count == 0 {
             let columns = expected_schema
@@ -1405,23 +1441,28 @@ impl RuntimeRecordBatch {
             }
         }
 
-        let columns = (0..expected_schema.fields().len())
-            .map(|column| {
-                let source_data = sources
-                    .iter()
-                    .map(|source| source.batch.column(column).to_data())
-                    .collect::<Vec<_>>();
-                let mut output =
-                    MutableArrayData::new(source_data.iter().collect(), false, row_count);
-                for (source, row) in &selections {
-                    let end = row
-                        .checked_add(1)
-                        .verified("the selection names a row of a batch held in memory");
-                    output.extend(*source, *row, end);
-                }
-                make_array(output.freeze())
-            })
-            .collect::<Vec<_>>();
+        let mut columns = Vec::with_capacity(expected_schema.fields().len());
+        for column in 0..expected_schema.fields().len() {
+            let capacities = match layout {
+                Some(layout) => layout
+                    .capacities(column)
+                    .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
+                None => Capacities::Array(row_count),
+            };
+            let source_data = sources
+                .iter()
+                .map(|source| source.batch.column(column).to_data())
+                .collect::<Vec<_>>();
+            let mut output =
+                MutableArrayData::with_capacities(source_data.iter().collect(), false, capacities);
+            for (source, row) in &selections {
+                let end = row
+                    .checked_add(1)
+                    .verified("the selection names a row of a batch held in memory");
+                output.extend(*source, *row, end);
+            }
+            columns.push(make_array(output.freeze()));
+        }
         let batch = if columns.is_empty() {
             RecordBatch::try_new_with_options(
                 expected_schema.clone(),
@@ -2471,6 +2512,10 @@ pub enum RuntimeSchemaError {
         code: nervix_vm::ErrorCode,
         span: nervix_vm::program::Span,
     },
+    #[error("Arrow type {data_type} is not a type Nervix carries")]
+    UnsupportedLayout { data_type: ArrowDataType },
+    #[error("a projection's buffers are past what u64 counts")]
+    LayoutUnaddressable,
     #[error("Arrow batch row {row} is outside batch with {rows} rows")]
     RowOutOfBounds { row: usize, rows: usize },
     #[error("Arrow column index {column} is outside collection with {columns} columns")]

@@ -67,6 +67,7 @@ pub mod licensing;
 pub mod memory_pressure;
 pub mod metrics;
 pub(crate) mod registry;
+mod std_collection_memory;
 pub mod resource;
 pub(crate) mod resource_interconnect;
 pub mod runtime;

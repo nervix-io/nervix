@@ -685,7 +685,13 @@ impl SessionServiceImpl {
         let request = &request;
         let filter = &filter;
         let executor = self.inner.runtime.inspection_executor();
-        let share = reply.initial_share(executor, request.max_rows, request.max_bytes);
+        let share = self.inner.runtime.materialized_page_share(
+            &request.domain,
+            &request.relay,
+            reply,
+            request.max_rows,
+            request.max_bytes,
+        );
         let captured = within_owner_page_shares(executor, share, |page_executor| async move {
             self.native_materialized_capture_with(&page_executor, request, catalog, filter, reply)
                 .await
@@ -885,7 +891,13 @@ impl SessionServiceImpl {
         let reply = MaterializedPageReply::Remote {
             descriptor: crate::runtime::PageReply::descriptor_share(executor),
         };
-        let share = reply.initial_share(executor, request.max_rows, max_bytes);
+        let share = self.inner.runtime.materialized_page_share(
+            &request.domain,
+            &request.relay,
+            reply,
+            request.max_rows,
+            max_bytes,
+        );
         let request = &request;
         let filter = &filter;
         let answered = timeout(

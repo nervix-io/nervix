@@ -270,9 +270,10 @@ async fn an_owned_container_decodes_within_the_scratch_charged_with_it() {
         .reserve(
             MemoryClass::Bulk,
             length
-                .checked_add(RestoredMaterializedSnapshot::decode_scratch_bound(
-                    &executor, length,
-                ))
+                .checked_add(
+                    RestoredMaterializedSnapshot::decode_scratch_bound(&executor, &schema, length)
+                        .assured("a bounded container's scratch fits u64"),
+                )
                 .assured("a bounded container and its scratch fit u64"),
         )
         .await
@@ -322,10 +323,10 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         groups: 0,
     };
     let charge = executor
-        .reserve(MemoryClass::Bulk, limit)
+        .reserve(MemoryClass::Bulk, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
-    let input = encode_rkyv_within(&executor, expected.clone(), limit, charge)
+    let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes");
     let input_bytes: u64 = input.len().arch_into();
@@ -359,15 +360,16 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     drop(occupied);
 
     let charge = executor
-        .reserve(MemoryClass::Bulk, limit)
+        .reserve(MemoryClass::Bulk, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
-    let input = encode_rkyv_within(&executor, expected.clone(), limit, charge)
+    let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes after contention ends");
-    let decoded = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
+    let (decoded, scratch) = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
         .await
         .assured("the complete header remains readable once bulk room is available");
+    drop(scratch);
     assert_eq!(decoded, expected);
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
@@ -756,9 +758,12 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     .reserve(
                         MemoryClass::Bulk,
                         length
-                            .checked_add(RestoredMaterializedSnapshot::decode_scratch_bound(
-                                &executor, length,
-                            ))
+                            .checked_add(
+                                RestoredMaterializedSnapshot::decode_scratch_bound(
+                                    &executor, &batch.schema(), length,
+                                )
+                                .assured("a bounded container's scratch fits u64"),
+                            )
                             .assured("a bounded container and its scratch fit u64"),
                     )
                     .await
@@ -837,10 +842,9 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
         .encode_resident_container(&executor)
         .await
         .assured("a bounded generation encodes");
-    let container_bytes: u64 = container.bytes.len().arch_into();
     let need = container
         .layout
-        .relay_opening(&executor, container_bytes)
+        .relay_opening(&executor, &schema)
         .assured("the layout is within the node's bounds")
         .need()
         .assured("the opening's parts add up within u64");
@@ -909,7 +913,7 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
     assert!(
         kept > 0 && kept < need,
         "the snapshot keeps its rows' share of the {need} admitted bytes and the received \
-         {container_bytes}-byte container went back, found {kept}"
+         container went back, found {kept}"
     );
     drop(restored);
     assert_eq!(
@@ -1334,4 +1338,128 @@ async fn a_corrupted_transfer_is_refused_before_anything_reads_it() {
     }
 
     assert!(writer.finish([0; 32]).await.is_err());
+}
+
+/// A container of one small record sets aside what encoding that record takes. Its identity
+/// section is a few dozen bytes and its columns a few hundred, so the plan of its encoding stays
+/// far below one identity record bound instead of setting aside three of them for the job that
+/// seals the record's identity.
+#[test]
+fn a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = indexed_records(1, |_| "north".to_string());
+    let schema = records[0].row.arrow_schema();
+    let plan = ResidentEncodingPlan::new(&executor, &schema)
+        .assured("the plan of a container of a small schema is counted")
+        .with(&records[0])
+        .assured("one small record fits a container");
+    let need = plan.need().assured("a one-record plan's need fits u64");
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        need < record_bound,
+        "a one-record container sets aside {need} bytes, past one identity record bound of \
+         {record_bound}"
+    );
+}
+
+/// Sealing a group's columns charges at least what gathering its rows allocates. A hundred
+/// records that each arrived in a batch of their own make the gather build every column from a
+/// hundred sources, and every source costs the gather its own working memory beside the rows'
+/// bytes, so a charge that counts only the rows' payload falls short of it.
+#[test]
+fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_allocates() {
+    let records = (0..1000)
+        .map(|index| MaterializedGenerationRecord {
+            branch: Some(tenant_branch(&format!("tenant-{index}"))),
+            row: test_runtime_row([
+                (
+                    "tenant".to_string(),
+                    RuntimeValue::String(format!("tenant-{index}")),
+                ),
+                ("value".to_string(), RuntimeValue::I64(test_index(index))),
+                ("message".to_string(), RuntimeValue::String("m".repeat(16))),
+            ]),
+        })
+        .collect::<Vec<_>>();
+    let schema = records[0].row.arrow_schema();
+    let mut layout = RowsLayout::new(&schema).assured("a test schema has a layout");
+    for record in &records {
+        layout.add(&record.row).assured("a row of the schema is counted");
+    }
+    let framing = container_memory::empty_section_length(&schema)
+        .assured("an empty section of a test schema encodes");
+    let charge =
+        container_memory::column_encoding(&layout, framing).assured("a test group's charge fits");
+    let (gathered, projected) = alloc_count::alloc_count!({
+        RuntimeRecordBatch::from_rows_in_layout(
+            StdArc::clone(&schema),
+            records.iter().map(|record| &record.row),
+            &layout,
+        )
+        .assured("rows of one schema gather")
+    });
+    assert_eq!(projected.batch().num_rows(), records.len(), "every row is gathered");
+    let allocated = u64::try_from(gathered.bytes_allocated + gathered.bytes_reallocated)
+        .assured("a test gather's allocations fit u64");
+    assert!(
+        charge.projection >= allocated,
+        "the projection is charged {} bytes while gathering the rows allocates {allocated}",
+        charge.projection
+    );
+}
+
+/// Opening a container of one record whose column holds a mebibyte sets aside what decoding it
+/// takes: the decoded columns keep about the section's bytes, and decoding a section borrows
+/// about as much again, so the opening stays within three times the container rather than
+/// counting each section's bytes twice for what it keeps and twice again for its decoding.
+#[nervix_primitives::test]
+async fn opening_a_container_sets_aside_less_than_three_times_its_bytes() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = vec![MaterializedGenerationRecord {
+        branch: Some(tenant_branch("north")),
+        row: test_runtime_row([(
+            "payload".to_string(),
+            RuntimeValue::String("p".repeat(1024 * 1024)),
+        )]),
+    }];
+    let schema = records[0].row.arrow_schema();
+    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+        .encode_resident_container(&executor)
+        .await
+        .assured("one record of a mebibyte encodes");
+    let length = u64::try_from(container.bytes.len()).assured("a container's length fits u64");
+    let need = container
+        .layout
+        .relay_opening(&executor, &schema)
+        .and_then(|opening| opening.need())
+        .assured("the opening of a valid layout is named");
+    assert!(
+        need < length * 3,
+        "opening a container of {length} bytes sets aside {need} bytes"
+    );
+}
+
+/// Opening a container of one small record sets aside what its small sections take to decode,
+/// not one identity record bound for decoding a record section of a few dozen bytes.
+#[nervix_primitives::test]
+async fn opening_a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = indexed_records(1, |_| "north".to_string());
+    let schema = records[0].row.arrow_schema();
+    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+        .encode_resident_container(&executor)
+        .await
+        .assured("one small record encodes");
+    let length = u64::try_from(container.bytes.len()).assured("a container's length fits u64");
+    let need = container
+        .layout
+        .relay_opening(&executor, &schema)
+        .and_then(|opening| opening.need())
+        .assured("the opening of a valid layout is named");
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        need < record_bound,
+        "opening a container of {length} bytes sets aside {need} bytes, past one identity record \
+         bound of {record_bound}"
+    );
 }

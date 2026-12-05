@@ -2619,8 +2619,10 @@ impl Runtime {
                 let length: u64 = snapshot.payload.len().arch_into();
                 let working = RestoredMaterializedSnapshot::decode_scratch_bound(
                     &self.inner.executor,
+                    schema,
                     length,
-                );
+                )
+                .change_context(RuntimePersistenceError::StorageAdmission)?;
                 let held = self
                     .inner
                     .executor
