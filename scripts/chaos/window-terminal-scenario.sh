@@ -187,8 +187,10 @@ window_terminal_restart() {
     local owner
     owner="$(window_terminal_owner "${window_terminal_domain}" 'WINDOW PROCESSOR terminal_window' \
         "${case_dir}/restart-owner.txt")" || window_terminal_fail observation 'could not read the window owner'
+    # A node named node-N runs in the Compose service nervix-N.
+    local host="nervix-${owner#node-}"
     mkdir -p "${case_dir}/restart"
-    node_fault_stop "${case_dir}/restart" "${owner}" "${window_terminal_restart_seconds}" "" ""
+    node_fault_stop "${case_dir}/restart" "${host}" "${window_terminal_restart_seconds}" "" ""
     node_fault_check_events "${case_dir}/restart"
 }
 
