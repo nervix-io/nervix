@@ -116,3 +116,15 @@ async fn clickhouse_grants_insert(world: &mut ScenarioWorld, user: String) {
     let table = prepared_table(world);
     execute(world, format!("GRANT INSERT ON {table} TO {user}")).await;
 }
+
+/// ClickHouse's answer to an emitter's `EXISTS TABLE` lookup that finds its table, as a scripted
+/// receiver writes it: a `RowBinaryWithNamesAndTypes` body of one `UInt8` column `result` holding
+/// `1`, captured from the ClickHouse server the scenarios run. A scenario names it as the
+/// placeholder `clickhouse_table_exists_answer`, so a feature table carries no escapes.
+#[given("a scripted ClickHouse server answers that a table exists")]
+async fn scripted_clickhouse_answers_that_a_table_exists(world: &mut ScenarioWorld) {
+    world.placeholders.insert(
+        "clickhouse_table_exists_answer".to_string(),
+        r"raw HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n\x01\x06result\x05UInt8\x01".to_string(),
+    );
+}

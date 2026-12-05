@@ -9,6 +9,7 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" answers unscripted requests with "respond 200"
     # A ClickHouse emitter verifies its table with EXISTS TABLE before it writes. The receiver
     # answers those lookups by their target, at once, and the counts below leave them out.
+    And a scripted ClickHouse server answers that a table exists
     And HTTP receiver "destination" answers requests for "<lookup_target>" with "<lookup_answer>"
     And a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -119,8 +120,8 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 2 requests awaiting a response
 
     Examples:
-      | nodes | connector  | entity           | config                                                             | target                                         | encoding                                                                  | lookup_target | lookup_answer |
-      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              |  /never-requested                         | respond 404 |
-      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              |  /never-requested                         | respond 404 |
-      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB |  /?default_format=RowBinaryWithNamesAndTypes | raw HTTP/1.1 200 OK\\r\\nContent-Length: 15\\r\\n\\r\\n\\x01\\x06result\\x05UInt8\\x01 |
-      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB |  /?default_format=RowBinaryWithNamesAndTypes | raw HTTP/1.1 200 OK\\r\\nContent-Length: 15\\r\\n\\r\\n\\x01\\x06result\\x05UInt8\\x01 |
+      | nodes | connector  | entity           | config                                                             | target                                         | encoding                                                                  | lookup_target                               | lookup_answer                      |
+      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |
+      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |
+      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} |
+      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} |
