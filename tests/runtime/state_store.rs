@@ -633,7 +633,7 @@ fn checkpoint_header_decodes_from_unaligned_storage() {
     assert_eq!(decoded, expected);
 }
 
-/// Guest checkpoints and replica installations go through the store's storage workers and
+/// Guest checkpoints and replica installations run as ordinary blocking calls of the store and
 /// return only once a synchronization covered them. A replica installation hands back the
 /// checkpoint it wrote, and refuses one that is not newer than the checkpoint already stored for
 /// that generation.

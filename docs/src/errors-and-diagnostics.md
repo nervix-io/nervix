@@ -70,7 +70,8 @@ NATS authentication retains the maintained NKey codec's typed refusal beneath th
 length, encoding, user-kind or checksum context, including the original base32 decoding source.
 User-kind validation precedes the checksum, preserving the refusal when both are invalid.
 Credentials parsing retains the driver's typed missing/incomplete-section cause. Neither chain
-renders the JWT or seed. Signing, filesystem admission and retryable no-work refusals keep their
+renders the JWT or seed. Signing, the credentials file's memory admission and blocking read, and
+retryable no-work refusals keep their
 existing owners and outcomes; the [Connector Contract](connector-contract.md) owns preparation.
 
 NATS stream metadata is decoded where a program requests it. A malformed acknowledgement
@@ -1831,7 +1832,9 @@ fields becoming typed nulls. `REQUIRED SKIP` drops that message; `REQUIRED WAIT`
 in memory, applies backpressure, and restarts resolution from the first dependency after progress.
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
-ready. A transport failure or an executed remote failure does not become absence.
+ready. A transport failure or an executed remote failure does not become absence. A remote read
+has no deadline of its own: a busy owner delays the message rather than failing it. When the
+interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner

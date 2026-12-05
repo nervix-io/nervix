@@ -687,10 +687,12 @@ A refused byte-stream opening carries the same four operation classes in the fix
 diagnostic remains the bounded error body. Request decoding, execution admission, I/O and encoding
 failures carry no operation class, so their status or display text cannot turn them into ordinary
 state absence. Successful stream framing, content length and quotas are unchanged. This response-header contract is part of the current wire fingerprint. A changed snapshot
-precondition retains its distinct `412` refusal and the original opening deadline. If a fresh
-description has not published a replacement revision, the materialized dependency remains not ready
-and follows its declared wait, skip or default policy; a newly published revision is fetched within
-that same opening budget.
+precondition retains its distinct `412` refusal, and the requester describes the owner again. If
+that description names no replacement revision, the materialized dependency remains not ready and
+follows its declared wait, skip or default policy; a newly published revision is opened in turn,
+for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
+of its own: each waits for the owner for as long as the owner lives
+([Liveness And Deadlines](#liveness-and-deadlines)).
 
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let
@@ -2459,7 +2461,8 @@ placement that the request names supplies its schema fingerprint.
 
 Sealing a newer materialized generation may replace a description before its bulk fetch opens.
 The producer then returns a typed precondition refusal (HTTP 412). The requester re-describes and
-opens the replacement within the first opening attempt's original absolute deadline. This is
+opens the replacement, again each time the producer replaces it, and each step waits for as long as
+the owner lives. This is
 neither an absent dependency nor a general execution failure: `REQUIRED WAIT`, `REQUIRED SKIP`
 and defaults still apply to the state actually read. Other refusals and transport, length, digest
 or decoding failures remain errors. An opened stream retains its exact artifact as before; the
