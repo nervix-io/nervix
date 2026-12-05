@@ -704,6 +704,7 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsSubjectPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsPublishSubjectName::DECLARATION),
@@ -743,6 +744,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsStreamPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),

@@ -1741,13 +1741,17 @@ it holds the sending owner's permit, and two nodes swapping at once must not wai
 
 The receiver decides admission before it hands the batch to the runtime consumers of the relay, and
 it hands the batch to the consumers that run on the node at that moment. An owner routes an attached
-batch to a node because its schedule places an attached consumer of the relay there. That consumer
-can leave the node after the owner routed the batch: a forced recovery moves every runtime node off
-a node that application health or gossip judged unavailable, including one that is still running,
-and the node stops the moved consumer when it applies the published schedule. The gap between
-admission and dispatch can be long: the receiver sends the terminal admission outcome to the owner
-before it dispatches the batch, and that send waits, and is sent again, until it reaches the owner
-or membership removes the owner.
+batch to a node because its schedule places an attached consumer of the relay there. During a
+partition transition, a unit retained only to hold old branch state takes no new input and is not
+a remote consumer route. A retained single unit does not become a whole-relay destination for the
+new partition units.
+
+A consumer can leave the node after the owner routed the batch: a forced recovery moves every
+runtime node off a node that application health or gossip judged unavailable, including one that is
+still running. The node stops the moved consumer when it applies the published schedule. The gap
+between admission and dispatch can be long: the receiver sends the terminal admission outcome to
+the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
+the owner or membership removes the owner.
 
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not

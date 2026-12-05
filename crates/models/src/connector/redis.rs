@@ -432,6 +432,7 @@ impl EmitterDeclaration for RedisPubSubEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RedisPubSubPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(CHANNEL_LOCATOR),
         options: &[],
         envelope: &[],

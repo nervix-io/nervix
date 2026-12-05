@@ -175,7 +175,7 @@ Feature: An emitter's error route reads the source row its route built the recor
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM orders
         TO syslog_down
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         SET facility = 1 AS U8,
             severity = 3 AS U8,

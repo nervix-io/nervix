@@ -11,7 +11,9 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{EmitterBatchLegality, EmitterPublishingModeKind, GeneralErrorPolicy};
+use nervix_models::{
+    EmitterBatchLegality, EmitterPublishingModeKind, GeneralErrorPolicy, LostInFlightAction,
+};
 
 use super::{
     CreateSignals, RequestSender,
@@ -30,7 +32,7 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
             <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
                 <button type="button" data-mode=mode.kind.label() class:active=move || signals.emitter.get().destination.publication.kind == Some(mode.kind)
                     disabled=move || pending() || !signals.emitter.get().destination.publication_allowed(mode.kind)
-                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.kind = Some(mode.kind)); signals.edit(); }>{mode.kind.label()}</button>
+                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.select_publishing(mode.kind)); signals.edit(); }>{mode.kind.label()}</button>
             } />
         </fieldset>
         <Show when=move || matches!(signals.emitter.get().destination.publication.kind, Some(EmitterPublishingModeKind::ClientAck | EmitterPublishingModeKind::BrokerAck)) fallback=|| ()>
@@ -48,6 +50,16 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
         <EmitterText label="Retry backoff" class_name="create-emitter-retry-backoff" signals=signals read=|draft| draft.destination.publication.retry_backoff.clone() write=|draft, value| draft.destination.publication.retry_backoff = value />
         <EmitterText label="Maximum retry backoff" class_name="create-emitter-retry-max" signals=signals read=|draft| draft.destination.publication.retry_max.clone() write=|draft, value| draft.destination.publication.retry_max = value />
         <EmitterText label="Give up after (empty: retry without a limit)" class_name="create-emitter-give-up-after" signals=signals read=|draft| draft.destination.publication.give_up_after.clone() write=|draft, value| draft.destination.publication.give_up_after = value />
+        <Show when=move || signals.emitter.get().destination.lost_in_flight_offered() fallback=|| ()>
+            <fieldset class="create-field create-emitter-lost-in-flight"><legend>"ON LOST IN FLIGHT (required over a stream transport, refused over UDP)"</legend>
+                <button type="button" data-lost-in-flight="none" class:active=move || signals.emitter.get().destination.publication.lost_in_flight.is_none() disabled=pending
+                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = None); signals.edit(); }>"Not written"</button>
+                <For each=|| LostInFlightAction::ALL.to_vec() key=|action| *action children=move |action| view! {
+                    <button type="button" data-lost-in-flight=action.label() class:active=move || signals.emitter.get().destination.publication.lost_in_flight == Some(action) disabled=pending
+                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = Some(action)); signals.edit(); }>{action.keywords()}</button>
+                } />
+            </fieldset>
+        </Show>
         <EmitterEnvelopeEditor signals=signals />
     }
     .into_any()
