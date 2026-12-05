@@ -1999,7 +1999,9 @@ it as:
 - `OWNED BY INGESTOR START AT EARLIEST` or `OWNED BY INGESTOR START AT LATEST`: the ingestor owns
   the subscription and declares where a newly created cursor begins. `EARLIEST` reads the topic's
   retained backlog; `LATEST` starts after the messages present when the subscription is created.
-  Dropping the ingestor or its domain removes its owned subscription.
+  If a new `LATEST` subscription must see the first messages you send, wait for its consumer to
+  join on Pulsar before publishing them. Dropping the ingestor or its domain removes its owned
+  subscription.
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
   Before an instance joins it, the instance checks that it exists. A missing subscription is the
   ingestor's transient error, as in `PULSAR subscription 'readers' of topic
@@ -2007,7 +2009,9 @@ it as:
   [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
   keep the ingestor or its domain from starting.
 
-`START AT` is required for an owned subscription and is unavailable for a provisioned subscription.
+`START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
+subscription. `START AT` is required for an owned subscription and is unavailable for a provisioned
+subscription.
 An existing subscription keeps its cursor regardless of the declared start position. `ALTER PULSAR
 TOPIC INGESTOR <name> SET START AT EARLIEST|LATEST` changes the policy for the next creation without
 seeking the existing cursor or discarding its backlog. The alteration is refused for a provisioned
@@ -2132,13 +2136,12 @@ An ingestor that loses its broker shows the failure as its transient error and r
 partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
 partitions it did not lose keep flowing.
 
-An ingestor whose client cannot connect when its domain starts does not start on the node that runs
-it, and that node keeps trying until the client connects, so the ingestor comes up once the broker
-can be reached. A failure that `START` reports names its cause: a broker that refuses the
-connection, such as for a missing or rejected credential, shows
-`failed to connect PULSAR client: the PULSAR broker refused the connection with AuthenticationError: ...`,
-and a connection that never opened, such as a TLS handshake the broker or the client refused, shows
-`no connection to the PULSAR broker opened` with the driver's error beneath it.
+Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
+The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
+connection or subscription failure as the ingestor's transient error, and Nervix retries on its
+[retry cadence](#retry-cadence). A broker that rejects a credential can report `the PULSAR broker
+refused the connection with AuthenticationError: …`. A failed connection or TLS handshake reports
+the driver's cause. When Pulsar accepts the connection and subscription, the ingestor begins reading.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
