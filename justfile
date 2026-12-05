@@ -1704,6 +1704,11 @@ test-subscription-rows: tests-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --features benchmarks,testing --lib subscription_row:: -- --nocapture
 
+# The page coordination every state inspection shares on the node: what a read keeps between
+# pages, and its projection written within the session limit.
+test-inspection-pages filter="application::observation::inspection_pages" *args: build-deps
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Focused production listener owners, without running the full server unit suite.
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
