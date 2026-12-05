@@ -2463,6 +2463,37 @@ async fn then_http_receiver_eventually_receives_requests(
     }
 }
 
+/// Waits until the receiver holds at least `expected` requests besides those for one exact target,
+/// such as the lookups a client makes before it writes, which the scenario answers by their target
+/// and does not count.
+#[then(expr = "HTTP receiver {string} eventually receives at least {int} request(s) besides those for {string}")]
+async fn then_http_receiver_eventually_receives_requests_besides(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    target: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let receiver = http_receiver(world, &name);
+    let deadline = Instant::now() + HTTP_RECEIVER_WAIT;
+    loop {
+        let counted = receiver
+            .captured()
+            .iter()
+            .filter(|request| request.target != target)
+            .count();
+        if counted >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HTTP receiver '{name}' received {counted} requests besides those for {target:?} \
+             within {HTTP_RECEIVER_WAIT:?}, expected at least {expected}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A request a step's docstring describes: `<METHOD> <target>`, then the headers the request must
 /// carry with exactly these values, then an empty line, then the exact body. Header names compare
 /// without case; headers the docstring does not name are not checked. A docstring without a body
@@ -2961,6 +2992,35 @@ async fn then_http_receiver_has_captured_exactly(
         captured.len(),
         expected,
         "HTTP receiver '{name}' captured another number of requests:\n{listing}"
+    );
+}
+
+/// Asserts how many requests the receiver holds when the step runs, leaving out the requests for
+/// one exact target, such as the lookups a client makes before it writes, which the scenario answers
+/// by their target and does not count.
+#[then(expr = "HTTP receiver {string} has captured exactly {int} request(s) besides those for {string}")]
+async fn then_http_receiver_has_captured_exactly_besides(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    target: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let captured = http_receiver(world, &name).captured();
+    let mut counted = 0;
+    let mut listing = String::new();
+    for request in &captured {
+        if request.target == target {
+            continue;
+        }
+        counted += 1;
+        listing.push_str(&format!("{request}\n---\n"));
+    }
+    assert_eq!(
+        counted,
+        expected,
+        "HTTP receiver '{name}' captured another number of requests besides those for \
+         {target:?}:\n{listing}"
     );
 }
 
