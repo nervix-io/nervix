@@ -55,7 +55,7 @@ fn topic_ingestion_acknowledges_only_through_a_session_the_broker_keeps() {
         ingest.reference,
         IngestorReferenceKind::Client(ConnectorKind::Mqtt)
     );
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(
         ingest.declared_delivery(IngestDeliveryKind::NoAck),
         Some(&DeclaredDelivery::NO_ACK)
@@ -390,7 +390,10 @@ fn retry_policy() -> RetryPolicy {
 
 fn unconfirmed_publication() -> MqttTopicPublishingMode {
     MqttTopicPublishingMode::NoAck {
-        retry_policy: retry_policy(),
+        retry_policy: crate::EmitterRetryPolicy {
+            pacing: retry_policy(),
+            give_up_after: None,
+        },
     }
 }
 
@@ -399,14 +402,20 @@ fn confirmed_publications() -> [MqttTopicPublishingMode; 2] {
         MqttTopicPublishingMode::Ack {
             window: crate::AckWindow::Sequential,
             ack_timeout: "5s".to_owned(),
-            retry_policy: retry_policy(),
+            retry_policy: crate::EmitterRetryPolicy {
+                pacing: retry_policy(),
+                give_up_after: None,
+            },
         },
         MqttTopicPublishingMode::Ack {
             window: crate::AckWindow::Parallel {
                 max: NonZeroU64::MIN,
             },
             ack_timeout: "5s".to_owned(),
-            retry_policy: retry_policy(),
+            retry_policy: crate::EmitterRetryPolicy {
+                pacing: retry_policy(),
+                give_up_after: None,
+            },
         },
     ]
 }

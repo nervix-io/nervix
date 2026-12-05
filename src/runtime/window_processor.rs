@@ -14,7 +14,13 @@
 
 use error_stack::{Report, ResultExt as _};
 
+use self::output::{
+    build_window_output, capture_partial_window_columns, report_failed_window_output,
+    window_output_with_partial,
+};
 use super::*;
+
+mod output;
 
 /// Every way a window processor fails, from evaluating one batch's aggregate arguments to
 /// publishing the branch-local window it owns.
@@ -62,7 +68,7 @@ pub(super) enum WindowProcessorError {
     SnapshotArgumentSchema,
     #[error("window snapshot input columns do not match the compiled input schema")]
     SnapshotInputSchema,
-    #[error("window snapshot row belongs to another concrete branch")]
+    #[error("window snapshot row belongs to another branch")]
     SnapshotBranchKey,
     #[error("window snapshot row sequence {found} does not follow sequence {previous}")]
     SnapshotSequence { previous: u64, found: u64 },
@@ -114,6 +120,13 @@ pub(super) enum WindowProcessorError {
     AggregateExprInput,
     #[error("window aggregate VM execution failed")]
     AggregateExprExecution,
+    #[error("window result field '{field}' failed with {}: {reason}", .reason.code().as_str())]
+    AggregateExprRow {
+        field: String,
+        reason: nervix_vm::SideErrorReason,
+    },
+    #[error("window aggregate VM produced {rows} rows instead of one for field '{field}'")]
+    AggregateExprRowCount { field: String, rows: usize },
     #[error("window aggregate VM produced no '{field}' output field")]
     AggregateExprFieldMissing { field: String },
     #[error("window aggregate VM produced null '{field}' output")]
@@ -126,8 +139,8 @@ pub(super) enum WindowProcessorError {
     SketchEstimateOverflow,
     #[error("{aggregates} compiled aggregate programs do not match {routes} output routes")]
     AggregateProgramCount { routes: usize, aggregates: usize },
-    #[error("cannot emit the window aggregate")]
-    EmitAggregate,
+    #[error("failed to resolve the output schema of route '{relay}'")]
+    OutputSchema { relay: RelayName },
     #[error("the aggregate of output route '{relay}' failed")]
     RouteAggregate { relay: RelayName },
     #[error("failed to construct the output row of route '{relay}'")]
@@ -194,6 +207,18 @@ impl WindowProcessorState {
     /// window's checkpoint.
     pub(super) fn rows_with_pending_acknowledgements(&self) -> usize {
         self.rows_with_pending_acknowledgements
+    }
+
+    /// Releases as done every row the window retains, as the drop that destroys the window
+    /// processor does, and answers how many of them still held acknowledgement shares. The window
+    /// keeps no row afterwards.
+    pub(super) fn release_retained_as_done(&mut self) -> u64 {
+        let released: u64 = self.rows_with_pending_acknowledgements.arch_into();
+        for entry in std::mem::take(&mut self.entries) {
+            entry.acknowledge();
+        }
+        self.rows_with_pending_acknowledgements = 0;
+        released
     }
 
     /// Counts a row entering the window.
@@ -263,7 +288,7 @@ pub(super) async fn flush_ready_window_processor(
     let WindowFlushContext {
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         branch,
         output_routes,
         materialized_state,
@@ -278,7 +303,7 @@ pub(super) async fn flush_ready_window_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             state.entries.iter().map(|entry| &entry.message.acks),
             &Report::new(WindowProcessorError::AggregateProgramCount {
                 routes: output_routes.routes.len(),
@@ -293,136 +318,53 @@ pub(super) async fn flush_ready_window_processor(
         let Some(first_entry) = state.entries.front() else {
             break;
         };
-        let output_metadata = match window_output_metadata(state, execution_now) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                branch.runtime.handle_internal_processor_error_for_acks(
-                    &branch.domain,
-                    node_kind,
-                    processor,
-                    error_policies,
-                    state.entries.iter().map(|entry| &entry.message.acks),
-                    &error.change_context(WindowProcessorError::EmitAggregate),
-                );
-                state.clear(plan);
-                changed = true;
-                break;
-            }
-        };
-        let mut route_failed = false;
+        let key = &first_entry.message.key;
+        let output_metadata = window_output_metadata(state, execution_now)
+            .verified("a window with a first row has an ingestion watermark");
         for (output_index, compiled_aggregate) in compiled_aggregates.iter().enumerate() {
-            let output_relay = output_routes.routes[output_index].relay.clone();
-            let output_schema = match branch.relay_schema(&output_relay) {
-                Ok(schema) => schema,
-                Err(error) => {
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        node_kind,
-                        processor,
-                        error_policies,
-                        state.entries.iter().map(|entry| &entry.message.acks),
-                        &error,
-                    );
-                    route_failed = true;
-                    break;
-                }
-            };
-            let output_batch = match evaluate_window_aggregate(
-                branch.runtime.executor(),
-                compiled_aggregate,
-                state,
-                &output_schema,
-                execution_now,
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err(error) => {
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        node_kind,
-                        processor,
-                        error_policies,
-                        state.entries.iter().map(|entry| &entry.message.acks),
-                        &error.change_context(WindowProcessorError::RouteAggregate {
-                            relay: output_relay.clone(),
-                        }),
-                    );
-                    route_failed = true;
-                    break;
-                }
-            };
-            let output_message = RelayMessage {
-                key: first_entry.message.key.clone(),
-                record: match RuntimeRow::new(Arc::new(output_batch), 0, output_metadata.clone()) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            node_kind,
-                            processor,
-                            error_policies,
-                            state.entries.iter().map(|entry| &entry.message.acks),
-                            &error.change_context(WindowProcessorError::OutputRow {
-                                relay: output_relay.clone(),
-                            }),
-                        );
-                        route_failed = true;
-                        break;
-                    }
-                },
-                acks: AckSet::merged(
-                    state
-                        .entries
-                        .iter()
-                        .map(|entry| entry.message.acks.attached()),
+            nervix_primitives::task::consume_budget().await;
+            let dispatch = ProcessorOutputDispatchContext {
+                branch: &mut *branch,
+                node_kind,
+                entity_kind: ModelKind::WindowProcessor,
+                processor,
+                general_error_policy,
+                materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
+                    materialized_state,
                 ),
+                execution_now,
             };
-            let forwarded =
-                match RelayRecordBatch::from_messages(output_schema, vec![output_message]) {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            node_kind,
-                            processor,
-                            error_policies,
-                            state.entries.iter().map(|entry| &entry.message.acks),
-                            &error.change_context(WindowProcessorError::OutputBatch {
-                                relay: output_relay.clone(),
-                            }),
-                        );
-                        route_failed = true;
-                        break;
-                    }
-                };
-            if let Some(acks) = dispatch_processor_output(
-                ProcessorOutputDispatchContext {
-                    branch,
-                    node_kind,
-                    entity_kind: ModelKind::WindowProcessor,
-                    processor,
-                    error_policies,
-                    materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
-                        materialized_state,
-                    ),
-                    execution_now,
-                },
-                output_routes,
-                forwarded,
-                output_index,
+            match build_window_output(
+                &dispatch,
+                state,
+                &output_routes.routes[output_index].relay,
+                compiled_aggregate,
+                key,
+                &output_metadata,
             )
             .await
             {
-                for ack in acks {
-                    ack.ack_success();
+                Ok(forwarded) => {
+                    if let Some(acks) =
+                        dispatch_processor_output(dispatch, output_routes, forwarded, output_index)
+                            .await
+                    {
+                        for ack in acks {
+                            ack.ack_success();
+                        }
+                    }
+                }
+                Err(error) => {
+                    report_failed_window_output(
+                        &dispatch,
+                        key,
+                        &output_metadata,
+                        output_index,
+                        &error,
+                    )
+                    .await;
                 }
             }
-        }
-        if route_failed {
-            state.clear(plan);
-            changed = true;
-            break;
         }
         advance_window(state, bounds.step_messages, bounds.step_duration, now);
         changed = true;
@@ -592,7 +534,7 @@ impl WindowProcessorState {
 
     /// Charge retained Arrow allocations, row handles, key storage and every pane's reserved
     /// sketch capacity before changing any state. The branch limit in the model bounds the sum
-    /// across live branches by `MAX INSTANCES * MAX STATE SIZE`.
+    /// across live branches by `MAX BRANCHES * MAX STATE SIZE`.
     pub(super) fn check_admission(
         &self,
         plan: &WindowAccumulatorPlan,
@@ -1107,14 +1049,14 @@ pub(super) async fn evaluate_window_aggregate(
     let schema = output_schema.arrow_schema();
     let mut columns = Vec::with_capacity(schema.fields().len());
     for (field, assignment) in schema.fields().iter().zip(&program.field_assignments) {
-        let column = match assignment {
+        let result = match assignment {
             Some(index) => {
                 let assignment = program
                     .route
                     .assignments
                     .get(*index)
                     .verified("field assignments index the route's own assignments");
-                let column = evaluate_window_value(
+                evaluate_window_value(
                     executor,
                     &assignment.value,
                     &assignment.field,
@@ -1122,24 +1064,33 @@ pub(super) async fn evaluate_window_aggregate(
                     injector.clone(),
                     execution_now,
                 )
-                .await?;
-                if column.is_null(0) && !field.is_nullable() {
-                    return Err(Report::new(WindowProcessorError::AggregateExprNullOutput {
-                        field: field.name().clone(),
-                    }));
-                }
-                column
+                .await
+                .and_then(|column| {
+                    if column.is_null(0) && !field.is_nullable() {
+                        Err(Report::new(WindowProcessorError::AggregateExprNullOutput {
+                            field: field.name().clone(),
+                        }))
+                    } else {
+                        Ok(column)
+                    }
+                })
             }
-            None if field.is_nullable() => new_null_array(field.data_type(), 1),
-            None => {
-                return Err(Report::new(
-                    WindowProcessorError::UninitializedOutputField {
-                        field: field.name().clone(),
-                    },
+            None if field.is_nullable() => Ok(new_null_array(field.data_type(), 1)),
+            None => Err(Report::new(
+                WindowProcessorError::UninitializedOutputField {
+                    field: field.name().clone(),
+                },
+            )),
+        };
+        match result {
+            Ok(column) => columns.push(column),
+            Err(failure) => {
+                return Err(window_output_with_partial(
+                    failure,
+                    capture_partial_window_columns(schema.fields(), columns),
                 ));
             }
-        };
-        columns.push(column);
+        }
     }
     let batch = RecordBatch::try_new(StdArc::clone(&schema), columns)
         .change_context(WindowProcessorError::BuildAggregateOutput)?;
@@ -1149,17 +1100,20 @@ pub(super) async fn evaluate_window_aggregate(
         let bytes = batch.estimated_bytes();
         let limit = executor.limits().relay_decoded_bytes.as_u64();
         if bytes > limit {
-            return Err(Report::new(WindowProcessorError::CollectionOutputLimit {
-                bytes,
-                limit,
-            }));
+            let failure = Report::new(WindowProcessorError::CollectionOutputLimit { bytes, limit });
+            return Err(window_output_with_partial(
+                failure,
+                super::message_error::finalized_partial_output(&batch, 0),
+            ));
         }
         // Qualify the complete emitted row before any route can publish it. The maintained IPC
         // writer owns the encoded limit; its typed error stays a window emission failure.
-        let encoded = batch
-            .encode_arrow_ipc(executor)
-            .await
-            .change_context(WindowProcessorError::CollectionOutput)?;
+        let encoded = batch.encode_arrow_ipc(executor).await.map_err(|error| {
+            window_output_with_partial(
+                error.change_context(WindowProcessorError::CollectionOutput),
+                super::message_error::finalized_partial_output(&batch, 0),
+            )
+        })?;
         drop(encoded);
     }
     Ok(batch)
@@ -1198,6 +1152,19 @@ fn evaluate_window_value<'a>(
                 )
                 .await
                 .change_context(WindowProcessorError::AggregateExprExecution)?;
+                let rows = result.batch.row_count();
+                if rows != 1 {
+                    return Err(Report::new(WindowProcessorError::AggregateExprRowCount {
+                        field: target_field.to_string(),
+                        rows,
+                    }));
+                }
+                if let Some(error) = result.batch.errors().row(0).first() {
+                    return Err(Report::new(WindowProcessorError::AggregateExprRow {
+                        field: target_field.to_string(),
+                        reason: error.reason.clone(),
+                    }));
+                }
                 let column_index = result.batch.schema().index_of(target_field).map_err(|_| {
                     Report::new(WindowProcessorError::AggregateExprFieldMissing {
                         field: target_field.to_string(),
@@ -1390,6 +1357,78 @@ mod tests {
 
     fn f64_value(value: f64) -> Option<RuntimeValue> {
         Some(RuntimeValue::F64(OrderedFloat(value)))
+    }
+
+    #[test]
+    fn bolero_window_results_match_a_sliding_pair_with_failed_calculations() {
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(32)
+            .for_each(|bytes: &[u8]| {
+                let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .assured("a property runtime opens");
+                let mut entropy = nervix_arbitrary::Entropy::new(bytes);
+                let rows = [Some(-5), Some(5), Some(15), None, None].into_iter().chain(
+                    (0..entropy.count(27)).map(|_| {
+                        entropy.pick([None, Some(-10), Some(-5), Some(0), Some(5), Some(10)])
+                    }),
+                );
+                runtime.block_on(check_sliding_pair_results(rows));
+            });
+    }
+
+    async fn check_sliding_pair_results(rows: impl Iterator<Item = Option<i64>>) {
+        let mut window = TestWindow::with_message_width(
+            "SET ratio = 100 / SUM(input.value)",
+            &[optional("value", ParseAsType::I64)],
+            &[optional("ratio", ParseAsType::I64)],
+            Some(nonzero!(2_u64)),
+        );
+        let mut previous = None;
+        for (position, value) in rows.enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            let time = i64::try_from(position).assured("a case has at most 32 rows");
+            let refusals = window.admit(vec![int64([value])], &[time]).await;
+            assert!(refusals.is_empty(), "the arguments are valid: {refusals:?}");
+            if let Some(prior) = previous {
+                let divisor = [prior, value].into_iter().flatten().reduce(|left, right| {
+                    left.checked_add(right)
+                        .assured("the generated readings are small")
+                });
+                let result = window.emit().await;
+                if divisor == Some(0) {
+                    let error =
+                        result.expect_err("zero division must fail even for optional output");
+                    assert!(matches!(
+                        error.current_context(),
+                        WindowProcessorError::AggregateExprRow {
+                            field,
+                            reason: nervix_vm::SideErrorReason::DivisionByZero(_),
+                        } if field == "ratio"
+                    ));
+                } else {
+                    let result = result.expect("a valid division or a null sum produces a row");
+                    let expected = divisor
+                        .and_then(|divisor| 100_i64.checked_div(divisor))
+                        .map(RuntimeValue::I64);
+                    assert_eq!(batch_value(&result, "ratio"), expected);
+                }
+                advance_window(&mut window.state, Some(1), None, at(time));
+            }
+            let kept = window
+                .state
+                .entries
+                .front()
+                .expect("one row stays in the window");
+            assert_eq!(window.state.entries.len(), 1);
+            assert_eq!(
+                row_value(&kept.message.record, "value"),
+                value.map(RuntimeValue::I64)
+            );
+            previous = Some(value);
+        }
     }
 
     #[nervix_primitives::test]
@@ -2569,7 +2608,7 @@ mod tests {
             Some(RuntimeValue::I64(1025))
         );
         assert_eq!(window.state.entries.len(), 1025);
-        let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+        let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
         let mut waiting = Box::pin(window.admit(vec![int64([Some(100)])], &[1026]));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         drop(waiting);
@@ -2611,7 +2650,7 @@ mod tests {
             Some(RuntimeValue::I64(30))
         );
         assert_eq!(window.state.entries.len(), 2);
-        let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+        let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
         let mut waiting = Box::pin(window.emit());
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         drop(waiting);

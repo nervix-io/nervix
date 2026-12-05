@@ -24,20 +24,20 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge instances-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on the leader node
@@ -133,20 +133,20 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge instances-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES 2
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on the leader node
@@ -264,20 +264,20 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge instances-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on the leader node
@@ -344,20 +344,20 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge instances-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES 2
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on the leader node
@@ -406,14 +406,14 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES 2
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE PLACEMENT emit_local FROM events TO events_out REQUIRE COLOCATION;
       START;
       SHOW CLUSTER STATUS;
@@ -444,13 +444,13 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       """
     When these Plexus statements fail with "<reason>"
       """
       CREATE <entity> EMITTER single_out FROM events INSTANCES <instances>
         TO <destination>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -477,20 +477,20 @@ Feature: Emitter instances follow the partitions they serve
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge instances-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'instances_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on the leader node

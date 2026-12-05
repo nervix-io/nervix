@@ -97,7 +97,7 @@ mod tests {
         format!(
             "CREATE SQS QUEUE EMITTER publishing FROM events TO sqs_main QUEUE '{queue}' \
              {options} {publishing} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             IMMEDIATE ON GENERAL ERROR LOG;"
         )
     }
 
@@ -131,8 +131,8 @@ mod tests {
         assert_eq!(destination.fifo_group, None);
         assert_eq!(destination.send, SqsSend::Single);
         let SqsQueuePublishingMode::Ack { retry_policy } = destination.mode;
-        assert_eq!(retry_policy.backoff, "250ms");
-        assert_eq!(retry_policy.max_backoff, "30s");
+        assert_eq!(retry_policy.pacing.backoff, "250ms");
+        assert_eq!(retry_policy.pacing.max_backoff, "30s");
     }
 
     #[test]

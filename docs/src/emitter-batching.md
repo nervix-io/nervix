@@ -1,9 +1,7 @@
 # Emitter Batching
 
-Nervix batching gives one external publication an explicit source-record count and encoded-byte
-limit. The emitter host owns selection, membership and acknowledgements; a connector owns the
-external representation and its transport's answer. Arrow carriers remain the retained data
-plane throughout preparation and retry.
+Nervix batching limits each external publication by source-record count and encoded size.
+The host keeps the source rows in their Arrow carriers throughout preparation and retry.
 
 This chapter owns packing, measurement, retained membership and the interpretation of batching
 evidence. [Emitters](./emitters.md#batching) owns the Plexus clauses and per-entity configuration;
@@ -12,13 +10,19 @@ evidence. [Emitters](./emitters.md#batching) owns the Plexus clauses and per-ent
 The time, concurrency and shutdown contracts remain with [Domain Clock](./domain-clock.md),
 [Data-Plane Concurrency](./data-plane-concurrency.md) and [Shutdown And Recovery](./shutdown.md).
 
+The shared internal-batch host selects rows within those limits, keeps the membership of prepared
+payloads and tracks when to give up a payload together with its carriers. Each role supplies the
+grouping fields and the encoder that measures a candidate. The emitter role settles source
+acknowledgements, routes errors and reports publication and inspection measurements. A query can
+use the same host with its own request grouping and result handling.
+
 ## Independent boundaries
 
 An Arrow batch, an external payload, a driver request and a commit are different units:
 
 | Boundary | What it controls | What it measures |
 | --- | --- | --- |
-| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and concrete branch's incoming Arrow work |
+| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and branch's incoming Arrow work |
 | `FLUSH EACH ... MAX BATCH SIZE ...` or `FLUSH IMMEDIATE` | Release of constructed output to publication | Logical cadence and Arrow memory; immediate flush has its documented physical 100 µs minimum window |
 | `BATCH MAX MESSAGES ... MAX SIZE ...` | One external container or the entity's declared native write/file | Eligible source records and exact encoded bytes at that entity's boundary |
 | Publishing `MODE` | The external completion point, confirmation window and retry policy | Payload confirmations or the entity's native per-record answers |
@@ -87,9 +91,20 @@ under each carrier's accepted execution snapshot. It retains the Arc-backed Arro
 addresses selected rows by carrier and row position. Temporary jaq member values belong only to
 encoding; they are not a second retained record representation.
 
+An emitter whose error arms read the rows it fails also keeps, with each carrier whose records its
+route built, the source carrier those records were built from and the carrier's materialized-state
+snapshot, so that a row rejected, failed or given up after its route ran hands the error route its
+original input ([Error arms](./emitters.md#error-arms)). The source carrier is shared, not copied,
+and its Arrow data is counted apart from the constructed output: `FLUSH EACH ... MAX BATCH SIZE`
+releases the buffer once either the constructed output or what it keeps for its error route reaches
+the bound, so such an emitter holds at most about twice the bound, plus the carrier that crosses it.
+Batching is unchanged while the kept data is no larger than the constructed output, and what the
+emitter reports as sent counts only the constructed output. An emitter with `LOG` or `IGNORE` keeps
+nothing for its error route, and `FLUSH IMMEDIATE` releases every carrier as before.
+
 For codec-backed batching, the packer walks released carriers in arrival order and selected rows
 in source order. A candidate can span successive carriers only while the source relay, exact
-named and concrete branch, destination/key, ordered headers, ordering group and envelope agree.
+named and branch, destination/key, ordered headers, ordering group and envelope agree.
 A SYSLOG member must also share its header apart from timestamp. A rejection or incompatible
 member seals the current run. The packer never skips a boundary to combine later compatible rows.
 Input queues each retain their order, but different ready inputs can interleave at the emitter;
@@ -144,7 +159,6 @@ CREATE KAFKA TOPIC EMITTER batched_notifications
   INHERIT ALL
   BATCH MAX MESSAGES 500 MAX SIZE 1MiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -170,10 +184,10 @@ still cannot fit.
 
 The count limit bounds prepared members in a candidate and the byte limit bounds encoded output.
 They do not bound arbitrary jaq working memory or execution time. Transform-backed preparation
-and re-encoding use the node's extension workers through the bounded executor. While every worker
-is busy, the encoding waits for a place with the rows the emitter already accepted, which holds the
-emitter back as backpressure; only a node that is stopping refuses it, and that refusal judges no
-record. See
+and re-encoding run behind the node's data-path semaphore through the bounded executor. While every
+permit is held, the encoding waits for one with the rows the emitter already accepted, which holds
+the emitter back as backpressure; only a node that is stopping refuses it, and that refusal judges
+no record. See
 [Execution Primitives](./execution-primitives.md) and the
 [jaq execution contract](./schemas-and-codecs.md#codecs).
 
@@ -226,18 +240,26 @@ members the transport actually identifies.
 
 | Failure | Attribution and next action |
 | --- | --- |
-| One member cannot be transformed or encoded | Reject that member through `ON MESSAGE ERROR`; seal its run and continue with neighbors |
+| One member cannot be transformed or encoded | Reject that member through the emitter's error arms; seal its run and continue with neighbors |
 | A singleton's bounded encoding cannot fit | Reject that member as `limit` / `encode` |
 | The batch transformation fails, yields zero or multiple values, or writes an invalid format value | Reject the whole candidate with one shared error reference; do not subdivide to invent a culpable member |
-| The destination definitively refuses a payload | Reject every included member with one shared `refused` / `publish` error reference |
+| The destination definitively refuses a payload the emitter does not divide | Reject every included member with one shared `refused` / `publish` error reference |
+| The destination refuses a row request of several members as a whole, in an answer that names none of them, and the emitter divides it | Replace the request with the parts the emitter prepared from its bytes, each a run of its members with the request's execution time, and send them at once ahead of later requests; each part's answer settles only its own members |
 | A native row write reports row-specific refusal | Preserve identified successes; isolate rows where the native contract requires it and reject only refused members |
 | The answer is missing or an infrastructure attempt fails | Keep unresolved membership and prepared bytes; apply physical retry backoff |
+| The emitter's `GIVE UP AFTER` passes for a unit that still holds unresolved members | Release the retained payloads that carry them, with every carrier any of those payloads also carries, and fail each unresolved member as `unavailable` / `publish`; confirmed members stay delivered |
 
 An ambiguous retry of a retained codec payload, Sentry envelope, OTEL request or client IPC stream
 uses its original bytes and members. It does not rerun transforms, refresh observation timestamps,
 regroup the payload, resend an already confirmed member or add later arrivals. Native row paths
 that reconstruct a request retain their unresolved row set and accepted execution snapshot;
 MongoDB's identified successes are excluded even when the write concern was not met.
+
+Giving up keeps this membership whole. The host decides between attempts, so an attempt in flight
+when a unit's limit passes still applies its answers first, and a member it confirmed is delivered
+rather than failed. Giving up never splits a retained payload: when one carrier's limit passes, every
+carrier that shares one of its payloads leaves the buffer with it, and their unresolved members fail
+together. [Giving up](./emitters.md#giving-up) states the public contract.
 
 `ATTACHED` keeps the source acknowledgement waiting until its downstream contract completes.
 `DETACHED` retains its earlier relay-fan-out acknowledgement boundary while the emitter still
@@ -264,10 +286,12 @@ behavior. A failed drain is not permission to discard retained work and apply a 
 
 Force flush and graceful drain publish retained prepared bytes unchanged and attempt pending
 commit work without waiting for a stopped domain clock. The host gives connector-held work its
-finish deadline and reports incomplete output. Branch expiry or eviction withdraws that source
-branch's unresolved host work without acknowledging it; it cannot revive when materialized state
-later becomes ready. Rows already owned by a staging connector keep that connector's commit
-lifecycle. Other branches retain their bytes and membership.
+finish deadline and reports incomplete output. A branch's TTL never withdraws unresolved host work:
+a branch whose rows the emitter still holds stays until they are delivered
+([Branch Semantics](./emitters.md#branch-semantics)). Eviction withdraws the evicted source
+branch's unresolved host work without acknowledging it, and that work cannot revive when
+materialized state later becomes ready. Rows already owned by a staging connector keep that
+connector's commit lifecycle. Other branches retain their bytes and membership.
 
 Prepared payloads, ACK maps and pending attempts are volatile. A process or owner loss can require
 upstream replay and can duplicate a publication whose answer was lost. Model/execution snapshots

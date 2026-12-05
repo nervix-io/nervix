@@ -6,7 +6,7 @@
 //! - **Depends on.** The transport fixture, production relay APIs, and Turmoil network faults.
 //! - **Must not know.** Runtime graphs, persistent ACK stores, or connector behavior.
 
-use nervix_interconnect::{RelayAdmissionDecision, RelayAdmissionStatus};
+use nervix_interconnect::{RelayAdmissionDecision, RelayAdmissionStatus, RelaySendProgress};
 use nervix_models::{CoordinationIdentity, RemoteAckOutcome, RemoteAckResolution, Unit};
 use nervix_primitives::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -99,11 +99,13 @@ fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> Re
         ack_timing: nervix_models::RemoteAckTiming::default(),
         decoded_bytes: 0,
         delivery,
-        kind: RelayPayloadKind::Routed,
+        route: nervix_interconnect::RelayPayloadRoute::Routed(
+            nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+        ),
         domain: DomainName::parse("simulated").assured("fixture domain is valid"),
         relay: RelayName::parse("records").assured("fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unbranched,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc,
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -199,7 +201,7 @@ fn exercise_relay(case: RelayCase, run: ScenarioRun) -> Result<(), SimulationErr
                         incoming.try_recv().is_err(),
                         "a retained attempt enters the application queue only once"
                     );
-                    server.shutdown().await;
+                    server.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -301,10 +303,9 @@ fn exercise_relay(case: RelayCase, run: ScenarioRun) -> Result<(), SimulationErr
                         assert!(
                             matches!(
                                 error.current_context(),
-                                TransportError::RequestTimeout { .. }
-                                    | TransportError::ProgressTimeout { .. }
-                                    | TransportError::Closed(_)
+                                TransportError::Closed(_)
                                     | TransportError::Http2(_)
+                                    | TransportError::Io(_)
                             ),
                             "{error:?}"
                         );
@@ -428,7 +429,7 @@ fn exercise_relay(case: RelayCase, run: ScenarioRun) -> Result<(), SimulationErr
                         }
                     }
                     done.send_replace(true);
-                    client.shutdown().await;
+                    client.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -588,7 +589,7 @@ fn exercise_partitioned_relay(run: ScenarioRun) -> Result<(), SimulationError> {
                         incoming.try_recv().is_err(),
                         "each partition's delivery enters the application queue once"
                     );
-                    server.shutdown().await;
+                    server.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -638,10 +639,9 @@ fn exercise_partitioned_relay(run: ScenarioRun) -> Result<(), SimulationError> {
                     assert!(
                         matches!(
                             error.current_context(),
-                            TransportError::RequestTimeout { .. }
-                                | TransportError::ProgressTimeout { .. }
-                                | TransportError::Closed(_)
+                            TransportError::Closed(_)
                                 | TransportError::Http2(_)
+                                | TransportError::Io(_)
                         ),
                         "{error:?}"
                     );
@@ -708,7 +708,7 @@ fn exercise_partitioned_relay(run: ScenarioRun) -> Result<(), SimulationError> {
                          channels",
                     );
                     done.send_replace(true);
-                    client.shutdown().await;
+                    client.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -923,7 +923,7 @@ fn restarted_receiver_fences_unresolved_relay(
                             incoming.try_recv().is_err(),
                             "only the fresh relay was admitted"
                         );
-                        server.shutdown().await;
+                        server.shutdown(super::teardown_ceiling()).await;
                         Ok::<(), io::Error>(())
                     })
                     .await;
@@ -960,14 +960,14 @@ fn restarted_receiver_fences_unresolved_relay(
                         ]));
                         wait_for_count(&mut ready, 1).await;
                         register_peer(&client, "server").await;
+                        let progress = StdArc::new(RelaySendProgress::default());
                         let sending = client.clone();
                         let target = peer.clone();
+                        let sending_progress = progress.clone();
                         let first = nervix_primitives::task::spawn(async move {
+                            let payload = relay_payload(FIRST, 81, &sending);
                             sending
-                                .send(
-                                    &target,
-                                    Envelope::RelayPayload(relay_payload(FIRST, 81, &sending)),
-                                )
+                                .send_relay(&target, payload, &sending_progress)
                                 .await
                         });
                         wait_for_count(&mut ready, 2).await;
@@ -984,7 +984,7 @@ fn restarted_receiver_fences_unresolved_relay(
                         } else {
                             assert!(first_outcome.is_err(), "crash hides the first response");
                         }
-                        {
+                        let ended = {
                             let identities = epochs.lock();
                             assert_eq!(identities.len(), 2);
                             assert_eq!(identities[0].coordinator(), identities[1].coordinator());
@@ -992,7 +992,13 @@ fn restarted_receiver_fences_unresolved_relay(
                                 identities[0].process_epoch(),
                                 identities[1].process_epoch()
                             );
-                        }
+                            identities[0].process_epoch()
+                        };
+                        assert_eq!(
+                            progress.undecided_run(),
+                            Some(ended),
+                            "the run that took the body may have admitted it"
+                        );
                         trace.record(
                             "client",
                             "same node restarted with a distinct process epoch",
@@ -1014,10 +1020,7 @@ fn restarted_receiver_fences_unresolved_relay(
                             );
                         } else {
                             let error = match client
-                                .send(
-                                    &peer,
-                                    Envelope::RelayPayload(relay_payload(FIRST, 81, &client)),
-                                )
+                                .send_relay(&peer, relay_payload(FIRST, 81, &client), &progress)
                                 .await
                             {
                                 Ok(()) => {
@@ -1032,17 +1035,20 @@ fn restarted_receiver_fences_unresolved_relay(
                                 ),
                                 "{error:?}"
                             );
+                            assert_eq!(
+                                progress.undecided_run(),
+                                Some(ended),
+                                "no later run decides the delivery"
+                            );
                         }
                         trace.record("client", "retained relay returned indeterminate");
                         let continued = RelayDelivery {
                             sequence: 1,
                             ..FIRST
                         };
+                        let unopened = RelaySendProgress::default();
                         let error = client
-                            .send(
-                                &peer,
-                                Envelope::RelayPayload(relay_payload(continued, 83, &client)),
-                            )
+                            .send_relay(&peer, relay_payload(continued, 83, &client), &unopened)
                             .await
                             .expect_err("a new receiver cannot continue a channel it never opened");
                         assert!(
@@ -1053,6 +1059,22 @@ fn restarted_receiver_fences_unresolved_relay(
                                 )
                             ),
                             "the refusal proves no body was admitted: {error:?}"
+                        );
+                        assert_eq!(unopened.undecided_run(), None, "no body left the sender");
+                        let timing = nervix_models::RemoteAckTiming::default();
+                        assert_eq!(
+                            client
+                                .relay_admission_status(&peer, continued, timing)
+                                .await
+                                .assured("the new run answers about a channel it never opened"),
+                            RelayAdmissionStatus::Indeterminate
+                        );
+                        assert_eq!(
+                            client
+                                .cancel_relay(&peer, continued, timing)
+                                .await
+                                .assured("the new run answers about a channel it never opened"),
+                            RelayAdmissionStatus::Indeterminate
                         );
                         trace.record("client", "continued channel was definitely unadmitted");
                         fresh.send_replace(true);
@@ -1077,7 +1099,7 @@ fn restarted_receiver_fences_unresolved_relay(
                         );
                         trace.record("client", "fresh relay and authenticated status succeeded");
                         done.send_replace(true);
-                        client.shutdown().await;
+                        client.shutdown(super::teardown_ceiling()).await;
                         Ok::<(), io::Error>(())
                     })
                     .await;
@@ -1262,7 +1284,7 @@ fn sender_retirement_reclaims_capacity_while_an_admitted_intake_is_retained() {
                         );
                         fresh.send_replace(true);
                         wait_for(&mut done).await;
-                        server.shutdown().await;
+                        server.shutdown(super::teardown_ceiling()).await;
                         Ok::<(), io::Error>(())
                     })
                     .await;
@@ -1304,7 +1326,7 @@ fn sender_retirement_reclaims_capacity_while_an_admitted_intake_is_retained() {
                             .await
                             .assured("the first frame reaches the receiver");
                         wait_for(&mut admitted).await;
-                        client.shutdown().await;
+                        client.shutdown(super::teardown_ceiling()).await;
                         departed.send_replace(true);
                         wait_for(&mut retired).await;
                         let client = bind(
@@ -1335,7 +1357,7 @@ fn sender_retirement_reclaims_capacity_while_an_admitted_intake_is_retained() {
                             .assured("the fresh process reaches the retained receiver");
                         wait_for(&mut fresh).await;
                         done.send_replace(true);
-                        client.shutdown().await;
+                        client.shutdown(super::teardown_ceiling()).await;
                         Ok::<(), io::Error>(())
                     })
                     .await;

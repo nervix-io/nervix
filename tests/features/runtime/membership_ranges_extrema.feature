@@ -43,8 +43,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       CREATE JAQ JSON CODEC shipment_batch_codec
         TO SCHEMA shipment
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY shipments SCHEMA shipment UNBRANCHED;
-      CREATE RELAY shipment_facts SCHEMA shipment_fact UNBRANCHED;
+      CREATE RELAY shipments SCHEMA shipment UNPARAMETRIZED;
+      CREATE RELAY shipment_facts SCHEMA shipment_fact UNPARAMETRIZED;
       CREATE VHOST edge membership-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT shipment_ingress ON edge PATH '/shipments';
       CREATE HTTP ENDPOINT INGESTOR shipment_ingestor
@@ -52,13 +52,12 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING shipment_batch_codec
         TO shipments
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION classify_shipments
         FROM shipments
-        UNBRANCHED
+        UNPARAMETRIZED
         TO shipment_facts
           SET id = input.id,
               open = input.status IN ('open', 'held', 'open'),
@@ -85,8 +84,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
                 '2026-01-01T00:00:00Z' AS DATETIME,
                 '2026-01-02T00:00:00Z' AS DATETIME
               )
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION shipment_facts_subscription TO shipment_facts;
       START;
       """
@@ -126,8 +124,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       CREATE JAQ JSON CODEC parcel_batch_codec
         TO SCHEMA parcel
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY parcels SCHEMA parcel UNBRANCHED;
-      CREATE RELAY routed_parcels SCHEMA parcel UNBRANCHED;
+      CREATE RELAY parcels SCHEMA parcel UNPARAMETRIZED;
+      CREATE RELAY routed_parcels SCHEMA parcel UNPARAMETRIZED;
       CREATE VHOST edge parcel-filters-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT parcel_ingress ON edge PATH '/parcels';
       CREATE HTTP ENDPOINT INGESTOR parcel_ingestor
@@ -137,18 +135,16 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           AND input.id NOT BETWEEN 'probe-000' AND 'probe-999'
         TO parcels
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_parcels
         FROM parcels WHERE input.status NOT IN ('void', 'test')
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed_parcels
           INHERIT ALL
           WHERE input.weight BETWEEN 1.0 AND 50.0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION routed_parcels_subscription TO routed_parcels
         WHERE input.carrier IS DISTINCT FROM input.preferred
           AND input.status IN (
@@ -221,9 +217,9 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       CREATE JAQ JSON CODEC meter_batch_codec
         TO SCHEMA meter
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY meters SCHEMA meter UNBRANCHED;
-      CREATE RELAY meter_summaries SCHEMA meter_summary UNBRANCHED;
-      CREATE RELAY meter_errors SCHEMA meter_error UNBRANCHED;
+      CREATE RELAY meters SCHEMA meter UNPARAMETRIZED;
+      CREATE RELAY meter_summaries SCHEMA meter_summary UNPARAMETRIZED;
+      CREATE RELAY meter_errors SCHEMA meter_error UNPARAMETRIZED;
       CREATE VHOST edge extrema-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT meter_ingress ON edge PATH '/meters';
       CREATE HTTP ENDPOINT INGESTOR meter_ingestor
@@ -231,13 +227,12 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING meter_batch_codec
         TO meters
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION summarize_meters
         FROM meters
-        UNBRANCHED
+        UNPARAMETRIZED
         TO meter_summaries
           SET id = input.id,
               top = greatest(input.first, input.second, input.third),
@@ -253,7 +248,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               any_active = greatest(input.active, FALSE),
               capped = clamp(input.salary, 0.0, 100000.0)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO meter_errors
+          ON ANY ERROR SEND TO meter_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION meter_summaries_subscription TO meter_summaries;
@@ -333,8 +328,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       CREATE JAQ JSON CODEC order_line_batch_codec
         TO SCHEMA order_line
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY order_lines SCHEMA order_line UNBRANCHED;
-      CREATE RELAY priced_lines SCHEMA priced_line UNBRANCHED;
+      CREATE RELAY order_lines SCHEMA order_line UNPARAMETRIZED;
+      CREATE RELAY priced_lines SCHEMA priced_line UNPARAMETRIZED;
       CREATE HASH MAP discounts_by_tier
         KEY tier
         FROM RESOURCE tiers_data VERSION 1
@@ -347,13 +342,12 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_line_batch_codec
         TO order_lines
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION price_order_lines
         FROM order_lines
-        UNBRANCHED
+        UNPARAMETRIZED
         TO priced_lines
           SET id = input.id,
               discount = LOOKUP_HASH_MAP(
@@ -365,8 +359,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
                 END,
                 'discount'
               )
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION priced_lines_subscription TO priced_lines;
       START;
       """
@@ -413,8 +406,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       CREATE JAQ JSON CODEC banded_value_batch_codec
         TO SCHEMA banded_value
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY banded_values SCHEMA banded_value UNBRANCHED;
-      CREATE RELAY inference_results SCHEMA inference_result UNBRANCHED;
+      CREATE RELAY banded_values SCHEMA banded_value UNPARAMETRIZED;
+      CREATE RELAY inference_results SCHEMA inference_result UNPARAMETRIZED;
       CREATE VHOST edge infer-membership-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/values';
       CREATE HTTP ENDPOINT INGESTOR banded_value_ingestor
@@ -422,9 +415,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING banded_value_batch_codec
         TO banded_values
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER select_values FROM banded_values
         USING RESOURCE inference VERSION 1
@@ -437,11 +429,10 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           END
         }
         OUTPUT SCHEMA { "result" <tensor_type>[] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO inference_results
           SET result = result
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inference_results_subscription TO inference_results;
       START;
       """
@@ -485,147 +476,136 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         flag BOOL,
         amount F64
       );
-      CREATE RELAY samples SCHEMA sample UNBRANCHED;
-      CREATE RELAY verdicts SCHEMA verdict UNBRANCHED;
-      CREATE RELAY latest_verdicts SCHEMA verdict UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
+      CREATE RELAY verdicts SCHEMA verdict UNPARAMETRIZED;
+      CREATE RELAY latest_verdicts SCHEMA verdict UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       """
     When these Plexus commands fail with "IN set element 1 has type Int64, but the operand has type Int32"
       """
       CREATE JUNCTION untyped_priorities
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.priority IN (1, 2),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 is NULL"
       """
       CREATE JUNCTION null_member
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.status IN ('open', NULL),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 is not a constant"
       """
       CREATE JUNCTION field_member
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.status IN ('open', input.id),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 cannot be evaluated: cannot cast value to UInt8"
       """
       CREATE JUNCTION oversized_member
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.small IN (255 AS U8, 300 AS U8),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BETWEEN is not valid for Boolean"
       """
       CREATE JUNCTION boolean_range
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.active BETWEEN FALSE AND TRUE,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BETWEEN requires the operand and both bounds to have one exact type, found Float64, Int64 and Int64"
       """
       CREATE JUNCTION untyped_range
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.weight BETWEEN 1 AND 2,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "binary operator IsDistinctFrom requires matching operand types, found Utf8 and Int64"
       """
       CREATE JUNCTION mismatched_distinct
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.region IS DISTINCT FROM 1,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'greatest' requires matching operand types, found Float64 and Int32"
       """
       CREATE JUNCTION mismatched_extremum
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.active,
               amount = greatest(input.weight, input.priority)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'clamp' requires numeric, STRING, DATETIME or DURATION input, found Boolean"
       """
       CREATE JUNCTION boolean_clamp
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = clamp(input.active, FALSE, TRUE),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "SET field 'amount' would store sensitive data in a non-sensitive output field"
       """
       CREATE JUNCTION leaked_clamp
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.active,
               amount = clamp(input.salary, 0.0, 1.0)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "SET field 'flag' would store sensitive data in a non-sensitive output field"
       """
       CREATE JUNCTION leaked_membership
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
               flag = input.salary IN (1.0, 2.0),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_verdicts' must use deterministic side-effect-free expressions"
       """
       CREATE JUNCTION generated_default_member
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE latest_verdicts DEFAULT {
           id = 'none',
           flag = 'none' IN ('none', uuid_v4()),
@@ -635,14 +615,13 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = relay_state.latest_verdicts.flag,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_verdicts' must use deterministic side-effect-free expressions"
       """
       CREATE JUNCTION clock_default_bound
         FROM samples
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE latest_verdicts DEFAULT {
           id = 'none',
           flag = ('2026-01-01T00:00:00Z' AS DATETIME)
@@ -653,8 +632,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = relay_state.latest_verdicts.flag,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

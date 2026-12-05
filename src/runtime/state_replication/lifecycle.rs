@@ -25,7 +25,7 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "concrete branch eviction withdraws its exact window placement"
+            reason = "branch eviction withdraws its exact window placement"
         )
     )]
     pub(in crate::runtime) fn release_evicted_window_state(
@@ -124,6 +124,13 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| {
+                placement.domain != *domain
+                    || placement.kind != ModelKind::Relay
+                    || placement.identifier != ModelName::from(&*relay)
+            });
     }
 
     /// Deletes the stored keyspace of `deduplicator`. The state this node holds in memory stays

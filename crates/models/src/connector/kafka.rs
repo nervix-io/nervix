@@ -36,9 +36,10 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestStartPosition, IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
+    IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
@@ -261,6 +262,11 @@ pub struct KafkaTopicIngestor {
 )]
 pub const KAFKA_COMMIT_ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The same reconnect settings apply to the producer and consumer.
+const KAFKA_DRIVER_RECONNECT: &str = "librdkafka uses reconnect.backoff.ms (100 ms) and \
+                                      reconnect.backoff.max.ms (10 s) to schedule its own broker \
+                                      reconnects. The host's retry policy paces its next call.";
+
 /// What the connector of a KAFKA TOPIC ingestor holds and how long it waits.
 const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -275,7 +281,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "a record conversion report after a gathered prefix",
+            holds: "a read failure report after a gathered prefix",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
@@ -293,12 +299,15 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::Backpressure,
             },
         },
+        // A consumer runs one control operation at a time, under its control turn, and one
+        // group commit at a time; an emitter's producer looks its partitions up one publish at a
+        // time; a client's destruction runs only once those jobs gave its last handle back.
         DeclaredBuffer {
-            holds: "admitted synchronous control jobs per node",
+            holds: "admitted synchronous control jobs waiting for or holding a connector worker",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
-                    count: 1024,
-                    unit: "pending jobs",
+                    count: 2,
+                    unit: "jobs per Kafka client",
                 },
                 overflow: BufferOverflow::Backpressure,
             },
@@ -339,6 +348,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         "Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor \
          supplies group.id, auto.offset.reset and enable.auto.commit, and disables \
          enable.partition.eof and allow.auto.create.topics.",
+        KAFKA_DRIVER_RECONNECT,
         "An inherited consumer-group reader disables automatic offset storage and stores only \
          positions in its committed external partition set. It pauses and rewinds an unadmitted \
          partition through connector control execution, retaining its position until that work \
@@ -350,11 +360,12 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          unanswered after its caller's 30 s deadline retains its worker and the ingestor's one \
          in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
          unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.",
-        "While the host holds the loop, during a long read allowance hold or while a payload \
-         waits for the node's extension workers, a consumer-group ingestor pauses fetching and \
-         services its group through the same control turn. Each job polls once. The driver can \
-         discard its own prefetched copies; the next admitted read resumes from its unread \
-         position. No record buffer is added.",
+        "While the host holds the loop, during a read allowance hold or while a payload waits for \
+         a data-path permit, a consumer-group ingestor services its group from half of \
+         max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes \
+         a waiting reader: it pauses fetching and polls through the same control turn. Each job \
+         polls once. The driver can discard its own prefetched copies; the next admitted read \
+         resumes from its unread position. No record buffer is added.",
         "A consumer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s \
          LeaveGroup timeout.",
@@ -366,7 +377,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "PARTITION FROM BRANCH native topic metadata response",
+            holds: "native topic metadata response for verification or PARTITION FROM BRANCH",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("receive.message.max.bytes 100000000"),
                 overflow: BufferOverflow::FailPublish,
@@ -400,7 +411,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     waits: &[
         DeclaredWait {
-            wait: "PARTITION FROM BRANCH topic metadata, including connector executor admission",
+            wait: "topic verification or PARTITION FROM BRANCH metadata, including connector \
+                   executor admission",
             bound: WaitBound::Driver("socket.timeout.ms, 60 s; maximum 300 s"),
         },
         DeclaredWait {
@@ -426,23 +438,70 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets \
+        "Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter \
+         disables allow.auto.create.topics and checks the topic before publishing. MODE ACK sets \
          delivery.timeout.ms from ACK TIMEOUT.",
+        KAFKA_DRIVER_RECONNECT,
         "librdkafka sends a failed produce request again by itself, up to \
          message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK \
          the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record \
          librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or \
          max.in.flight.requests.per.connection=1, a resend can put one key's records out of order \
          under NO ACK and ACK PARALLEL.",
+        "librdkafka ends an idempotent producer for good once it can no longer keep its promise, \
+         such as when the broker lost records it had confirmed or does not let the client write \
+         idempotently. The emitter opens another producer at its next attempt. Idempotence holds \
+         within one producer: under ACK a record the ended one sent without an answer can be \
+         stored twice; under NO ACK the records it queued are lost, and the first record through \
+         the next one waits for the broker's answer.",
         "message.max.bytes 1000000",
         "A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through \
-         ON MESSAGE ERROR.",
+         the emitter's error arms.",
         "A producer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms \
          poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still \
          resolving a name included.",
     ],
 };
+
+/// The driver names these outcomes with rd_kafka_err2name. Broker codes are positive. The
+/// leading underscores identify errors librdkafka raises itself, which have no broker code.
+const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::{Misconfiguration, RecordRejection};
+    &[
+        kafka_outcome("INVALID_MSG", RecordRejection),
+        kafka_outcome("INVALID_MSG_SIZE", RecordRejection),
+        kafka_outcome("MSG_SIZE_TOO_LARGE", RecordRejection),
+        kafka_outcome("INVALID_TIMESTAMP", RecordRejection),
+        kafka_outcome("INVALID_RECORD", RecordRejection),
+        kafka_outcome("SASL_AUTHENTICATION_FAILED", Misconfiguration),
+        kafka_outcome("_AUTHENTICATION", Misconfiguration),
+        kafka_outcome("UNSUPPORTED_SASL_MECHANISM", Misconfiguration),
+        kafka_outcome("ILLEGAL_SASL_STATE", Misconfiguration),
+        kafka_outcome("TOPIC_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("GROUP_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("CLUSTER_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("TRANSACTIONAL_ID_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("DELEGATION_TOKEN_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("UNKNOWN_TOPIC_OR_PART", Misconfiguration),
+        kafka_outcome("UNKNOWN_TOPIC_ID", Misconfiguration),
+        kafka_outcome("_UNKNOWN_TOPIC", Misconfiguration),
+        kafka_outcome("_UNKNOWN_PARTITION", Misconfiguration),
+    ]
+};
+
+const fn kafka_outcome(
+    code: &'static str,
+    outcome: crate::ConnectorOutcome,
+) -> crate::ExternalOutcomeDeclaration {
+    crate::ExternalOutcomeDeclaration {
+        answer: crate::ExternalResponseCode::Code(code),
+        outcome,
+    }
+}
+
+/// An ingestor handles the common setup refusals. The first five rows describe producer writes.
+const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = KAFKA_OUTCOMES.split_at(5).1;
 
 /// A Kafka record's position, key, timestamp and null-value state.
 /// The external partition coordinate, filled from the connector's native position.
@@ -460,6 +519,8 @@ const KAFKA_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclar
 ]);
 
 impl IngestorDeclaration for KafkaTopicIngestor {
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] = KAFKA_INGESTOR_OUTCOMES;
+
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
@@ -468,7 +529,14 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: KAFKA_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the brokers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Kafka),
         position_class: PositionClass::Replayable,
         acknowledgement_confirmation: AcknowledgementConfirmation::Answered,
@@ -719,6 +787,13 @@ impl EmitterDeclaration for KafkaTopicEmitter {
             EnvelopeClauseKind::Timestamp,
         ],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "Kafka broker error, by librdkafka's name",
+            form: "upper-case words joined by underscores, as rd_kafka_err2name names the code \
+                   the broker answered with",
+            example: "MSG_SIZE_TOO_LARGE",
+            outcomes: KAFKA_OUTCOMES,
+        }),
         bounds: KAFKA_EMITTER_BOUNDS,
     };
 }
@@ -786,8 +861,8 @@ connector_emitters! {
 
 super::publishing::emitter_modes! {
     pub enum KafkaTopicPublishingMode {
-        NoAck { retry_policy: crate::RetryPolicy } => NoAck,
-        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::RetryPolicy } => BrokerAck,
+        NoAck { retry_policy: crate::EmitterRetryPolicy } => NoAck,
+        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::EmitterRetryPolicy } => BrokerAck,
     }
 }
 

@@ -31,13 +31,11 @@ fn install_peers(state: &TransportState) -> Vec<ClusterNodeName> {
     for (index, peer) in PEERS.iter().enumerate() {
         let node = ClusterNodeName::parse(peer).expect("the peer names are valid node names");
         let port = 7500 + u16::try_from(index).expect("eight peers fit a port offset");
-        state
-            .install_outbound_target(
-                node.clone(),
-                NodeEndpoint::new("localhost", port),
-                OutboundDial::Advertised,
-            )
-            .expect("eight peers fit the default peer limit");
+        state.install_outbound_target(
+            node.clone(),
+            NodeEndpoint::new("localhost", port),
+            OutboundDial::Advertised,
+        );
         nodes.push(node);
     }
     nodes.sort();
@@ -115,8 +113,14 @@ async fn cancelling_every_slot_retires_the_peer_targets_in_node_order() {
     state.cancel_all_slots();
 
     assert_eq!(retirements.order().await, nodes);
-    fixture.transport_a.shutdown().await;
-    fixture.transport_b.shutdown().await;
+    fixture
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
 #[nervix_primitives::test]
@@ -140,6 +144,12 @@ async fn credential_replacement_retires_the_peer_targets_in_node_order() {
             "the replacement targets start with live slots"
         );
     }
-    fixture.transport_a.shutdown().await;
-    fixture.transport_b.shutdown().await;
+    fixture
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }

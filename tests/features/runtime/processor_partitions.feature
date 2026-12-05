@@ -20,17 +20,17 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge partition-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m BRANCHED BY tenants
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO unique_events;
       START;
       """
@@ -148,20 +148,20 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated_events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY generated_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge partition-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE GENERATOR sampled_events USING MATERIALIZED STATE events EACH 100ms
-        BRANCHED BY tenants
+        PARAMETRIZED BY tenants
         TO generated_events SET tenant = branch.tenant,
           seq = relay_state.events.seq, amount = relay_state.events.amount
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO generated_events;
       START;
       """
@@ -242,8 +242,8 @@ Feature: Partitioned processors and generators
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m PARTITIONS 2;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -251,18 +251,16 @@ Feature: Partitioned processors and generators
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         START;
       """
     When these Plexus commands are executed through the client on the leader node
@@ -407,25 +405,25 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY left_events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY right_events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY joined_events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY left_events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY right_events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY joined_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge correlation-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT left_ingress ON edge PATH '/left';
       CREATE HTTP ENDPOINT right_ingress ON edge PATH '/right';
       CREATE HTTP ENDPOINT INGESTOR left_ingestor FROM left_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO left_events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO left_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR right_ingestor FROM right_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO right_events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO right_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CORRELATOR join_events LEFT FROM left_events RIGHT FROM right_events
         CORRELATE WHERE left.seq = right.seq MATCH EARLIEST MAX TIME 5m
-        ON CORRELATION TIMEOUT DROP, DROP BRANCHED BY tenants
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
         TO joined_events SET tenant = left.tenant, seq = left.seq, amount = left.amount + right.amount
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO joined_events;
       START;
       """
@@ -478,25 +476,25 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY preferences SCHEMA event BRANCHED BY tenants
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY preferences SCHEMA event PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY enriched SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY enriched SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge partition-read-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT state_ingress ON edge PATH '/preferences';
       CREATE HTTP ENDPOINT INGESTOR state_ingestor FROM state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
-        TO preferences INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO preferences INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION enrich FROM events BRANCHED BY tenants
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION enrich FROM events PARAMETRIZED BY tenants
         USING MATERIALIZED STATE preferences REQUIRED WAIT
         TO enriched INHERIT ALL SET amount = relay_state.preferences.amount
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO enriched;
       START;
       """
@@ -563,35 +561,35 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY checks SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY preferences SCHEMA event BRANCHED BY tenants
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY checks SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY preferences SCHEMA event PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY enriched SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY enriched SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge snapshot-opening-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT check_ingress ON edge PATH '/checks';
       CREATE HTTP ENDPOINT state_ingress ON edge PATH '/preferences';
       CREATE HTTP ENDPOINT INGESTOR state_ingestor FROM state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
-        TO preferences INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO preferences INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR check_ingestor FROM check_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO checks INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION enrich FROM events BRANCHED BY tenants
+        TO checks INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION enrich FROM events PARAMETRIZED BY tenants
         USING MATERIALIZED STATE preferences REQUIRED WAIT
         TO enriched INHERIT ALL SET amount = relay_state.preferences.amount
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION check_preference FROM checks BRANCHED BY tenants
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION check_preference FROM checks PARAMETRIZED BY tenants
         USING MATERIALIZED STATE preferences REQUIRED WAIT
         TO enriched INHERIT ALL SET amount = relay_state.preferences.amount
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO enriched;
       START;
       """

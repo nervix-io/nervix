@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** A scenario-local peer, its bounded event channel, opening cancellations,
-//!   graceful-close observations, measured reconnect delays, subprotocol answers and measured
-//!   ping cadence.
+//!   graceful-close observations, measured reconnect delays, signaling and subprotocol answers and
+//!   measured ping cadence.
 //! - **Depends on.** The scenario world, execution primitives and the WebSocket protocol.
 //! - **Must not know.** Connector internals, host retry state or runtime ownership handles.
 
@@ -20,8 +20,10 @@ use crate::common::websocket_close::reply_to_close;
 
 mod bounds;
 mod idle_resume;
+mod outcomes;
 mod peer;
 mod pings;
+mod signaling;
 mod subprotocol;
 
 pub(super) use idle_resume::HandoffPeer;
@@ -119,10 +121,12 @@ async fn peer_receives_close(world: &mut ScenarioWorld) {
             | PeerEvent::SignalingCompleted(_)
             | PeerEvent::ReceivedPing(_)
             | PeerEvent::UnreadConnectionEnded(_)
-            | PeerEvent::UnreadConnectionReplayed(_) => {
+            | PeerEvent::UnreadConnectionReplayed(_)
+            | PeerEvent::RefusedUpgrade(_)
+            | PeerEvent::RejectedSignaling(_) => {
                 panic!(
-                    "the lifecycle peer reports neither subprotocol offers, pings nor unread \
-                     connections"
+                    "the lifecycle peer reports neither subprotocol offers, pings, unread \
+                     connections nor refused clients"
                 )
             }
         }

@@ -8,7 +8,7 @@ Feature: Large WASM guest saves across the replication message limit
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM reset fixture with <save_mib> MiB saves in resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -48,7 +48,7 @@ Feature: Large WASM guest saves across the replication message limit
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM reset fixture with 3 MiB saves in resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     # Keep the HTTP source on a surviving node while the WASM owner is lost.
     When these Plexus commands are executed on the leader node
       """
@@ -98,7 +98,7 @@ Feature: Large WASM guest saves across the replication message limit
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM reset fixture with 3 MiB saves in resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}

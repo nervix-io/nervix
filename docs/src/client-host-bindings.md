@@ -60,8 +60,9 @@ the Rust client's `a_prepared_command_completes_on_a_host_thread_with_half_a_jav
 
 Every wait accepts an optional cancellation token. Another host thread can trigger it. Its
 optional physical deadline bounds that call independently of connection, request and retry
-deadlines in `ConnectOptions`. The host token accepts at most one day, the longest deadline the
-Rust client accepts, and checks monotonic-clock overflow. A triggered token wins over a simultaneously ready result; cancellation and deadline
+deadlines in `ConnectOptions`. The host token accepts the deadlines the Rust client accepts, from
+its shortest deadline, one millisecond, through the longest wait a client takes, one day, and
+refuses any other as an invalid argument; it also checks monotonic-clock overflow. A triggered token wins over a simultaneously ready result; cancellation and deadline
 expiry have distinct failure kinds. A Ruby interrupt cancels the current call's child token,
 leaving sibling calls and their shared parent token intact.
 
@@ -109,8 +110,9 @@ was read from. A borrowed error message ends with its error; a borrowed frame, I
 value ends with its owning reference. Freeing a session leaves its endpoint-held runtime alive.
 
 An `nx_connect_options` draft carries copied credentials, TLS requirement, CA PEM, seeds,
-connection/request/retry/backup waits, the HTTP/2 keepalive interval and timeout, and the stream
-and connection receive windows. Connect reads its snapshot; keep the draft unmodified
+connection/request/retry/backup waits, the HTTP/2 keepalive interval and timeout, the stream and
+connection receive windows, the call queue, header list, send buffer and reset-stream limits, and
+the connection attempt delay. Connect reads its snapshot; keep the draft unmodified
 during that call and free it afterwards. An HTTPS start requires HTTPS on every seed and
 redirect. [Manual B-1 through B-17](client-implementation-manual.md#using-the-c-abi) specify the
 application's recovery, cancellation, ownership and settlement duties.
@@ -187,12 +189,11 @@ and acknowledgement boundaries.
 | Ruby | Typed column arrays and immutable IPC buffers; an Arrow-capable library can exchange canonical IPC bytes |
 | JVM | Bulk Java arrays and read-only direct IPC/frame buffers; Arrow Java exchanges canonical IPC |
 
-PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC
-encoding or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer
-views borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and
-non-UTF-8 bytes
-survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No binding
-introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
+PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC encoding
+or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer views
+borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and non-UTF-8
+bytes survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No
+binding introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
 
 ## Typed Inspection
 
@@ -206,6 +207,18 @@ Pointer/length accessors preserve empty values and embedded NUL bytes. No bindin
 typed result from the display message. The registered host suites exercise exact values, staged
 inspection and revert, and views retained after their outcome is released.
 
+`Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
+typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same
+facts: each dropped entity with its kind, its name and a full-width count per discarded kind, and the
+nodes that did not report; a stop's domain, ending and enforcing request, and each node's cuts per
+entity with their kind, reason and count. An outcome without a report has an absent one, never an
+empty one, and a node that did not report has absent cuts, never none. The enumerations keep one
+stable value per variant in every host. Python and Ruby objects share the retained view, Java reads
+copied records whose counts keep unsigned bits, and C borrows names from a handle it frees. No binding
+derives either report from the display message. The registered host property rebuilds both complete
+reports from the views, the JVM and Python properties read them back through JNI and pyo3, and the
+Ruby and C owner tests read every variant.
+
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
 Bindings retain this owner for page/refusal, entity, complete counts, unit identity, ordered
@@ -218,9 +231,11 @@ The same views carry inferencer `header` and `tensor_1` onwards sections. Shape 
 their declared list and F32 types; a sensitive inference values cell remains redacted as a whole.
 No host adds an inferencer-specific inspection object or parses a tensor from display text.
 
-An inspection entity is a domain node or the cluster license. Domain and entity-name accessors
-are optional: they retain their values for a domain node and are absent for the cluster license.
-The cluster license's entity kind is `LICENSE`. Its summary, quota, capability and transition
+An inspection entity is a domain node, the cluster license or the cluster's waiting operations.
+Domain and entity-name accessors are optional: they retain their values for a domain node and are
+absent for the other two. The waiting operations' entity kind is `OPERATIONS`, with the typed
+`operations` and `waits` sections of `SHOW OPERATIONS`. The cluster license's entity kind is
+`LICENSE`. Its summary, quota, capability and transition
 sections use the same retained schemas and Row frames, and its JSON preserves that typed entity
 scope.
 
@@ -244,7 +259,7 @@ bits. A continuation remains opaque to every binding; server selection and fenci
 The native owner tests compare complete JSON, exact frame bytes and schema metadata while testing
 independent close/GC lifetimes. The host's registered bounded inspection property checks the
 complete envelope and shared-frame projection. The one-/three-node public scenarios in
-`native_binding_inspection.feature` cover empty pages, refusal, sensitive branched pages,
+`native_binding_inspection.feature` cover empty pages, refusal, sensitive parametrized pages,
 continuation and views retained after session close. Normal pytest, minitest and JUnit suites
 also exercise the public classes; their exact member and test inventory is checked by
 `just validate-client-suites`.
@@ -427,7 +442,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, and the typed inspection views | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop and stop report views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites

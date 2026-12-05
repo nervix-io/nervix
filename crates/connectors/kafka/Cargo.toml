@@ -1,5 +1,5 @@
 [package]
-description = "The Kafka emitter connector for Nervix"
+description = "Kafka topic ingestion and publishing for Nervix"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-connector-kafka"
@@ -14,6 +14,7 @@ default = []
 shuttle = [
   "dep:shuttle",
   "nervix-connector/shuttle",
+  "nervix-connector-fake/shuttle",
   "nervix-execution/shuttle",
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
@@ -47,6 +48,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 criterion = { workspace = true }
+nervix-connector-fake = { workspace = true }
 nervix-model-harness = { workspace = true }
 
 [[bench]]

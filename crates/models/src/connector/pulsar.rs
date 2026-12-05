@@ -36,9 +36,10 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestStartPosition, IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
+    IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
@@ -546,7 +547,14 @@ impl IngestorDeclaration for PulsarTopicIngestor {
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: PULSAR_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the brokers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Pulsar),
         position_class: PositionClass::Replayable,
         // In an `ACK` mode; `MODE NO ACK` acknowledges without waiting for the broker.
@@ -704,6 +712,12 @@ impl EmitterDeclaration for PulsarTopicEmitter {
             EnvelopeClauseKind::DeliverAfter,
         ],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "Pulsar protocol ServerError",
+            form: "the name of the ServerError value the broker answered with",
+            example: "NotAllowedError",
+            outcomes: &[],
+        }),
         bounds: PULSAR_EMITTER_BOUNDS,
     };
 }
@@ -771,8 +785,8 @@ connector_emitters! {
 
 super::publishing::emitter_modes! {
     pub enum PulsarTopicPublishingMode {
-        NoAck { retry_policy: crate::RetryPolicy } => NoAck,
-        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::RetryPolicy } => BrokerAck,
+        NoAck { retry_policy: crate::EmitterRetryPolicy } => NoAck,
+        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::EmitterRetryPolicy } => BrokerAck,
     }
 }
 

@@ -49,6 +49,13 @@ macro_rules! connector_ingestor_kinds {
         impl $Entity {
             /// Every ingestor entity of this connector, in declared order.
             pub const ALL: &'static [Self] = &[$(Self::$Variant,)+];
+
+            /// What every ingestor of this entity declares.
+            pub const fn capabilities(self) -> $crate::IngestorEntityCapabilities {
+                match self {
+                    $(Self::$Variant => <$Model as $crate::IngestorDeclaration>::CAPABILITIES,)+
+                }
+            }
         }
 
         impl $crate::connector::ingestor::IngestorEntityMetadata for $Entity {
@@ -74,19 +81,36 @@ macro_rules! connector_ingestor_kinds {
                 }
             }
 
-            fn capabilities(&self) -> $crate::IngestorEntityCapabilities {
-                match self {
-                    $(Self::$Variant => <$Model as $crate::IngestorDeclaration>::CAPABILITIES,)+
-                }
-            }
-
             fn alternative_locators(&self) -> &'static [$crate::LocatorDeclaration] {
                 match self {
                     $(Self::$Variant =>
                         <$Model as $crate::IngestorDeclaration>::ALTERNATIVE_LOCATORS,)+
                 }
             }
+
+            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,)+
+                }
+            }
+
+            fn external_answers(&self) -> $crate::ExternalAnswers {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS,)+
+                }
+            }
         }
+
+        // An entity whose outside system answers nothing has no answer to classify.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an ingestor entity whose outside system answers nothing declares no external outcome"
+            );
+        )+
 
         $(
             impl $crate::IngestorEntityModel for $Model {
@@ -577,6 +601,13 @@ macro_rules! connector_emitters {
         impl $Entity {
             /// Every emitter entity of this connector, in declared order.
             pub const ALL: &'static [Self] = &[$(Self::$Variant,)+];
+
+            /// What every emitter of this entity declares.
+            pub const fn capabilities(self) -> $crate::EmitterEntityCapabilities {
+                match self {
+                    $(Self::$Variant => <$Model as $crate::EmitterDeclaration>::CAPABILITIES,)+
+                }
+            }
         }
 
         impl $crate::connector::emitter::EmitterEntityMetadata for $Entity {
@@ -596,12 +627,52 @@ macro_rules! connector_emitters {
                 }
             }
 
-            fn capabilities(&self) -> $crate::EmitterEntityCapabilities {
+            fn external_answers(&self) -> $crate::ExternalAnswers {
                 match self {
-                    $(Self::$Variant => <$Model as $crate::EmitterDeclaration>::CAPABILITIES,)+
+                    $(Self::$Variant =>
+                        <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS,)+
+                }
+            }
+
+            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
+                match self {
+                    $(Self::$Variant =>
+                        match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
+                            Some(code) => code.outcomes,
+                            None => <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES,
+                        },)+
                 }
             }
         }
+
+        // An entity whose outside system answers nothing has no answer to give a code or an
+        // outcome.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::EmitterDeclaration>::CAPABILITIES
+                        .external_code
+                        .is_none(),
+                "an emitter entity whose outside system answers nothing declares no external code"
+            );
+            const _: () = assert!(
+                !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an emitter entity whose outside system answers nothing declares no external outcome"
+            );
+        )+
+
+        // An entity declares its outcomes in one place: beside the code its outside system answers
+        // with, or, where that system answers with none, as its own outcomes.
+        $(
+            const _: () = assert!(
+                <$Model as $crate::EmitterDeclaration>::CAPABILITIES
+                    .external_code
+                    .is_none()
+                    || <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an emitter entity with an external code declares its outcomes beside that code"
+            );
+        )+
     };
 }
 
@@ -611,8 +682,10 @@ macro_rules! connector_emitters {
 /// A line names a connector with the enums its module declared. A connector listed under `kinds`
 /// has entities this union's Models never hold, so it appears in the kind union alone, and a kind
 /// union with such a connector also lists the pairs a Model exists for as `modeled`. The union
-/// reaches what a Model or a kind declares through `$Body` and `$EntityKind`, which every listed
-/// enum implements; the forwarding methods themselves are written beside each invocation.
+/// reaches what a Model declares through `$Body` and how a kind is named through `$EntityKind`,
+/// which every listed enum implements; the forwarding methods themselves are written beside each
+/// invocation. What a pair declares is a constant, so the kind union answers for it in a constant
+/// context too, where a composition root checks an implementation against its declaration.
 macro_rules! entity_union {
     // A union that holds a Model of every pair has no narrower list of pairs than `all`.
     (@modeled $Kind:ident; kinds {}; $($Connector:ident($Entity:ident),)+) => {};
@@ -634,6 +707,8 @@ macro_rules! entity_union {
         pub enum $Union:ident as $Body:path;
         $(#[$kind_meta:meta])*
         pub enum $Kind:ident as $EntityKind:path;
+        $(#[$capabilities_meta:meta])*
+        capabilities $Capabilities:ty;
         kinds {
             $($KindOnly:ident($KindOnlyEntity:ident),)*
         }
@@ -703,7 +778,15 @@ macro_rules! entity_union {
                     $(.chain($Entity::ALL.iter().copied().map(Self::$Connector)))+
             }
 
-            /// What the entity of this pair declares.
+            $(#[$capabilities_meta])*
+            pub const fn capabilities(self) -> $Capabilities {
+                match self {
+                    $(Self::$KindOnly(entity) => entity.capabilities(),)*
+                    $(Self::$Connector(entity) => entity.capabilities(),)+
+                }
+            }
+
+            /// How the entity of this pair is named.
             fn entity(&self) -> &dyn $EntityKind {
                 match self {
                     $(Self::$KindOnly(entity) => entity,)*
@@ -827,6 +910,8 @@ macro_rules! emitter_destinations {
             $(#[$kind_meta])*
             #[derive(::serde::Serialize, ::serde::Deserialize, ::rkyv::Archive, ::rkyv::Serialize, ::rkyv::Deserialize)]
             pub enum $Kind as $EntityKind;
+            /// What every emitter of this pair declares.
+            capabilities $crate::EmitterEntityCapabilities;
             kinds {}
             models { $($Connector($Destination, $Entity),)+ }
         }

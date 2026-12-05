@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 
 use error_stack::{Report, ResultExt};
 use fjall::Database;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{Consensus, ConsensusSettings};
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{HandlerRegistrationError, Transport};
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_recovery::Discarded as _;
@@ -63,6 +63,9 @@ pub(in crate::application) struct ApplicationStartup {
     pub(in crate::application) runtime: Runtime,
     pub(in crate::application) consensus: Option<Consensus>,
     pub(in crate::application) interconnect: Option<Transport>,
+    /// How long a teardown step waits for the work it stops, the node's task grace period: a
+    /// start that fails ends its interconnect's connections within it.
+    pub(in crate::application) task_grace_period: std::time::Duration,
     /// Where a test build registers the consensus this startup opens, until that consensus stops.
     /// A normal build's is an empty marker.
     pub(in crate::application) fault_injection: ConfiguredFaultInjection,
@@ -84,7 +87,7 @@ impl ApplicationStartup {
             .change_context(AppError::OpenRegistry)?;
         let opened_path = path.clone();
         let opened = executor
-            .run_storage(StorageClass::Filesystem, reservation, move |_, _| {
+            .run_blocking(reservation, move |_, _| {
                 let db = Database::builder(opened_path)
                     .cache_size(capacity.cache_bytes)
                     .max_journaling_size(capacity.journal_bytes)
@@ -172,7 +175,9 @@ impl ApplicationStartup {
             Self::stop_consensus(consensus, &self.fault_injection).await;
         }
         if let Some(interconnect) = &self.interconnect {
-            interconnect.shutdown().await;
+            interconnect
+                .shutdown(Some(teardown_ceiling(self.task_grace_period)))
+                .await;
         }
         let executor = self.runtime.executor().clone();
         if let Err(error) = Self::close_stores(&executor, move || drop(self)).await {
@@ -180,7 +185,7 @@ impl ApplicationStartup {
         }
     }
 
-    /// Drop `stores`, which own the node's databases, on a filesystem storage worker: closing a
+    /// Drop `stores`, which own the node's databases, on the blocking runtime. Closing a
     /// database flushes its journal and joins its background work synchronously.
     pub(in crate::application) async fn close_stores(
         executor: &Executor,
@@ -191,7 +196,7 @@ impl ApplicationStartup {
             .await
             .change_context(AppError::CloseStores)?;
         executor
-            .run_storage(StorageClass::Filesystem, reservation, move |_, _| stores())
+            .run_blocking(reservation, move |_, _| stores())
             .await
             .change_context(AppError::CloseStores)
     }
@@ -228,13 +233,25 @@ impl TryFrom<Args> for Application {
     }
 }
 
+/// The ceiling a teardown step waiting `grace_period` gives the interconnect's open streams: the
+/// node's task grace period, the operator's bound on each step of terminal teardown.
+pub(in crate::application) fn teardown_ceiling(
+    grace_period: std::time::Duration,
+) -> nervix_interconnect::ExchangeDeadline {
+    nervix_interconnect::ExchangeDeadline::OperationCeiling(
+        nervix_primitives::time::Instant::now()
+            .checked_add(grace_period)
+            .assured("the validated task grace period fits the monotonic clock"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
     use fjall::Database;
     use nervix_consensus::RaftTimings;
-    use nervix_execution::{Executor, MemoryClass, StorageClass};
+    use nervix_execution::{Executor, MemoryClass};
     use nervix_models::ClusterNodeName;
 
     use super::{
@@ -391,7 +408,7 @@ mod tests {
             });
             close_started
                 .await
-                .assured("the filesystem workers begin closing the stores");
+                .assured("the blocking job begins closing the stores");
 
             // Every write overflows its tiny memtable and queues a rotation the held worker never
             // takes, so the close finds the channel full while its only worker still runs.
@@ -409,11 +426,10 @@ mod tests {
                 .assured("closing the stores returns once the database's last worker has left");
             closed
                 .assured("the close task does not panic")
-                .assured("the filesystem workers close the stores");
+                .assured("the runtime closes both stores on a blocking thread");
             drop(flooded);
             drop(compacted);
-            let snapshot = executor.snapshot();
-            assert_eq!(snapshot.filesystem_storage.completed, 1);
+            assert_eq!(executor.ordinary_blocking().completed, 1);
         }
     }
 
@@ -521,7 +537,7 @@ mod tests {
                 .try_reserve(MemoryClass::Management, STORAGE_JOB_RESERVATION_BYTES)
                 .expect("the test's own executor has management room");
             let inspected = executor
-                .run_storage(StorageClass::Filesystem, reservation, move |_, _| {
+                .run_blocking(reservation, move |_, _| {
                     let consensus_path = ApplicationStartup::consensus_database_path(&db_path);
                     let db = Database::builder(db_path).open()?;
                     let consensus_db = Database::builder(consensus_path).open()?;
@@ -606,7 +622,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn stores_are_closed_on_the_filesystem_storage_workers() {
+    async fn stores_are_closed_on_the_blocking_runtime() {
         let executor = Executor::default();
         let closed = nervix_primitives::sync::StdArc::new(
             nervix_primitives::sync::atomic::AtomicBool::new(false),
@@ -617,12 +633,13 @@ mod tests {
             closing.store(true, nervix_primitives::sync::atomic::Ordering::Release);
         })
         .await
-        .expect("the filesystem workers close the stores");
+        .expect("the runtime closes both stores on a blocking thread");
 
         assert!(closed.load(nervix_primitives::sync::atomic::Ordering::Acquire));
+        let calls = executor.ordinary_blocking();
+        assert_eq!(calls.submitted, 1);
+        assert_eq!(calls.completed, 1);
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.filesystem_storage.admitted, 1);
-        assert_eq!(snapshot.filesystem_storage.completed, 1);
         assert_eq!(snapshot.management_memory.reserved_bytes, 0);
     }
 }

@@ -20,14 +20,14 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::{
-    ArchiveContents, ArchiveReadError, BackupManifest, DescribedRuntimeState, SectionContent,
-    SectionEntry, SectionReader, SectionVisitor, read_archive, read_manifest_header,
+    ArchiveReadError, BackupManifest, SectionContent, SectionEntry, SectionReader, SectionVisitor,
+    read_archive, read_manifest_header,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{CancellableRead, RestoreRefusal};
-use crate::runtime::{StagedArtifact, restored_key_fixed_bytes};
+use crate::runtime::StagedArtifact;
 
 /// Owned archive values overlap decoding, native per-entry conversion and resolver scratch,
 /// restore-plan copies, and placement descriptions. Plexus additionally overlaps tokens, parser
@@ -61,27 +61,6 @@ const MODEL_WORKING_MULTIPLIER: u64 = 64;
 )]
 const FIXED_WORKING_BYTES: u64 = 2 * 1024 * 1024;
 
-/// The share every archived deduplicator key takes of its restore conversion whatever its values:
-/// its entry in the resident keyspace and its serializer resolver. The description admits it for
-/// every key the deduplicator descriptors count, so a keyspace whose keys the node cannot hold is
-/// refused before planning. The parts and values of those keys follow their Arrow key groups, which
-/// stay on disk, and are charged as each group converts. A window's conversion holds one group at a
-/// time beside the per-row watermarks its descriptor record already carries.
-pub(super) fn branch_state_working_bytes(contents: &ArchiveContents) -> Option<u64> {
-    let per_key = restored_key_fixed_bytes();
-    let mut bytes = 0_u64;
-    for domain in &contents.description.domains {
-        for state in &domain.state {
-            let DescribedRuntimeState::Deduplicator { descriptor, .. } = state else {
-                continue;
-            };
-            let keys = descriptor.keys.checked_mul(per_key)?;
-            bytes = bytes.checked_add(keys)?;
-        }
-    }
-    Some(bytes)
-}
-
 pub(super) async fn reserve_metadata(
     executor: &Executor,
     artifact: Arc<StagedArtifact>,
@@ -95,19 +74,15 @@ pub(super) async fn reserve_metadata(
         .await
         .change_context(RestoreRefusal::Unreadable)?;
     let manifest_length = executor
-        .run_storage(
-            StorageClass::Filesystem,
-            header_charge,
-            move |_charge, cancellation| {
-                let mut file = CancellableRead {
-                    inner: std::fs::File::open(header_artifact.path())
-                        .map_err(Report::new)
-                        .change_context(ArchiveReadError::Read)?,
-                    cancellation,
-                };
-                read_manifest_header(&mut file).map(|header| header.length())
-            },
-        )
+        .run_blocking(header_charge, move |_charge, cancellation| {
+            let mut file = CancellableRead {
+                inner: std::fs::File::open(header_artifact.path())
+                    .map_err(Report::new)
+                    .change_context(ArchiveReadError::Read)?,
+                cancellation,
+            };
+            read_manifest_header(&mut file).map(|header| header.length())
+        })
         .await
         .change_context(RestoreRefusal::Unreadable)?
         .change_context(RestoreRefusal::InvalidArchive)?;
@@ -124,11 +99,9 @@ pub(super) async fn reserve_metadata(
         .await
         .change_context(RestoreRefusal::MetadataAdmission)?;
     let bytes = executor
-        .run_storage(
-            StorageClass::Filesystem,
-            charge,
-            move |_charge, cancellation| measured_metadata(artifact.path(), cancellation),
-        )
+        .run_blocking(charge, move |_charge, cancellation| {
+            measured_metadata(artifact.path(), cancellation)
+        })
         .await
         .change_context(RestoreRefusal::Unreadable)?
         .change_context(RestoreRefusal::InvalidArchive)?;

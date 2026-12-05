@@ -11,7 +11,7 @@ use cucumber::{gherkin::Step, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::Client;
 use nervix_client_wire::{StateInspection, StateInspectionResult};
-use nervix_models::parse_duration_text;
+use nervix_models::{UnitKind, parse_duration_text};
 use nervix_primitives::time::{Instant, sleep};
 use serde_json::Value;
 
@@ -44,8 +44,8 @@ fn observed_rows(state: &StateInspection) -> Vec<Value> {
                     .display_lines(&section.schema)
                     .assured("verified cells conform")
                 {
-                    let (branch, payload) = if let Some(branched) = line.strip_prefix("key=") {
-                        let (branch, payload) = branched
+                    let (branch, payload) = if let Some(parametrized) = line.strip_prefix("key=") {
+                        let (branch, payload) = parametrized
                             .split_once(" payload=")
                             .assured("the shared Row presentation separates key and fields");
                         (
@@ -306,12 +306,15 @@ fn counts(world: &mut ScenarioWorld, returned: usize, complete: u64) {
     let rows = observed_rows(state);
     assert_eq!(page.counts.rows, complete);
     assert_eq!(rows.len(), returned);
-    let branched = page
+    let parametrized = page
         .units
         .iter()
         .flat_map(|unit| &unit.sections)
         .any(|section| section.schema.branch.is_some());
-    assert_eq!(page.counts.branches, if branched { complete } else { 0 });
+    assert_eq!(
+        page.counts.branches,
+        if parametrized { complete } else { 0 }
+    );
     assert_eq!(page.counts.bytes == 0, complete == 0);
     assert_eq!(
         serde_json::from_str::<Value>(&state.to_json()).assured("typed JSON")["counts"]["rows"],
@@ -339,6 +342,56 @@ fn rows_match(world: &mut ScenarioWorld, #[step] step: &Step) {
             .iter()
             .all(|expected| rows.iter().any(|row| row_matches(row, expected))),
         "{rows:?}"
+    );
+}
+
+#[then(expr = "client {string} describes relay {string} with the last inspection's exact counts")]
+async fn describe_counts(world: &mut ScenarioWorld, client: String, relay: String) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("expected a materialized state page");
+    };
+    let mut expected = Vec::new();
+    for unit in &page.units {
+        let prefix = match unit.unit.kind() {
+            UnitKind::Partition(partition) => format!("partition {partition}: "),
+            UnitKind::Single | UnitKind::Instance(_) => String::new(),
+        };
+        let counts = unit.counts;
+        expected.extend([
+            format!("{prefix}branches: {}", counts.branches),
+            format!("{prefix}rows: {}", counts.rows),
+            format!("{prefix}state bytes: {}", counts.bytes),
+        ]);
+    }
+    let statement = format!("DESCRIBE RELAY {};", expand_placeholders(world, &relay));
+    let outcome = world
+        .transaction_clients
+        .get(&client)
+        .assured("the inspection client is connected")
+        .execute(statement)
+        .await
+        .assured("the public describe completes");
+    assert!(outcome.state.is_none(), "DESCRIBE returned a state page");
+    let mut actual = Vec::new();
+    for line in outcome.message.lines() {
+        let count = if let Some(partition) = line.strip_prefix("partition ")
+            && let Some((_, count)) = partition.split_once(": ")
+        {
+            count
+        } else {
+            line
+        };
+        if ["branches: ", "rows: ", "state bytes: "]
+            .iter()
+            .any(|label| count.starts_with(label))
+        {
+            actual.push(line);
+        }
+    }
+    assert_eq!(
+        actual, expected,
+        "relay describe output:\n{}",
+        outcome.message
     );
 }
 
@@ -521,7 +574,7 @@ async fn received_page_bytes(world: &ScenarioWorld, node: &str) -> f64 {
 }
 
 #[when(expr = "inspection client {string} connects away from the last relay owner when possible")]
-async fn nonowner(world: &mut ScenarioWorld, name: String) {
+pub(crate) async fn nonowner(world: &mut ScenarioWorld, name: String) {
     let StateInspectionResult::Page(page) = &last_state(world).result else {
         panic!("page");
     };
@@ -541,6 +594,236 @@ async fn nonowner(world: &mut ScenarioWorld, name: String) {
     world.transaction_clients.insert(name, client);
     world.inspection_observations.remote_baseline = Some(received_page_bytes(world, &node).await);
     world.inspection_observations.reader_node = Some(node);
+}
+
+/// Connects inspection client `name` to the node that owns partition `partition` of the entity the
+/// last read inspected, so its next read serves that partition itself.
+#[when(
+    expr = "inspection client {string} connects to the owner of partition {int} of the last read"
+)]
+async fn partition_owner(world: &mut ScenarioWorld, name: String, partition: u32) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the last read answered a page");
+    };
+    let partition = nervix_models::Unit::partition(partition);
+    let unit = page
+        .units
+        .iter()
+        .find(|unit| unit.unit == partition)
+        .assured("the last read lists every partition of the entity");
+    let owner = unit.owner.as_str().to_owned();
+    let client = client(world, &owner).await;
+    world.transaction_clients.insert(name, client);
+    world.inspection_observations.reader_node = Some(owner);
+}
+
+/// The node the inspection client reads through, as the last step that connected it chose.
+pub(crate) fn reading_node(world: &ScenarioWorld) -> nervix_models::ClusterNodeName {
+    let node = world
+        .inspection_observations
+        .reader_node
+        .as_deref()
+        .assured("a preceding step chose the node the inspection client reads through");
+    crate::common::cluster::node_name(node)
+}
+
+/// The background read answered a JSON page that another node's unit owner served, returning
+/// `returned` rows of the `complete` rows its counts name.
+#[then(expr = "the background read answered {int} row(s) of {int} from a remote owner")]
+fn background_page(world: &mut ScenarioWorld, returned: usize, complete: u64) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .assured("a preceding step finished the background read");
+    let page: Value = serde_json::from_str(output).assured("the read answered one JSON document");
+    assert_eq!(page["outcome"], "page", "{page}");
+    assert_eq!(page["counts"]["rows"], complete, "{page}");
+    let reader = world
+        .inspection_observations
+        .reader_node
+        .as_deref()
+        .assured("a preceding step connected the inspection client away from the owner");
+    let mut rows = 0;
+    for unit in page["units"].as_array().assured("a page lists its units") {
+        assert_ne!(
+            unit["owner"], reader,
+            "another node's owner served the page: {page}"
+        );
+        for section in unit["sections"]
+            .as_array()
+            .assured("a unit lists its sections")
+        {
+            for frame in section["frames"]
+                .as_array()
+                .assured("a section lists its frames")
+            {
+                rows += frame["rows"]
+                    .as_array()
+                    .assured("a frame lists its rows")
+                    .len();
+            }
+        }
+    }
+    assert_eq!(rows, returned, "{page}");
+}
+
+/// The node that owns the one unit of the relay the last read inspected.
+fn last_relay_owner(world: &ScenarioWorld) -> nervix_models::ClusterNodeName {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the last read answered a page");
+    };
+    let [unit] = page.units.as_slice() else {
+        panic!("the inspected relay runs one unit");
+    };
+    unit.owner.clone()
+}
+
+/// Waits until a client of each cluster node sees `relay` hold `rows` materialized rows, keeping
+/// the last read for the steps that follow.
+#[then(
+    expr = "within {string} a client of every node sees relay {string} hold {int} materialized \
+            rows"
+)]
+async fn every_node_sees_relay_rows(
+    world: &mut ScenarioWorld,
+    duration: String,
+    relay: String,
+    rows: u64,
+) {
+    let bound = parse_duration_text(&duration).assured("the scenario names a valid bound");
+    let relay = expand_placeholders(world, &relay);
+    let statement = format!("SHOW RELAY {relay} MATERIALIZED STATE FORMAT JSON;");
+    for node in world.cluster().node_ids() {
+        let client = client(world, &node).await;
+        let deadline = Instant::now() + bound;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let outcome = client
+                .execute(statement.clone())
+                .await
+                .assured("the fixture client reaches its node");
+            let held = match outcome.state.as_deref().map(|state| &state.result) {
+                Some(StateInspectionResult::Page(page)) => Some(page.counts.rows),
+                _ => None,
+            };
+            if held == Some(rows) {
+                world.last_client_outcome = Some(outcome);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {node} saw relay {relay} hold {held:?} rows within {duration}, not {rows}"
+            );
+            sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Holds every byte of bulk memory but `room` on the node that owns the one unit of the relay the
+/// last read inspected, so the pages it sends other nodes end where that memory runs out.
+#[when(expr = "bulk memory on the owner of the last read relay keeps only {string} bytes free")]
+async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
+    let room = expand_placeholders(world, &room)
+        .parse::<u64>()
+        .assured("the scenario names the free bulk memory in bytes");
+    let owner = last_relay_owner(world);
+    world.fault_injection.hold_memory_leaving_room_on(
+        &owner,
+        nervix_execution::MemoryClass::Bulk,
+        room,
+    );
+}
+
+/// Reads every page of `relay`'s materialized state from a client of each node that does not own
+/// the relay's unit, at the node's default row bound. Each read must take more than one page, with
+/// the complete counts of its first on every page and at least one row a page, and return every
+/// row once.
+#[then(
+    expr = "a client of every other node reads relay {string} materialized state at the default \
+            limit in more than one page with unchanged complete counts"
+)]
+async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: String) {
+    let relay = expand_placeholders(world, &relay);
+    let owner = last_relay_owner(world);
+    let limit = nervix_models::StateInspectionSettings::default()
+        .max_rows
+        .value()
+        .get();
+    let mut readers = 0_usize;
+    for node in world.cluster().node_ids() {
+        if node.as_str() == owner.as_str() {
+            continue;
+        }
+        let client = client(world, &node).await;
+        let mut counts = None;
+        let mut branches = Vec::new();
+        let mut pages = 0_usize;
+        let mut after = None::<String>;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A continuation resumes only behind an explicit LIMIT, here the node's default bound.
+            let statement = match &after {
+                Some(token) => format!(
+                    "SHOW RELAY {relay} MATERIALIZED STATE FOR ALL BRANCHES LIMIT {limit} AFTER \
+                     '{}' FORMAT JSON;",
+                    token.replace('\'', "''")
+                ),
+                None => {
+                    format!("SHOW RELAY {relay} MATERIALIZED STATE FOR ALL BRANCHES FORMAT JSON;")
+                }
+            };
+            let outcome = client
+                .execute(statement)
+                .await
+                .assured("the fixture client reaches its node");
+            assert!(
+                outcome.succeeded(),
+                "every page of the read answers node {node}: {}",
+                outcome.message
+            );
+            let state = outcome
+                .state
+                .as_deref()
+                .assured("the read returned typed state");
+            let StateInspectionResult::Page(page) = &state.result else {
+                panic!("expected a page: {state:?}");
+            };
+            match &counts {
+                Some(first) => assert_eq!(&page.counts, first, "complete counts stay unchanged"),
+                None => counts = Some(page.counts),
+            }
+            let returned = observed_rows(state);
+            assert!(!returned.is_empty(), "every page returns at least one row");
+            for row in returned {
+                branches.push(row["branch"].to_string());
+            }
+            pages += 1;
+            match &page.continuation {
+                Some(token) => after = Some(token.clone()),
+                None => break,
+            }
+        }
+        assert!(pages > 1, "node {node} read every row in one page");
+        let total = counts.verified("the loop read a first page").rows;
+        assert_eq!(
+            u64::try_from(branches.len()).assured("bounded rows"),
+            total,
+            "the pages returned every row to node {node}"
+        );
+        let returned = branches.len();
+        branches.sort();
+        branches.dedup();
+        assert_eq!(
+            branches.len(),
+            returned,
+            "no row was returned twice to node {node}"
+        );
+        readers += 1;
+    }
+    assert!(
+        readers > 0,
+        "some node reads the relay from another node's owner"
+    );
 }
 
 #[then("the typed inspection used its unit owner and a remote page when the cluster permits it")]
@@ -620,9 +903,7 @@ fn typed_cells(world: &mut ScenarioWorld) {
             assert_eq!(section.schema.fields[0].name.as_str(), "tenant");
             for frame in &section.frames {
                 let batch = frame.batch();
-                let key = batch
-                    .branch_key()
-                    .assured("a concrete branch key per frame");
+                let key = batch.branch_key().assured("a branch key per frame");
                 assert_eq!(key.get(0), Some(CellView::Redacted));
                 for row in batch.rows() {
                     for (index, field) in section.schema.fields.iter().enumerate() {

@@ -11,6 +11,15 @@ use nervix_connector::ParsedRetryPolicy;
 
 use super::*;
 
+/// Selects the host's retry interval after it classifies a connector failure.
+pub(super) fn connector_retry_delay(
+    misconfigured: bool,
+    ordinary: Duration,
+    maximum: Duration,
+) -> Duration {
+    if misconfigured { maximum } else { ordinary }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -247,6 +256,11 @@ impl RuntimeReconnectBackoff {
         self.next
     }
 
+    /// The longest delay this backoff waits: its retry policy's `MAX`.
+    pub(in crate::runtime) fn max_delay(&self) -> Duration {
+        self.max
+    }
+
     pub(in crate::runtime) fn take_next_delay(&mut self) -> Duration {
         let delay = self.next;
         self.next = self.settings.next_delay(self.next, self.max);
@@ -267,6 +281,7 @@ impl RuntimeReconnectBackoff {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn wait_with_ack_alive(
         &mut self,
         timing: &SharedRemoteAckTiming,

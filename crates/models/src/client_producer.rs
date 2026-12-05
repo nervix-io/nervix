@@ -106,7 +106,7 @@ pub struct ClientProducerGrant {
 }
 
 /// The identity of the endpoint contract a producer attached under: the ingestor as producers
-/// see it, its input schema, and the branch declarations its routes construct. A change to any of
+/// see it, its input schema, and the parametrizations its routes construct. A change to any of
 /// them is a new contract; a change of flush cadence is not.
 #[derive(
     Clone,

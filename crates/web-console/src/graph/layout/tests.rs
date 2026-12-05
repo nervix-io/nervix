@@ -266,7 +266,7 @@ fn a_straight_pipeline_is_drawn_as_one_line() {
         .collect::<Vec<_>>();
     assert!(
         centres.windows(2).all(|pair| pair[0] == pair[1]),
-        "an unbranched pipeline must be collinear, got {centres:?}"
+        "an unparametrized pipeline must be collinear, got {centres:?}"
     );
     for edge in layout.edges.values() {
         assert_eq!(
@@ -338,12 +338,12 @@ fn branch_group_bands_hold_members_and_nothing_else() {
         card("ingestor:source"),
         card("emitter:emitter"),
         card("emitter:other"),
-        in_group(pill("relay:branched"), "by_tenant"),
+        in_group(pill("relay:parametrized"), "by_tenant"),
         in_group(card("junction:split"), "by_tenant"),
     ];
     let edges = vec![
-        flow("ingestor:source", "relay:branched"),
-        flow("relay:branched", "junction:split"),
+        flow("ingestor:source", "relay:parametrized"),
+        flow("relay:parametrized", "junction:split"),
         flow("junction:split", "emitter:emitter"),
         flow("ingestor:source", "emitter:other"),
     ];
@@ -354,7 +354,7 @@ fn branch_group_bands_hold_members_and_nothing_else() {
         .find(|group| group.branch == "by_tenant")
         .expect("branch group must be drawn");
     for (id, rect) in &layout.items {
-        let member = id == "relay:branched" || id == "junction:split";
+        let member = id == "relay:parametrized" || id == "junction:split";
         let inside = group.bands.iter().any(|band| band.intersects(rect));
         assert_eq!(inside, member, "{id} containment must match membership");
     }

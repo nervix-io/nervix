@@ -69,7 +69,7 @@ A draft holds what the operator entered, not a half-built Model. Entered text st
 draft builds: names parse through their vocabulary types, durations, counts and sizes through their
 own parsers, and expressions as described below. A choice not yet made is absent. Where "none" is
 itself a meaningful answer, the draft keeps an explicit unselected state beside it, so a relay is
-never unbranched by omission and a route never takes a branch, inheritance, flush or error policy
+never unparametrized by omission and a route never takes a branch, inheritance, flush or error arm
 it was not given. Parts that are already valid hold the vocabulary's own types: scalar types,
 acknowledgement modes, placement policies, delivery behaviors, names and requested resource
 versions.
@@ -344,14 +344,14 @@ carries the same values to the choice resolver. A relay question accepts:
 
 | Question | Accepts | REPL position | Choice target |
 | --- | --- | --- | --- |
-| Processor input | The first input's schema on exactly its branching | A processor's further `FROM` relay and a correlator side's further relay | A processor's further input relays, and a correlator side's timeout relay |
-| Processor branch | Exactly the branching of the source: the first input, the first left relay for a correlator's right side, the side's first relay for a correlator's timeout relay, or a generator's materialized relay | The route relay of a processor that keeps its input's branch, a processor's `ON MESSAGE ERROR SEND TO` relay, a correlator's first `RIGHT FROM` relay and a correlator side's timeout relay | A processor's output and error relays |
-| Processor state | Materialized state on exactly the first input's branching | A processor's `USING MATERIALIZED STATE` | A processor's materialized relay |
-| Emitter input | The first input's schema on any branching | An emitter's further `FROM` relay | An emitter's further input relays |
-| Emitter state | Materialized state on the one branching every input shares | An emitter's `USING MATERIALIZED STATE` | An emitter's materialized relay |
-| Emitter error | The one branching every input shares | An emitter's `ON MESSAGE ERROR SEND TO` | An emitter's error relay |
-| On branch | Exactly one branch, or no branch | An ingestor's `ON MESSAGE ERROR SEND TO`, with no branch | An ingestor's route relays and its error relay with no branch, and the first relay of each input list of a processor other than a reingestor, on the branch its form chose first |
-| Generator state | Materialized state on any branching | A generator's `USING MATERIALIZED STATE`, which its branch clause follows | None, because the form chooses the generator's branch first |
+| Processor input | The first input's schema on exactly its parametrization | A processor's further `FROM` relay and a correlator side's further relay | A processor's further input relays, and a correlator side's timeout relay |
+| Processor branch | Exactly the parametrization of the source: the first input, the first left relay for a correlator's right side, the side's first relay for a correlator's timeout relay, or a generator's materialized relay | The route relay of a processor that keeps its input's branch, a relay a processor's error arms send to, a correlator's first `RIGHT FROM` relay and a correlator side's timeout relay | A processor's output and error relays |
+| Processor state | Materialized state on exactly the first input's parametrization | A processor's `USING MATERIALIZED STATE` | A processor's materialized relay |
+| Emitter input | The first input's schema on any parametrization | An emitter's further `FROM` relay | An emitter's further input relays |
+| Emitter state | Materialized state on the one parametrization every input shares | An emitter's `USING MATERIALIZED STATE` | An emitter's materialized relay |
+| Emitter error | The one parametrization every input shares | A relay an emitter's error arms send to | An emitter's error relay |
+| On branch | Exactly one branch, or no branch | A relay an ingestor's error arms send to, with no branch | An ingestor's route relays and its error relay with no branch, and the first relay of each input list of a processor other than a reingestor, on the branch its form chose first |
+| Generator state | Materialized state on any parametrization | A generator's `USING MATERIALIZED STATE`, which its parametrization clause follows | None, because the form chooses the generator's branch first |
 | Materialized on branch | Materialized state on exactly one branch, or on no branch | None, because a generator's branch follows its relay | A generator's materialized relay, on the branch its form chose first |
 
 The grammar labels these positions with their role: `ref:decoding_codec` and `ref:encoding_codec`,
@@ -500,8 +500,8 @@ The system guarantees that:
   outcomes, and is never sent again under a new identity.
 - Every page is bounded by its page size, and every console request by the session's request
   window and the console's outstanding limits.
-- A reingestor route can select `UNBRANCHED` or a named destination and key assignments. The
-  preview includes the selected branch clause. When the command runs, the registry checks that a
+- A reingestor route can select `UNPARAMETRIZED` or a named destination and key assignments. The
+  preview includes the selected parametrization clause. When the command runs, the registry checks that a
   named destination differs from every input parametrization.
 
 It does not guarantee more than that:
@@ -515,7 +515,7 @@ It does not guarantee more than that:
 - REPL completion narrows a relay only by what its statement writes before the cursor. A
   statement's first input and an ingestor's or reingestor's route relay are offered from every
   relay, and a generator's materialized relay from every relay with materialized state on any
-  branching, because the clauses that narrow them further follow them. The relay positions of an
+  parametrization, because the clauses that narrow them further follow them. The relay positions of an
   `ALTER` statement are not compared with the relays its stored Model reads.
 - A correlator's timeout relay must be on the correlator's branch, and validation accepts any
   schema that provides, field by field, what the side's records carry. No vocabulary question

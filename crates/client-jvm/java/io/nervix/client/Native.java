@@ -128,6 +128,7 @@ final class Native {
     static native void optionsSeeds(long handle, Object[] seeds);
     static native void optionsTimeout(long handle, int kind, double value);
     static native void optionsWindow(long handle, int kind, long bytes);
+    static native void optionsLimit(long handle, int kind, long value);
     static native long cancelNew();
     static native long cancelDeadline(double value);
     static native void cancelTrigger(long handle);
@@ -147,6 +148,8 @@ final class Native {
     static native Object[] outcomeDiagnostics(long handle);
     static native Object outcomeBackup(long handle);
     static native Object outcomeRestore(long handle);
+    static native Object[] outcomeDropReport(long handle);
+    static native Object[] outcomeStopReport(long handle);
     static native long outcomeEntityLabels(long handle);
     static native String entityLabelsDomain(long handle);
     static native String entityLabelsEntityKind(long handle);

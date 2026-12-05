@@ -81,7 +81,16 @@ impl Cluster {
             ended
                 .await
                 .discarded("ending the probe's owner releases its transport");
-            closing.shutdown().await;
+            // The probe's streams end with the scenario that holds them, so a ceiling only guards
+            // the harness against a connection that never ends.
+            closing
+                .shutdown(Some(
+                    nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                        nervix_primitives::time::Instant::now()
+                            + std::time::Duration::from_secs(10),
+                    ),
+                ))
+                .await;
             drop(directory);
             drop(port);
         });
@@ -90,13 +99,10 @@ impl Cluster {
             end,
             cleanup,
         };
-        probe
-            .transport
-            .register_outbound_target(
-                node_name(node),
-                PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
-            )
-            .map_err(io::Error::other)?;
+        probe.transport.register_outbound_target(
+            node_name(node),
+            PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
+        );
         Ok(probe)
     }
 
@@ -272,14 +278,10 @@ impl Cluster {
                     .nodes
                     .get(*replica)
                     .ok_or_else(|| io::Error::other("unknown replica"))?;
-                probe
-                    .transport
-                    .register_outbound_target(
-                        node_name(replica),
-                        PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost")
-                            .endpoint(),
-                    )
-                    .map_err(io::Error::other)?;
+                probe.transport.register_outbound_target(
+                    node_name(replica),
+                    PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
+                );
             }
             for (placement, revision) in placements {
                 nervix_primitives::task::consume_budget().await;
@@ -323,13 +325,10 @@ impl Cluster {
             .nodes
             .get(replica)
             .ok_or_else(|| io::Error::other("unknown replica"))?;
-        probe
-            .transport
-            .register_outbound_target(
-                node_name(replica),
-                PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
-            )
-            .map_err(io::Error::other)?;
+        probe.transport.register_outbound_target(
+            node_name(replica),
+            PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
+        );
         let result = nervix_primitives::time::timeout(Duration::from_secs(90), async {
             let page = probe
                 .transport

@@ -22,6 +22,15 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        listener,
+        tls_policy,
+        reason = "the Syslog listener ingestor binds the address its node gives its listeners and \
+                  accepts TLS connections under the node's outward TLS policy"
+    )
+)]
 
 use std::{net::SocketAddr, num::NonZeroUsize};
 
@@ -32,8 +41,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMetadataRow,
     IngestRowHeaders, IngestTransportPosition, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, NoIngestHeaders,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, NoIngestHeaders,
 };
 use nervix_models::{
     ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogFraming, SyslogListenerClient,
@@ -102,12 +111,14 @@ pub use settings::{
     SyslogReadChunkBytes,
 };
 
+/// What one Syslog listener ingestor binds and reads with, from its typed plan.
+///
+/// The address the listener binds on its node and the outward TLS policy a TLS listener's
+/// handshakes take reach the ingestor through its host handle.
 #[derive(Clone)]
 pub struct SyslogListenerIngestorPlan {
     settings: SyslogListenerSettings,
-    tls_policy: nervix_connector::OutwardTlsPolicy,
     client: SyslogListenerClient,
-    bind_addr: SocketAddr,
     listener_faults: ConfiguredListenerFaults,
     connections: ConnectionDeadlines,
 }
@@ -115,19 +126,14 @@ pub struct SyslogListenerIngestorPlan {
 impl SyslogListenerIngestorPlan {
     pub fn new(
         entries: Vec<ClientConfigEntry>,
-        bind_addr: impl FnOnce(SocketAddr) -> SocketAddr,
-        tls_policy: nervix_connector::OutwardTlsPolicy,
         settings: SyslogListenerSettings,
     ) -> error_stack::Result<Self, SyslogConfigError> {
         let client =
             SyslogListenerClient::read(&entries).change_context(SyslogConfigError::Client)?;
         let connections = ConnectionDeadlines::read(&entries)?;
-        let bind_addr = bind_addr(client.bind);
         Ok(Self {
             settings,
-            tls_policy,
             client,
-            bind_addr,
             listener_faults: ConfiguredListenerFaults::default(),
             connections,
         })
@@ -341,24 +347,35 @@ impl IngestorConnector for SyslogListenerIngestor {
 
     type Plan = SyslogListenerIngestorPlan;
 
-    async fn open(plan: &Self::Plan, _instance_index: u64) -> IngestorResult<Self> {
-        let tls_acceptor = match &plan.client.transport {
-            SyslogListenerTransport::Tls(tls) => {
-                let config = tls_server_config(tls, &plan.tls_policy)
-                    .change_context(IngestorError::Open { connector: SYSLOG })?;
-                Some(TlsAcceptor::from(config))
-            }
-            SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
-        };
-        Ok(Self {
-            client: plan.client.clone(),
-            bind_addr: plan.bind_addr,
-            settings: plan.settings,
-            connections: plan.connections,
-            tls_acceptor,
-            listener: None,
-            listener_faults: plan.listener_faults.clone(),
-        })
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let tls_acceptor = match &plan.client.transport {
+                SyslogListenerTransport::Tls(tls) => {
+                    let config = tls_server_config(tls, &host.tls_policy())
+                        .change_context(IngestorError::Open { connector: SYSLOG })?;
+                    Some(TlsAcceptor::from(config))
+                }
+                SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
+            };
+            let bind_addr = host.listener_bind_addr(plan.client.bind);
+            Ok(Self {
+                client: plan.client,
+                bind_addr,
+                settings: plan.settings,
+                connections: plan.connections,
+                tls_acceptor,
+                listener: None,
+                listener_faults: plan.listener_faults,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -376,7 +393,7 @@ impl IngestorConnector for SyslogListenerIngestor {
         Ok(())
     }
 
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
+    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if let Some(listener) = self.listener.as_mut() {
             if let SyslogListener::Stream(listener) = listener {
                 if listener.listener.is_none() {
@@ -415,6 +432,7 @@ impl BrokerIngestorConnector for SyslogListenerIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         _request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {

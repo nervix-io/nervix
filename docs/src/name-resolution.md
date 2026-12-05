@@ -57,13 +57,14 @@ port and a time budget, and receives addresses or a typed failure.
 | The server, as composition root | Loading the node's resolver once, in its startup preflight, from the node's DNS options, and handing clones to the runtime, the interconnect, and the node's own trace exporter |
 | `nervix-interconnect` | When and where a peer endpoint is resolved, the TLS and HTTP/2 identity of the connection, and peer failure classification |
 | `nervix-connector` | The shared HTTP client configuration that installs the resolver on the Reqwest clients of HTTP polling, Prometheus, Sentry and OTEL HTTP |
-| Each connector crate | Installing the resolver its typed plan carries at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
+| Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
 
-Connector crates receive the resolver as a value in their typed ingestor or emitter plan, so a connector
-never loads configuration or chooses a resolver itself, and the registry, which names no connector
-crate, never sees DNS at all. The interconnect receives it wrapped in its `PeerResolver`, the one
+Connector crates take the resolver from their
+[host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
+loads configuration or chooses a resolver itself, and the registry, which names no connector crate,
+never sees DNS at all. The interconnect receives it wrapped in its `PeerResolver`, the one
 seam where the Turmoil build substitutes simulated names, as
 [Build Modes](#build-modes-and-the-simulation-boundary) describes.
 
@@ -86,9 +87,10 @@ Neither file is read again: a changed resolver configuration or hosts file takes
 node next starts.
 
 Clones of the resolver share its configuration, hosts snapshot, answer cache and concurrency bound.
-The node hands one clone to the runtime, which passes it into the typed plan of every ingestor and
-emitter that resolves through it, one to the interconnect, and one to its own OTLP trace exporter
-when enabled. Nothing about the resolver is process-wide: it lives in no static, its
+The node hands one clone to the runtime, which hands it to every ingestor and emitter that
+resolves through it as a service of its
+[host handle](./connector-contract.md#host-handles-and-declared-services), one to the interconnect,
+and one to its own OTLP trace exporter when enabled. Nothing about the resolver is process-wide: it lives in no static, its
 name-server connections and background tasks run on the runtime that built it, and they end when
 its last clone is dropped. A runtime that shuts down with a lookup in flight is not held open by
 that lookup.
@@ -282,14 +284,14 @@ A client library that resolved through a hook receives the lookup's whole report
 its lookup. Every hook's trait accepts only a standard error, and an `error_stack::Report` is not
 one, so the report crosses that boundary inside a `DnsLookupReport`: Hyper's resolver service
 takes any error that converts into a boxed standard error, Reqwest's hooks take a boxed standard
-error, Smithy's a `ResolveDnsError`, and the MQTT and Redis dialers an `std::io::Error`. The library
+error, Smithy's a `ResolveDnsError`, and the MQTT dialer an `std::io::Error`. The library
 keeps it among the causes of its own connection error, however many errors of its own it wraps
 around it. It shows the lookup's own message, so a library that renders its causes names the
 failure once, and its `Debug` form keeps what the lookup recorded beneath its failure: the name
 servers' own answer, or the budget that ran out. `DnsLookupReport::find_in` finds the report there
-again, and `DnsLookupError::find_in` the typed failure in it, including through the `Arc` and
-`std::io::Error` wrappers Redis places around its causes, so a connector can keep the typed lookup
-failure beneath its own context. Which paths do so is listed under
+again, and `DnsLookupError::find_in` the typed failure in it, including through the
+`std::io::Error` the MQTT dialer carries it in, so a connector can keep the typed lookup failure
+beneath its own context. Which paths do so is listed under
 [Operator Diagnostics](#operator-diagnostics).
 
 ## Where Nervix Resolves
@@ -313,8 +315,8 @@ name again for every new connection it opens.
 | SQS ingestors and emitters, with and without a custom CA | Smithy's `ResolveDns`, installed with `build_with_resolver` | The SDK's 3.1-second connect timeout, which encloses the lookup, and `timeout_ms` as the attempt and operation timeouts of every request of both directions, a receive's counted after its one-second long poll | [DNS for ClickHouse and SQS](./connector-contract.md#dns-for-clickhouse-and-sqs) |
 | The node's own OTLP trace export | Tonic 0.14's lazy custom connector, which waits for the node resolver installed during startup | The OTLP export timeout, ten seconds by default, enclosing DNS and TCP attempts after resolver installation; the same timeout bounds the request | [Node Trace Export](#node-trace-export) |
 | OTEL gRPC emitters | Tonic 0.14's lazy channel over `hyper-util`'s `HttpConnector` with Hyper's resolver service | Required `timeout_ms`, as the connection and request timeout enclosing DNS | [DNS for OTEL gRPC](./connector-contract.md#dns-for-otel-grpc) |
-| Redis command pools | Redis's `AsyncConnectionConfig::set_dns_resolver`, installed for every new physical `bb8` connection | The thirty-second hook budget, inside the connection timeout the pool sets on the driver and its checkout from the client's `connect_timeout_ms`, 30 seconds by default | [DNS for Redis](./connector-contract.md#dns-for-redis) |
-| Redis Pub/Sub ingestors | The connector resolves and dials a dedicated stream; its bounded reader uses Redis's encoder and asynchronous parser on that stream | The client's `connect_timeout_ms`, 30 seconds by default, shared with the attempts, TLS, Redis setup and `SUBSCRIBE`; a failed idle probe ends that connection and the next resume resolves again | [DNS for Redis](./connector-contract.md#dns-for-redis) |
+| Redis command pools | The connector resolves and dials every new physical `bb8` connection itself, then hands the stream to the driver's `MultiplexedConnection` | The client's `connect_timeout_ms`, 30 seconds by default, shared with the attempts, TLS and Redis setup, of which the lookup takes at most the node's thirty-second hook budget; the pool's checkout waits for that deadline too | [DNS for Redis](./connector-contract.md#dns-for-redis) |
+| Redis Pub/Sub ingestors | The connector resolves and dials a dedicated stream through the same owner; its bounded reader uses Redis's encoder and asynchronous parser on that stream | The client's `connect_timeout_ms`, 30 seconds by default, shared with the attempts, TLS, Redis setup and `SUBSCRIBE`; a failed idle probe ends that connection and the next resume resolves again | [DNS for Redis](./connector-contract.md#dns-for-redis) |
 | MQTT ingestors, emitters and input retirement | The connector's socket connector, installed with `MqttOptions::set_socket_connector`, for every connection the driver's event loop opens | The driver's five-second connect timeout; retirement also encloses its unsubscribe and disconnect within that budget | [DNS for MQTT](./connector-contract.md#dns-for-mqtt), [MQTT session retirement](./connector-contract.md#mqtt-session-retirement) |
 | Native CLI and SDK sessions | The client's resolver, as Hyper's resolver service under Tonic 0.13's connector, for the first connection, seeds, redirects and reconnects | The session's connect timeout, ten seconds by default, which encloses the lookup, the attempts and TLS | [Leader Discovery, Redirect, And Reconnect](./client-session-protocol.md#leader-discovery-redirect-and-reconnect) |
 
@@ -329,20 +331,22 @@ which gossip keeps dialling at the addresses the startup lookup produced.
 [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) describes
 both. No path writes a resolved address into its configuration, a plan, a Model or persisted state,
 so a service can move to new addresses without an alteration.
-Captured backup-section openings have one 30-second caller deadline that includes retries for
-request-capacity refusal. Pool connection lookups retain their five-second attempt budget; the
-caller deadline and stream ownership are described in [Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
-Consensus data setup shares one five-second deadline between an initial management-prefix check
-and replication-stream admission, including any connection lookup either needs. Caller-supplied
+A captured backup-section opening has no deadline of its own once its cut has ended: it waits for
+the owner for as long as the owner lives, and asks again after the backup retry interval while the
+owner refuses it for request capacity. Pool connection lookups retain their five-second attempt
+budget; the opening and stream ownership are described in [Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
+Consensus data setup shares one `--raft-append-idle-bound` deadline, five seconds by default,
+between an initial management-prefix check and replication-stream admission, including any
+connection lookup either needs. Caller-supplied
 leading empty probes retain their heartbeat-derived deadline. The pool's resolver and connection
 attempt policy are shared by both paths.
 
 ## Dialling The Answers
 
 The resolver returns every answer; the caller decides how to dial them. A caller that dials for
-itself shares one connection budget between the lookup and its attempts, tries the answers strictly
-in resolution order, one at a time, and keeps the first that succeeds, so every IPv4 answer is tried
-before any IPv6 answer and no attempt races another:
+itself shares one connection budget between the lookup and its attempts. Every one of them but the
+Redis command pool tries the answers strictly in resolution order, one at a time, and keeps the first
+that succeeds, so every IPv4 answer is tried before any IPv6 answer and no attempt races another:
 
 | Caller | Budget | One address attempt | After an address succeeds |
 | --- | --- | --- | --- |
@@ -360,10 +364,17 @@ turn and sends to the first answer whose socket setup succeeds.
 
 A client library that resolves through a hook dials with its own connector. Reqwest, Smithy,
 ClickHouse's client and Tonic all dial through `hyper-util`'s `HttpConnector`, which tries the
-answers of the first answer's family in order, starts the other family's answers when 300
-milliseconds pass without a connection, as RFC 6555 describes, and divides a configured connect
-timeout evenly across the answers. The Redis driver dials every answer of a new command connection
-at once, TLS included, and keeps the first that completes.
+answers of the first answer's family in order, starts the other family's answers once a connection
+attempt delay passes without a connection, as RFC 8305 describes, and divides a configured connect
+timeout evenly across the answers. The native session client sets that delay from its
+`connection_attempt_delay` capability, 300 milliseconds by default and 10 milliseconds through 2
+seconds as RFC 8305 bounds it, and dials with `TCP_NODELAY` on and no kernel keepalive, as the
+[Rust Client Library](./client-library.md) chapter describes. Reqwest, Smithy and ClickHouse's
+client wait `hyper-util`'s own 300 milliseconds.
+
+The Redis command pool dials for itself within its client's `connect_timeout_ms`, and tries every
+answer of a new command connection at once, TLS included. It keeps the first that completes and drops
+the rest, so a publisher that waits for the connection does not wait for an answer that never replies.
 
 ## Connection Identity
 
@@ -420,9 +431,9 @@ connection delivers it.
 | --- | --- | --- |
 | Interconnect pool slot | Fails that connection attempt and counts it with reason `resolution` | The slot's reconnect backoff, described in [Connection And Credential Lifecycle](./interconnect.md#connection-and-credential-lifecycle) |
 | Node startup | Fails startup when its own endpoint does not resolve, or when the bootstrap endpoint does not resolve and there are no recovered Raft peer endpoints; otherwise logs and skips an unresolved bootstrap or recovered peer endpoint | The operator or process supervisor for a failed start; reachable recovered peers for a restart with an unresolved bootstrap endpoint |
-| An ingestor | Fails its connection or its resume | The ingestor host, on the ingestor's retry policy or, for an ingestor in `MODE NO ACK`, its reconnect cadence |
+| An ingestor | Fails its connection or its resume | The ingestor host, on the ingestor's [retry cadence](./ingestors.md#retry-cadence) |
 | An emitter | Fails transport resume or publish; its prepared instance remains retained | The emitter host, on its backoff and retry policy |
-| A Redis command pool | Fails the physical connection the pool was opening: when the pool opens, its open | The emitter that borrows from the pool, on its retry policy, and, for a connection that restores the pool's `POOL SIZE MIN`, the pool itself as soon as the attempt ends |
+| A Redis command pool | Fails the physical connection the pool was opening: when the pool opens, its open | The host of the emitter that needs the pool, which opens it or publishes again on that emitter's retry policy, and, for a connection that restores the pool's `POOL SIZE MIN`, the pool itself as soon as the attempt ends |
 | A native session | Fails the connection attempt as `ClientError::ConnectServer` | The session's bounded reconnect policy until its command wait ends; `BACKUP` uses `backup_wait_timeout` |
 
 A shutdown or quiesce that arrives while an ingestor is resuming cancels the resume, together with
@@ -445,7 +456,7 @@ Nervix selects each library's resolver deliberately. The locked versions and sel
 | Tonic | 0.13.1 | `connect_with_connector` over that `HttpConnector`, for native sessions |
 | Tonic, for OpenTelemetry | 0.14.6 | `connect_with_connector_lazy` over that `HttpConnector`, for OTEL gRPC emitters and the node's own trace exporter |
 | Lapin and `async-rs` | 4.12.0 and 0.8.12 | `hickory-dns` deliberately off: it resolves through one process-wide resolver built on first use from `/etc/resolv.conf`, which ignores the node's configuration and bounds and keeps name-server connections of the first Tokio runtime that used it. The connector hands Lapin an established transport through `Connection::connector` instead |
-| Redis | 1.8.0 | `AsyncConnectionConfig::set_dns_resolver` for pooled command connections; the Pub/Sub reader uses `parse_redis_value_async` on a stream the connector dialled itself |
+| Redis | 1.8.1 | No resolver of the driver's: pooled command connections go through `MultiplexedConnection::new_with_config`, and the Pub/Sub reader through `parse_redis_value_async`, each on a stream the connector dialled itself. The driver's TLS feature stays selected, because its address parser reads `rediss://` and `valkeys://` only with it; the connector secures every stream |
 | `rumqttc-next` | 0.34.0 | `MqttOptions::set_socket_connector` in place of the driver's `lookup_host` connector; its proxy and WebSocket transports are not selected |
 | MongoDB | 3.9.1 | The driver's `dns-resolver` feature is selected; Nervix admits explicit-seed `mongodb://` addresses and its pre-commit native parser performs no DNS lookup. Socket resolution remains under [Residual Resolution](#residual-resolution) |
 
@@ -489,8 +500,8 @@ is assumed to be covered:
 | NATS ingestors and emitters, `async-nats` 0.49.1 | The driver resolves each server address with Tokio's `lookup_host` before its per-address connection timeout | No resolver or socket hook |
 | PostgreSQL pools, `sqlx-postgres` 0.9.0 | The driver connects with Tokio's `TcpStream::connect((host, port))` | No resolver or socket hook at the pool's connection boundary |
 | MySQL pools, `mysql_async` 0.36.2 | The driver connects with Tokio's `TcpStream::connect((host, port))`. Each checkout, including driver resolution, connection and authentication, is bounded by `pool_acquire_timeout_ms` (30 seconds by default) and by optional `timeout_ms` when shorter, for writers and the minimum keeper. Expiry ends the checkout but cannot end a lookup already running on Tokio's blocking pool | Its `resolved_ips` option fixes one address list for the life of the pool, which would pin a name to one answer |
-| Pulsar ingestors, their subscription removal, and emitters, `pulsar` 6.9.0 | The driver resolves broker and proxy URLs with `Url::socket_addrs` on a blocking worker, then dials the addresses. A subscription removal's lookup falls within its ten-second removal budget, which ends the removal but not a lookup the blocking worker already runs | No resolver hook |
-| Kafka ingestors and emitters, `rdkafka` 0.39.0 with librdkafka 2.12.1 | librdkafka resolves bootstrap and broker hosts in its own native threads | librdkafka's resolver callback is not exposed by the Rust binding |
+| Pulsar ingestors, their subscription removal, partition inspectors and emitters, `pulsar` 6.9.0 | The driver resolves broker and proxy URLs with `Url::socket_addrs` on a blocking worker, then dials the addresses. A subscription removal's lookup falls within its ten-second removal budget, which ends the removal but not a lookup the blocking worker already runs | No resolver hook |
+| Kafka ingestors, partition inspectors and emitters, `rdkafka` 0.39.0 with librdkafka 2.12.1 | librdkafka resolves bootstrap and broker hosts in its own native threads | librdkafka's resolver callback is not exposed by the Rust binding |
 | ZeroMQ ingestors and emitters, `zeromq` 0.4.1 | The driver's TCP transport connects with Tokio's `TcpStream::connect((host, port))`. A connect-mode emitter's connection, its lookups included, ends at its client's `connect_timeout_ms`, which ends the connection but not a lookup the blocking pool already runs | No socket hook |
 | The web console | The browser resolves the page's origin and its WebSocket and fetch requests | The browser owns resolution |
 
@@ -611,7 +622,7 @@ contracts.
 | Evidence | Command | What it establishes | What it does not |
 | --- | --- | --- | --- |
 | The resolver's own checks against an in-process DNS authority | `just test-dns` | Literal and hosts-file answers without a question; search completion and fully qualified names; IPv4-first dual-stack answers; positive and negative TTL reuse and expiry; missing names, empty answers, refusals and invalid names as distinct failures; a silent server ended by the budget and, sooner, by the configured `timeout` and `attempts`; lookups beyond 64 waiting and freed by cancellation; a resolver rebuilt and torn down with its runtime; the configuration grammar and its rejections; both Reqwest hooks, the Hyper connector and the Smithy hook dialling a later answer, keeping the URL authority, following a redirect, reconnecting after TTL expiry, being cancelled by a request timeout, and keeping the typed failure and the lookup's whole report as a cause | The authority answers over UDP only, so truncation and DNS over TCP, a name server that cannot be reached, and the order in which several servers are asked are not exercised |
-| Connector and client unit checks | `just test-package-lib <package>` | Each dialling connector's ordered attempts, the time an unresponsive address leaves for the next, literal addresses without a lookup, typed lookup failures beneath the connector's error, TLS failures and budgets; the native client's ordered answers, deadline and typed failure; SigV4 headers naming the configured host | Behavior through a whole node |
+| Connector and client unit checks | `just test-package-lib <package>` | Each dialling connector's ordered attempts, the time an unresponsive address leaves for the next, literal addresses without a lookup, typed lookup failures beneath the connector's error, TLS failures and budgets; the native client's ordered answers, deadline and typed failure, and the IPv6 answer it reaches only once its connection attempt delay has passed while the IPv4 attempt hangs; SigV4 headers naming the configured host | Behavior through a whole node |
 | Public scenarios | `just test-scenarios --input <feature>` | Nodes whose resolver asks the harness's DNS authority, described in [DNS Authorities](./integration-test-lifecycle.md#dns-authorities), on one- and three-node clusters, with topology-specific cases on three: cluster formation through names and IPv6 literals, hosts-file and single-label names, a peer followed to a new address after its name stopped resolving, a stopped leader rejoining through its advertised name, and a recovered voter restoring quorum while its bootstrap name does not resolve; every migrated connector over plain and TLS transports through a fixture name; certificates checked against the configured host; outages answered as a missing name, no address or silence, with offsets held and delivery after recovery; changed answers followed after a restart; the CLI and a client's named seeds | Resolution through a real recursive resolver, and redirects to a named session endpoint, because every advertised client endpoint in the harness is a literal address |
 | The Turmoil simulation | `just test-turmoil` | The production transport resolving peer names through the simulated table on every connection, deterministically and under replay | Anything about Hickory, which the simulation never constructs |
 | Dependency graph checks | `just validate-dns-dependencies` | The feature selections of [Dependency Selection](#dependency-selection) in each affected crate's own graph | Runtime behavior |
@@ -673,8 +684,8 @@ Nervix does not guarantee:
   cache or bounds.
 - Authenticated or encrypted DNS.
 - That HTTP polling, Prometheus, Sentry, OTEL and Iceberg name the lookup failure in their
-  diagnostics. HTTP polling names it today, among the transport causes it keeps beneath its
-  failure, but no scenario holds it to that.
+  diagnostics. HTTP polling and Prometheus name it today, among the transport causes they keep
+  beneath their failures, but no scenario holds them to that.
 - That an established connection follows a changed answer before its owner ends it.
 
 ## Operator Diagnostics
@@ -703,8 +714,8 @@ describes.
 | Where | What shows the failure |
 | --- | --- |
 | RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse and SQS, and the HTTP request emitter | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` shows the lookup failure on its `transient error:` line, with the host and the reason, such as `resolving 'rabbitmq.example.internal' failed: the name does not exist`. An SQS ingestor looks its queue up when an instance resumes, and shows a lookup failure there on the same line |
-| HTTP polling | `DESCRIBE INGESTOR` shows the failed request on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from http ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
-| Prometheus, Sentry, OTEL and Iceberg | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` reports the failed request, export or catalog call, such as `OTEL gRPC export ended without an answer from the receiver`, without the lookup failure beneath it |
+| HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from http ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
+| Sentry, OTEL and Iceberg | `DESCRIBE EMITTER` reports the failed request, export or catalog call, such as `OTEL gRPC export ended without an answer from the receiver`, without the lookup failure beneath it |
 | The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>` |
 | Node startup | A recovered Raft member that does not resolve is logged at `warn` as `could not resolve a recovered Raft peer for gossip`; with recovered peer endpoints, an unresolved configured bootstrap host is logged at `warn` as `could not resolve the configured bootstrap host for gossip` and skipped. An own endpoint, or a bootstrap endpoint needed for first contact, fails startup as `failed to start cluster membership` |
 | The CLI | The command fails with `failed to connect to server` and prints its causes, the last of which is the lookup failure, such as `resolving 'nervix.example.internal' failed: the name does not exist` |
@@ -760,18 +771,17 @@ The node's declared DNS policy selects cache capacity, positive and negative TTL
 DNS address families, negative-answer trust and the client-hook budget. Their server options,
 validation and restart procedure are listed in
 [Node Settings](node-settings.md#transport-resolver-and-database-capacities).
-Concurrent DNS lookups derive from the declared interconnect peer count, 64 by default; waiting
-for a lookup slot still spends the caller's existing operation budget. Hook adapters, including
-Redis, read the budget from their supplied resolver. Literal addresses and hosts-file answers
-retain their resolution order independently of the DNS query-family selection.
+`--dns-concurrent-lookups` bounds the DNS lookups in flight at once, 64 by default; waiting for a
+lookup slot still spends the caller's existing operation budget. Hook adapters, and the Redis
+command pool within its own deadline, read the budget from their supplied resolver. Literal addresses
+and hosts-file answers retain their resolution order independently of the DNS query-family selection.
 
 The committed incarnation-bound capability record reports the policy loaded for each node.
 A changed file or override takes effect with the next node run; it does not silently replace a
 resolver that existing clients retain.
 
 Client-link duplex setup receives the active interconnect connection-setup budget, including any
-host lookup within that operation. Control-plane request owners derive their RPC caps from the
-active transport request budget; each caller still passes the remaining operation budget where
-applicable. The native session opening reads authenticated bound metadata over its already
+host lookup within that operation. Control-plane requests carry no transport deadline of their own;
+a caller passes the remaining budget of its operation where the operation has one. The native session opening reads authenticated bound metadata over its already
 resolved channel, preserving resolver ownership, origin validation, TLS name and HTTP authority.
 No announcement lookup or additional connection is introduced.

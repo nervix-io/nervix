@@ -51,6 +51,7 @@ with one replica.
 
 | Acceptance area | Evidence |
 | --- | --- |
+| Guest module interface | The Rust and Go `*_guest_interoperates_with_host_flatbuffer_format` tests check the compiled examples' function exports and instantiate both through the host. The `wasm_processor.feature` outline "Rust and Go WASM processors run in sequence" exercises them together on one and three nodes. `just test-chaos-wasm-fixture` checks the branch counter against its generator and exercises it through the host. |
 | No stale state resurrection | `wasm_state_reset.feature` "A reset survives owner failover and cannot be resurrected by the former owner"; `wasm_processor.feature` "WASM guest state reset by owner loss is not resurrected when the former owner returns"; the qualification reset outline keeps generation 2 through a cluster restart and retry. Superseded-generation checkpoints fail the `state authority check` before anything is persisted. |
 | No cross-branch state leak | Every runtime outline interleaves `alpha` and `beta`; the crash-window outlines hold only an `alpha` checkpoint and prove `beta` continues from its own state. `wasm_state_reset.feature` single-branch, all-branch and guest-requested resets leave siblings counting. |
 | No double terminal ACK | Shuttle: `shuttle_a_held_input_resolves_once_after_its_completed_checkpoint`, `…whose_checkpoint_failed_is_negatively_acknowledged`, `…whose_delivery_failed_is_negatively_acknowledged`, `…whose_checkpoint_and_delivery_failed_resolves_once` over the production `WasmCheckpointHolds` and `AckSet`; `runtime_ack.rs` Shuttle suite for the terminal transition. |
@@ -79,8 +80,9 @@ existing `state_store_shuttle_tests.rs` checks of the state assignment authority
 
 ## Practical durability limits
 
-- A checkpoint has ninety seconds from the guest's save to its last replica's confirmation. One branch
-  holds the acknowledgements of one callback at a time.
+- A checkpoint has no deadline of its own: its acknowledgements wait for its last replica's
+  confirmation for as long as that replica lives and stays assigned. One branch holds the
+  acknowledgements of one callback at a time.
 - Without replicas, only the owner's storage holds a branch's checkpoints: losing that node resets
   the branch. With replicas, a promoted replica holds every checkpoint whose acknowledgements were
   released.

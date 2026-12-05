@@ -45,7 +45,11 @@ module RubySuite
                                   retry_timeout: 120, backup_wait_timeout: 120,
                                   keepalive_interval: 15, keepalive_timeout: 10,
                                   stream_window_bytes: 1024 * 1024,
-                                  connection_window_bytes: 4 * 1024 * 1024)
+                                  connection_window_bytes: 4 * 1024 * 1024,
+                                  call_queue_capacity: 512, header_list_bytes: 32 * 1024,
+                                  send_buffer_bytes: 512 * 1024, max_error_reset_streams: 512,
+                                  remembered_reset_streams: 100, reset_stream_duration: 2,
+                                  connection_attempt_delay: 0.25)
       begin
         completed('LIST DOMAINS;', candidate)
       ensure
@@ -92,7 +96,10 @@ module RubySuite
       assert_equal recovered.execution_reference, session.execute(execution).execution_reference
       # ANCHOR_END: recover
       expired = session.prepare("CREATE SCHEMA #{unique('expired')} ( value I64 );")
-      failure = assert_raises(NX::DeadlineError) { session.execute(expired, cancel: NX::Cancel.new(deadline: 0)) }
+      # The token's deadline, the shortest one accepts, passes before the call starts.
+      out_of_time = NX::Cancel.new(deadline: 0.001)
+      sleep 0.01
+      failure = assert_raises(NX::DeadlineError) { session.execute(expired, cancel: out_of_time) }
       assert_equal expired.reference, failure.execution_reference
       assert_equal NX::Disposition::COMPLETED, session.execute(expired, cancel: RubySuite.deadline).disposition
     end

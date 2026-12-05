@@ -2,8 +2,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of route order, construction, branch keys, flush, and errors.
-//! - **Depends on.** Browser drafts and typed choice presentation.
+//! - **Owns.** Browser editing of route order, construction, branch keys, and flush.
+//! - **Depends on.** Browser drafts, typed choice presentation and the shared error arm editor.
 //! - **Must not know.** Registry validation or data-plane execution.
 
 #![cfg_attr(
@@ -14,11 +14,11 @@
 use leptos::prelude::*;
 
 use super::{
-    ChoiceControl, ChoiceGroup, CreateSignals, RequestSender, event_target_checked,
-    event_target_textarea_value, event_target_value,
+    ChoiceControl, ChoiceGroup, CreateSignals, RequestSender,
+    error_arms_editor::{ErrorArmsEditor, ErrorArmsOwner},
+    event_target_checked, event_target_textarea_value, event_target_value,
     ingestor_route_draft::{
-        AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft, MessageErrorDraft,
-        RouteBranchDraft,
+        AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft, RouteParametrizationDraft,
     },
 };
 
@@ -26,7 +26,6 @@ use super::{
 enum AssignmentArea {
     Output,
     Branch,
-    Error,
 }
 
 fn indices(len: usize) -> Vec<usize> {
@@ -55,12 +54,8 @@ impl AssignmentArea {
         };
         match self {
             Self::Output => route.assignments.clone(),
-            Self::Branch => match &route.branch {
-                RouteBranchDraft::Branched { assignments, .. } => assignments.clone(),
-                _ => Vec::new(),
-            },
-            Self::Error => match &route.message_error {
-                MessageErrorDraft::SendTo { assignments, .. } => assignments.clone(),
+            Self::Branch => match &route.parametrization {
+                RouteParametrizationDraft::Parametrized { assignments, .. } => assignments.clone(),
                 _ => Vec::new(),
             },
         }
@@ -74,12 +69,8 @@ impl AssignmentArea {
             match self {
                 Self::Output => action(&mut route.assignments),
                 Self::Branch => {
-                    if let RouteBranchDraft::Branched { assignments, .. } = &mut route.branch {
-                        action(assignments);
-                    }
-                }
-                Self::Error => {
-                    if let MessageErrorDraft::SendTo { assignments, .. } = &mut route.message_error
+                    if let RouteParametrizationDraft::Parametrized { assignments, .. } =
+                        &mut route.parametrization
                     {
                         action(assignments);
                     }
@@ -312,13 +303,13 @@ pub(super) fn IngestorRouteEditor(
                     <button type="button" class="create-ingestor-remove-route" disabled=move || pending() || signals.ingestor.get().routes.len() == 1
                         on:click=move |_| { signals.ingestor.update(|draft| draft.remove_route()); signals.edit(); }>"Remove route"</button>
                 </div>
-                <IngestorRouteBranchEditor signals=signals request_tx=request_tx session_generation=session_generation />
+                <IngestorRouteParametrizeditor signals=signals request_tx=request_tx session_generation=session_generation />
                 <ChoiceGroup class_name="create-ingestor-relay" label="Output relay"
                     control=ChoiceControl::IngestRouteRelay signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
                 <IngestorRouteInheritanceEditor signals=signals request_tx=request_tx session_generation=session_generation />
                 <IngestorRouteConstructionEditor signals=signals request_tx=request_tx session_generation=session_generation />
                 <IngestorRouteFlushEditor signals=signals />
-                <IngestorRouteMessageErrorEditor signals=signals request_tx=request_tx session_generation=session_generation />
+                <ErrorArmsEditor owner=ErrorArmsOwner::Ingestor signals=signals request_tx=request_tx session_generation=session_generation />
             </div>
         </section>
     }
@@ -327,23 +318,23 @@ pub(super) fn IngestorRouteEditor(
 
 /// The active route's output branch and its branch key assignments.
 #[component]
-fn IngestorRouteBranchEditor(
+fn IngestorRouteParametrizeditor(
     signals: CreateSignals,
     request_tx: RwSignal<Option<RequestSender>>,
     session_generation: RwSignal<u64>,
 ) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     view! {
-        <fieldset class="create-field create-ingestor-branching">
-            <legend>"Output branch"</legend>
-            <button type="button" data-branch="unbranched"
-                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Unbranched))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_unbranched()); signals.edit(); }>"UNBRANCHED"</button>
-            <button type="button" data-branch="named"
-                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. }))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_branched()); signals.edit(); }>"Parametrizer"</button>
+        <fieldset class="create-field create-ingestor-parametrization">
+            <legend>"Output parametrization"</legend>
+            <button type="button" data-parametrization="unparametrized"
+                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Unparametrized))
+                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_unparametrized()); signals.edit(); }>"UNPARAMETRIZED"</button>
+            <button type="button" data-parametrization="parametrized"
+                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. }))
+                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_parametrized()); signals.edit(); }>"PARAMETRIZED BY"</button>
         </fieldset>
-        <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. })) fallback=|| ()>
+        <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. })) fallback=|| ()>
             <ChoiceGroup class_name="create-ingestor-parametrizer" label="Parametrizer"
                 control=ChoiceControl::IngestRouteParametrizer signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
             <div class="create-ingestor-branch-assignments">
@@ -495,36 +486,6 @@ fn IngestorRouteFlushEditor(signals: CreateSignals) -> impl IntoView {
     .into_any()
 }
 
-/// The active route's message error policy and its error relay assignments.
-#[component]
-fn IngestorRouteMessageErrorEditor(
-    signals: CreateSignals,
-    request_tx: RwSignal<Option<RequestSender>>,
-    session_generation: RwSignal<u64>,
-) -> impl IntoView {
-    let pending = move || signals.progress.get().is_pending();
-    view! {
-        <fieldset class="create-field create-ingestor-message-error"><legend>"On message error"</legend>
-            <button type="button" data-error="ignore" class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.message_error, MessageErrorDraft::Ignore))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| { if let Some(route) = draft.active_route_mut() { route.message_error = MessageErrorDraft::Ignore; } }); signals.edit(); }>"IGNORE"</button>
-            <button type="button" data-error="log" class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.message_error, MessageErrorDraft::Log))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| { if let Some(route) = draft.active_route_mut() { route.message_error = MessageErrorDraft::Log; } }); signals.edit(); }>"LOG"</button>
-            <button type="button" data-error="send" class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.message_error, MessageErrorDraft::SendTo { .. }))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| { if let Some(route) = draft.active_route_mut() { route.message_error = MessageErrorDraft::SendTo { relay: None, assignments: Vec::new() }; } }); signals.edit(); }>"SEND TO"</button>
-        </fieldset>
-        <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.message_error, MessageErrorDraft::SendTo { .. })) fallback=|| ()>
-            <div class="create-ingestor-error-assignments">
-                <ChoiceGroup class_name="create-ingestor-error-relay" label="Error relay"
-                    control=ChoiceControl::IngestErrorRelay signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-                <ChoiceGroup class_name="create-ingestor-error-fields" label="Add error assignment"
-                    control=ChoiceControl::IngestErrorField signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-                <AssignmentRows signals=signals area=AssignmentArea::Error />
-            </div>
-        </Show>
-    }
-    .into_any()
-}
-
 #[cfg(test)]
 mod tests {
     use leptos::prelude::*;
@@ -532,10 +493,10 @@ mod tests {
     use nervix_models::{DomainName, FieldName, ModelKind};
 
     use super::{
-        AssignmentArea, AssignmentDraft, CreateSignals, FlushDraft, InheritDraft, InvocationDraft,
-        MessageErrorDraft, assignment_expression, assignment_field_name, flush_interval,
-        flush_max_batch_size, inherited_field_name, invocation_argument, invocation_argument_count,
-        invocation_count, invocation_function, route_where_clause,
+        AssignmentArea, CreateSignals, FlushDraft, InheritDraft, InvocationDraft,
+        assignment_expression, assignment_field_name, flush_interval, flush_max_batch_size,
+        inherited_field_name, invocation_argument, invocation_argument_count, invocation_count,
+        invocation_function, route_where_clause,
     };
     use crate::create_dialog::CreateKind;
 
@@ -544,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_output_and_error_assignments_edit_independently() {
+    fn branch_and_output_assignments_edit_independently() {
         Owner::new().with(|| {
             let signals = CreateSignals::new();
             signals.open(
@@ -554,22 +515,14 @@ mod tests {
             );
             signals.ingestor.update(|draft| {
                 let route = draft.active_route_mut().assured("first route exists");
-                route.branch.choose_branched();
-                route.branch.add_assignment(field("tenant"));
+                route.parametrization.choose_parametrized();
+                route.parametrization.add_assignment(field("tenant"));
                 route.add_assignment(field("message"));
-                route.message_error = MessageErrorDraft::SendTo {
-                    relay: None,
-                    assignments: vec![AssignmentDraft::selected(field("reason"))],
-                };
                 route.inherit = InheritDraft::Fields(Vec::new());
                 route.inherit.add_field(field("message"));
             });
             assert_eq!(inherited_field_name(signals, 0), "message");
-            for area in [
-                AssignmentArea::Branch,
-                AssignmentArea::Output,
-                AssignmentArea::Error,
-            ] {
+            for area in [AssignmentArea::Branch, AssignmentArea::Output] {
                 assert_eq!(area.rows(signals).len(), 1);
             }
 
@@ -578,8 +531,6 @@ mod tests {
             AssignmentArea::Output.with_rows(signals, |rows| {
                 rows[0].expression = "message.message".into()
             });
-            AssignmentArea::Error
-                .with_rows(signals, |rows| rows[0].expression = "error.message".into());
             assert_eq!(
                 AssignmentArea::Branch.rows(signals)[0].expression,
                 "message.tenant"
@@ -588,17 +539,12 @@ mod tests {
                 AssignmentArea::Output.rows(signals)[0].expression,
                 "message.message"
             );
-            assert_eq!(
-                AssignmentArea::Error.rows(signals)[0].expression,
-                "error.message"
-            );
 
             AssignmentArea::Branch.with_rows(signals, |rows| {
                 rows.remove(0);
             });
             assert!(AssignmentArea::Branch.rows(signals).is_empty());
             assert_eq!(AssignmentArea::Output.rows(signals).len(), 1);
-            assert_eq!(AssignmentArea::Error.rows(signals).len(), 1);
             signals.ingestor.update(|draft| {
                 let route = draft.active_route_mut().assured("first route exists");
                 route.inherit = InheritDraft::AllExcept(Vec::new());

@@ -60,9 +60,12 @@ async fn restored_inferencer_replicas(world: &mut ScenarioWorld, file: String, i
         .run_command(&leader, &world.domain, "SHOW CLUSTER STATUS;")
         .await
         .assured("the restored schedule is publicly visible");
-    let (owner, replicas) =
-        scheduled_node_placement_from_status(&status, &world.domain, "inferencer", &inferencer)
+    let ScheduledPlacement { owner, replicas } =
+        ScheduledPlacement::from_status(&status, &world.domain, "inferencer", &inferencer)
             .assured("the restored inference unit is scheduled");
+    let Some(owner) = owner else {
+        panic!("the restored inference unit must have an owner, got: {status}");
+    };
     assert!(
         !replicas.is_empty(),
         "the three-node restore installs a replica"
@@ -111,8 +114,8 @@ async fn snapshot_receive_admission(world: &mut ScenarioWorld, file: String, nod
                 "both interleaved rows survive in each branch"
             );
             assert!(
-                descriptor.branch.is_branched(),
-                "the fixture state is branched"
+                descriptor.branch.is_parametrized(),
+                "the fixture state is parametrized"
             );
             placements.push(StatePlacementEnvelope {
                 domain: descriptor.domain.clone(),
@@ -224,7 +227,7 @@ async fn branch_replica_checkpoints(
         kind: owner_kind,
         identifier: lifecycle.entity,
         unit: lifecycle.unit,
-        branch_key: BranchKeyFields::Unbranched,
+        branch_key: BranchKeyFields::Unparametrized,
     };
     world
         .cluster()

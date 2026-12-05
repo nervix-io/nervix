@@ -351,7 +351,9 @@ impl ImpactItem {
                 ConcreteBranchCoverage::AllOfParametrizer { parametrizer }
                 | ConcreteBranchCoverage::Selected { parametrizer, .. },
             ) => Some(parametrizer.clone()),
-            Some(ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unbranched) | None => None,
+            Some(ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unparametrized) | None => {
+                None
+            }
         }
     }
 

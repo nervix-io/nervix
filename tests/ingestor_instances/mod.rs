@@ -279,6 +279,85 @@ async fn save_processor_partition_owner_except(
 }
 
 #[then(
+    expr = "the partition of {word} {string} owned by placeholder {string} is saved as \
+            placeholder {string}"
+)]
+async fn save_partition_owned_by(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    owner: String,
+    placeholder: String,
+) {
+    let partition = the_one_partition(world, &kind, &name, &owner, PartitionOwnership::OwnedBy);
+    world
+        .placeholders
+        .insert(placeholder, partition.to_string());
+}
+
+#[then(
+    expr = "the partition of {word} {string} not owned by placeholder {string} is saved as \
+            placeholder {string}"
+)]
+async fn save_partition_not_owned_by(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    owner: String,
+    placeholder: String,
+) {
+    let partition = the_one_partition(world, &kind, &name, &owner, PartitionOwnership::NotOwnedBy);
+    world
+        .placeholders
+        .insert(placeholder, partition.to_string());
+}
+
+/// Whether a partition is selected for being owned by a node or for being owned by another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartitionOwnership {
+    OwnedBy,
+    NotOwnedBy,
+}
+
+/// The one partition of `kind` `name` in the last cluster status whose owner is, or is not, the
+/// node the `owner` placeholder names. Exactly one partition matching is part of the assertion.
+fn the_one_partition(
+    world: &ScenarioWorld,
+    kind: &str,
+    name: &str,
+    owner: &str,
+    ownership: PartitionOwnership,
+) -> u64 {
+    let name = expand_placeholders(world, name);
+    let owner = world
+        .placeholders
+        .get(owner)
+        .assured("the owner node was saved");
+    let status = world
+        .last_command_output
+        .as_deref()
+        .assured("the scenario read cluster status");
+    let placements = UnitPlacements::from_status(status, &world.domain, kind, &name, "partition:");
+    let mut matching = Vec::new();
+    for (partition, candidate) in &placements.owners {
+        let candidate_ownership = if candidate == owner {
+            PartitionOwnership::OwnedBy
+        } else {
+            PartitionOwnership::NotOwnedBy
+        };
+        if candidate_ownership == ownership {
+            matching.push(*partition);
+        }
+    }
+    assert_eq!(
+        matching.len(),
+        1,
+        "exactly one partition of {kind} {name} matches node {owner}: {status}"
+    );
+    matching[0]
+}
+
+#[then(
     expr = "within {string} node {string} eventually reports {word} {string} partitions moved \
             from node {string} and all other owners unchanged from placeholder prefix {string}"
 )]

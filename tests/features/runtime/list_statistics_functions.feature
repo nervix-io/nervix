@@ -40,8 +40,8 @@ Feature: Statistics over one list
         flag_highest_at I64 OPTIONAL
       );
       CREATE JAQ JSON CODEC series_codec TO SCHEMA series WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY series_in SCHEMA series UNBRANCHED;
-      CREATE RELAY summaries SCHEMA series_summary UNBRANCHED;
+      CREATE RELAY series_in SCHEMA series UNPARAMETRIZED;
+      CREATE RELAY summaries SCHEMA series_summary UNPARAMETRIZED;
       CREATE VHOST edge statistics-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT series_ingress ON edge PATH '/series';
       CREATE HTTP ENDPOINT INGESTOR series_ingestor
@@ -49,13 +49,12 @@ Feature: Statistics over one list
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING series_codec
         TO series_in
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION describe_series
         FROM series_in
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET id = input.id,
               var_pop = list_var_pop(input.readings),
@@ -82,8 +81,7 @@ Feature: Statistics over one list
               label_highest_at = list_argmax(input.labels),
               flag_lowest_at = list_argmin(input.flags),
               flag_highest_at = list_argmax(input.flags)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION summaries_subscription TO summaries;
       START;
       """
@@ -117,9 +115,9 @@ Feature: Statistics over one list
       CREATE SCHEMA probe_result (id STRING, spread F64 OPTIONAL, middle F64 OPTIONAL);
       CREATE SCHEMA probe_error (input_id STRING, error_message STRING);
       CREATE JAQ JSON CODEC probe_codec TO SCHEMA probe WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY probes SCHEMA probe UNBRANCHED;
-      CREATE RELAY probe_results SCHEMA probe_result UNBRANCHED;
-      CREATE RELAY probe_errors SCHEMA probe_error UNBRANCHED;
+      CREATE RELAY probes SCHEMA probe UNPARAMETRIZED;
+      CREATE RELAY probe_results SCHEMA probe_result UNPARAMETRIZED;
+      CREATE RELAY probe_errors SCHEMA probe_error UNPARAMETRIZED;
       CREATE VHOST edge probes-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT probe_ingress ON edge PATH '/probes';
       CREATE HTTP ENDPOINT INGESTOR probe_ingestor
@@ -127,19 +125,18 @@ Feature: Statistics over one list
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING probe_codec
         TO probes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION probe_statistics
         FROM probes
-        UNBRANCHED
+        UNPARAMETRIZED
         TO probe_results
           SET id = input.id,
               spread = list_stddev_samp(vec(input.spread_reading AS F64, 1.0)),
               middle = list_median(vec(1.0, input.middle_reading AS F64))
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO probe_errors
+          ON ANY ERROR SEND TO probe_errors
             SET input_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION probe_results_subscription TO probe_results;
@@ -187,18 +184,17 @@ Feature: Statistics over one list
       CREATE JAQ JSON CODEC history_codec TO SCHEMA history_reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA history_branch_schema (tenant STRING);
       CREATE PARAMETRIZER history_branch SCHEMA history_branch_schema TTL 5m;
-      CREATE RELAY history_readings SCHEMA history_reading BRANCHED BY history_branch;
-      CREATE RELAY history_summaries SCHEMA history_summary BRANCHED BY history_branch;
+      CREATE RELAY history_readings SCHEMA history_reading PARAMETRIZED BY history_branch;
+      CREATE RELAY history_summaries SCHEMA history_summary PARAMETRIZED BY history_branch;
       CREATE VHOST edge history-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/history';
       CREATE HTTP ENDPOINT INGESTOR history_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING history_codec
-        TO history_readings INHERIT ALL BRANCHED BY history_branch
+        TO history_readings INHERIT ALL PARAMETRIZED BY history_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM history_readings WIDTH 2 MESSAGES STEP 2 MESSAGES
-        BRANCHED BY history_branch TO history_summaries
+        PARAMETRIZED BY history_branch TO history_summaries
         SET tenant = FIRST(input.tenant),
             level_mean = AVG(input.level),
             level_spread = STDDEV_POP(input.level),
@@ -207,8 +203,7 @@ Feature: Statistics over one list
             collected_median = list_median(COLLECT_VEC(input.level)),
             lowest_at = list_argmin(COLLECT_VEC(input.level)),
             mean_history_spread = AVG(list_stddev_pop(input.history)),
-            peak_history_median = MAX(list_median(input.history))
-        ON MESSAGE ERROR LOG;
+            peak_history_median = MAX(list_median(input.history));
       CREATE SUBSCRIPTION history_subscription TO history_summaries;
       START;
       """
@@ -244,38 +239,38 @@ Feature: Statistics over one list
         percentile F64
       );
       CREATE SCHEMA summary (id STRING, value F64 OPTIONAL, position I64 OPTIONAL);
-      CREATE RELAY series_in SCHEMA series UNBRANCHED;
-      CREATE RELAY summaries SCHEMA summary UNBRANCHED;
+      CREATE RELAY series_in SCHEMA series UNPARAMETRIZED;
+      CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       """
     When these Plexus commands fail with "function 'list_var_pop' requires ARRAY or VEC elements of a scalar type"
       """
-      CREATE JUNCTION describe_nested FROM series_in UNBRANCHED TO summaries
+      CREATE JUNCTION describe_nested FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_var_pop(input.windows)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_median' requires numeric input, found Utf8"
       """
-      CREATE JUNCTION describe_labels FROM series_in UNBRANCHED TO summaries
+      CREATE JUNCTION describe_labels FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_median(input.labels)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_quantile' requires a percentile from 0 to 100, found 101"
       """
-      CREATE JUNCTION describe_tail FROM series_in UNBRANCHED TO summaries
+      CREATE JUNCTION describe_tail FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_quantile(input.readings, 101)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_quantile' requires its percentile to be a numeric literal"
       """
-      CREATE JUNCTION describe_chosen FROM series_in UNBRANCHED TO summaries
+      CREATE JUNCTION describe_chosen FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_quantile(input.readings, input.percentile)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_argmax' requires ordered scalar elements, found Binary"
       """
-      CREATE JUNCTION locate_digest FROM series_in UNBRANCHED TO summaries
+      CREATE JUNCTION locate_digest FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, position = list_argmax(input.digests)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

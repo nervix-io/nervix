@@ -5,7 +5,7 @@
 //! - **Depends on.** The production emitter task and shared runtime fixtures.
 //! - **Must not know.** External connector drivers or independently reconstructed task policy.
 
-use nervix_connector::{EmitterFinishResult, EmitterLifecycle};
+use nervix_connector::{EmitterFinishResult, EmitterLifecycle, EmitterRecordAcknowledgements};
 
 use super::*;
 use crate::runtime::{
@@ -22,11 +22,13 @@ fn task_state(context: &EmitterConnectorContext) -> EmitterTaskState {
     });
     EmitterTaskState::new(
         EmitterConnectorState::Unavailable {
-            retry_open: false,
+            external_code: None,
+            retry_open: None,
             reason: "test emitter is unavailable".to_string(),
         },
         buffer,
         RuntimeReconnectBackoff::default(),
+        EmitterGiveUp::new(None),
         context,
     )
 }
@@ -66,7 +68,8 @@ fn batch_context<'a>(
         node,
         output_metrics,
         interactions: &context.interactions,
-        error_policies: &context.error_policies,
+        error_arms_read_rows: false,
+        general_error_policy: &context.general_error_policy,
         source_filters,
         filter_map: None,
         ordering_group: None,
@@ -77,13 +80,26 @@ fn batch_context<'a>(
     }
 }
 
+/// An emitter that dials by name takes the resolver from its host handle when it opens. On a node
+/// without one the open fails as the emitter's initialization, which the host retries, and the
+/// emitter shows the reason the missing resolver names.
 #[test]
-fn emitter_context_reports_missing_node_dns_as_initialization_failure() {
+fn emitter_handle_reports_missing_node_dns_as_initialization_failure() {
     let context = emitter_context();
-    let error = context
+    let refused = context
+        .emitter_host()
         .dns()
         .err()
         .assured("the fixture runtime has no DNS resolver");
+    assert_eq!(
+        *refused.current_context(),
+        nervix_connector::HostServiceError::DnsNotInstalled
+    );
+
+    // As a connector that could not open reports it, and its composition root after it.
+    let error = refused
+        .change_context(nervix_connector::EmitterOpenError::Initialize { connector: "kafka" })
+        .change_context(EmitterRuntimeError::InitializeConnector);
     assert!(matches!(
         error.current_context(),
         EmitterRuntimeError::InitializeConnector
@@ -91,6 +107,85 @@ fn emitter_context_reports_missing_node_dns_as_initialization_failure() {
     assert_eq!(
         emitter_error_message(&error),
         "the node DNS resolver is not installed"
+    );
+}
+
+/// A pooled emitter whose client cannot open shows the client that could not open, unless
+/// something beneath describes the failure in its own words.
+#[test]
+fn an_emitter_names_the_client_it_could_not_lease_unless_a_cause_describes_itself() {
+    let unopened = || {
+        Report::new(nervix_connector::EmitterOpenError::Initialize {
+            connector: "postgres",
+        })
+        .change_context(SharedClientError::Open {
+            client: "database".to_string(),
+        })
+    };
+
+    let bare = unopened().change_context(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(
+        emitter_error_message(&bare),
+        "failed to open client 'database'"
+    );
+
+    let described = unopened()
+        .attach_printable("connection refused")
+        .change_context(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(emitter_error_message(&described), "connection refused");
+
+    let unrelated = Report::new(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(
+        emitter_error_message(&unrelated),
+        "failed to initialize emitter connector"
+    );
+}
+
+/// An emitter names the entity its destination is, with what refused or interrupted its lookup, ahead
+/// of any other description of the same failure.
+#[test]
+fn an_emitter_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
+    use nervix_connector::{EntityVerificationError, HostServiceError, MissingExternalEntity};
+
+    let resuming = |verification: EntityVerificationError| {
+        Report::new(HostServiceError::DnsNotInstalled)
+            .change_context(verification)
+            .attach_printable("the connector's own description")
+            .change_context(nervix_connector::EmitterLifecycleError::Resume { connector: "kafka" })
+            .change_context(EmitterRuntimeError::ResumeConnector)
+    };
+    let missing = || MissingExternalEntity {
+        kind: "topic",
+        name: "orders".to_string(),
+    };
+    let MissingExternalEntity { kind, name } = missing();
+    for (verification, described) in [
+        (
+            EntityVerificationError::Missing(missing()),
+            "topic 'orders' does not exist",
+        ),
+        (
+            EntityVerificationError::Refused {
+                kind,
+                name: name.clone(),
+            },
+            "access to topic 'orders' was refused: the node DNS resolver is not installed",
+        ),
+        (
+            EntityVerificationError::Unavailable { kind, name },
+            "could not verify topic 'orders': the node DNS resolver is not installed",
+        ),
+    ] {
+        assert_eq!(emitter_error_message(&resuming(verification)), described);
+    }
+
+    let write = Report::new(missing())
+        .change_context(nervix_connector::EmitterWriteError::Misconfigured { connector: "kafka" })
+        .attach_printable("the connector's own description")
+        .change_context(EmitterRuntimeError::ResumeConnector);
+    assert_eq!(
+        emitter_error_message(&write),
+        "topic 'orders' does not exist"
     );
 }
 
@@ -102,6 +197,7 @@ fn emitter_error_classification_is_explicit_for_every_context() {
         EmitterRuntimeError::ConnectorWaiting,
         EmitterRuntimeError::PublishBatch,
         EmitterRuntimeError::PublishStalled,
+        EmitterRuntimeError::DestinationMisconfigured,
         EmitterRuntimeError::UnansweredEmitterRecords {
             unanswered: 1,
             records: 2,
@@ -112,6 +208,7 @@ fn emitter_error_classification_is_explicit_for_every_context() {
     }
     for terminal in [
         EmitterRuntimeError::InvalidConnectorConfig,
+        EmitterRuntimeError::CommitGivenUp,
         EmitterRuntimeError::InitializeConnector,
         EmitterRuntimeError::CloseConnector,
         EmitterRuntimeError::FlushPolicyNotInitialized,
@@ -220,6 +317,14 @@ fn every_emitter_failure_names_the_class_of_the_rows_it_ends() {
         (
             EmitterRuntimeError::InvalidConnectorConfig,
             MessageErrorClass::REFUSED,
+        ),
+        (
+            EmitterRuntimeError::DestinationMisconfigured,
+            MessageErrorClass::REFUSED,
+        ),
+        (
+            EmitterRuntimeError::CommitGivenUp,
+            MessageErrorClass::UNAVAILABLE,
         ),
         (
             EmitterRuntimeError::InitializeConnector,
@@ -677,7 +782,7 @@ async fn connector_status_progress_keeps_publish_and_commit_failures() {
         let host = context.emitter_host();
         let reason = "the broker did not answer within ACK TIMEOUT 10s";
         let backoff = Duration::from_secs(1);
-        context.record_retry(reason, backoff, kind);
+        context.record_retry(reason, backoff, kind, None, None);
 
         host.clear_transient_error();
 
@@ -706,7 +811,13 @@ async fn connector_and_task_failures_are_both_described() {
     let connector_reason = "resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist";
     let backoff = Duration::from_secs(1);
 
-    context.record_retry(task_reason, backoff, EmitterRetryKind::Infrastructure);
+    context.record_retry(
+        task_reason,
+        backoff,
+        EmitterRetryKind::Infrastructure,
+        None,
+        None,
+    );
     host.record_transient_error(connector_reason.to_string(), Duration::from_millis(25));
 
     let observed = transient_error(&context).assured("both failures remain published");
@@ -821,7 +932,7 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
     );
 
     let mut ignored_context = emitter_context();
-    ignored_context.error_policies.general = GeneralErrorPolicy::Ignore;
+    ignored_context.general_error_policy = GeneralErrorPolicy::Ignore;
     let (ignored_acks, ignored_completion) = AckSet::root();
     ignored_context.emitter_host().handle_general_error(
         &EmitterRecordAcknowledgements::new(ignored_acks),
@@ -890,6 +1001,9 @@ async fn a_retry_keeps_its_held_acknowledgements_alive_at_the_committed_alive_in
             acks: EmitterAcknowledgements::from(acks),
             waiting_for_stall_clear: false,
             reason: None,
+            kind: EmitterRetryKind::Infrastructure,
+            give_up_at: None,
+            hint: None,
         },
     );
 
@@ -973,11 +1087,13 @@ async fn stop_drain_with_emitter(
     let mut backoff = RuntimeReconnectBackoff::default();
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (_stop_tx, mut stop_rx) = watch::channel(Some(deadline));
+    let mut give_up = EmitterGiveUp::new(None);
     let mut control = EmitterPublishControl {
         fault_injection: &fault_injection,
         shutdown_rx: &mut shutdown_rx,
         stop_rx: &mut stop_rx,
         backoff: &mut backoff,
+        give_up: &mut give_up,
     };
     let context = emitter_context();
     let mut buffer = EmitterBatchBuffer::default();
@@ -1072,6 +1188,7 @@ fn holding_task_state(
         })),
         EmitterBatchBuffer::default(),
         RuntimeReconnectBackoff::default(),
+        EmitterGiveUp::new(None),
         context,
     );
     (state, finished)
@@ -1163,7 +1280,8 @@ async fn a_task_ended_without_a_stop_deadline_leaves_its_emitter_unfinished() {
 async fn an_emitter_without_an_open_emitter_holds_nothing_to_finish() {
     let context = emitter_context();
     let mut connector = EmitterConnectorState::Unavailable {
-        retry_open: false,
+        external_code: None,
+        retry_open: None,
         reason: "test emitter is unavailable".to_string(),
     };
 
@@ -1210,6 +1328,141 @@ fn emitter_outcomes_follow_both_failure_owners_and_end_with_the_task_binding() {
     observed("value=0");
 }
 
+#[test]
+fn an_emitter_keeps_what_its_error_arms_read_of_a_row_only_when_they_read_rows() {
+    let context = emitter_context();
+    let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+    let mut routing = DomainRoutingCache::new(routing.shared());
+    let output_metrics = output_metrics(&context);
+    let node = ModelName::from(&context.emitter);
+    let source_filters = HashMap::default();
+    let state = HashMap::from_iter([(
+        "relay_state.settings.label".to_string(),
+        RuntimeValue::String("north-ready".to_string()),
+    )]);
+    let at = Timestamp::from_unix_nanos(100);
+    // The route built the published row, whose value is 1, from the source row whose value is 7.
+    let source = input_batch_with(7, 0, AckSet::empty());
+    let failed_input = |batch_context: &EmitterBatchContext<'_>| {
+        batch_context
+            .with_error_route_inputs(
+                EmitterPublishBatch::from_batch(input_batch(), at),
+                Some(RouteSourceRows::new(SourceRecords::of(&source), vec![0])),
+                &state,
+            )
+            .expect("one source row for the one published row")
+            .rejected_record_input(0)
+            .expect("the published row has what its error arms read")
+    };
+
+    // Arms that read only the error keep nothing more than the row the emitter publishes.
+    {
+        let logging = batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        );
+        let input = failed_input(&logging);
+        assert_eq!(
+            input.record.value("value").expect("readable value"),
+            Some(RuntimeValue::I64(1))
+        );
+        assert!(input.partial_output.is_none());
+        assert!(input.materialized_state.is_empty());
+    }
+
+    let sending = EmitterBatchContext {
+        error_arms_read_rows: true,
+        ..batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        )
+    };
+    let input = failed_input(&sending);
+    assert_eq!(
+        input.record.value("value").expect("readable value"),
+        Some(RuntimeValue::I64(7)),
+        "an error arm that sends to a relay reads the source row"
+    );
+    assert!(input.partial_output.is_some());
+    assert_eq!(input.materialized_state, state);
+
+    // Rows that are their own source rows, read with no state, need nothing kept.
+    let input = sending
+        .with_error_route_inputs(
+            EmitterPublishBatch::from_batch(input_batch(), at),
+            None,
+            &HashMap::default(),
+        )
+        .expect("nothing to keep is never a failure")
+        .rejected_record_input(0)
+        .expect("the published row is its own input");
+    assert_eq!(
+        input.record.value("value").expect("readable value"),
+        Some(RuntimeValue::I64(1))
+    );
+    assert!(input.materialized_state.is_empty());
+}
+
+#[nervix_primitives::test]
+async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_policy() {
+    let context = emitter_context();
+    let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+    let mut routing = DomainRoutingCache::new(routing.shared());
+    let output_metrics = output_metrics(&context);
+    let node = ModelName::from(&context.emitter);
+    let source_filters = HashMap::default();
+    let batch_context = EmitterBatchContext {
+        error_arms_read_rows: true,
+        ..batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        )
+    };
+    let (acks, completion) = AckSet::root();
+    let source = input_batch();
+    // The kept inputs name a source row the source batch does not have.
+    let batch = EmitterPublishBatch::from_batch(
+        input_batch_with(1, 0, acks),
+        Timestamp::from_unix_nanos(100),
+    )
+    .with_error_route_inputs(ErrorRouteInputs::new(
+        Some(RouteSourceRows::new(SourceRecords::of(&source), vec![4])),
+        HashMap::default(),
+    ))
+    .expect("the inputs name one source row for the one published row");
+
+    batch_context
+        .handle_publish_error_batches(
+            vec![batch],
+            "terminal publish refusal".to_owned(),
+            EmitterBatchFailure::REFUSED,
+        )
+        .await;
+
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("the row's acknowledgement follows the general error policy");
+    };
+    assert!(
+        reason.contains("has no source row"),
+        "the general error names the missing source row: {reason}"
+    );
+    assert!(!context.interactions.describe_lines().iter().any(|line| {
+        line.starts_with("nervix_emitter_records_failed_total{") && line.ends_with("total=1")
+    }));
+}
+
 #[nervix_primitives::test]
 async fn emitter_outcomes_terminal_failure_counts_only_rows_routed_to_message_policy() {
     let context = emitter_context();
@@ -1247,4 +1500,226 @@ async fn emitter_outcomes_terminal_failure_counts_only_rows_routed_to_message_po
     assert!(context.interactions.describe_lines().iter().any(|line| {
         line.starts_with("nervix_emitter_records_failed_total{") && line.ends_with("total=1")
     }));
+}
+
+fn pooled_client_spec(entries: &[(&str, &str)]) -> EmitterClientSpec {
+    EmitterClientSpec {
+        name: crate::runtime::test_fixtures::named("database"),
+        config: nervix_connector::ResolvedClientConfig {
+            entries: entries
+                .iter()
+                .map(|(key, value)| nervix_models::ClientConfigEntry {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                })
+                .collect(),
+            mounts: None,
+        },
+    }
+}
+
+fn pooled_client_bounds() -> nervix_models::ClientPoolBounds {
+    nervix_models::ClientPoolBounds::new(0, std::num::NonZeroU32::MIN).assured("zero is below one")
+}
+
+fn pooled_client_key(context: &EmitterConnectorContext) -> DomainNodeRef {
+    DomainNodeRef::node_in(
+        context.domain.clone(),
+        ModelKind::Client,
+        crate::runtime::test_fixtures::named::<ClientName>("database"),
+    )
+}
+
+/// The node's outward TLS policy and the end of the emitter's task reach its connector through
+/// the handle, and an emitter whose host leased it no pooled client is refused one by name.
+#[nervix_primitives::test]
+async fn emitter_host_hands_over_the_nodes_tls_policy_and_the_end_of_its_task() {
+    let context = emitter_context();
+    let host = context.emitter_host();
+
+    assert!(
+        StdArc::ptr_eq(
+            &host.tls_policy().provider(),
+            &context.runtime.outward_tls().provider()
+        ),
+        "the handle hands over the node's own policy publication"
+    );
+
+    let task_end = host.cancellation();
+    assert!(!task_end.is_cancelled());
+    // The emitter's task holds the guard that ends it; the context and the handle only observe.
+    drop(context.task_end.clone().drop_guard());
+    assert!(
+        task_end.is_cancelled(),
+        "the end of the emitter's task ends the instance for its connector"
+    );
+
+    let unleased = host
+        .pool::<nervix_connector_fake::FakePooledClient>()
+        .err()
+        .assured("the host leased this emitter no pooled client");
+    assert_eq!(
+        *unleased.current_context(),
+        nervix_connector::HostServiceError::PooledClientNotLeased
+    );
+}
+
+/// A pooled emitter's host leases its client before it opens the emitter and hands the lease over
+/// in the emitter's handle. A checkout the pool does not answer at once shows as that emitter's
+/// wait, and the client stays open for exactly as long as the emitter keeps the lease it took.
+#[nervix_primitives::test]
+async fn a_pooled_emitter_takes_its_lease_through_its_handle_and_publishes_its_own_waits() {
+    let context = emitter_context();
+    let lease = context
+        .lease_pooled_client::<nervix_connector_fake::FakePooledClient>(
+            &pooled_client_spec(&[("addr", "db.internal")]),
+            pooled_client_bounds(),
+        )
+        .await
+        .expect("the scripted pool opens");
+    let host = context.emitter_host_leasing(lease);
+
+    let taken = host
+        .pool::<nervix_connector_fake::FakePooledClient>()
+        .expect("the host leased this connector's pooled client");
+    assert_eq!(taken.client().opening.bounds, pooled_client_bounds());
+    let other = host
+        .pool::<nervix_connector_fake::OtherFakePooledClient>()
+        .err()
+        .assured("the lease is the pooled client of the connector it was leased for");
+    assert_eq!(
+        *other.current_context(),
+        nervix_connector::HostServiceError::PooledClientOfOtherConnector {
+            leased: nervix_models::ConnectorKind::Postgres,
+            requested: nervix_models::ConnectorKind::MySql,
+        }
+    );
+
+    let waiter = context.registry_key();
+    assert!(context.runtime.pool_wait(&waiter).is_none());
+    {
+        let mut pending = Box::pin(taken.checkout(std::future::pending::<()>()));
+        std::future::poll_fn(|polling| {
+            assert!(pending.as_mut().poll(polling).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let waiting = context
+            .runtime
+            .pool_wait(&waiter)
+            .assured("the pending checkout shows as the emitter's wait");
+        assert_eq!(
+            waiting.client,
+            crate::runtime::test_fixtures::named::<ClientName>("database")
+        );
+    }
+    assert!(
+        context.runtime.pool_wait(&waiter).is_none(),
+        "the abandoned checkout ended its wait"
+    );
+
+    let client = pooled_client_key(&context);
+    drop(host);
+    assert!(
+        context.runtime.inner.shared_clients.contains_key(&client),
+        "the emitter keeps the client open through the lease it took"
+    );
+    drop(taken);
+    assert!(
+        !context.runtime.inner.shared_clients.contains_key(&client),
+        "the last lease closes the client"
+    );
+    assert!(
+        !context.runtime.inner.pool_waits.contains_key(&waiter),
+        "the emitter's wait publication ends with its lease"
+    );
+}
+
+/// A client that cannot open fails the emitter's initialization with the connector's own failure
+/// beneath the client, shows as the client that could not open, and leaves nothing leased.
+#[nervix_primitives::test]
+async fn a_pooled_emitter_whose_client_cannot_open_fails_initialization_with_its_typed_cause() {
+    let context = emitter_context();
+
+    let error = context
+        .lease_pooled_client::<nervix_connector_fake::FakePooledClient>(
+            &pooled_client_spec(&[(nervix_connector_fake::REFUSE_OPEN, "")]),
+            pooled_client_bounds(),
+        )
+        .await
+        .err()
+        .assured("the configuration scripts a refusal");
+
+    assert!(matches!(
+        error.current_context(),
+        EmitterRuntimeError::InitializeConnector
+    ));
+    assert_eq!(
+        error
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<nervix_connector_fake::FakePooledClientError>()),
+        Some(&nervix_connector_fake::FakePooledClientError::Refused),
+        "the connector's own failure stays, typed, beneath the client"
+    );
+    assert_eq!(
+        emitter_error_message(&error),
+        "failed to open client 'database'"
+    );
+    assert!(
+        !context
+            .runtime
+            .inner
+            .shared_clients
+            .contains_key(&pooled_client_key(&context))
+    );
+    assert!(
+        !context
+            .runtime
+            .inner
+            .pool_waits
+            .contains_key(&context.registry_key())
+    );
+}
+
+/// A pooled client that refuses its configuration says so with its own typed failure, and the
+/// lease keeps that cause, so the host does not open the emitter again: no later attempt can
+/// change a configuration. A lease that fails without judging the configuration is tried again.
+#[nervix_primitives::test]
+async fn a_pooled_client_that_refuses_its_configuration_is_not_opened_again() {
+    let context = emitter_context();
+
+    // A MongoDB client without its address: the driver is never reached.
+    let refused = context
+        .lease_pooled_client::<nervix_connector_mongodb::MongoDbClient>(
+            &pooled_client_spec(&[]),
+            pooled_client_bounds(),
+        )
+        .await
+        .err()
+        .assured("a MongoDB client names the address it connects to");
+    assert!(
+        refused.frames().any(|frame| matches!(
+            frame.downcast_ref::<nervix_connector::EmitterOpenError>(),
+            Some(nervix_connector::EmitterOpenError::InvalidConfiguration { .. })
+        )),
+        "the connector's refusal of the configuration stays typed beneath the lease: {refused:?}"
+    );
+    assert!(
+        crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(&refused)
+    );
+
+    let unopened = context
+        .lease_pooled_client::<nervix_connector_fake::FakePooledClient>(
+            &pooled_client_spec(&[(nervix_connector_fake::REFUSE_OPEN, "")]),
+            pooled_client_bounds(),
+        )
+        .await
+        .err()
+        .assured("the configuration scripts a refusal");
+    assert!(
+        !crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
+            &unopened
+        ),
+        "a pool that could not open without judging its configuration is opened again"
+    );
 }

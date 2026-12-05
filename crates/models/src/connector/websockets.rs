@@ -3,7 +3,8 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The client's closed configuration schema and signaling reference, the connection's
-//!   literal upgrade fields and frame kind, the endpoint ingestor Model, and their declarations.
+//!   literal upgrade fields and frame kind, the endpoint ingestor Model, and their declarations, which
+//!   include the outcomes of the answers a connection's server gives it.
 //!   Client declarations also own public configuration keys, types and confidentiality.
 //! - **Depends on.** Shared ingestor/client declarations, HTTP field rules and referenced names.
 //! - **Must not know.** Drivers, sockets, TLS file contents, signaling execution, or how endpoints
@@ -23,6 +24,9 @@ mod config;
 #[cfg(test)]
 mod config_tests;
 mod frame;
+mod outcomes;
+#[cfg(test)]
+mod outcomes_tests;
 mod upgrade_headers;
 #[cfg(test)]
 mod upgrade_headers_tests;
@@ -30,6 +34,7 @@ mod upgrade_headers_tests;
 use config::CLIENT_CONFIG;
 pub use config::{WebsocketsClientConfig, WebsocketsClientConfigError};
 pub use frame::WebsocketsFrameType;
+pub use outcomes::WEBSOCKETS_TLS_FAILURE;
 pub use upgrade_headers::{
     WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, WebsocketsUpgradeHeadersError,
 };
@@ -56,11 +61,12 @@ use super::{
 use crate::{
     AcknowledgementConfirmation, ClientConfigEntry, ClientDeclaration, ClientName, ClientPooling,
     ClientResourceMount, ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EndpointIngestMode,
-    EndpointName, EndpointType, HeaderLayout, HeaderModel, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
+    EndpointName, EndpointType, ExternalOutcomeDeclaration, HeaderLayout, HeaderModel,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
-    PositionClass, SignalingProtocolName,
+    IngestorReferenceKind, IntakeFlush, NodeResolverUse, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, PositionClass, SignalingProtocolName,
 };
 
 #[derive(
@@ -314,7 +320,13 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: WEBSOCKETS_CONNECTION_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::EachIntake,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Websockets),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -334,6 +346,10 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         }],
         bounds: WEBSOCKETS_CONNECTION_BOUNDS,
     };
+
+    /// What the server's answers to a connection mean: its refusal of the upgrade, a failure of TLS
+    /// with it, and its close of the connection.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = outcomes::CONNECTION_OUTCOMES;
 }
 
 impl IngestorEntityBody for WebsocketsConnectionIngestor {
@@ -404,7 +420,11 @@ impl IngestorDeclaration for WebsocketsEndpointIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: WEBSOCKETS_ENDPOINT_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Requests,
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Endpoint(EndpointType::Websockets),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,

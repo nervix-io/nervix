@@ -8,6 +8,40 @@
 
 use super::*;
 
+#[nervix_primitives::test]
+async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
+    let services = test_relay_boundary_services();
+    let mut attached = services.add_local_runtime_consumer(AckMode::Attached);
+    let mut detached = services.add_local_runtime_consumer(AckMode::Detached);
+    let mut batch = quiesce_test_batch();
+    let hold =
+        RelayHeldMessages::admit_local(services.fanout.held_messages(), batch.message_count())
+            .expect("the relay is active");
+    let expected = hold
+        .first()
+        .span(batch.message_count())
+        .expect("the batch range fits");
+    batch.relay_hold = Some(hold);
+    services
+        .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, Unit::SINGLE, &batch)
+        .await
+        .expect("both runtime consumers have room");
+    batch.ack_success();
+    drop(batch);
+
+    let taken = attached
+        .recv()
+        .await
+        .expect("the attached consumer takes its copy");
+    taken.ack_success();
+    assert!(taken.relay_hold.is_none(), "a consumer owns what it took");
+    services.fanout.held_messages().capture_departures();
+    let discarded = detached.depart_releasing();
+    assert_eq!(discarded.len(), 1);
+    assert!(discarded[0].relay_hold.is_none());
+    assert_eq!(services.fanout.held_messages().discard(), [expected]);
+}
+
 #[rstest::rstest]
 #[case(false)]
 #[case(true)]
@@ -49,6 +83,59 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     assert!(!single_ingress_cancelled(&services, &None));
     assert!(!single_ingress_cancelled(&services, &appearing));
     assert!(retained.cancellation().is_cancelled());
+}
+
+/// A drop withdraws the destinations it destroyed without a new routing generation, so the
+/// channels of what stays keep their lifetime. Only a withdrawal is installed: a destination it
+/// would add, or one it would make attached, waits for the schedule application that fences it.
+#[test]
+fn a_drop_withdraws_destinations_without_ending_the_channels_that_stay() {
+    let attached = |node: &str| RemoteRuntimeConsumer {
+        node_id: named(node),
+        relay: named("events"),
+        mode: Some(AckMode::Attached),
+        unit_modes: BTreeMap::new(),
+    };
+    let detached = |node: &str| RemoteRuntimeConsumer {
+        mode: Some(AckMode::Detached),
+        ..attached(node)
+    };
+    let installed = vec![attached("node-2"), attached("node-3"), detached("node-4")];
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        installed.clone(),
+        None,
+        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
+    let ingress = services.ingress_slot(&None, Unit::SINGLE);
+    let staying = services.outbound_slot(
+        &named("node-2"),
+        &named("events"),
+        RelayPayloadKind::Routed,
+        &None,
+        Unit::SINGLE,
+    );
+
+    services.withdraw_dropped_remote_runtime_consumers(vec![
+        attached("node-2"),
+        attached("node-3"),
+        detached("node-4"),
+        attached("node-5"),
+    ]);
+    assert_eq!(*services.remote_runtime_consumers.load_full(), installed);
+    services
+        .withdraw_dropped_remote_runtime_consumers(vec![attached("node-2"), attached("node-4")]);
+    assert_eq!(*services.remote_runtime_consumers.load_full(), installed);
+
+    let remaining = vec![detached("node-2"), detached("node-4")];
+    services.withdraw_dropped_remote_runtime_consumers(remaining.clone());
+    assert_eq!(*services.remote_runtime_consumers.load_full(), remaining);
+    assert!(!ingress.cancellation().is_cancelled());
+    assert!(!staying.cancellation().is_cancelled());
 }
 
 #[test]

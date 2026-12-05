@@ -13,6 +13,7 @@
 mod emitter_payload;
 mod entity_labels;
 mod entity_presentation;
+mod error_arms;
 
 use std::{borrow::Cow, fmt::Display, num::NonZeroU64};
 
@@ -30,12 +31,12 @@ use crate::{
     AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
     AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterWireSchema,
     AlterWireSchemaOperation, Assignment, AssignmentTarget, AssignmentTargetScope, AvroType,
-    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, BranchSelection, CborType,
-    ClickHouseValueMapping, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
-    CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
-    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
-    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
-    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, CborType,
+    ClientConfigEntry, ClientIngestMode, ClientResourceMount, CodecEncodingRule,
+    CodecJaqTransformations, CodecName, CodecWireFormat, CorrelationTimeoutAction,
+    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
+    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
+    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
@@ -44,20 +45,20 @@ use crate::{
     CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
     CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DescribeBackup,
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
-    EmitterEntity, EmitterEnvelope, EmitterPublishing, EnvelopeClause, ExistingUserPolicy,
-    Expression, FieldScope, Float64Literal, FlushPolicy, GeneralErrorPolicy,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema,
-    IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
-    Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
-    MembershipOperator, MessageErrorPolicy, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, OutputBranch, ParametrizerEviction, ParametrizerName,
+    EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
+    EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
+    GeneralErrorPolicy, InferencerStateBinding, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
+    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerEviction, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayBranching, RelayName, Restore,
+    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat,
-    Statement, SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound,
-    WindowStateLimit, WireSchemaField,
+    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
+    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
+    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -712,7 +713,7 @@ impl crate::ConstructionAlteration {
 }
 
 pub(crate) fn value_mapping_items(
-    values: &[ClickHouseValueMapping],
+    values: &[EmitterValueMapping],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
     values
         .iter()
@@ -726,20 +727,20 @@ pub(crate) fn value_mapping_items(
         .collect()
 }
 
-fn branch_selection_to_plexus(branching: &BranchSelection) -> String {
-    match branching {
-        BranchSelection::BranchedBy { parametrizer } => {
-            format!("BRANCHED BY {}", parametrizer.as_str())
+fn node_parametrization_to_plexus(parametrization: &NodeParametrization) -> String {
+    match parametrization {
+        NodeParametrization::ParametrizedBy { parametrizer } => {
+            format!("PARAMETRIZED BY {}", parametrizer.as_str())
         }
-        BranchSelection::Unbranched => "UNBRANCHED".to_string(),
+        NodeParametrization::Unparametrized => "UNPARAMETRIZED".to_string(),
     }
 }
 
-fn output_branch_to_plexus(
-    branching: &OutputBranch,
+fn route_parametrization_to_plexus(
+    parametrization: &RouteParametrization,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    match branching {
-        OutputBranch::BranchedBy {
+    match parametrization {
+        RouteParametrization::ParametrizedBy {
             parametrizer,
             assignments,
         } => {
@@ -756,11 +757,11 @@ fn output_branch_to_plexus(
             };
             let construction = route_construction_to_plexus(&construction)?;
             Ok(format!(
-                "BRANCHED BY {} {construction}",
+                "PARAMETRIZED BY {} {construction}",
                 parametrizer.as_str()
             ))
         }
-        OutputBranch::Unbranched => Ok("UNBRANCHED".to_string()),
+        RouteParametrization::Unparametrized => Ok("UNPARAMETRIZED".to_string()),
     }
 }
 
@@ -971,6 +972,12 @@ impl Statement {
                 None => "STOP;".to_string(),
                 Some(limit) => format!("STOP {};", wait_limit_clause(limit)),
             }),
+            Self::ResolveOperation(resolve) => Ok(format!(
+                "{} {};",
+                resolve.resolution.keyword(),
+                string_literal(resolve.operation.as_str())
+            )),
+            Self::ShowOperations(_) => Ok("SHOW OPERATIONS;".to_string()),
             Self::AlterSchema(alter) => alter.to_canonical_plexus(),
             Self::AlterWireJsonSchema(alter) => alter_json_wire_schema_to_canonical_plexus(alter),
             Self::AlterWireCborSchema(alter) => alter_cbor_wire_schema_to_canonical_plexus(alter),
@@ -983,6 +990,13 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
+            Self::AlterClient(alter) => Ok(clause_statement(
+                format!("ALTER CLIENT {}", alter.client.as_str()),
+                vec![Clause::braced(
+                    "SET CONFIG",
+                    config_entry_items(&alter.config)?,
+                )],
+            )),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(
@@ -1102,7 +1116,7 @@ impl Statement {
                 format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
-                show.format,
+                show.format.as_ref(),
             ),
             Self::ShowProcessorState(show) => {
                 let head = match &show.processor {
@@ -1126,14 +1140,14 @@ impl Statement {
                     head,
                     show.selection.as_ref(),
                     show.page.as_ref(),
-                    show.format,
+                    show.format.as_ref(),
                 )
             }
             Self::ShowWasmProcessorState(show) => state_inspection_text(
                 format!("SHOW WASM PROCESSOR {} STATE", show.processor.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
-                show.format,
+                show.format.as_ref(),
             ),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
@@ -1174,7 +1188,7 @@ fn state_inspection_text(
     mut text: String,
     selection: Option<&crate::StateBranchSelection>,
     page: Option<&crate::StateInspectionPageRequest>,
-    format: InspectionFormat,
+    format: &str,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     if let Some(selection) = selection {
         text.push_str(&format!(" FOR {}", selection.to_canonical_plexus()?));
@@ -1185,10 +1199,9 @@ fn state_inspection_text(
             text.push_str(&format!(" AFTER {}", string_literal(after)));
         }
     }
-    text.push_str(match format {
-        InspectionFormat::Text => " FORMAT TEXT;",
-        InspectionFormat::Json => " FORMAT JSON;",
-    });
+    text.push_str(" FORMAT ");
+    text.push_str(format);
+    text.push(';');
     Ok(text)
 }
 
@@ -1558,12 +1571,14 @@ impl AlterRelay {
                 AlterRelayOperation::SetSchema { schema } => {
                     format!("SET SCHEMA {}", schema.as_str())
                 }
-                AlterRelayOperation::SetBranching { branching } => match branching {
-                    RelayBranching::BranchedBy { parametrizer } => {
-                        format!("SET BRANCHED BY {}", parametrizer.as_str())
+                AlterRelayOperation::SetParametrization { parametrization } => {
+                    match parametrization {
+                        RelayParametrization::ParametrizedBy { parametrizer } => {
+                            format!("SET PARAMETRIZED BY {}", parametrizer.as_str())
+                        }
+                        RelayParametrization::Unparametrized => "SET UNPARAMETRIZED".to_string(),
                     }
-                    RelayBranching::Unbranched => "SET UNBRANCHED".to_string(),
-                },
+                }
                 AlterRelayOperation::SetMaterializedState => {
                     "SET MATERIALIZED STATE LAST BY TIMESTAMP".to_string()
                 }
@@ -2120,7 +2135,7 @@ fn codec_jaq_transformations_to_plexus(
 }
 
 fn codec_encoding_rule_to_plexus(rule: &CodecEncodingRule) -> String {
-    format!("{} AS {}", rule.field.as_str(), rule.encoding.as_ref())
+    format!("{} AS {}", rule.field.as_str(), rule.encoding)
 }
 
 impl CreateParametrizer {
@@ -2147,8 +2162,8 @@ impl CreateParametrizer {
         }
         if let Some(eviction) = &self.eviction {
             match eviction {
-                ParametrizerEviction::Lru { max_instances } => {
-                    rendered.push_str(&format!(" MAX INSTANCES {max_instances} EVICT LRU"));
+                ParametrizerEviction::Lru { max_branches } => {
+                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
                 }
             }
         }
@@ -2221,7 +2236,7 @@ impl CreateGenerator {
                 self.materialized_relay.as_str()
             )),
             Clause::line(format!("EACH {}", duration_literal(self.each.as_nanos()))),
-            Clause::line(branch_selection_to_plexus(&self.branched_by)),
+            Clause::line(node_parametrization_to_plexus(&self.parametrized_by)),
         ];
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
@@ -2248,13 +2263,13 @@ impl CreateRelay {
             self.name.as_str(),
             self.schema.as_str()
         );
-        match &self.branching {
-            RelayBranching::BranchedBy { parametrizer } => {
-                rendered.push_str(&format!(" BRANCHED BY {}", parametrizer.as_str()));
+        match &self.parametrization {
+            RelayParametrization::ParametrizedBy { parametrizer } => {
+                rendered.push_str(&format!(" PARAMETRIZED BY {}", parametrizer.as_str()));
                 rendered.push_str(&format!(" CAPACITY {}", self.buffer));
             }
-            RelayBranching::Unbranched => {
-                rendered.push_str(&format!(" UNBRANCHED CAPACITY {}", self.buffer));
+            RelayParametrization::Unparametrized => {
+                rendered.push_str(&format!(" UNPARAMETRIZED CAPACITY {}", self.buffer));
             }
         }
         if let Some(state) = &self.materialized_state {
@@ -2313,13 +2328,6 @@ fn collect_policy_to_plexus(policy: &InputCollectPolicy) -> String {
     format!("COLLECT FOR {}{max_batch_size}", policy.collect_for)
 }
 
-impl MessageErrorPolicy {
-    /// The complete error clause shared by canonical Plexus and inspection.
-    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        message_error_policy_to_plexus(self)
-    }
-}
-
 impl GeneralErrorPolicy {
     /// The general failure clause shared by canonical Plexus and inspection.
     pub fn to_canonical_plexus(&self) -> &'static str {
@@ -2335,42 +2343,19 @@ impl GeneralErrorPolicy {
     }
 }
 
-impl crate::ErrorPolicies {
-    /// Both configured failure clauses in their canonical order.
-    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        Ok(format!(
-            "{} {}",
-            self.message.to_canonical_plexus()?,
-            self.general.to_canonical_plexus()
-        ))
-    }
-}
-
-fn message_error_policy_to_plexus(
-    policy: &MessageErrorPolicy,
+/// The comma-separated assignments of a `SET` that constructs a record, in their written order.
+fn assignments_to_plexus(
+    assignments: &[Assignment],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    Ok(match policy {
-        MessageErrorPolicy::Ignore => "ON MESSAGE ERROR IGNORE".to_string(),
-        MessageErrorPolicy::Log => "ON MESSAGE ERROR LOG".to_string(),
-        MessageErrorPolicy::Dlq { relay, assignments } => {
-            let assignments = assignments
-                .iter()
-                .map(|assignment| {
-                    Ok(format!(
-                        "{} = {}",
-                        assignment_target_to_plexus(&assignment.target),
-                        expression_to_plexus(&assignment.value)?
-                    ))
-                })
-                .collect::<error_stack::Result<Vec<_>, CanonicalPlexusError>>()?
-                .join(", ");
-            format!(
-                "ON MESSAGE ERROR SEND TO {} SET {}",
-                relay.as_str(),
-                assignments
-            )
-        }
-    })
+    let mut texts = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        texts.push(format!(
+            "{} = {}",
+            assignment_target_to_plexus(&assignment.target),
+            expression_to_plexus(&assignment.value)?
+        ));
+    }
+    Ok(texts.join(", "))
 }
 
 fn materialized_state_policy_to_plexus(
@@ -2381,17 +2366,7 @@ fn materialized_state_policy_to_plexus(
         MaterializedStatePolicy::RequiredWait => Ok("REQUIRED WAIT".to_string()),
         MaterializedStatePolicy::Default(assignments) => Ok(format!(
             "DEFAULT {{ {} }}",
-            assignments
-                .iter()
-                .map(|assignment| {
-                    Ok(format!(
-                        "{} = {}",
-                        assignment_target_to_plexus(&assignment.target),
-                        expression_to_plexus(&assignment.value)?
-                    ))
-                })
-                .collect::<error_stack::Result<Vec<_>, CanonicalPlexusError>>()?
-                .join(", ")
+            assignments_to_plexus(assignments)?
         )),
     }
 }
@@ -2428,7 +2403,7 @@ impl CreateJunction {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2463,7 +2438,7 @@ impl CreateDeduplicator {
         )));
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2503,7 +2478,7 @@ impl CreateCorrelator {
             )),
         ];
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2545,7 +2520,7 @@ impl CreateReorderer {
         )));
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2582,7 +2557,7 @@ impl CreateWindowProcessor {
             clauses.push(Clause::line(format!("MAX STATE SIZE {}B", bytes.get())));
         }
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2628,11 +2603,9 @@ impl CreateEmitter {
             clauses.push(Clause::line(emitter_batch_policy_to_plexus(batch)));
         }
         clauses.push(Clause::line(self.flush_policy.to_canonical_plexus()));
-        clauses.push(Clause::line(message_error_policy_to_plexus(
-            &self.error_policies.message,
-        )?));
+        clauses.extend(self.error_arms.clauses()?);
         clauses.push(Clause::line(general_error_policy_to_plexus(
-            &self.error_policies.general,
+            &self.general_error_policy,
         )));
         Ok(clause_statement(
             format!(
@@ -2719,7 +2692,7 @@ impl<Version: Display> CreateInferencer<Version> {
             inference_output_schema_items(&self.output_schema)?,
         ));
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2760,7 +2733,7 @@ impl<Version: Display> CreateWasmProcessor<Version> {
             self.limits.max_table_elements
         )));
         clauses.extend(processor_tail_clauses(
-            &self.branched_by,
+            &self.parametrized_by,
             &self.materialized_state,
             &self.output_routes,
         )?);
@@ -2924,11 +2897,13 @@ fn materialized_state_clauses(
 
 /// The clauses every processor writes after its own: branch, state, then routes.
 fn processor_tail_clauses(
-    branched_by: &BranchSelection,
+    parametrized_by: &NodeParametrization,
     materialized_state: &[MaterializedStateDependency],
     outputs: &ProcessorOutputs,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
-    let mut clauses = vec![Clause::line(branch_selection_to_plexus(branched_by))];
+    let mut clauses = vec![Clause::line(node_parametrization_to_plexus(
+        parametrized_by,
+    ))];
     clauses.extend(materialized_state_clauses(materialized_state)?);
     clauses.extend(processor_outputs_clauses(outputs)?);
     Ok(clauses)
@@ -2947,15 +2922,13 @@ fn processor_output_clause(
 ) -> error_stack::Result<Clause, CanonicalPlexusError> {
     let mut nested = route_construction_clauses(&output.construction)?;
 
-    if let Some(branch) = &output.branch {
-        nested.push(Clause::line(output_branch_to_plexus(branch)?));
+    if let Some(branch) = &output.parametrization {
+        nested.push(Clause::line(route_parametrization_to_plexus(branch)?));
     }
     if let Some(policy) = &output.flush_policy {
         nested.push(Clause::line(policy.to_canonical_plexus()));
     }
-    nested.push(Clause::line(message_error_policy_to_plexus(
-        &output.message_error_policy,
-    )?));
+    nested.extend(output.error_arms.clauses()?);
 
     Ok(Clause::group(
         format!("TO {}", output.relay.as_str()),
@@ -2976,17 +2949,17 @@ fn processor_output_to_plexus(
     } else {
         format!(" {construction}")
     };
-    let branch = match &output.branch {
-        Some(branch) => format!(" {}", output_branch_to_plexus(branch)?),
+    let branch = match &output.parametrization {
+        Some(branch) => format!(" {}", route_parametrization_to_plexus(branch)?),
         None => String::new(),
     };
     Ok(format!(
-        "TO {}{}{}{} {}",
+        "TO {}{}{}{}{}",
         output.relay.as_str(),
         construction,
         branch,
         flush,
-        message_error_policy_to_plexus(&output.message_error_policy)?
+        output.error_arms.inline_suffix()?
     ))
 }
 
@@ -3052,9 +3025,10 @@ fn alter_generator_operation_to_plexus(
         AlterGeneratorOperation::SetEach { each } => {
             Ok(format!("SET EACH {}", duration_literal(each.as_nanos())))
         }
-        AlterGeneratorOperation::SetBranching { branching } => {
-            Ok(format!("SET {}", branch_selection_to_plexus(branching)))
-        }
+        AlterGeneratorOperation::SetParametrization { parametrization } => Ok(format!(
+            "SET {}",
+            node_parametrization_to_plexus(parametrization)
+        )),
         AlterGeneratorOperation::AddRoute { route } => {
             Ok(format!("ADD ROUTE {}", processor_output_to_plexus(route)?))
         }
@@ -3064,6 +3038,11 @@ fn alter_generator_operation_to_plexus(
         AlterGeneratorOperation::ReplaceRoute { route } => Ok(format!(
             "REPLACE ROUTE {}",
             processor_output_to_plexus(route)?
+        )),
+        AlterGeneratorOperation::AlterRouteErrorArms { relay, alteration } => Ok(format!(
+            "ALTER ROUTE TO {} {}",
+            relay.as_str(),
+            alteration.to_canonical_plexus()?
         )),
     }
 }
@@ -3104,9 +3083,10 @@ fn alter_processor_operation_to_plexus(
         )),
         AlterProcessorOperation::DropFilterWhere => Ok("DROP FILTER WHERE".to_string()),
         AlterProcessorOperation::SetMode { mode } => Ok(format!("SET {}", mode.as_ref())),
-        AlterProcessorOperation::SetBranching { branching } => {
-            Ok(format!("SET {}", branch_selection_to_plexus(branching)))
-        }
+        AlterProcessorOperation::SetParametrization { parametrization } => Ok(format!(
+            "SET {}",
+            node_parametrization_to_plexus(parametrization)
+        )),
         AlterProcessorOperation::AddMaterializedState { dependency } => Ok(format!(
             "ADD MATERIALIZED STATE {} {}",
             dependency.relay.as_str(),
@@ -3129,6 +3109,11 @@ fn alter_processor_operation_to_plexus(
         AlterProcessorOperation::ReplaceRoute { route } => Ok(format!(
             "REPLACE ROUTE {}",
             processor_output_to_plexus(route)?
+        )),
+        AlterProcessorOperation::AlterRouteErrorArms { relay, alteration } => Ok(format!(
+            "ALTER ROUTE TO {} {}",
+            relay.as_str(),
+            alteration.to_canonical_plexus()?
         )),
     }
 }
@@ -3179,6 +3164,7 @@ fn alter_emitter_operation_to_plexus(
         }
         AlterEmitterOperation::DropEncode => Ok("DROP ENCODE".to_string()),
         AlterEmitterOperation::Construction { alteration } => alteration.to_canonical_plexus(),
+        AlterEmitterOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
         AlterEmitterOperation::SetCollect { policy } => {
             Ok(format!("SET {}", collect_policy_to_plexus(policy)))
         }
@@ -3289,6 +3275,11 @@ pub(crate) fn alter_ingestor_operation_to_plexus<
             processor_output_to_plexus(route)?
         )),
         AlterIngestorOperation::AlterRoute { relay, alteration } => Ok(format!(
+            "ALTER ROUTE TO {} {}",
+            relay.as_str(),
+            alteration.to_canonical_plexus()?
+        )),
+        AlterIngestorOperation::AlterRouteErrorArms { relay, alteration } => Ok(format!(
             "ALTER ROUTE TO {} {}",
             relay.as_str(),
             alteration.to_canonical_plexus()?
@@ -3513,6 +3504,16 @@ fn retry_policy_to_plexus(policy: &RetryPolicy) -> String {
     format!("BACKOFF {} MAX {}", policy.backoff, policy.max_backoff)
 }
 
+/// An emitter's policy after its `RETRY POLICY` keywords: the shared pacing, then `GIVE UP AFTER`
+/// when the emitter stops retrying a unit at all.
+fn emitter_retry_policy_to_plexus(policy: &EmitterRetryPolicy) -> String {
+    let pacing = retry_policy_to_plexus(&policy.pacing);
+    match &policy.give_up_after {
+        Some(give_up_after) => format!("{pacing} GIVE UP AFTER {give_up_after}"),
+        None => pacing,
+    }
+}
+
 fn ack_window_to_plexus(window: &AckWindow) -> String {
     match window {
         AckWindow::Sequential => "SEQUENTIAL".to_string(),
@@ -3522,10 +3523,11 @@ fn ack_window_to_plexus(window: &AckWindow) -> String {
 
 impl EmitterPublishing<'_> {
     pub fn to_canonical_plexus(&self) -> String {
-        let retry =
-            |policy: &RetryPolicy| format!("RETRY POLICY {}", retry_policy_to_plexus(policy));
+        let retry = |policy: &EmitterRetryPolicy| {
+            format!("RETRY POLICY {}", emitter_retry_policy_to_plexus(policy))
+        };
         let confirmed =
-            |prefix: &str, window: &AckWindow, ack_timeout: &str, policy: &RetryPolicy| {
+            |prefix: &str, window: &AckWindow, ack_timeout: &str, policy: &EmitterRetryPolicy| {
                 format!(
                     "{prefix} {} ACK TIMEOUT {ack_timeout} {}",
                     ack_window_to_plexus(window),
@@ -3938,7 +3940,7 @@ impl NativeTypeToPlexus for AvroType {
 impl crate::StateBranchSelection {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         Ok(match self {
-            crate::StateBranchSelection::Unbranched => "UNBRANCHED".to_string(),
+            crate::StateBranchSelection::Unparametrized => "UNPARAMETRIZED".to_string(),
             crate::StateBranchSelection::AllBranches => "ALL BRANCHES".to_string(),
             crate::StateBranchSelection::Branch(fields) => {
                 let mut rendered = Vec::with_capacity(fields.len());
@@ -3960,10 +3962,10 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use crate::{
-        AckMode, AckWindow, AvroType, BinaryOperator, BranchSelection, ClientIngestMode,
-        ClientPoolBounds, ClientProducerIngestor, ClientResourceMount, CodecEncoding,
-        CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
-        CodecWireFormat, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
+        AckMode, AckWindow, AvroType, BinaryOperator, ClientIngestMode, ClientPoolBounds,
+        ClientProducerIngestor, ClientResourceMount, CodecEncoding, CodecEncodingRule,
+        CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat,
+        CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
         CreateClientHttp, CreateClientKafka, CreateClientMqtt, CreateClientNats,
         CreateClientPostgres, CreateClientPrometheus, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientWebsockets,
@@ -3971,26 +3973,26 @@ mod tests {
         CreateEndpoint, CreateIngestor, CreateJunction, CreatePlacement, CreateReingestor,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
         CreateWindowProcessor, CreateWireSchema, EmitterBody, EmitterEntity, EndpointIngestMode,
-        EndpointKind, ErrorPolicies, Expression, FieldScope, FlushPolicy, GeneralErrorPolicy,
+        EndpointKind, ErrorArms, Expression, FieldScope, FlushPolicy, GeneralErrorPolicy,
         HttpConfigEntry, HttpEndpointIngestor, HttpRequestIngestMode, HttpRequestIngestor,
         IngestorEntity, JsonType, KafkaConfigEntry, KafkaEmitter, KafkaIngestMode, KafkaOffsetMode,
-        KafkaTopicEmitter, KafkaTopicIngestor, Literal, MessageErrorPolicy, Model,
-        MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter, MongoDbValueMapping,
-        MqttEmitter, MqttIngestMode, MqttQos, MqttSession, MqttTopicEmitter, MqttTopicIngestor,
-        MySqlConflictAction, MySqlEmitter, MySqlTableEmitter, MySqlValueMapping, NatsEmitter,
-        NatsIngestMode, NatsSubjectEmitter, NatsSubjectIngestor, OutputBranch, ParseAsType,
-        PlacementPolicy, PostgresConflictAction, PostgresEmitter, PostgresTableEmitter,
-        PostgresValueMapping, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-        PrometheusConfigEntry, PrometheusIngestMode, PrometheusQueryIngestor, PulsarEmitter,
-        PulsarIngestMode, PulsarSubscription, PulsarSubscriptionOwnership, PulsarSubscriptionType,
+        KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, MongoDbCollectionEmitter,
+        MongoDbConflictAction, MongoDbEmitter, MongoDbValueMapping, MqttEmitter, MqttIngestMode,
+        MqttQos, MqttSession, MqttTopicEmitter, MqttTopicIngestor, MySqlConflictAction,
+        MySqlEmitter, MySqlTableEmitter, MySqlValueMapping, NatsEmitter, NatsIngestMode,
+        NatsSubjectEmitter, NatsSubjectIngestor, NodeParametrization, ParseAsType, PlacementPolicy,
+        PostgresConflictAction, PostgresEmitter, PostgresTableEmitter, PostgresValueMapping,
+        ProcessorInputs, ProcessorOutput, ProcessorOutputs, PrometheusConfigEntry,
+        PrometheusIngestMode, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestMode,
+        PulsarSubscription, PulsarSubscriptionOwnership, PulsarSubscriptionType,
         PulsarTopicEmitter, PulsarTopicIngestor, RabbitMqEmitter, RabbitMqExchangeEmitter,
         RabbitMqIngestMode, RabbitMqQueueEmitter, RabbitMqQueueIngestor, RedisEmitter,
-        RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor, RelayBranching,
-        RetryPolicy, RouteConstruction, SchemaField, SentryConfigEntry, SentryEmitter,
-        SentryEventEmitter, SignalingProtobufConfig, SignalingStep, SignalingWaitStep,
-        SignalingWireFormat, SqsEmitter, SqsIngestMode, SqsQueueEmitter, SqsQueueIngestor,
-        SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode, SyslogListenerIngestor,
-        UdfArgument, UdfLanguage, UdfReturn, WebsocketsConnectionIngestor,
+        RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor, RelayParametrization,
+        RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SentryConfigEntry,
+        SentryEmitter, SentryEventEmitter, SignalingProtobufConfig, SignalingStep,
+        SignalingWaitStep, SignalingWireFormat, SqsEmitter, SqsIngestMode, SqsQueueEmitter,
+        SqsQueueIngestor, SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode,
+        SyslogListenerIngestor, UdfArgument, UdfLanguage, UdfReturn, WebsocketsConnectionIngestor,
         WebsocketsEndpointIngestor, WebsocketsIngestMode, WindowBound, WindowStateLimit,
         WireSchemaField, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqPullIngestor, ZeroMqPushEmitter,
         expression_to_plexus,
@@ -4075,11 +4077,11 @@ mod tests {
     }
 
     fn flushed_ingestor_outputs(relay: &str) -> ProcessorOutputs {
-        flushed_outputs(relay).with_branch(OutputBranch::Unbranched)
+        flushed_outputs(relay).with_parametrization(RouteParametrization::Unparametrized)
     }
 
-    fn processor_branched_by(schema: &str) -> BranchSelection {
-        BranchSelection::branched_by(named(&format!("by_{schema}")))
+    fn processor_parametrized_by(schema: &str) -> NodeParametrization {
+        NodeParametrization::parametrized_by(named(&format!("by_{schema}")))
     }
 
     fn config_entry(key: &str, value: &str) -> KafkaConfigEntry {
@@ -4346,7 +4348,8 @@ mod tests {
     fn renders_all_client_types_canonical() {
         let expectations = [
             (
-                CreateClientHttp::<u64> { labels: Default::default(),
+                CreateClientHttp::<u64> {
+                    labels: Default::default(),
                     name: named("http_main"),
                     mount: None,
                     config: vec![
@@ -4365,7 +4368,8 @@ mod tests {
                 "CREATE HTTP CLIENT http_main\n  CONFIG {\n    'endpoint' = 'https://example.com',\n    'timeout_ms' = '5000'\n  };",
             ),
             (
-                CreateClientSentry::<u64> { labels: Default::default(),
+                CreateClientSentry::<u64> {
+                    labels: Default::default(),
                     name: named("sentry_main"),
                     mount: None,
                     config: vec![SentryConfigEntry {
@@ -4378,7 +4382,8 @@ mod tests {
                 "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    'dsn' = 'https://key@sentry.example/42'\n  };",
             ),
             (
-                CreateClientMqtt::<u64> { labels: Default::default(),
+                CreateClientMqtt::<u64> {
+                    labels: Default::default(),
                     name: named("mqtt_main"),
                     mount: None,
                     config: vec![config_entry("host", "mqtt.internal")],
@@ -4388,7 +4393,8 @@ mod tests {
                 "CREATE MQTT CLIENT mqtt_main\n  CONFIG {\n    'host' = 'mqtt.internal'\n  };",
             ),
             (
-                CreateClientNats::<u64> { labels: Default::default(),
+                CreateClientNats::<u64> {
+                    labels: Default::default(),
                     name: named("nats_main"),
                     mount: None,
                     config: vec![config_entry("servers", "nats://localhost:4222")],
@@ -4398,7 +4404,8 @@ mod tests {
                 "CREATE NATS CLIENT nats_main\n  CONFIG {\n    'servers' = 'nats://localhost:4222'\n  };",
             ),
             (
-                CreateClientPrometheus::<u64> { labels: Default::default(),
+                CreateClientPrometheus::<u64> {
+                    labels: Default::default(),
                     name: named("prom_main"),
                     mount: None,
                     config: vec![PrometheusConfigEntry {
@@ -4411,7 +4418,8 @@ mod tests {
                 "CREATE PROMETHEUS CLIENT prom_main\n  CONFIG {\n    'url' = 'http://prometheus:9090'\n  };",
             ),
             (
-                CreateClientRabbitMq::<u64> { labels: Default::default(),
+                CreateClientRabbitMq::<u64> {
+                    labels: Default::default(),
                     name: named("rmq_main"),
                     mount: None,
                     config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")],
@@ -4421,7 +4429,8 @@ mod tests {
                 "CREATE RABBITMQ CLIENT rmq_main\n  CONFIG {\n    'uri' = 'amqp://guest:guest@localhost:5672'\n  };",
             ),
             (
-                CreateClientRedis::<u64> { labels: Default::default(),
+                CreateClientRedis::<u64> {
+                    labels: Default::default(),
                     name: named("redis_main"),
                     pool: pool_bounds(1, 4),
                     mount: None,
@@ -4432,7 +4441,8 @@ mod tests {
                 "CREATE REDIS CLIENT redis_main\n  POOL SIZE MIN 1 MAX 4\n  CONFIG {\n    'url' = 'redis://localhost:6379'\n  };",
             ),
             (
-                CreateClientPostgres::<u64> { labels: Default::default(),
+                CreateClientPostgres::<u64> {
+                    labels: Default::default(),
                     name: named("postgres_tls"),
                     pool: pool_bounds(0, 1),
                     mount: Some(ClientResourceMount {
@@ -4452,7 +4462,8 @@ mod tests {
                 "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    'addr' = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    'tls_ca_file' = '{{ dev_tls }}/ca.pem'\n  };",
             ),
             (
-                CreateClientZeroMq::<u64> { labels: Default::default(),
+                CreateClientZeroMq::<u64> {
+                    labels: Default::default(),
                     name: named("zmq_main"),
                     mount: None,
                     config: vec![config_entry("bind", "tcp://*:5555")],
@@ -4462,7 +4473,8 @@ mod tests {
                 "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    'bind' = 'tcp://*:5555'\n  };",
             ),
             (
-                CreateClientSyslog::<u64> { labels: Default::default(),
+                CreateClientSyslog::<u64> {
+                    labels: Default::default(),
                     name: named("syslog_main"),
                     mount: Some(ClientResourceMount {
                         resource: named("syslog_tls"),
@@ -4479,7 +4491,8 @@ mod tests {
                 "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    'protocol' = 'tls',\n    'addr' = 'logs.example.com:6514',\n    'tls_ca_file' = '{{ syslog_tls }}/ca.pem'\n  };",
             ),
             (
-                CreateClientSqs::<u64> { labels: Default::default(),
+                CreateClientSqs::<u64> {
+                    labels: Default::default(),
                     name: named("sqs_main"),
                     mount: None,
                     config: vec![config_entry("region", "us-east-1")],
@@ -4489,7 +4502,8 @@ mod tests {
                 "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    'region' = 'us-east-1'\n  };",
             ),
             (
-                CreateClientWebsockets::<u64> { labels: Default::default(),
+                CreateClientWebsockets::<u64> {
+                    labels: Default::default(),
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: None,
@@ -4500,7 +4514,8 @@ mod tests {
                 "CREATE WEBSOCKETS CLIENT ws_main\n  CONFIG {\n    'url' = 'wss://example.com/socket'\n  };",
             ),
             (
-                CreateClientWebsockets::<u64> { labels: Default::default(),
+                CreateClientWebsockets::<u64> {
+                    labels: Default::default(),
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: Some(named("binance_ws")),
@@ -4805,12 +4820,12 @@ mod tests {
             name: named("orders_stream"),
             schema: named("orders"),
             buffer: nonzero!(1usize),
-            branching: RelayBranching::branched_by(named("by_orders")),
+            parametrization: RelayParametrization::parametrized_by(named("by_orders")),
             materialized_state: None,
         };
         assert_eq!(
             relay.to_canonical_plexus().expect("must render"),
-            "CREATE RELAY orders_stream SCHEMA orders BRANCHED BY by_orders CAPACITY 1;"
+            "CREATE RELAY orders_stream SCHEMA orders PARAMETRIZED BY by_orders CAPACITY 1;"
         );
 
         let relay = CreateRelay {
@@ -4818,12 +4833,12 @@ mod tests {
             name: named("orders_stream"),
             schema: named("orders"),
             buffer: nonzero!(1usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         };
         assert_eq!(
             relay.to_canonical_plexus().expect("must render"),
-            "CREATE RELAY orders_stream SCHEMA orders UNBRANCHED CAPACITY 1;"
+            "CREATE RELAY orders_stream SCHEMA orders UNPARAMETRIZED CAPACITY 1;"
         );
 
         let junction = CreateJunction {
@@ -4832,7 +4847,7 @@ mod tests {
             from: ProcessorInputs::new(vec![named("orders_a"), named("orders_b")], Vec::new())
                 .with_collect_policy("25ms".to_string(), Some("2MiB".to_string())),
             output_routes: flushed_outputs("orders_all"),
-            branched_by: processor_branched_by("tenant_branch"),
+            parametrized_by: processor_parametrized_by("tenant_branch"),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -4840,8 +4855,8 @@ mod tests {
         assert_eq!(
             junction.to_canonical_plexus().expect("must render"),
             "CREATE JUNCTION orders_junction\n  FROM orders_a, orders_b COLLECT FOR 25ms MAX \
-             BATCH SIZE 2MiB\n  ATTACHED\n  BRANCHED BY by_tenant_branch\n  TO orders_all\n    \
-             FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG;"
+             BATCH SIZE 2MiB\n  ATTACHED\n  PARAMETRIZED BY by_tenant_branch\n  TO orders_all\n    \
+             FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let deduplicator = CreateDeduplicator {
@@ -4849,7 +4864,7 @@ mod tests {
             name: named("orders_dedup"),
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out"),
-            branched_by: processor_branched_by("tenant_branch"),
+            parametrized_by: processor_parametrized_by("tenant_branch"),
             deduplicate_on: vec![scoped_field(FieldScope::Input, "transaction_id")],
             max_time: "10m".to_string(),
             mode: AckMode::Detached,
@@ -4859,8 +4874,8 @@ mod tests {
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
             "CREATE DEDUPLICATOR orders_dedup\n  FROM orders_in\n  DETACHED\n  DEDUPLICATE ON \
-             input.transaction_id\n  MAX TIME 10m\n  BRANCHED BY by_tenant_branch\n  TO \
-             orders_out\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG;"
+             input.transaction_id\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant_branch\n  TO \
+             orders_out\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let correlator = CreateCorrelator {
@@ -4880,7 +4895,7 @@ mod tests {
                     Expression::Field(crate::FieldReference::scoped(FieldScope::Left, named("id"))),
                 )),
             )]),
-            branched_by: processor_branched_by("tenant_branch"),
+            parametrized_by: processor_parametrized_by("tenant_branch"),
             correlate_where: equals(
                 scoped_field(FieldScope::Left, "id"),
                 scoped_field(FieldScope::Right, "id"),
@@ -4900,9 +4915,8 @@ mod tests {
             "CREATE CORRELATOR orders_correlator\n  LEFT FROM orders_left, orders_left_archive \
              COLLECT FOR 10ms\n  RIGHT FROM orders_right COLLECT FOR 20ms MAX BATCH SIZE 1MiB\n  \
              ATTACHED\n  CORRELATE WHERE left.id = right.id\n  MATCH EARLIEST\n  MAX TIME 5s\n  \
-             ON CORRELATION TIMEOUT DROP, DROP\n  BRANCHED BY by_tenant_branch\n  TO \
-             orders_matched\n    SET id = left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    \
-             ON MESSAGE ERROR LOG;"
+             ON CORRELATION TIMEOUT DROP, DROP\n  PARAMETRIZED BY by_tenant_branch\n  TO \
+             orders_matched\n    SET id = left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let window_processor = CreateWindowProcessor {
@@ -4926,10 +4940,10 @@ mod tests {
                     },
                 ),
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
-                branch: None,
+                error_arms: ErrorArms::NONE,
+                parametrization: None,
             }]),
-            branched_by: processor_branched_by("tenant_branch"),
+            parametrized_by: processor_parametrized_by("tenant_branch"),
             width: WindowBound {
                 messages: Some(100),
                 duration: Some("10s".to_string()),
@@ -4946,17 +4960,17 @@ mod tests {
         assert_eq!(
             window_processor.to_canonical_plexus().expect("must render"),
             "CREATE WINDOW PROCESSOR latency_window\n  FROM orders_in\n  ATTACHED\n  WIDTH 100 \
-             MESSAGES 10s DURATION\n  STEP 10 MESSAGES 1s DURATION\n  BRANCHED BY \
+             MESSAGES 10s DURATION\n  STEP 10 MESSAGES 1s DURATION\n  PARAMETRIZED BY \
              by_tenant_branch\n  TO orders_p99\n    SET latency_p99 = \
-             percentile_linear_histogram(input.latency, 99, 2048, 0, 10000, '2s')\n    ON MESSAGE \
-             ERROR LOG;"
+             percentile_linear_histogram(input.latency, 99, 2048, 0, 10000, '2s');"
         );
 
         let reingestor = CreateReingestor {
             labels: Default::default(),
             name: named("orders_repartition"),
             from: ProcessorInputs::single(named("orders_in")),
-            output_routes: flushed_outputs("orders_out").with_branch(OutputBranch::Unbranched),
+            output_routes: flushed_outputs("orders_out")
+                .with_parametrization(RouteParametrization::Unparametrized),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -4964,8 +4978,7 @@ mod tests {
         assert_eq!(
             reingestor.to_canonical_plexus().expect("must render"),
             "CREATE REINGESTOR orders_repartition\n  FROM orders_in\n  ATTACHED\n  TO \
-             orders_out\n    UNBRANCHED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE \
-             ERROR LOG;"
+             orders_out\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let route_reingestor = CreateReingestor {
@@ -4990,7 +5003,7 @@ mod tests {
                 ),
                 flushed_output("orders_info", None),
             ])
-            .with_branch(OutputBranch::Unbranched),
+            .with_parametrization(RouteParametrization::Unparametrized),
             mode: AckMode::Detached,
             filter_where: Some(bare_field("active")),
             materialized_state: Vec::new(),
@@ -4998,11 +5011,10 @@ mod tests {
         assert_eq!(
             route_reingestor.to_canonical_plexus().expect("must render"),
             "CREATE REINGESTOR orders_splitter\n  FROM orders_in\n  DETACHED\n  FILTER WHERE \
-             active\n  TO orders_errors\n    WHERE level = 'error'\n    UNBRANCHED\n    FLUSH \
-             EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG\n  TO orders_warn\n    SET \
-             severity = 'warning'\n    WHERE level = 'warn'\n    UNBRANCHED\n    FLUSH EACH 100ms \
-             MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG\n  TO orders_info\n    UNBRANCHED\n    \
-             FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG;"
+             active\n  TO orders_errors\n    WHERE level = 'error'\n    UNPARAMETRIZED\n    FLUSH \
+             EACH 100ms MAX BATCH SIZE 1MiB\n  TO orders_warn\n    SET severity = 'warning'\n    \
+             WHERE level = 'warn'\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  \
+             TO orders_info\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5012,9 +5024,12 @@ mod tests {
             (
                 EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
                     mode: crate::KafkaTopicPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("kafka_main"),
@@ -5025,9 +5040,12 @@ mod tests {
             (
                 EmitterEntity::Pulsar(PulsarEmitter::Topic(PulsarTopicEmitter {
                     mode: crate::PulsarTopicPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("pulsar_main"),
@@ -5038,9 +5056,12 @@ mod tests {
             (
                 EmitterEntity::RabbitMq(RabbitMqEmitter::Queue(RabbitMqQueueEmitter {
                     mode: crate::RabbitMqQueuePublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5051,9 +5072,12 @@ mod tests {
             (
                 EmitterEntity::RabbitMq(RabbitMqEmitter::Exchange(RabbitMqExchangeEmitter {
                     mode: crate::RabbitMqExchangePublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5065,9 +5089,12 @@ mod tests {
             (
                 EmitterEntity::Redis(RedisEmitter::PubSub(RedisPubSubEmitter {
                     mode: crate::RedisPubSubPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("redis_main"),
@@ -5078,9 +5105,12 @@ mod tests {
             (
                 EmitterEntity::Mqtt(MqttEmitter::Topic(MqttTopicEmitter {
                     mode: crate::MqttTopicPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("mqtt_main"),
@@ -5092,9 +5122,12 @@ mod tests {
             (
                 EmitterEntity::Nats(NatsEmitter::Subject(NatsSubjectEmitter {
                     mode: crate::NatsSubjectPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("nats_main"),
@@ -5105,9 +5138,12 @@ mod tests {
             (
                 EmitterEntity::ZeroMq(ZeroMqEmitter::Push(ZeroMqPushEmitter {
                     mode: crate::ZeroMqPushPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("zmq_main"),
@@ -5117,9 +5153,12 @@ mod tests {
             (
                 EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
                     mode: crate::SqsQueuePublishingMode::Ack {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("sqs_main"),
@@ -5132,9 +5171,12 @@ mod tests {
             (
                 EmitterEntity::Sentry(SentryEmitter::Event(SentryEventEmitter {
                     mode: crate::SentryEventPublishingMode::Ack {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("sentry_main"),
@@ -5145,9 +5187,12 @@ mod tests {
             (
                 EmitterEntity::Syslog(SyslogEmitter::Collector(SyslogCollectorEmitter {
                     mode: crate::SyslogCollectorPublishingMode::NoAck {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("syslog_main"),
@@ -5176,7 +5221,8 @@ mod tests {
                     max_batch_size: "1MiB".to_string(),
                 },
                 mode: AckMode::Attached,
-                error_policies: ErrorPolicies::handled_by_log(),
+                error_arms: ErrorArms::NONE,
+                general_error_policy: GeneralErrorPolicy::Log,
 
                 construction: RouteConstruction::default(),
                 materialized_state: Vec::new(),
@@ -5187,7 +5233,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  FLUSH EACH 100ms MAX BATCH \
-                     SIZE 1MiB\n  ON MESSAGE ERROR LOG\n  ON GENERAL ERROR LOG;"
+                     SIZE 1MiB\n  ON GENERAL ERROR LOG;"
                 )
             );
 
@@ -5202,8 +5248,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  BATCH MAX MESSAGES 500 MAX \
-                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON MESSAGE ERROR LOG\n  \
-                     ON GENERAL ERROR LOG;"
+                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
                 )
             );
         }
@@ -5230,9 +5275,12 @@ mod tests {
         let sqs = |fifo_group| {
             EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
                 mode: crate::SqsQueuePublishingMode::Ack {
-                    retry_policy: crate::RetryPolicy {
-                        backoff: "250ms".to_string(),
-                        max_backoff: "30s".to_string(),
+                    retry_policy: crate::EmitterRetryPolicy {
+                        pacing: crate::RetryPolicy {
+                            backoff: "250ms".to_string(),
+                            max_backoff: "30s".to_string(),
+                        },
+                        give_up_after: None,
                     },
                 },
                 client: named("sqs_main"),
@@ -5251,9 +5299,12 @@ mod tests {
 
         let otel = EmitterEntity::from(crate::OtelMetricsEmitter {
             mode: crate::OtelMetricsPublishingMode::Ack {
-                retry_policy: crate::RetryPolicy {
-                    backoff: "250ms".to_string(),
-                    max_backoff: "30s".to_string(),
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
                 },
             },
             client: named("otel_main"),
@@ -5316,9 +5367,12 @@ mod tests {
             connector: Box::new(EmitterEntity::Postgres(PostgresEmitter::Table(
                 PostgresTableEmitter {
                     mode: crate::PostgresTablePublishingMode::Ack {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("postgres_main"),
@@ -5347,7 +5401,8 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             },
             mode: AckMode::Attached,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5360,7 +5415,7 @@ mod tests {
              MAX 30s\n    VALUES {\n      'postgres_user_id' = input.user_id,\n      \
              'postgres_action' = lower(input.action)\n    }\n    ON CONFLICT ('postgres_user_id') \
              DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE \
-             1MiB\n  ON MESSAGE ERROR LOG\n  ON GENERAL ERROR LOG;"
+             1MiB\n  ON GENERAL ERROR LOG;"
         );
     }
 
@@ -5376,9 +5431,12 @@ mod tests {
             connector: Box::new(EmitterEntity::MySql(MySqlEmitter::Table(
                 MySqlTableEmitter {
                     mode: crate::MySqlTablePublishingMode::Ack {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("mysql_main"),
@@ -5405,7 +5463,8 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             },
             mode: AckMode::Attached,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5417,8 +5476,7 @@ mod tests {
              TO mysql_main TABLE 'notification_rows'\n    MODE ACK RETRY POLICY BACKOFF 250ms MAX \
              30s\n    VALUES {\n      'mysql_user_id' = input.user_id,\n      'mysql_action' = \
              lower(input.action)\n    }\n    ON CONFLICT DO NOTHING\n  BATCH MAX MESSAGES 500 MAX \
-             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB\n  ON MESSAGE ERROR LOG\n  ON \
-             GENERAL ERROR LOG;"
+             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
         );
     }
 
@@ -5434,9 +5492,12 @@ mod tests {
             connector: Box::new(EmitterEntity::MongoDb(MongoDbEmitter::Collection(
                 MongoDbCollectionEmitter {
                     mode: crate::MongoDbCollectionPublishingMode::Ack {
-                        retry_policy: crate::RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: crate::EmitterRetryPolicy {
+                            pacing: crate::RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("mongodb_main"),
@@ -5465,7 +5526,8 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             },
             mode: AckMode::Attached,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5478,7 +5540,7 @@ mod tests {
              POLICY BACKOFF 250ms MAX 30s\n    VALUES {\n      'mongodb_user_id' = \
              input.user_id,\n      'mongodb_action' = lower(input.action)\n    }\n    ON CONFLICT \
              ('mongodb_user_id') DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH \
-             10s MAX BATCH SIZE 1MiB\n  ON MESSAGE ERROR LOG\n  ON GENERAL ERROR LOG;"
+             10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
         );
     }
 
@@ -5513,8 +5575,8 @@ mod tests {
             raw.parse()
                 .assured("the fixture cadence is a positive duration")
         };
-        let tail = "\n  DECODE USING orders_codec\n  TO orders\n    UNBRANCHED\n    FLUSH EACH \
-                    100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG\n  ON GENERAL ERROR LOG;";
+        let tail = "\n  DECODE USING orders_codec\n  TO orders\n    UNPARAMETRIZED\n    FLUSH \
+                    EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;";
         let expectations = [
             (
                 orders_ingestor(
@@ -5815,8 +5877,8 @@ mod tests {
             ingestor.to_canonical_plexus().expect("must render"),
             "CREATE CLIENT PRODUCER INGESTOR orders_in\n  FROM SCHEMA order MODE ACK PARALLEL MAX \
              64 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND\n  TO \
-             orders\n    UNBRANCHED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE \
-             ERROR LOG\n  ON GENERAL ERROR LOG;"
+             orders\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL \
+             ERROR LOG;"
         );
     }
 
@@ -5997,7 +6059,7 @@ mod tests {
             name: named("scored_orders"),
             from: ProcessorInputs::single(named("orders")),
             output_routes: flushed_outputs("scored"),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: Some(Expression::Binary {
                 operator: BinaryOperator::LessThan,

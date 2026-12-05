@@ -28,20 +28,20 @@ Feature: Relay branch presence
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 2 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
 
       CREATE RELAY tenant_state
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY incoming_notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE RELAY enriched_notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -58,10 +58,9 @@ Feature: Relay branch presence
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO tenant_state
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_notifications
@@ -69,23 +68,21 @@ Feature: Relay branch presence
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR enrich_notifications
         FROM incoming_notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE tenant_state REQUIRED WAIT
         TO enriched_notifications
           INHERIT ALL
           SET source = relay_state.tenant_state.source
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION enriched_notifications_subscription TO enriched_notifications;
 

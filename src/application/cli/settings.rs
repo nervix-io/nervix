@@ -100,14 +100,6 @@ impl SettingsArgs {
                 .cluster_parameters
                 .remote_ack_alive_interval
                 .map(|value| value.0),
-            remote_ack_dispatch_timeout: self
-                .cluster_parameters
-                .remote_ack_dispatch_timeout
-                .map(|value| value.0),
-            remote_ack_silence_timeout: self
-                .cluster_parameters
-                .remote_ack_silence_timeout
-                .map(|value| value.0),
             remote_ack_sweep_interval: self
                 .cluster_parameters
                 .remote_ack_sweep_interval
@@ -115,10 +107,6 @@ impl SettingsArgs {
             remote_relay_total_timeout: self
                 .cluster_parameters
                 .remote_relay_total_timeout
-                .map(|value| value.0),
-            remote_relay_instantiation_wait: self
-                .cluster_parameters
-                .remote_relay_instantiation_wait
                 .map(|value| value.0),
             domain_drain_timeout: self
                 .cluster_parameters
@@ -308,7 +296,7 @@ impl TryFrom<SettingsArgs> for NodeSettings {
             .change_context(AppError::InvalidTransportSettings)?;
         let dns = args
             .dns
-            .settings(interconnect.max_peers())
+            .settings()
             .change_context(AppError::InvalidDnsSettings)?;
         let mut runtime = args
             .runtime

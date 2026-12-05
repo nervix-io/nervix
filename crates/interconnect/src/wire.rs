@@ -14,7 +14,7 @@
     )
 )]
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
@@ -25,7 +25,6 @@ use nervix_execution::{
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
 };
-use nervix_primitives::time::Instant;
 use rkyv::{
     Archive, Deserialize, Serialize,
     api::{access_with_context, deserialize_using, high::HighSerializer},
@@ -38,7 +37,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadKind, TransportError,
+    RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -61,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xf7, 0xa8, 0xda, 0xf2, 0x8f, 0xb8, 0x74, 0x20, 0x1a, 0x58, 0xf3, 0x65, 0x40, 0xca, 0x05, 0xe6,
-    0x0d, 0x75, 0x0b, 0x61, 0xdb, 0x00, 0x8a, 0x9e, 0x36, 0x27, 0x87, 0x22, 0xf3, 0xa1, 0x84, 0x33,
+    0x92, 0x43, 0x62, 0xa8, 0xee, 0x0b, 0x3c, 0x59, 0x74, 0x58, 0xf9, 0x52, 0x68, 0x54, 0x1c, 0x1d,
+    0x8f, 0x79, 0x82, 0x98, 0xc2, 0x35, 0x48, 0x5e, 0x47, 0x54, 0xcc, 0x37, 0xde, 0x05, 0x2a, 0xf9,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -192,7 +191,7 @@ impl<T> Decoded<T> {
 pub(crate) struct RelayMetadata {
     pub(crate) ack_timing: nervix_models::RemoteAckTiming,
     pub(crate) decoded_bytes: u64,
-    pub(crate) kind: RelayPayloadKind,
+    pub(crate) route: RelayPayloadRoute,
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
@@ -207,7 +206,7 @@ impl RelayMetadata {
         Self {
             ack_timing: payload.ack_timing,
             decoded_bytes: payload.decoded_bytes,
-            kind: payload.kind,
+            route: payload.route,
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
@@ -227,7 +226,7 @@ impl RelayMetadata {
             ack_timing: self.ack_timing,
             decoded_bytes: self.decoded_bytes,
             delivery,
-            kind: self.kind,
+            route: self.route,
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,
@@ -316,10 +315,45 @@ where
         .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?
 }
 
+/// Serialize one typed value into `reservation`, memory its caller already holds, on `cpu`. The
+/// writer grows past `reservation` only while the class can back it at once: an output that
+/// outgrows both fails with its class's [`nervix_execution::AdmissionError::BudgetExhausted`]
+/// rather than waiting for room while its caller holds memory.
+async fn encode_rkyv_buffer_within<T>(
+    executor: &Executor,
+    cpu: CpuClass,
+    limit: u64,
+    value: T,
+    reservation: Reservation,
+) -> Result<BudgetedBuffer, Report<TransportError>>
+where
+    T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
+{
+    let class = reservation.class();
+    let encoding = RkyvEncoding { value };
+    let attempt = executor
+        .run_cpu(cpu, reservation, move |charge, cancellation| {
+            encoding.encode(charge, limit, cancellation)
+        })
+        .await
+        .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?;
+    match attempt {
+        Attempt::Finished(encoded) => encoded,
+        Attempt::Short { needed, .. } => Err(TransportError::with_cause(
+            Report::new(nervix_execution::AdmissionError::BudgetExhausted {
+                class: class.as_str(),
+                requested: needed,
+            }),
+            TransportError::Encode,
+        )),
+    }
+}
+
 /// Encode a stream request's envelope, which copies the payload it nests. The caller gives the
-/// payload's own charge back first, so the encoding never waits for room while holding it; the
-/// request's outbound admission bounds the nested payload until the encoding's charge covers its
-/// copy. An output its class has no room for now waits for room while holding nothing.
+/// payload's own charge back first, so the encoding never waits for room while holding it. The
+/// request's place in the incoming queue bounds the nested payload until the encoding's charge
+/// covers its copy, or, for a request of a reserved kind, the stream it leased before encoding its
+/// payload. An output its class has no room for now waits for room while holding nothing.
 pub(crate) async fn encode_stream_request(
     executor: &Executor,
     envelope: crate::request::StreamRequestEnvelope,
@@ -406,46 +440,6 @@ where
     }
 }
 
-/// When the request whose answer [`decode_answer`] decodes stops waiting for it.
-pub(crate) struct AnswerDeadline<'a> {
-    /// The node that answered.
-    pub(crate) peer: &'a ClusterNodeName,
-    /// The request's own deadline.
-    pub(crate) at: Instant,
-    /// The whole time the request was given, which a timeout reports.
-    pub(crate) timeout: Duration,
-}
-
-/// Validate and deserialize the answer to a request this node sent, within `decoding`, the room it
-/// was read with (see [`decode_rkyv_within`]).
-///
-/// The answer carries work its peer already did, so a class whose queue is full holds the decoding
-/// back until a place frees rather than throwing that work away, but no longer than the request's
-/// own deadline. Once the deadline passes the decoding is dropped with its place and its charge,
-/// and the request fails with [`TransportError::RequestTimeout`], as it would had the answer
-/// arrived late.
-pub(crate) async fn decode_answer<T>(
-    executor: &Executor,
-    cpu: CpuClass,
-    bytes: ChargedBytes,
-    decoding: Reservation,
-    deadline: AnswerDeadline<'_>,
-) -> Result<Decoded<T>, Report<TransportError>>
-where
-    T: Archive + Send + 'static,
-    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>
-        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<RkyvError>>,
-{
-    let decoding = decode_rkyv_within(executor, cpu, bytes, decoding);
-    match nervix_primitives::time::timeout_at(deadline.at, decoding).await {
-        Ok(decoded) => decoded,
-        Err(_) => Err(Report::new(TransportError::RequestTimeout {
-            peer: deadline.peer.clone(),
-            timeout: deadline.timeout,
-        })),
-    }
-}
-
 /// Serialize a nested typed-request value while retaining its charge beside the resulting Vec.
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
@@ -458,6 +452,23 @@ where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
     let buffer = encode_rkyv_buffer(executor, class, cpu, limit, value).await?;
+    let (bytes, reservation) = buffer.into_parts();
+    Ok(EncodedPayload { bytes, reservation })
+}
+
+/// Serialize a typed value as [`encode_rkyv_payload`] does, into `reservation`, memory its caller
+/// already holds for it, instead of first waiting for room in the class.
+pub(crate) async fn encode_rkyv_payload_within<T>(
+    executor: &Executor,
+    cpu: CpuClass,
+    limit: u64,
+    value: T,
+    reservation: Reservation,
+) -> Result<EncodedPayload, Report<TransportError>>
+where
+    T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
+{
+    let buffer = encode_rkyv_buffer_within(executor, cpu, limit, value, reservation).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
 }
@@ -516,7 +527,9 @@ where
 /// because cancellation can end its caller before a submitted CPU job exits, and one for the decoded
 /// value: both as one charge, waited for while the caller holds nothing of the class. A caller
 /// therefore gives back the charge of the envelope that carried the payload before it decodes it,
-/// and the request's admission bounds the payload until this charge covers it.
+/// and the request's own bound covers the payload until this charge does. A request this node
+/// sends keeps its place in the incoming queue until its answer is decoded, or, for a reserved
+/// kind, its stream. A request it serves keeps its stream open until its handler answers.
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
     class: MemoryClass,

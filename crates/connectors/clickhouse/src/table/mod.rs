@@ -1,16 +1,38 @@
-//! ClickHouse emitter connector.
+//! ClickHouse table emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** ClickHouse client and TLS configuration, the HTTP connector every connection of the
-//!   client is made through, the `JSONEachRow` encoding of each mapped row, the exact body every
-//!   insert carries under the emitter's `BATCH` limits, re-executing a rejected insert one row at a
-//!   time, and insert-error classification.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the shared columnar
-//!   JSON writer, `error-stack`, Tokio, the node resolver, and the `clickhouse` driver with its Hyper
-//!   client.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan a ClickHouse table emitter opens from, and reading its client's entries
+//!   once, as it opens, into the one ClickHouse client it inserts through: the address, user,
+//!   password and database, the request timeout of every insert, the TCP keep-alive and pool idle
+//!   intervals, and the HTTP connector every connection of the client is made through, with TLS
+//!   where the client names TLS files. The `JSONEachRow` line of each mapped row, encoded once; the
+//!   exact body each insert carries, measured for the contract's division of a write under the
+//!   emitter's `BATCH` limits; re-executing a refused insert one row at a time; and what
+//!   ClickHouse's answer to an insert means for its rows, keeping none of the answer's text, which
+//!   can quote a row.
+//! - **Depends on.** The connector contract's row emitter, host handle, division of a write into
+//!   requests, deadlines, reading of client entries and shared Rustls client configuration; the
+//!   node's DNS resolver and outward TLS policy and the recorders of prepared payloads, which the
+//!   host handle hands over; vocabulary values; the shared columnar JSON writer, which reads the
+//!   mapped rows' Arrow columns for it; the primitives boundary's cooperative budget and instants;
+//!   and `async-trait`, `bytes`, `error-stack`, `thiserror`, `tracing`, the `clickhouse` driver,
+//!   `hyper-util`'s legacy client and HTTP connector with their Tokio executor and timer, and
+//!   `hyper-rustls`.
+//! - **Must not know.** How a name is looked up or which algorithms a handshake may use, the
+//!   cadence the host publishes on or what it makes of a failed write, runtime batches, relays,
+//!   branches, schedules, registry state, or another connector implementation.
+//!
+//! Current boundary violations:
+//!
+//! - Opening an emitter whose client names TLS files reads them, and the host's trust store, with
+//!   blocking file I/O on the host's asynchronous task. The connector contract gives such work to
+//!   the node's bounded executor.
+//! - Which of ClickHouse's answers refuse a row is this module's own list of exception names, found
+//!   in the answer's text. What an answer means belongs to the outcomes the entity declares in the
+//!   vocabulary, which names ClickHouse's exceptions as its external code space but declares no
+//!   outcome, so a refused login or a missing table is transient here rather than a
+//!   misconfiguration.
 //!
 //! # Connections
 //!
@@ -31,6 +53,16 @@
 #![cfg_attr(
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        metrics,
+        tls_policy,
+        reason = "the ClickHouse table emitter dials through its node's resolver under the node's \
+                  outward TLS policy and records the insert bodies it prepares"
+    )
 )]
 
 use std::{ops::Range, time::Duration};
@@ -57,6 +89,7 @@ use nervix_connector::{
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
     ClickHouseTableName, ClientConfigEntry, ClientDeadline, ConnectorKind, EmitterBatchPolicy,
+    ExternalErrorCode, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use tracing::{debug, trace};
@@ -66,12 +99,12 @@ const CLICKHOUSE: &str = "clickhouse";
 const MEASURED_REQUEST: &str = "ClickHouse JSONEachRow body";
 
 /// What one ClickHouse emitter inserts through, from its typed emitter plan.
+///
+/// The node resolver every connection of the client resolves the host of `addr` through, and the
+/// outward TLS policy its handshakes take, reach the emitter through its host handle.
 pub struct ClickHouseTableEmitterConfig {
-    pub tls_policy: nervix_connector::OutwardTlsPolicy,
     pub config: Vec<ClientConfigEntry>,
     pub table: ClickHouseTableName,
-    /// The node resolver every connection of the client resolves the host of `addr` through.
-    pub dns: DnsResolver,
     /// The emitter's `BATCH` limits, which bound the rows and the body bytes of every insert.
     pub batch: EmitterBatchPolicy,
 }
@@ -88,9 +121,38 @@ pub struct ClickHouseTableEmitter {
 #[derive(Debug, thiserror::Error)]
 enum ClickHouseWriteError {
     #[error("ClickHouse rejected an insert")]
-    Response { name: Option<&'static str> },
+    Response { refusal: Option<RecordRefusal> },
     #[error("ClickHouse insert failed")]
     Driver(#[source] ClickHouseError),
+}
+
+/// Why ClickHouse refused the rows of an insert for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordRefusal {
+    /// ClickHouse refused a row with this exception, by the name ClickHouse documents it under,
+    /// which an error route reads as `error.external_code`.
+    Exception(&'static str),
+    /// The HTTP interface refused the request as larger than it accepts. Its answer names no
+    /// ClickHouse exception, so it carries no code.
+    PayloadTooLarge,
+}
+
+impl RecordRefusal {
+    /// The name a rejection reports the refusal by.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exception(name) => name,
+            Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+        }
+    }
+
+    /// The exception ClickHouse refused the rows with, as `error.external_code` holds it.
+    fn external_code(self) -> Option<ExternalErrorCode> {
+        match self {
+            Self::Exception(name) => ExternalErrorCode::new(name),
+            Self::PayloadTooLarge => None,
+        }
+    }
 }
 
 impl ClickHouseWriteError {
@@ -98,7 +160,7 @@ impl ClickHouseWriteError {
         // ClickHouse may quote a rejected row in BadResponse. Keep only its safe classification.
         let failure = match error {
             ClickHouseError::BadResponse(response) => Self::Response {
-                name: Self::response_error_name(&response),
+                refusal: Self::response_refusal(&response),
             },
             error => Self::Driver(error),
         };
@@ -109,13 +171,13 @@ impl ClickHouseWriteError {
         }
     }
 
-    fn response_error_name(response: &str) -> Option<&'static str> {
+    fn response_refusal(response: &str) -> Option<RecordRefusal> {
         if response.contains("413 Payload Too Large")
             || response.contains("413 Request Entity Too Large")
         {
-            return Some("PAYLOAD_TOO_LARGE");
+            return Some(RecordRefusal::PayloadTooLarge);
         }
-        [
+        let exception = [
             "CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN",
             "CANNOT_PARSE_DATETIME",
             "CANNOT_PARSE_DATE",
@@ -125,25 +187,50 @@ impl ClickHouseWriteError {
             "VIOLATED_CONSTRAINT",
         ]
         .into_iter()
-        .find(|name| response.contains(&format!("({name})")))
+        .find(|name| response.contains(&format!("({name})")))?;
+        Some(RecordRefusal::Exception(exception))
     }
 
-    fn record_error_name(&self) -> Option<&'static str> {
+    fn record_refusal(&self) -> Option<RecordRefusal> {
         match self {
-            Self::Response { name } => *name,
+            Self::Response { refusal } => *refusal,
             Self::Driver(_) => None,
         }
     }
 
     fn is_record_error(&self) -> bool {
-        self.record_error_name().is_some()
+        self.record_refusal().is_some()
     }
 
     fn record_reason(&self) -> String {
-        match self.record_error_name() {
-            Some(name) => format!("ClickHouse rejected record with {name}"),
+        match self.record_refusal() {
+            Some(refusal) => format!("ClickHouse rejected record with {}", refusal.name()),
             None => "ClickHouse rejected record".to_string(),
         }
+    }
+
+    /// The rejection of the row this record error refused, carrying the exception ClickHouse
+    /// refused it with as `error.external_code`. A request larger than the HTTP interface accepts
+    /// is over the destination's limit.
+    fn record_rejection(
+        &self,
+        position: EmitterRecordPosition,
+        occurred_at: Timestamp,
+    ) -> RejectedEmitterMember<EmitterRecordPosition> {
+        let refusal = self.record_refusal();
+        let external_code = match refusal {
+            Some(refusal) => refusal.external_code(),
+            None => None,
+        };
+        if refusal == Some(RecordRefusal::PayloadTooLarge) {
+            return RejectedEmitterMember::over_destination_limit(
+                position,
+                occurred_at,
+                self.record_reason(),
+                external_code,
+            );
+        }
+        RejectedEmitterMember::external(position, occurred_at, self.record_reason(), external_code)
     }
 
     /// The failed lookup of the ClickHouse host, when resolving it is what failed the request.
@@ -185,8 +272,8 @@ impl ClickHouseWriteError {
             let reason = format!("ClickHouse insert request failed: {lookup}");
             return report.change_context(publish).attach_printable(reason);
         }
-        let reason = if let Some(name) = error.record_error_name() {
-            format!("ClickHouse insert request failed with {name}")
+        let reason = if let Some(refusal) = error.record_refusal() {
+            format!("ClickHouse insert request failed with {}", refusal.name())
         } else if let Some(transport) = error.transport_failure() {
             format!("ClickHouse insert request failed: {transport}")
         } else {
@@ -274,12 +361,16 @@ impl ClickHouseTableEmitter {
         host: EmitterHost,
     ) -> EmitterStartResult<Self> {
         let ClickHouseTableEmitterConfig {
-            tls_policy,
             config,
             table,
-            dns,
             batch,
         } = config;
+        // A node without its resolver cannot open the emitter at all, so that is reported before
+        // anything its configuration says.
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: CLICKHOUSE,
+        })?;
+        let tls_policy = host.tls_policy();
         let (client, request_timeout) = Self::client_from_config(&config, dns, &tls_policy)?;
         // ClickHouse streams an insert body without a limit of its own, so the emitter's limits
         // are the only ones an insert keeps to.
@@ -313,7 +404,7 @@ impl ClickHouseTableEmitter {
                 connector: CLICKHOUSE,
             })
         };
-        let addr = client_config_value(config, "addr", "ClickHouse")
+        let addr = client_config_value(config, "addr", ConnectorKind::ClickHouse)
             .map_err(|error| invalid().attach_printable(error.to_string()))?;
         let request_timeout = ConfiguredDeadline::timeout(config)
             .change_context(EmitterOpenError::InvalidConfiguration {
@@ -539,10 +630,9 @@ impl RowEmitter for ClickHouseTableEmitter {
                         match inserted {
                             Ok(()) => outcome.deliver(rows.position(member)),
                             Err(error) if error.current_context().is_record_error() => {
-                                outcome.reject(RejectedEmitterMember::external(
+                                outcome.reject(error.current_context().record_rejection(
                                     rows.position(member),
                                     rows.occurred_at(member),
-                                    error.current_context().record_reason(),
                                 ));
                             }
                             Err(error) => {
@@ -554,11 +644,11 @@ impl RowEmitter for ClickHouseTableEmitter {
                 }
                 Err(error) if error.current_context().is_record_error() => {
                     let member = members[written.start];
-                    outcome.reject(RejectedEmitterMember::external(
-                        rows.position(member),
-                        rows.occurred_at(member),
-                        error.current_context().record_reason(),
-                    ));
+                    outcome.reject(
+                        error
+                            .current_context()
+                            .record_rejection(rows.position(member), rows.occurred_at(member)),
+                    );
                 }
                 Err(error) => {
                     outcome.fail(ClickHouseWriteError::into_report(error));
@@ -595,6 +685,13 @@ mod connection_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod publish_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use arrow_array::{
         Array as _, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array,
@@ -620,6 +717,64 @@ mod tests {
         ]
     }
 
+    fn batch_limits() -> EmitterBatchPolicy {
+        EmitterBatchPolicy {
+            max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
+                .expect("three is a valid message limit"),
+            max_size: "1KiB".parse().expect("1KiB is a valid size"),
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+        let opened = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+            ClickHouseTableEmitterConfig {
+                config: client_config("http://127.0.0.1:8123", "5000"),
+                table: ClickHouseTableName::parse("events").expect("valid table name"),
+                batch: batch_limits(),
+            },
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("an emitter that dials by name needs its node's resolver"),
+            Err(error) => error,
+        };
+
+        // The failure is the node's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize {
+                connector: CLICKHOUSE
+            }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+            Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_takes_its_resolver_and_tls_policy_from_the_handle_it_is_opened_with() {
+        let fixture = Fixture::start().await;
+        let opened = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+            ClickHouseTableEmitterConfig {
+                config: client_config("http://127.0.0.1:8123", "275"),
+                table: ClickHouseTableName::parse("events").expect("valid table name"),
+                batch: batch_limits(),
+            },
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(fixture.dns())
+                .host(),
+        )
+        .await
+        .expect("the node provides the resolver the client dials through");
+
+        assert_eq!(opened.request_timeout, Duration::from_millis(275));
+    }
+
     #[test]
     fn classifies_only_definitive_clickhouse_record_errors() {
         for name in [
@@ -635,11 +790,42 @@ mod tests {
                 report.current_context().is_record_error(),
                 "{name} should be a definitive record error"
             );
+            let rejection = report.current_context().record_rejection(
+                EmitterRecordPosition {
+                    batch_index: 0,
+                    row_index: 0,
+                },
+                Timestamp::from_unix_nanos(1),
+            );
+            assert_eq!(
+                rejection.error.external_code,
+                ExternalErrorCode::new(name),
+                "the rejected row carries the exception {name} as its code"
+            );
         }
         let oversized = ClickHouseWriteError::report(ClickHouseError::BadResponse(
             "413 Payload Too Large".to_string(),
         ));
         assert!(oversized.current_context().is_record_error());
+        let rejection = oversized.current_context().record_rejection(
+            EmitterRecordPosition {
+                batch_index: 0,
+                row_index: 0,
+            },
+            Timestamp::from_unix_nanos(1),
+        );
+        assert_eq!(
+            rejection.error.message,
+            "ClickHouse rejected record with PAYLOAD_TOO_LARGE"
+        );
+        assert_eq!(
+            rejection.error.class,
+            nervix_models::RejectedErrorClass::DestinationLimit
+        );
+        assert_eq!(
+            rejection.error.external_code, None,
+            "an answer of the HTTP interface names no ClickHouse exception"
+        );
         for name in [
             "NETWORK_ERROR",
             "TABLE_IS_DROPPED",

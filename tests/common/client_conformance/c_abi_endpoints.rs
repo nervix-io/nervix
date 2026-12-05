@@ -1365,11 +1365,11 @@ impl DeliveryReference {
         // copied before the delivery can be released.
         let (relay, branch, members) = unsafe {
             nx_delivery_source_relay(self.0, &mut relay, &mut relay_len);
-            let branched =
+            let parametrized =
                 nx_delivery_branch_fingerprint(self.0, &mut fingerprint, &mut fingerprint_len);
             let relay = String::from_utf8(copied(relay, relay_len))
                 .map_err(|_| io::Error::other("a relay name is not UTF-8"))?;
-            let branch = if branched {
+            let branch = if parametrized {
                 fingerprint_len.to_string()
             } else {
                 "none".to_string()
@@ -1782,7 +1782,7 @@ pub(super) fn run(
     drop(retained_batch);
     emit(&format!("OUTCOME {}", producer.outcome(first)?))?;
 
-    // An application rejection finishes the batch through the emitter's message error policy.
+    // An application rejection finishes the batch through the emitter's error arms.
     let second_batch = BatchReference::build(&input_schema, &[Row::plain(10, "beta")])?;
     let second = producer.submit(&second_batch, None).map_err(failed)?;
     emit("SUBMITTED second")?;

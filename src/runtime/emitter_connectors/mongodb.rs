@@ -1,8 +1,9 @@
-//! MongoDb emitter composition from its typed start plan.
+//! MongoDB collection emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the MongoDb connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided MongoDB collection plan to its connector's plan, which writes
+//!   through the client it shares.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,51 +11,66 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector_mongodb::{
+    MongoDbClient, MongoDbCollectionEmitter, MongoDbCollectionEmitterConfig, MongoDbConflictAction,
+};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, MappedEmitter, MappedRows},
+};
 
 const _: () = assert!(matches!(
     MongoDbCollectionEmitter::KIND,
     nervix_models::EmitterEntityKind::MongoDb(nervix_models::MongoDbEmitterEntity::Collection)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn mongodb(
-        connector: &MongoDbCollectionEmitterPlan,
-        context: &EmitterConnectorContext,
-        input_schema: &CompiledSchema,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = {
-            let projection = Self::projection(MappedValuesProjectionInit {
-                vm_settings: context.runtime.inner.vm_settings,
-                label: "MongoDB",
-                namespace: "mongodb",
-                emitter: &context.emitter,
-                mapping: &connector.mapping,
-                input_schema: input_schema.arrow_schema(),
-                udfs: context.udfs.as_ref(),
-            })?;
-            let client =
-                PooledEmitterClient::lease(context, &connector.client, connector.pooled_client())
-                    .await
-                    .map_err(emitter_init_error)?;
-            Self::row(
-                projection,
-                MongoDbCollectionEmitter::open(
-                    MongoDbCollectionEmitterConfig {
-                        config: connector.client.config.entries.clone(),
-                        collection: connector.collection.clone(),
-                        conflict_action: connector.conflict_action.clone(),
-                        batch: connector.batch,
+impl MappedEmitter for MongoDbCollectionEmitterPlan {
+    fn mapping(&self) -> &MappedValuesPlan {
+        &self.mapping
+    }
+}
 
-                        client: Box::new(client),
-                    },
-                    context.emitter_host(),
-                )
-                .await,
-            )?
-        };
-        Ok(opened)
+impl EmitterComposition for MongoDbCollectionEmitterPlan {
+    type Connector = MongoDbCollectionEmitter;
+    type Input = MappedRows;
+
+    async fn host(&self, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<EmitterHost> {
+        unit.host_leasing::<MongoDbClient>(&self.client, self.pool)
+            .await
+    }
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        _input: &MappedRows,
+    ) -> EmitterStartResult<MongoDbCollectionEmitterConfig> {
+        Ok(MongoDbCollectionEmitterConfig {
+            config: self.client.config.entries.clone(),
+            collection: self.collection.clone(),
+            conflict_action: Self::connector_conflict_action(&self.conflict_action),
+            batch: self.batch,
+        })
+    }
+}
+
+impl MongoDbCollectionEmitterPlan {
+    pub(super) fn connector_conflict_action(
+        action: &nervix_models::MongoDbConflictAction,
+    ) -> MongoDbConflictAction {
+        match action {
+            nervix_models::MongoDbConflictAction::None => MongoDbConflictAction::None,
+            nervix_models::MongoDbConflictAction::DoNothing { target } => {
+                MongoDbConflictAction::DoNothing {
+                    target: target.clone(),
+                }
+            }
+            nervix_models::MongoDbConflictAction::DoUpdate { target } => {
+                MongoDbConflictAction::DoUpdate {
+                    target: target.clone(),
+                }
+            }
+        }
     }
 }

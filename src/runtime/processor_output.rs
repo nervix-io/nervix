@@ -1,6 +1,6 @@
 use error_stack::{Report, ResultExt as _};
 
-use super::*;
+use super::{filter_map::ParametrizationRowError, *};
 
 /// Every way dispatching a stateful processor's output fails before it reaches its routes.
 #[derive(Debug, thiserror::Error)]
@@ -28,7 +28,7 @@ pub(super) struct ProcessorOutputDispatchContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) entity_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) materialized_state: ProcessorMaterializedState<'a>,
     pub(super) execution_now: Timestamp,
 }
@@ -111,24 +111,47 @@ impl PendingProcessorOutputBatch {
     }
 }
 
+pub(super) enum PendingOutputKeys {
+    Unparametrized,
+    /// One outcome per output row. A row whose key failed is excluded from normal delivery.
+    Parametrized(Vec<Result<BranchKey, ParametrizationRowError>>),
+}
+
 pub(super) fn pending_output_batches_by_key(
     output_index: usize,
     input_rows: &[usize],
-    keys: Vec<Option<BranchKey>>,
+    keys: PendingOutputKeys,
     batch: RuntimeRecordBatch,
-    metadata: &RecordMetadataColumns,
+    metadata: RecordMetadataColumns,
 ) -> error_stack::Result<Vec<PendingProcessorOutputBatch>, ProcessorOutputError> {
-    if input_rows.len() != keys.len()
-        || input_rows.len() != batch.batch().num_rows()
+    let arrow_rows = batch.batch().num_rows();
+    let key_rows = match &keys {
+        PendingOutputKeys::Unparametrized => arrow_rows,
+        PendingOutputKeys::Parametrized(keys) => keys.len(),
+    };
+    if input_rows.len() != key_rows
+        || input_rows.len() != arrow_rows
         || input_rows.len() != metadata.len()
     {
         return Err(Report::new(ProcessorOutputError::PendingShape {
             input_rows: input_rows.len(),
-            keys: keys.len(),
-            arrow_rows: batch.batch().num_rows(),
+            keys: key_rows,
+            arrow_rows,
             metadata_rows: metadata.len(),
         }));
     }
+    let PendingOutputKeys::Parametrized(keys) = keys else {
+        if input_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![PendingProcessorOutputBatch {
+            output_index,
+            input_rows: input_rows.to_vec(),
+            key: None,
+            batch,
+            metadata,
+        }]);
+    };
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -136,7 +159,7 @@ pub(super) fn pending_output_batches_by_key(
             reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
         )
     )]
-    let mut groups = Vec::<(Option<BranchKey>, Vec<usize>)>::new();
+    let mut groups = Vec::<(BranchKey, Vec<usize>)>::new();
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -144,8 +167,11 @@ pub(super) fn pending_output_batches_by_key(
             reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
         )
     )]
-    let mut positions = HashMap::<Option<BranchKey>, usize>::default();
-    for (row, key) in keys.into_iter().enumerate() {
+    let mut positions = HashMap::<BranchKey, usize>::default();
+    for (row, outcome) in keys.into_iter().enumerate() {
+        let Ok(key) = outcome else {
+            continue;
+        };
         if let Some(position) = positions.get(&key).copied() {
             groups[position].1.push(row);
         } else {
@@ -164,7 +190,7 @@ pub(super) fn pending_output_batches_by_key(
         pending.push(PendingProcessorOutputBatch {
             output_index,
             input_rows: rows.iter().map(|row| input_rows[*row]).collect(),
-            key,
+            key: Some(key),
             batch: branch_batch,
             metadata: branch_metadata,
         });
@@ -399,7 +425,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -435,7 +461,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -461,7 +487,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -502,7 +528,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         failure.acks.iter(),
                         &failure.error,
                     );
@@ -557,7 +583,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch_acks.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
@@ -575,7 +601,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         error_acks.iter(),
                         &error,
                     );
@@ -596,8 +622,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                 domain: &context.branch.domain,
                 node_kind: context.node_kind,
                 node: context.processor,
-                source_route: Some(&outputs.routes[output_index].relay),
-                policy: &outputs.routes[output_index].message_error_policy,
+                arms: Some(ErrorArmsSite::Route(output_index)),
                 message: RelayMessage {
                     key: error.key,
                     record: error.record,
@@ -628,7 +653,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     acks.iter(),
                     &error.change_context(RouteOutputError::BufferClock),
                 );
@@ -659,7 +684,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                             &context.branch.domain,
                             context.node_kind,
                             context.processor,
-                            context.error_policies,
+                            context.general_error_policy,
                             acks.iter(),
                             &error.change_context(RouteOutputError::StartFlushDeadline {
                                 relay: relay.clone(),
@@ -692,7 +717,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         pending_acks.iter(),
                         &error.change_context(RouteOutputError::Concatenate {
                             relay: relay.clone(),
@@ -716,7 +741,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     forwarded.acks.iter(),
                     &Report::new(RouteOutputError::Forward {
                         relay: relay.clone(),
@@ -774,7 +799,7 @@ async fn flush_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         acks.iter(),
                         &error.change_context(RouteOutputError::ReleaseClock),
                     );
@@ -804,7 +829,7 @@ async fn flush_processor_outputs(
                                 &context.branch.domain,
                                 context.node_kind,
                                 context.processor,
-                                context.error_policies,
+                                context.general_error_policy,
                                 acks.iter(),
                                 &error.change_context(RouteOutputError::InspectFlushDeadline {
                                     relay: output.relay.clone(),
@@ -833,7 +858,7 @@ async fn flush_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         pending_acks.iter(),
                         &error.change_context(RouteOutputError::Concatenate {
                             relay: output.relay.clone(),
@@ -859,7 +884,7 @@ async fn flush_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     forwarded.acks.iter(),
                     &Report::new(RouteOutputError::Forward {
                         relay: output.relay.clone(),
@@ -885,8 +910,13 @@ mod tests {
             .batch_from_test_rows([[("id".to_string(), RuntimeValue::U32(7))]])
             .expect("one test row should form a batch");
         let no_metadata = RecordMetadataColumns::from_rows([]);
-        let Err(error) = pending_output_batches_by_key(0, &[0, 1], vec![None], batch, &no_metadata)
-        else {
+        let Err(error) = pending_output_batches_by_key(
+            0,
+            &[0, 1],
+            PendingOutputKeys::Parametrized(vec![Err(ParametrizationRowError::NotSelected)]),
+            batch,
+            no_metadata,
+        ) else {
             panic!("rows, keys and metadata that disagree must not form pending batches");
         };
         assert_eq!(

@@ -1,6 +1,6 @@
-Feature: Archived branch keys checked against the restored branch declarations
-  A restore installs an archived branch key only when it is a key of the branching its restored
-  entity declares: absent exactly when the entity runs unbranched, and otherwise holding exactly
+Feature: Archived branch keys checked against the restored parametrizations
+  A restore installs an archived branch key only when it is a key of the parametrization its restored
+  entity declares: absent exactly when the entity runs unparametrized, and otherwise holding exactly
   the fields of the branch's key schema, each with a value of its declared type. Any other key
   refuses the restore before it changes anything, naming the archive section, the place in it and
   the field.
@@ -14,20 +14,20 @@ Feature: Archived branch keys checked against the restored branch declarations
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
       CREATE SCHEMA tenant_shard ( tenant STRING, shard I32 );
       CREATE PARAMETRIZER by_tenant_shard SCHEMA tenant_shard TTL 30m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant_shard WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY unique_orders SCHEMA order_event BRANCHED BY by_tenant_shard;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant_shard WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_orders SCHEMA order_event PARAMETRIZED BY by_tenant_shard;
       CREATE VHOST edge backup-branch-keys-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT order_ingress ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR order_ingestor FROM order_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
-        TO orders INHERIT ALL BRANCHED BY by_tenant_shard SET tenant = message.tenant, shard = message.shard
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = message.shard
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_order_filter FROM orders
         DEDUPLICATE ON input.order_id
         MAX TIME 30m
-        BRANCHED BY by_tenant_shard
-        TO unique_orders INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant_shard
+        TO unique_orders INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
 
@@ -67,7 +67,7 @@ Feature: Archived branch keys checked against the restored branch declarations
     Given backup archive "orders.nvxb" is copied to "renamed.nvxb" with field "shard" renamed to "zone" in every branch key under "branch_lifecycle/deduplicator/unique_order_filter"
     And backup archive "orders.nvxb" is copied to "extra.nvxb" with field "region" added to every branch key under "branch_lifecycle/deduplicator/unique_order_filter"
     And backup archive "orders.nvxb" is copied to "retyped.nvxb" with field "shard" holding a string in every branch key under "branch_lifecycle/deduplicator/unique_order_filter"
-    And backup archive "orders.nvxb" is copied to "unbranched.nvxb" with every branch key under "branch_lifecycle/deduplicator/unique_order_filter" unbranched
+    And backup archive "orders.nvxb" is copied to "unparametrized.nvxb" with every branch key under "branch_lifecycle/deduplicator/unique_order_filter" unparametrized
     And backup archive "orders.nvxb" is copied to "ingestor.nvxb" with field "shard" removed from every branch key under "branch_lifecycle/ingestor/order_ingestor"
     And backup archive "orders.nvxb" is copied to "descriptor.nvxb" with field "shard" holding a string in every branch key under "deduplicator/unique_order_filter"
     And backup archive "orders.nvxb" is copied to "identities.nvxb" with field "shard" holding a string in every branch key under "materialized_relay/orders"
@@ -75,21 +75,21 @@ Feature: Archived branch keys checked against the restored branch declarations
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --dry-run" from "renamed.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "the branch key of lifecycle entry 1 in archive section 'domains/{{domain}}/state/branch_lifecycle/deduplicator/unique_order_filter/single/branches.rkyv' does not belong to the branching of deduplicator 'unique_order_filter' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': the key has no field 'shard'"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "the branch key of lifecycle entry 1 in archive section 'domains/{{domain}}/state/branch_lifecycle/deduplicator/unique_order_filter/single/branches.rkyv' does not belong to the parametrization of deduplicator 'unique_order_filter' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': the key has no field 'shard'"
     When the CLI restores "domain {{domain}}" from "extra.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "it is not a key of parametrizer 'by_tenant_shard': the key has field 'region', which its branch schema does not declare"
     When the CLI restores "domain {{domain}} --resume" from "retyped.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "it is not a key of parametrizer 'by_tenant_shard': field 'shard' does not hold a value of its declared type: expected I32, found STRING"
     When the CLI restores "domain {{domain}} --resume" from "retyped.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "field 'shard' does not hold a value of its declared type: expected I32, found STRING"
-    When the CLI restores "domain {{domain}} --resume" from "unbranched.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "does not belong to the branching of deduplicator 'unique_order_filter' in domain '{{domain}}': it is unbranched, where the entity runs under parametrizer 'by_tenant_shard'"
+    When the CLI restores "domain {{domain}} --resume" from "unparametrized.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "does not belong to the parametrization of deduplicator 'unique_order_filter' in domain '{{domain}}': it is unparametrized, where the entity runs under parametrizer 'by_tenant_shard'"
     When the CLI restores "domain {{domain}} --resume" from "ingestor.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "the branch key of lifecycle entry 1 in archive section 'domains/{{domain}}/state/branch_lifecycle/ingestor/order_ingestor/single/branches.rkyv' does not belong to the branching of ingestor 'order_ingestor' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': the key has no field 'shard'"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "the branch key of lifecycle entry 1 in archive section 'domains/{{domain}}/state/branch_lifecycle/ingestor/order_ingestor/single/branches.rkyv' does not belong to the parametrization of ingestor 'order_ingestor' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': the key has no field 'shard'"
     When the CLI restores "domain {{domain}} --resume --dry-run" from "descriptor.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "/descriptor.rkyv' does not belong to the branching of deduplicator 'unique_order_filter' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': field 'shard' does not hold a value of its declared type: expected I32, found STRING"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "/descriptor.rkyv' does not belong to the parametrization of deduplicator 'unique_order_filter' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant_shard': field 'shard' does not hold a value of its declared type: expected I32, found STRING"
     When the CLI restores "domain {{domain}} --resume" from "identities.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "materialized state of relay 'orders' in domain '{{domain}}' could not be prepared: the branch key of record identity 1 in archive section 'domains/{{domain}}/state/materialized_relay/orders/single/groups/0000000000/identities.rkyv' does not belong to the relay's branching: it is not a key of parametrizer 'by_tenant_shard': field 'shard' does not hold a value of its declared type: expected I32, found STRING"
+    Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "materialized state of relay 'orders' in domain '{{domain}}' could not be prepared: the branch key of record identity 1 in archive section 'domains/{{domain}}/state/materialized_relay/orders/single/groups/0000000000/identities.rkyv' does not belong to the relay's parametrization: it is not a key of parametrizer 'by_tenant_shard': field 'shard' does not hold a value of its declared type: expected I32, found STRING"
     When these Plexus commands are executed on the leader node
       """
       LIST DOMAINS;

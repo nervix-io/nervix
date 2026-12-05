@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The generation that names one lifetime of a WASM processor branch's guest state, and
 //!   the rule by which the generations of one processor advance.
-//! - **Depends on.** The non-sensitive concrete branch identity the impact vocabulary defines.
+//! - **Depends on.** The non-sensitive branch identity the impact vocabulary defines.
 //! - **Must not know.** Where a snapshot is stored, how replicas synchronize it, or which operation
 //!   publishes a transition.
 
@@ -24,8 +24,8 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference};
 
 /// The branch-local guest state one coordinated reset replaces.
 ///
-/// A branched processor names either one concrete branch or every branch. An unbranched processor
-/// uses the explicit `Unbranched` variant so absence never doubles as an all-branches request.
+/// A parametrized processor names either one branch or every branch. An unparametrized processor
+/// uses the explicit `Unparametrized` variant so absence never doubles as an all-branches request.
 #[derive(
     Debug,
     Clone,
@@ -43,25 +43,27 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference};
 )]
 #[rkyv(derive(PartialEq, Eq, PartialOrd, Ord))]
 pub enum WasmStateResetScope {
-    Unbranched,
+    Unparametrized,
     Branch(BranchKeyFingerprint),
     AllBranches,
 }
 
 impl WasmStateResetScope {
-    /// Whether this scope selects an execution unit under the processor's resolved branching.
+    /// Whether this scope selects an execution unit under the processor's resolved parametrization.
     pub fn selects_unit(
         &self,
         unit: crate::Unit,
-        branching: Option<&crate::ResolvedBranching>,
+        parametrization: Option<&crate::ResolvedParametrization>,
     ) -> bool {
         let selected = match self {
             Self::AllBranches => return true,
-            Self::Unbranched => crate::Unit::SINGLE,
-            Self::Branch(branch) => match branching.and_then(|branching| branching.partitions()) {
-                Some(partitions) => partitions.unit_of(branch.partition_seed()),
-                None => crate::Unit::SINGLE,
-            },
+            Self::Unparametrized => crate::Unit::SINGLE,
+            Self::Branch(branch) => {
+                match parametrization.and_then(|parametrization| parametrization.partitions()) {
+                    Some(partitions) => partitions.unit_of(branch.partition_seed()),
+                    None => crate::Unit::SINGLE,
+                }
+            }
         };
         unit == selected
     }
@@ -69,17 +71,17 @@ impl WasmStateResetScope {
     /// A bounded diagnostic label that does not include a branch value or fingerprint.
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Unbranched => "unbranched",
+            Self::Unparametrized => "unparametrized",
             Self::Branch(_) => "branch",
             Self::AllBranches => "all branches",
         }
     }
 
-    /// Whether this scope selects the supplied concrete-branch fingerprint. `None` is the explicit
-    /// unbranched execution.
+    /// Whether this scope selects the supplied branch fingerprint. `None` is the explicit
+    /// unparametrized execution.
     pub fn contains(&self, branch: Option<&BranchKeyFingerprint>) -> bool {
         match (self, branch) {
-            (Self::Unbranched, None) => true,
+            (Self::Unparametrized, None) => true,
             (Self::Branch(selected), Some(branch)) => selected == branch,
             (Self::AllBranches, Some(_)) => true,
             _ => false,
@@ -94,7 +96,7 @@ impl WasmStateResetScope {
     pub fn recovery_request(&self, generation: WasmStateGeneration) -> CommandExecutionReference {
         let mut selector = String::new();
         match self {
-            Self::Unbranched => selector.push_str("unbranched"),
+            Self::Unparametrized => selector.push_str("unparametrized"),
             Self::AllBranches => selector.push_str("all-branches"),
             Self::Branch(branch) => {
                 for byte in branch.fingerprint() {
@@ -572,14 +574,14 @@ impl fmt::Display for WasmStateGeneration {
 /// Every generation this value has ever handed out is below the one it hands out next, so a
 /// branch's generation only moves forward. Starting a new lifetime for every branch replaces all of
 /// them at one publication point, including branches that exist only as persisted snapshots, while
-/// starting a new lifetime for one concrete branch leaves every other branch in the lifetime it had.
+/// starting a new lifetime for one branch leaves every other branch in the lifetime it had.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct WasmStateGenerations {
     /// The generation of every branch that has not started a lifetime of its own since.
     every_branch: WasmStateGeneration,
-    /// The concrete branches that started a lifetime of their own after `every_branch` was
+    /// The branches that started a lifetime of their own after `every_branch` was
     /// published. Each generation here is later than `every_branch`.
     #[serde(with = "branch_generations")]
     #[cfg_attr(
@@ -642,7 +644,7 @@ mod branch_generations {
         for entry in entries {
             if branches.insert(entry.branch, entry.generation).is_some() {
                 return Err(D::Error::custom(
-                    "WASM state generations contain a duplicate concrete branch",
+                    "WASM state generations contain a duplicate branch",
                 ));
             }
         }
@@ -661,7 +663,7 @@ impl WasmStateGenerations {
     }
 
     /// The generation the guest state of `branch` belongs to. `None` names the processor's
-    /// unbranched execution.
+    /// unparametrized execution.
     pub fn of_branch(&self, branch: Option<&BranchKeyFingerprint>) -> WasmStateGeneration {
         let Some(branch) = branch else {
             return self.every_branch;
@@ -680,7 +682,9 @@ impl WasmStateGenerations {
     /// The generation named by a coordinated reset's exact scope.
     pub fn of_reset_scope(&self, scope: &WasmStateResetScope) -> WasmStateGeneration {
         match scope {
-            WasmStateResetScope::Unbranched | WasmStateResetScope::AllBranches => self.every_branch,
+            WasmStateResetScope::Unparametrized | WasmStateResetScope::AllBranches => {
+                self.every_branch
+            }
             WasmStateResetScope::Branch(branch) => self.of_branch(Some(branch)),
         }
     }
@@ -693,7 +697,7 @@ impl WasmStateGenerations {
         generation
     }
 
-    /// Start a new lifetime for one concrete branch and return its generation. Every other branch
+    /// Start a new lifetime for one branch and return its generation. Every other branch
     /// keeps the generation it had.
     pub fn begin_branch(&mut self, branch: BranchKeyFingerprint) -> WasmStateGeneration {
         let generation = self.latest().successor();
@@ -704,7 +708,7 @@ impl WasmStateGenerations {
     /// Start the lifetime selected by one coordinated reset.
     pub fn begin_reset(&mut self, scope: &WasmStateResetScope) -> WasmStateGeneration {
         match scope {
-            WasmStateResetScope::Unbranched | WasmStateResetScope::AllBranches => {
+            WasmStateResetScope::Unparametrized | WasmStateResetScope::AllBranches => {
                 self.begin_every_branch()
             }
             WasmStateResetScope::Branch(branch) => self.begin_branch(*branch),
@@ -731,8 +735,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        AckMode, BranchSelection, CreateRelay, CreateWasmProcessor, GeneralErrorPolicy, Model,
-        ProcessorInputs, ProcessorOutputs, ScheduledNode, SchemaFingerprint,
+        AckMode, CreateRelay, CreateWasmProcessor, GeneralErrorPolicy, Model, NodeParametrization,
+        NodeSchedule, ProcessorInputs, ProcessorOutputs, SchemaFingerprint,
         StateInspectionBranchSelection, WasmBranchStateInspection, WasmCheckpointCounts,
         WasmCheckpointInspection, WasmCheckpointStage, WasmCheckpointState, WasmProcessorLimits,
         WasmRecoveryCounts, WasmRecoveryInspection, WasmStateEntryKey, WasmStateResetReadiness,
@@ -743,8 +747,8 @@ mod tests {
         BranchKeyFingerprint::new([byte; 32])
     }
 
-    fn wasm_processor(resource_version: u64, max_fuel: NonZeroU64) -> ScheduledNode {
-        ScheduledNode::new(
+    fn wasm_processor(resource_version: u64, max_fuel: NonZeroU64) -> NodeSchedule {
+        NodeSchedule::new(
             Model::WasmProcessor(CreateWasmProcessor {
                 labels: Default::default(),
                 name: "guest".try_into().expect("valid processor name"),
@@ -752,7 +756,7 @@ mod tests {
                 output_routes: ProcessorOutputs::single(
                     "output".try_into().expect("valid relay name"),
                 ),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 resource: "guest_bundle".try_into().expect("valid resource name"),
                 resource_version,
                 file: "processors/guest.wasm".to_string(),
@@ -775,14 +779,14 @@ mod tests {
         WasmStateGeneration::try_from(value).expect("test generations are non-zero")
     }
 
-    fn partitioned_processor() -> ScheduledNode {
+    fn partitioned_processor() -> NodeSchedule {
         let mut node = wasm_processor(1, nonzero!(1_000u64));
-        let Model::WasmProcessor(processor) = node.config.as_mut() else {
+        let Model::WasmProcessor(processor) = node.node.config.as_mut() else {
             unreachable!("the fixture constructs a WASM processor");
         };
         let branch =
             crate::ParametrizerName::try_from("tenants").assured("tenants is a valid name");
-        processor.branched_by = BranchSelection::branched_by(branch.clone());
+        processor.parametrized_by = NodeParametrization::parametrized_by(branch.clone());
         let schema = crate::CreateSchema {
             labels: Default::default(),
             name: "tenant_key"
@@ -796,11 +800,86 @@ mod tests {
             }],
         };
         let partitions = crate::ResolvedParametrizerPartitions::Direct(nonzero!(2u16));
-        let node = node.with_resolved_branching(Some(crate::ResolvedBranching::branched(
-            branch, schema, partitions,
-        )));
-        assert!(node.units_match_declaration(&[]));
+        let node = node.with_resolved_parametrization(Some(
+            crate::ResolvedParametrization::parametrized(branch, schema, partitions),
+        ));
+        assert!(node.placed().units_match_declaration(&[]));
         node
+    }
+
+    /// Begins a reset over the units the processor's own parametrization selects.
+    fn begin_reset(
+        processor: &mut NodeSchedule,
+        request: CommandExecutionReference,
+        scope: WasmStateResetScope,
+        reason: WasmStateResetReason,
+    ) -> bool {
+        processor.placement.begin_wasm_state_reset(
+            request,
+            scope,
+            reason,
+            processor.node.resolved_parametrization.as_ref(),
+        )
+    }
+
+    /// Begins a new lifetime of one branch in the units its own parametrization selects.
+    fn begin_branch(processor: &mut NodeSchedule, branch: BranchKeyFingerprint) {
+        processor.placement.begin_wasm_branch_state_generation(
+            branch,
+            processor.node.resolved_parametrization.as_ref(),
+        );
+    }
+
+    /// Continues the lifetimes `existing` published, as a decision that schedules the processor
+    /// again does.
+    fn continue_lifetimes(processor: &mut NodeSchedule, existing: &NodeSchedule) {
+        let rebound = processor
+            .node
+            .rebinds_wasm_module_of(&existing.node)
+            .assured("both fixtures are WASM processors");
+        processor
+            .placement
+            .continue_wasm_state_generations_of(&existing.placement, rebound);
+    }
+
+    /// The unit a recovery request of `scope` names, or the one its branch selects.
+    fn recovery_unit(
+        processor: &NodeSchedule,
+        scope: &WasmStateResetScope,
+        unit: Option<crate::Unit>,
+    ) -> Option<crate::Unit> {
+        match unit {
+            Some(unit) => Some(unit),
+            None => processor.placed().unit_of_wasm_state_scope(scope),
+        }
+    }
+
+    fn admit_recovery(
+        processor: &mut NodeSchedule,
+        scope: WasmStateResetScope,
+        generation: WasmStateGeneration,
+        rejection: WasmSavedStateRejection,
+        unit: Option<crate::Unit>,
+    ) -> Option<WasmStateRecoveryAdmission> {
+        let unit = recovery_unit(processor, &scope, unit)?;
+        processor
+            .placement
+            .admit_wasm_state_recovery(scope, generation, rejection, unit)
+    }
+
+    fn settle_recovery(
+        processor: &mut NodeSchedule,
+        scope: &WasmStateResetScope,
+        request: &CommandExecutionReference,
+        outcome: WasmStateRecoveryOutcome,
+        unit: Option<crate::Unit>,
+    ) -> bool {
+        let Some(unit) = recovery_unit(processor, scope, unit) else {
+            return false;
+        };
+        processor
+            .placement
+            .settle_wasm_state_recovery(scope, request, outcome, unit)
     }
 
     /// A checkpoint the owning runtime sampled for `branch` in `generation`.
@@ -824,11 +903,12 @@ mod tests {
 
     /// The facts of an unpartitioned processor's only unit over the branches `selection` admits.
     fn single_unit_selection(
-        processor: &ScheduledNode,
+        processor: &NodeSchedule,
         checkpoints: Vec<WasmCheckpointInspection>,
         selection: StateInspectionBranchSelection,
     ) -> WasmUnitStateSelection {
         let scheduled = processor
+            .placement
             .units
             .get(&crate::Unit::SINGLE)
             .assured("an unpartitioned processor schedules its single unit");
@@ -839,20 +919,23 @@ mod tests {
     #[test]
     fn a_branch_reset_and_recovery_touch_only_the_unit_that_owns_its_fingerprint() {
         let mut processor = partitioned_processor();
-        assert_eq!(processor.units.len(), 2);
+        assert_eq!(processor.placement.units.len(), 2);
         let scope = WasmStateResetScope::Branch(branch(2));
         let request = CommandExecutionReference::parse("reset-partition")
             .assured("the fixture reference is valid");
-        assert!(processor.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut processor,
             request.clone(),
             scope,
             WasmStateResetReason::Operator
         ));
         let selected = processor
+            .placement
             .units
             .get(&crate::Unit::partition(0))
             .assured("partition zero is declared");
         let sibling = processor
+            .placement
             .units
             .get(&crate::Unit::partition(1))
             .assured("partition one is declared");
@@ -873,9 +956,10 @@ mod tests {
             generation(1)
         );
         assert!(sibling.wasm_state_reset.is_none());
-        assert!(processor.complete_wasm_state_reset(&request));
+        assert!(processor.placement.complete_wasm_state_reset(&request));
         assert!(matches!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 scope,
                 generation(2),
                 WasmSavedStateRejection::ApplicationState,
@@ -884,6 +968,7 @@ mod tests {
             Some(WasmStateRecoveryAdmission::Admitted(_))
         ));
         let sibling = processor
+            .placement
             .units
             .get(&crate::Unit::partition(1))
             .assured("partition one remains declared");
@@ -899,11 +984,12 @@ mod tests {
     #[test]
     fn partition_inspection_fences_each_units_generation_and_pages_its_entries() {
         let mut processor = partitioned_processor();
-        processor.begin_wasm_branch_state_generation(branch(2));
+        begin_branch(&mut processor, branch(2));
         let mut by_unit = BTreeMap::<crate::Unit, Vec<WasmCheckpointInspection>>::new();
         for byte in 0..200u8 {
             let fingerprint = branch(byte);
             let unit = processor
+                .placed()
                 .unit_of_branch(Some(&fingerprint))
                 .assured("a partitioned processor routes every branch to a declared unit");
             let checkpoint = sampled(
@@ -914,7 +1000,7 @@ mod tests {
             by_unit.entry(unit).or_default().push(checkpoint);
         }
         let mut counted = Vec::new();
-        for (unit, scheduled) in &processor.units {
+        for (unit, scheduled) in &processor.placement.units {
             let checkpoints = by_unit.remove(unit).unwrap_or_default();
             let selection = WasmUnitStateSelection::of_unit(
                 scheduled,
@@ -949,15 +1035,17 @@ mod tests {
     #[test]
     fn every_partition_publishes_its_own_generation_in_one_all_branches_reset() {
         let mut processor = partitioned_processor();
-        processor.begin_wasm_branch_state_generation(branch(2));
+        begin_branch(&mut processor, branch(2));
         let request = CommandExecutionReference::parse("reset-every-partition")
             .assured("the fixture reference is valid");
-        assert!(processor.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut processor,
             request.clone(),
             WasmStateResetScope::AllBranches,
             WasmStateResetReason::Operator
         ));
         let selections = processor
+            .placement
             .units
             .values()
             .map(|scheduled| {
@@ -976,8 +1064,8 @@ mod tests {
                 .reset()
                 .is_some_and(|reset| reset.readiness == WasmStateResetReadiness::Resetting)
         }));
-        assert!(processor.complete_wasm_state_reset(&request));
-        assert!(processor.units.values().all(|unit| {
+        assert!(processor.placement.complete_wasm_state_reset(&request));
+        assert!(processor.placement.units.values().all(|unit| {
             unit.wasm_state_reset
                 .as_ref()
                 .is_some_and(|reset| reset.phase() == WasmStateResetPhase::Ready)
@@ -988,9 +1076,9 @@ mod tests {
     fn every_partition_starts_a_generation_when_the_processor_starts_every_branch() {
         let mut processor = partitioned_processor();
 
-        processor.begin_wasm_state_generation();
+        processor.placement.begin_wasm_state_generation();
 
-        for unit in processor.units.values() {
+        for unit in processor.placement.units.values() {
             let generations = unit
                 .wasm_state_generations
                 .as_ref()
@@ -1003,6 +1091,7 @@ mod tests {
     fn a_partitioned_processor_continues_the_lifetimes_of_each_matching_unit() {
         let mut existing = partitioned_processor();
         let first = existing
+            .placement
             .units
             .get_mut(&crate::Unit::partition(0))
             .assured("the declaration contains partition zero");
@@ -1013,11 +1102,12 @@ mod tests {
             .begin_branch(branch(2));
         let mut rescheduled = partitioned_processor();
 
-        rescheduled.continue_wasm_state_generations_of(&existing);
+        continue_lifetimes(&mut rescheduled, &existing);
 
-        for (unit, scheduled) in &rescheduled.units {
+        for (unit, scheduled) in &rescheduled.placement.units {
             assert_eq!(
-                scheduled.wasm_state_generations, existing.units[unit].wasm_state_generations,
+                scheduled.wasm_state_generations,
+                existing.placement.units[unit].wasm_state_generations,
                 "rescheduling must preserve the generations of {unit:?}"
             );
         }
@@ -1091,18 +1181,21 @@ mod tests {
             .expect("the reset reference must be valid");
         let scope = WasmStateResetScope::Branch(branch(1));
 
-        assert!(processor.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut processor,
             request.clone(),
             scope,
             WasmStateResetReason::Operator,
         ));
-        assert!(!processor.begin_wasm_state_reset(
+        assert!(!begin_reset(
+            &mut processor,
             request.clone(),
             scope,
             WasmStateResetReason::Operator,
         ));
         assert_eq!(
             processor
+                .placement
                 .wasm_state_generations()
                 .expect("a WASM processor carries generations")
                 .of_branch(Some(&branch(1))),
@@ -1110,6 +1203,7 @@ mod tests {
         );
         assert_eq!(
             processor
+                .placement
                 .wasm_state_generations()
                 .expect("a WASM processor carries generations")
                 .of_branch(Some(&branch(2))),
@@ -1117,17 +1211,23 @@ mod tests {
         );
         assert_eq!(
             processor
+                .placement
                 .wasm_state_reset()
                 .expect("the reset was published")
                 .phase(),
             WasmStateResetPhase::Publishing
         );
 
-        assert!(!processor.complete_wasm_state_reset(&other_request));
-        assert!(processor.complete_wasm_state_reset(&request));
-        assert!(!processor.complete_wasm_state_reset(&request));
+        assert!(
+            !processor
+                .placement
+                .complete_wasm_state_reset(&other_request)
+        );
+        assert!(processor.placement.complete_wasm_state_reset(&request));
+        assert!(!processor.placement.complete_wasm_state_reset(&request));
         assert_eq!(
             processor
+                .placement
                 .wasm_state_reset()
                 .expect("the reset remains durable after readiness")
                 .phase(),
@@ -1141,7 +1241,8 @@ mod tests {
         let request = CommandExecutionReference::parse("reset-alpha")
             .assured("reset-alpha uses only permitted reference characters");
         let scope = WasmStateResetScope::Branch(branch(1));
-        assert!(processor.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut processor,
             request.clone(),
             scope,
             WasmStateResetReason::Operator,
@@ -1205,7 +1306,7 @@ mod tests {
             ]
         );
 
-        assert!(processor.complete_wasm_state_reset(&request));
+        assert!(processor.placement.complete_wasm_state_reset(&request));
         let ready =
             single_unit_selection(&processor, checkpoints, StateInspectionBranchSelection::All);
         assert_eq!(
@@ -1218,18 +1319,19 @@ mod tests {
     fn inspection_retains_a_failed_restore_without_inventing_checkpoint_success() {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
         let scope = WasmStateResetScope::Branch(branch(1));
-        let admitted = processor
-            .admit_wasm_state_recovery(
-                scope,
-                WasmStateGeneration::FIRST,
-                WasmSavedStateRejection::ApplicationState,
-                None,
-            )
-            .assured("the test scheduled a WASM processor with recovery state");
+        let admitted = admit_recovery(
+            &mut processor,
+            scope,
+            WasmStateGeneration::FIRST,
+            WasmSavedStateRejection::ApplicationState,
+            None,
+        )
+        .assured("the test scheduled a WASM processor with recovery state");
         let WasmStateRecoveryAdmission::Admitted(request) = admitted else {
             panic!("the first refusal must admit recovery: {admitted:?}");
         };
-        assert!(processor.settle_wasm_state_recovery(
+        assert!(settle_recovery(
+            &mut processor,
             &scope,
             &request,
             WasmStateRecoveryOutcome::Failed,
@@ -1352,14 +1454,16 @@ mod tests {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
         let request = CommandExecutionReference::parse("reset-one")
             .assured("reset-one uses only permitted reference characters");
-        assert!(processor.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut processor,
             request,
             WasmStateResetScope::Branch(branch(1)),
             WasmStateResetReason::Operator,
         ));
         let refused = WasmStateResetScope::Branch(branch(3));
         assert!(matches!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 refused,
                 WasmStateGeneration::FIRST,
                 WasmSavedStateRejection::ApplicationState,
@@ -1423,36 +1527,37 @@ mod tests {
             Some(WasmStateRecoveryOutcome::Attempted)
         );
 
-        let unbranched = single_unit_selection(
+        let unparametrized = single_unit_selection(
             &processor,
             checkpoints,
-            StateInspectionBranchSelection::Unbranched,
+            StateInspectionBranchSelection::Unparametrized,
         )
         .page(None, 8);
-        assert_eq!(unbranched.state.entries, 0);
+        assert_eq!(unparametrized.state.entries, 0);
         assert_eq!(
-            unbranched.state.checkpoints,
+            unparametrized.state.checkpoints,
             WasmCheckpointCounts::default()
         );
-        assert!(unbranched.state.recoveries.is_empty());
-        assert!(!unbranched.more);
+        assert!(unparametrized.state.recoveries.is_empty());
+        assert!(!unparametrized.more);
     }
 
     #[test]
     fn a_unit_without_guest_state_lifetimes_is_refused() {
-        let relay = ScheduledNode::new(
+        let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: "plain".try_into().assured("plain is a valid relay name"),
                 schema: "event".try_into().assured("event is a valid schema name"),
                 buffer: nonzero!(1usize),
-                branching: crate::RelayBranching::unbranched(),
+                parametrization: crate::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([2; 32]),
         )
-        .with_resolved_branching(Some(crate::ResolvedBranching::unbranched()));
+        .with_resolved_parametrization(Some(crate::ResolvedParametrization::unparametrized()));
         let scheduled = relay
+            .placement
             .units
             .get(&crate::Unit::SINGLE)
             .assured("a relay schedules its single unit");
@@ -1472,14 +1577,14 @@ mod tests {
         let scope = WasmStateResetScope::Branch(branch(1));
         let refused = WasmStateGeneration::FIRST;
 
-        let admitted = processor
-            .admit_wasm_state_recovery(
-                scope,
-                refused,
-                WasmSavedStateRejection::ApplicationState,
-                None,
-            )
-            .expect("a WASM processor records recoveries");
+        let admitted = admit_recovery(
+            &mut processor,
+            scope,
+            refused,
+            WasmSavedStateRejection::ApplicationState,
+            None,
+        )
+        .expect("a WASM processor records recoveries");
         let WasmStateRecoveryAdmission::Admitted(request) = admitted else {
             panic!("the first report of a refused lifetime must be admitted: {admitted:?}");
         };
@@ -1488,7 +1593,8 @@ mod tests {
         // A second report of the same refused lifetime, from a new owner or after a restart,
         // resumes the attempt that is already recorded rather than starting another one.
         assert_eq!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 scope,
                 refused,
                 WasmSavedStateRejection::ApplicationState,
@@ -1497,20 +1603,23 @@ mod tests {
             Some(WasmStateRecoveryAdmission::Resumed(request.clone()))
         );
 
-        assert!(processor.settle_wasm_state_recovery(
+        assert!(settle_recovery(
+            &mut processor,
             &scope,
             &request,
             WasmStateRecoveryOutcome::Failed,
             None
         ));
-        assert!(!processor.settle_wasm_state_recovery(
+        assert!(!settle_recovery(
+            &mut processor,
             &scope,
             &request,
             WasmStateRecoveryOutcome::Recovered,
             None
         ));
         assert_eq!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 scope,
                 refused,
                 WasmSavedStateRejection::ApplicationState,
@@ -1523,7 +1632,8 @@ mod tests {
         // new failure rather than a retry of the one that already spent its attempt.
         let sibling = WasmStateResetScope::Branch(branch(2));
         assert!(matches!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 sibling,
                 refused,
                 WasmSavedStateRejection::SnapshotEnvelope,
@@ -1532,7 +1642,8 @@ mod tests {
             Some(WasmStateRecoveryAdmission::Admitted(_))
         ));
         assert!(matches!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 scope,
                 generation(4),
                 WasmSavedStateRejection::ApplicationState,
@@ -1545,19 +1656,20 @@ mod tests {
     #[test]
     fn a_recovered_lifetime_answers_a_later_report_of_the_same_refusal() {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
-        let scope = WasmStateResetScope::Unbranched;
+        let scope = WasmStateResetScope::Unparametrized;
         let refused = WasmStateGeneration::FIRST;
         let request = scope.recovery_request(refused);
 
-        processor
-            .admit_wasm_state_recovery(
-                scope,
-                refused,
-                WasmSavedStateRejection::SnapshotEnvelope,
-                None,
-            )
-            .expect("a WASM processor records recoveries");
-        assert!(processor.settle_wasm_state_recovery(
+        admit_recovery(
+            &mut processor,
+            scope,
+            refused,
+            WasmSavedStateRejection::SnapshotEnvelope,
+            None,
+        )
+        .expect("a WASM processor records recoveries");
+        assert!(settle_recovery(
+            &mut processor,
             &scope,
             &request,
             WasmStateRecoveryOutcome::Recovered,
@@ -1565,7 +1677,8 @@ mod tests {
         ));
 
         assert_eq!(
-            processor.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut processor,
                 scope,
                 refused,
                 WasmSavedStateRejection::SnapshotEnvelope,
@@ -1574,6 +1687,7 @@ mod tests {
             Some(WasmStateRecoveryAdmission::AlreadyRecovered)
         );
         let recorded = processor
+            .placement
             .wasm_state_recoveries()
             .expect("a WASM processor carries recoveries")
             .of_scope(&scope)
@@ -1588,12 +1702,13 @@ mod tests {
 
     #[test]
     fn a_recovery_request_names_its_scope_and_generation_without_a_branch_key() {
-        let unbranched = WasmStateResetScope::Unbranched.recovery_request(generation(4));
-        assert_eq!(unbranched.as_str(), "wasm-recovery.4.unbranched");
+        let unparametrized = WasmStateResetScope::Unparametrized.recovery_request(generation(4));
+        assert_eq!(unparametrized.as_str(), "wasm-recovery.4.unparametrized");
 
-        let branched = WasmStateResetScope::Branch(branch(0xab)).recovery_request(generation(12));
+        let parametrized =
+            WasmStateResetScope::Branch(branch(0xab)).recovery_request(generation(12));
         assert_eq!(
-            branched.as_str(),
+            parametrized.as_str(),
             format!("wasm-recovery.12.{}", "ab".repeat(32))
         );
     }
@@ -1601,15 +1716,16 @@ mod tests {
     #[test]
     fn recovery_attempts_have_a_json_safe_stored_shape() {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
-        processor
-            .admit_wasm_state_recovery(
-                WasmStateResetScope::Branch(branch(3)),
-                generation(2),
-                WasmSavedStateRejection::ApplicationState,
-                None,
-            )
-            .expect("a WASM processor records recoveries");
+        admit_recovery(
+            &mut processor,
+            WasmStateResetScope::Branch(branch(3)),
+            generation(2),
+            WasmSavedStateRejection::ApplicationState,
+            None,
+        )
+        .expect("a WASM processor records recoveries");
         let recoveries = processor
+            .placement
             .wasm_state_recoveries()
             .expect("a WASM processor carries recoveries");
 
@@ -1622,12 +1738,12 @@ mod tests {
     }
 
     #[test]
-    fn concrete_branch_generations_have_a_json_safe_stored_shape() {
+    fn branch_generations_have_a_json_safe_stored_shape() {
         let mut generations = WasmStateGenerations::first();
         generations.begin_branch(branch(7));
 
         let encoded = serde_json::to_vec(&generations)
-            .expect("concrete branch generations must have a JSON representation");
+            .expect("branch generations must have a JSON representation");
         let decoded = serde_json::from_slice::<WasmStateGenerations>(&encoded)
             .expect("the current branch generation shape must decode");
 
@@ -1636,22 +1752,24 @@ mod tests {
 
     #[test]
     fn only_a_scheduled_wasm_processor_carries_state_generations() {
-        let relay = ScheduledNode::new(
+        let relay = NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: "events".try_into().expect("valid relay name"),
                 schema: "event".try_into().expect("valid schema name"),
                 buffer: nonzero!(1usize),
-                branching: crate::RelayBranching::unbranched(),
+                parametrization: crate::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([1; 32]),
         )
-        .with_resolved_branching(Some(crate::ResolvedBranching::unbranched()));
+        .with_resolved_parametrization(Some(crate::ResolvedParametrization::unparametrized()));
 
-        assert_eq!(relay.wasm_state_generations(), None);
+        assert_eq!(relay.placement.wasm_state_generations(), None);
         assert_eq!(
-            wasm_processor(1, nonzero!(1_000u64)).wasm_state_generations(),
+            wasm_processor(1, nonzero!(1_000u64))
+                .placement
+                .wasm_state_generations(),
             Some(&WasmStateGenerations::first())
         );
     }
@@ -1659,14 +1777,14 @@ mod tests {
     #[test]
     fn a_rescheduled_wasm_processor_continues_its_published_lifetimes() {
         let mut existing = wasm_processor(1, nonzero!(1_000u64));
-        existing.begin_wasm_branch_state_generation(branch(1));
+        begin_branch(&mut existing, branch(1));
         let mut rescheduled = wasm_processor(1, nonzero!(1_000u64));
 
-        rescheduled.continue_wasm_state_generations_of(&existing);
+        continue_lifetimes(&mut rescheduled, &existing);
 
         assert_eq!(
-            rescheduled.wasm_state_generations(),
-            existing.wasm_state_generations()
+            rescheduled.placement.wasm_state_generations(),
+            existing.placement.wasm_state_generations()
         );
     }
 
@@ -1675,25 +1793,30 @@ mod tests {
         let mut existing = wasm_processor(1, nonzero!(1_000u64));
         let request = CommandExecutionReference::parse("reset-alpha")
             .assured("reset-alpha uses only permitted reference characters");
-        assert!(existing.begin_wasm_state_reset(
+        assert!(begin_reset(
+            &mut existing,
             request.clone(),
             WasmStateResetScope::Branch(branch(1)),
             WasmStateResetReason::Operator,
         ));
-        assert!(existing.complete_wasm_state_reset(&request));
+        assert!(existing.placement.complete_wasm_state_reset(&request));
         let mut relimited = wasm_processor(1, nonzero!(2_000u64));
         let mut rebound = wasm_processor(2, nonzero!(1_000u64));
 
-        relimited.continue_wasm_state_generations_of(&existing);
-        rebound.continue_wasm_state_generations_of(&existing);
+        continue_lifetimes(&mut relimited, &existing);
+        continue_lifetimes(&mut rebound, &existing);
 
         assert_eq!(
-            relimited.wasm_state_generations(),
-            existing.wasm_state_generations()
+            relimited.placement.wasm_state_generations(),
+            existing.placement.wasm_state_generations()
         );
-        assert_eq!(relimited.wasm_state_reset(), existing.wasm_state_reset());
-        assert_eq!(rebound.wasm_state_reset(), None);
+        assert_eq!(
+            relimited.placement.wasm_state_reset(),
+            existing.placement.wasm_state_reset()
+        );
+        assert_eq!(rebound.placement.wasm_state_reset(), None);
         let rebound = rebound
+            .placement
             .wasm_state_generations()
             .expect("a WASM processor carries generations");
         assert_eq!(rebound.of_branch(Some(&branch(1))), generation(3));
@@ -1712,26 +1835,29 @@ mod tests {
     #[test]
     fn an_inherited_recovery_uses_the_retained_units_lifetime_without_inventing_an_origin() {
         let mut node = partitioned_processor();
-        let Some(crate::ResolvedBranching::Branched { partitions, .. }) =
-            &mut node.resolved_branching
+        let Some(crate::ResolvedParametrization::Parametrized { partitions, .. }) =
+            &mut node.node.resolved_parametrization
         else {
-            unreachable!("the fixture has a concrete branch");
+            unreachable!("the fixture has a branch");
         };
         *partitions = crate::ResolvedParametrizerPartitions::Inherited(nonzero!(2u16));
         let held = crate::Unit::partition(0);
         let key = branch(1);
         let scope = WasmStateResetScope::Branch(key);
         assert!(
-            node.wasm_state_generations_of_key(Some(&key), None)
+            node.placed()
+                .wasm_state_generations_of_key(Some(&key), None)
                 .is_none()
         );
         assert_eq!(
-            node.wasm_state_generations_of_key(Some(&key), Some(held))
+            node.placed()
+                .wasm_state_generations_of_key(Some(&key), Some(held))
                 .assured("the retained unit has a real lifetime")
                 .of_branch(Some(&key)),
             generation(1)
         );
-        let admission = node.admit_wasm_state_recovery(
+        let admission = admit_recovery(
+            &mut node,
             scope,
             generation(1),
             WasmSavedStateRejection::ApplicationState,
@@ -1741,20 +1867,22 @@ mod tests {
             panic!("the retained lifetime has its one attempt");
         };
         assert!(
-            node.units[&crate::Unit::partition(1)]
+            node.placement.units[&crate::Unit::partition(1)]
                 .wasm_state_recoveries
                 .as_ref()
                 .assured("WASM units have recovery state")
                 .is_empty()
         );
-        assert!(node.settle_wasm_state_recovery(
+        assert!(settle_recovery(
+            &mut node,
             &scope,
             &request,
             WasmStateRecoveryOutcome::Recovered,
             Some(held)
         ));
         assert_eq!(
-            node.admit_wasm_state_recovery(
+            admit_recovery(
+                &mut node,
                 scope,
                 generation(1),
                 WasmSavedStateRejection::ApplicationState,

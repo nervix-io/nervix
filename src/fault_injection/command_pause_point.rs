@@ -89,10 +89,13 @@ pub(super) enum CommandPausePoint {
     ProcessorPartitionInstall(DomainNodeRef),
     ProcessorPartitionForget(DomainNodeRef),
     ProcessorBranchRestore(DomainNodeRef),
+    WasmStateResetPreparation(DomainNodeRef),
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
+    OwnershipHandoffRelease(DomainName),
     GracefulDrain(ClusterNodeName),
     TransactionCommit {
         node_id: ClusterNodeName,

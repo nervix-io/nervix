@@ -24,9 +24,9 @@ use imbl::OrdSet;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BackupArchiveSummary, ClusterNodeIdentity, CommandExecutionReference,
-    CommandExecutionReferenceTimestampError, DomainName, DomainState, RestoreReport, Statement,
-    Timestamp, TransactionLifecycle, TransactionOperationAdmission, TransactionPosition,
-    TransactionPreviewIdentity, UserName,
+    CommandExecutionReferenceTimestampError, DomainName, DomainState, DropReport, RestoreReport,
+    Statement, StopReport, Timestamp, TransactionLifecycle, TransactionOperationAdmission,
+    TransactionPosition, TransactionPreviewIdentity, UserName,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,12 @@ pub struct CommandExecutionResult {
     /// What a restore applied, and the step it failed at if one failed. Absent for every other
     /// command, and for a restore refused before it applied anything.
     pub restore: Option<RestoreReport>,
+    /// What the nodes discarded for the entities a `DROP`, or a `COMMIT` of one, dropped. Absent
+    /// for a command that dropped no entity that runs on nodes.
+    pub drop_report: Option<DropReport>,
+    /// How the stop a `STOP` requested ended and what it cut. Absent for every other command, and
+    /// for a `STOP` that was refused or withdrawn.
+    pub stop_report: Option<StopReport>,
 }
 
 /// The archive a completed backup assembled, as its outcome records it.
@@ -281,6 +287,16 @@ pub enum CommandExecutionEffect {
         source: String,
         stop: nervix_models::StopDomain,
         start_version: u64,
+        /// How its request left the stop before the stop ended, so an execution resumed after a
+        /// leader change answers that and never requests the stop again.
+        withdrawn: Option<crate::StopRequestWithdrawal>,
+    },
+    /// A `CANCEL '<id>'` or an `ENFORCE '<id>'`. The entry that decides it records its outcome
+    /// here, so an execution resumed after a leader change only answers with it.
+    ResolveOperation {
+        operation: CommandExecutionReference,
+        resolution: nervix_models::OperationResolution,
+        outcome: Option<crate::OperationResolutionOutcome>,
     },
     /// A domain `START`. The consensus write that starts the domain records its revision in
     /// `started_at`, so an execution resumed after a leader change only waits for the domain to
@@ -300,6 +316,7 @@ pub enum CommandExecutionEffect {
     ActivateLicense {
         binding: Box<crate::ActivationBinding>,
         decision: Box<crate::ReceivedLicenseDecision>,
+        outcome: Option<LicensingCommandOutcome>,
     },
     CreateUser {
         if_not_exists: bool,
@@ -361,6 +378,10 @@ impl crate::StateMachineData {
                 | CommandExecutionEffect::ReleaseLicense {
                     outcome: Some(outcome),
                     ..
+                }
+                | CommandExecutionEffect::ActivateLicense {
+                    outcome: Some(outcome),
+                    ..
                 },
             ) => match outcome {
                 LicensingCommandOutcome::Applied => matches!(
@@ -383,6 +404,7 @@ impl crate::StateMachineData {
     ) -> Option<LicensingCommandOutcome> {
         match self.command_executions.get(reference)?.effect()? {
             CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
+            | CommandExecutionEffect::ActivateLicense { outcome, .. }
             | CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
             _ => None,
         }
@@ -400,6 +422,7 @@ impl crate::StateMachineData {
             return;
         };
         let (CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
+        | CommandExecutionEffect::ActivateLicense { outcome, .. }
         | CommandExecutionEffect::ReleaseLicense { outcome, .. }) = effect.as_mut()
         else {
             return;
@@ -624,6 +647,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::Transaction { .. }
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -648,6 +672,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -675,6 +700,22 @@ impl CommandExecution {
         restore.record(step, users);
     }
 
+    /// How the request of the `STOP` this execution applies was withdrawn, if it was.
+    pub fn stop_withdrawal(&self) -> Option<&crate::StopRequestWithdrawal> {
+        let CommandExecutionEffect::StopDomain { withdrawn, .. } = self.effect()? else {
+            return None;
+        };
+        withdrawn.as_ref()
+    }
+
+    /// What the `CANCEL '<id>'` or `ENFORCE '<id>'` this execution applies did, once decided.
+    pub fn operation_resolution(&self) -> Option<&crate::OperationResolutionOutcome> {
+        let CommandExecutionEffect::ResolveOperation { outcome, .. } = self.effect()? else {
+            return None;
+        };
+        outcome.as_ref()
+    }
+
     /// The revision at which the `START` this execution applies started its domain, once the
     /// start committed.
     pub fn domain_start_revision(&self) -> Option<u64> {
@@ -688,6 +729,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
@@ -724,6 +766,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::Transaction { .. }
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -755,6 +798,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::DropNode { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -858,6 +902,7 @@ impl CommandExecution {
             | CommandExecutionEffect::Transaction { .. }
             | CommandExecutionEffect::Statement { .. }
             | CommandExecutionEffect::StopDomain { .. }
+            | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
             | CommandExecutionEffect::DropNode { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -1408,6 +1453,8 @@ mod tests {
             transaction_admission: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         })
     }
 

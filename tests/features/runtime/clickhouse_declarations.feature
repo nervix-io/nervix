@@ -115,7 +115,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'
@@ -128,7 +128,7 @@ Feature: ClickHouse declarations
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -164,7 +164,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'
@@ -177,7 +177,7 @@ Feature: ClickHouse declarations
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -191,7 +191,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'
@@ -204,7 +204,7 @@ Feature: ClickHouse declarations
         MODE <mode>
         <body>
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

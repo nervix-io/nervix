@@ -68,23 +68,21 @@ Feature: ZeroMQ client declarations
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT incoming CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true'
       };
       CREATE ZEROMQ PULL INGESTOR receive FROM incoming MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT outgoing CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
       };
       CREATE ZEROMQ PUSH EMITTER send FROM notifications TO outgoing
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And ZeroMQ message is published

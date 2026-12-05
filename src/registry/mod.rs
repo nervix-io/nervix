@@ -27,15 +27,19 @@ mod entrypoint_plan;
 mod error;
 mod execution_revision;
 mod graph;
+mod graph_loop;
 mod inferencer_archive_plan;
+mod ingestor_delivery;
 mod ingestor_plan;
 pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
+pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
 mod mutation;
 mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
+mod ownership_fingerprint;
 mod partition_epochs;
 mod partition_topology;
 mod placement;
@@ -47,6 +51,7 @@ mod resource_plan;
 mod restore_plan;
 mod schedule_delta;
 mod scheduler;
+mod swap_stop_order;
 #[cfg(test)]
 pub(crate) use scheduler::uniform_records;
 mod unit_placement;
@@ -73,8 +78,8 @@ pub(crate) use entity_gate::{
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
-    BranchInstanceAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
-    LoweredFilter, PlannedEntryRoute, PlannedRouteBranch,
+    BranchAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
+    LoweredFilter, PlannedEntryRoute, PlannedRouteParametrization,
 };
 /// What the decisions layer exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
@@ -84,33 +89,34 @@ pub(crate) use error::RegistryError;
 pub(crate) use execution_revision::ExecutionRevisionError;
 pub(crate) use execution_revision::{
     DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode, ExecutionRevision,
-    InstalledSchedule, PlannedClusterRevision, inferencer_model_fingerprint,
+    ExecutionUnit, InstalledSchedule, PlannedClusterRevision, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use ingestor_plan::{
-    ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
+    ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
     IngestorConnectorPlan, IngestorInputPlan, IngestorSpec, IngestorStartPlan,
-    KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,
-    KafkaTopicIngestorStartPlan, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
-    NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-    PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-    PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-    RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, SqsIngestorStartPlan,
-    SqsQueueIngestorStartPlan, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
-    TransportInputPlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-    WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+    KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, MqttIngestorStartPlan,
+    MqttTopicIngestorStartPlan, NatsIngestorStartPlan, NatsStreamIngestorStartPlan,
+    NatsSubjectIngestorStartPlan, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+    PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+    RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+    SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SyslogIngestorStartPlan,
+    SyslogListenerIngestorStartPlan, TransportInputPlan, WebsocketsConnectionIngestorStartPlan,
+    WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+    ZeroMqPullIngestorStartPlan,
 };
-#[cfg(test)]
-pub(crate) use message_error_plan::MessageErrorRouteSpec;
 pub(crate) use message_error_plan::{
-    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpecs,
+    ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
+    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
 };
 pub(crate) use mutation::{PlannedMutations, RegistryMutation};
 pub(crate) use node_rules::{
-    NodeRuleBreaches, NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts,
-    ScheduleActivity, UnitRuleState,
+    NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts, ScheduleActivity,
+    StandingNodeRules, UnitRuleState,
 };
+pub(in crate::registry) use ownership_fingerprint::OwnedModels;
+pub(crate) use ownership_fingerprint::OwnershipFingerprints;
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,
@@ -120,12 +126,12 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    BranchedNodeSpecs, BranchedProcessorNodeSpec, BranchedProcessorOperationSpec,
-    BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec, BranchedProcessorSpec,
-    InferencerStatePlan, InferencerStatePortPlan,
+    InferencerStatePlan, InferencerStatePortPlan, ParametrizedNodeSpecs,
+    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 #[cfg(any(test, feature = "benchmarks"))]
-pub(crate) use processor_plan::{PlannedModel, branched_node_specs_from_models};
+pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,
@@ -141,6 +147,7 @@ pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
 pub(crate) use storage::Registry;
+pub(crate) use swap_stop_order::SwapStopOrder;
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,

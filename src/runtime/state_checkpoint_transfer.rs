@@ -109,7 +109,8 @@ impl Runtime {
             .await
     }
 
-    /// Non-security BLAKE3: describes checkpoint consistency, charging through `executor`.
+    /// Non-security BLAKE3: describes checkpoint consistency, charging through `executor`, which may
+    /// draw from its caller's allowance.
     async fn describe_retained_state_checkpoint_with(
         &self,
         executor: &nervix_execution::Executor,
@@ -192,9 +193,14 @@ impl Runtime {
                 },
                 _,
             ) => Some(
-                self.kafka_start_seed_checkpoint(&placement, generation, selection)
-                    .await
-                    .map_err(StreamHandlerError::with_cause)?,
+                self.kafka_start_seed_checkpoint(
+                    &self.inner.executor,
+                    &placement,
+                    generation,
+                    selection,
+                )
+                .await
+                .map_err(StreamHandlerError::with_cause)?,
             ),
             (_, Some(snapshot)) => Some(snapshot),
             (StateCheckpointRead::Published, None) => self
@@ -283,7 +289,7 @@ impl Runtime {
     }
 
     /// Receive one descriptor's exact revision. A partial, extra or corrupted body never becomes
-    /// an installable checkpoint. The allocation is admitted before any body bytes are consumed.
+    /// an installable checkpoint. The allocation is admitted before the body's stream opens.
     pub(super) async fn fetch_state_checkpoint(
         &self,
         target: &ClusterNodeName,
@@ -353,7 +359,7 @@ impl Runtime {
                     generation,
                     selection,
                 } => {
-                    self.kafka_start_seed_checkpoint(placement, generation, selection)
+                    self.kafka_start_seed_checkpoint(executor, placement, generation, selection)
                         .await?
                 }
                 _ => {
@@ -380,26 +386,39 @@ impl Runtime {
                     .change_context_lazy(failure)?,
                 _ => snapshot,
             };
+            let mismatch = || {
+                Report::new(CheckpointTransferError::DigestMismatch {
+                    lsm: descriptor.lsm,
+                })
+                .change_context(failure())
+            };
+            // The caller's share holds the checkpoint its descriptor names, so a checkpoint of
+            // another length is refused before it is charged.
+            let length: u64 = snapshot.payload.len().arch_into();
+            if length != descriptor.length {
+                return Err(mismatch());
+            }
             let mut described = self
-                .describe_retained_state_checkpoint(placement, snapshot)
+                .describe_retained_state_checkpoint_with(executor, placement, snapshot)
                 .await?;
             let revision_matches = if matches!(read, StateCheckpointRead::KafkaStartSeed { .. }) {
                 described.descriptor.lsm >= descriptor.lsm
             } else {
                 described.descriptor.lsm == descriptor.lsm
             };
-            if !revision_matches
-                || described.descriptor.length != descriptor.length
-                || described.descriptor.digest != descriptor.digest
-            {
-                return Err(Report::new(CheckpointTransferError::DigestMismatch {
-                    lsm: descriptor.lsm,
-                })
-                .change_context(failure()));
+            if !revision_matches || described.descriptor.digest != descriptor.digest {
+                return Err(mismatch());
             }
             described.snapshot.lsm = descriptor.lsm;
             return Ok((described.snapshot, described.reservation));
         }
+        // The payload is admitted before its stream opens. An open stream holds its slot and its
+        // receive window until it ends, and other fetches open theirs while they hold restore
+        // metadata, so a stream waiting for that class could wait for work that waits for a stream.
+        let admission = executor
+            .reserve(MemoryClass::RestoreMetadata, descriptor.length.max(1))
+            .await
+            .change_context_lazy(failure)?;
         let mut body = dispatcher
             .request_stream(
                 target,
@@ -419,10 +438,6 @@ impl Runtime {
             })
             .change_context(failure()));
         }
-        let admission = executor
-            .reserve(MemoryClass::RestoreMetadata, descriptor.length.max(1))
-            .await
-            .change_context_lazy(failure)?;
         let mut payload = Vec::with_capacity(capacity);
         let mut hasher = blake3::Hasher::new();
         while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {

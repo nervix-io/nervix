@@ -23,33 +23,33 @@ Feature: Web console visual relay and subscription creation
     Then selector ".create-schema-ref [data-value='order_record']" exists
     When selector ".create-schema-ref [data-value='order_record']" is clicked
     Then selector ".create-selected-schema" contains "order_record"
-    When selector ".create-branching-options [data-value='BRANCHED BY']" is clicked
+    When selector ".create-parametrization-options [data-value='PARAMETRIZED BY']" is clicked
     And selector ".create-parametrizer-ref .create-choice-search" is filled with "by_tenant"
     Then selector ".create-parametrizer-ref [data-value='by_tenant']" exists
     When selector ".create-parametrizer-ref [data-value='by_tenant']" is clicked
     Then selector ".create-selected-parametrizer" contains "by_tenant"
     When selector ".create-capacity" is filled with "4"
     And selector ".create-materialized-options [data-value='LAST BY TIMESTAMP']" is clicked
-    Then selector ".create-preview" contains "CREATE RELAY visual_orders SCHEMA order_record BRANCHED BY by_tenant CAPACITY 4 WITH MATERIALIZED STATE LAST BY TIMESTAMP;"
+    Then selector ".create-preview" contains "CREATE RELAY visual_orders SCHEMA order_record PARAMETRIZED BY by_tenant CAPACITY 4 WITH MATERIALIZED STATE LAST BY TIMESTAMP;"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-name" is filled with "visual_audit"
-    And selector ".create-branching-options [data-value='UNBRANCHED']" is clicked
+    And selector ".create-parametrization-options [data-value='UNPARAMETRIZED']" is clicked
     And selector ".create-materialized-options [data-value='NONE']" is clicked
     And selector ".create-capacity" is filled with "2"
-    Then selector ".create-preview" contains "CREATE RELAY visual_audit SCHEMA order_record UNBRANCHED CAPACITY 2;"
+    Then selector ".create-preview" contains "CREATE RELAY visual_audit SCHEMA order_record UNPARAMETRIZED CAPACITY 2;"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
     And selector ".prompt-row input" is filled with "SHOW CREATE RELAY visual_orders;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE RELAY visual_orders SCHEMA order_record BRANCHED BY by_tenant CAPACITY 4 WITH MATERIALIZED STATE LAST BY TIMESTAMP;" exactly 2 times
+    Then selector ".terminal" contains "CREATE RELAY visual_orders SCHEMA order_record PARAMETRIZED BY by_tenant CAPACITY 4 WITH MATERIALIZED STATE LAST BY TIMESTAMP;" exactly 2 times
     When selector ".prompt-row input" is filled with "SHOW CREATE RELAY visual_audit;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE RELAY visual_audit SCHEMA order_record UNBRANCHED CAPACITY 2;" exactly 2 times
+    Then selector ".terminal" contains "CREATE RELAY visual_audit SCHEMA order_record UNPARAMETRIZED CAPACITY 2;" exactly 2 times
     When selector ".prompt-row input" is filled with "DESCRIBE RELAY visual_orders;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "by_tenant"
+    Then selector ".terminal" contains "parametrized by: by_tenant"
 
     Examples:
       | cluster_size |
@@ -68,10 +68,10 @@ Feature: Web console visual relay and subscription creation
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_tenant;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR notifications_ingestor FROM notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR notifications_ingestor FROM notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -134,10 +134,10 @@ Feature: Web console visual relay and subscription creation
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -187,10 +187,10 @@ Feature: Web console visual relay and subscription creation
       CREATE SCHEMA metric ( value I64 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -227,10 +227,10 @@ Feature: Web console visual relay and subscription creation
       CREATE SCHEMA notification ( tenant STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR notifications_ingestor FROM notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR notifications_ingestor FROM notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -280,8 +280,8 @@ Feature: Web console visual relay and subscription creation
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( user_id I64 );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY doomed_notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY doomed_notifications SCHEMA notification UNPARAMETRIZED;
       START;
       """
     And the web console is opened on the leader node
@@ -346,7 +346,7 @@ Feature: Web console visual relay and subscription creation
     And selector ".create-schema-ref .create-choice-search" is filled with "notification"
     Then selector ".create-schema-ref [data-value='notification']" exists
     When selector ".create-schema-ref [data-value='notification']" is clicked
-    And selector ".create-branching-options [data-value='UNBRANCHED']" is clicked
+    And selector ".create-parametrization-options [data-value='UNPARAMETRIZED']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     And selector ".create-status" contains "position 1"
@@ -366,7 +366,7 @@ Feature: Web console visual relay and subscription creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".transaction-indicator" eventually disappears
 
-  Scenario: Relay drafts keep unselected branching and changed references explicit
+  Scenario: Relay drafts keep unselected parametrization and changed references explicit
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -386,8 +386,8 @@ Feature: Web console visual relay and subscription creation
     Then selector ".create-schema-ref [data-value='tenant_key']" exists
     When selector ".create-schema-ref [data-value='tenant_key']" is clicked
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "Choose UNBRANCHED or a parametrizer"
-    When selector ".create-branching-options [data-value='BRANCHED BY']" is clicked
+    Then selector ".create-validation" contains "Choose UNPARAMETRIZED or a parametrizer"
+    When selector ".create-parametrization-options [data-value='PARAMETRIZED BY']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "Choose a parametrizer"
     When selector ".create-parametrizer-ref .create-choice-search" is filled with "by_tenant"

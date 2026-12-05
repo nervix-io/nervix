@@ -128,6 +128,10 @@ pub enum AppError {
     InvalidCapacitySettings,
     #[error("invalid --node-tags")]
     InvalidNodeTags,
+    #[error("invalid --cluster-id")]
+    InvalidClusterId,
+    #[error("the gossip server stopped")]
+    GossipStopped,
     #[error("invalid database capacity settings")]
     InvalidDatabaseSettings,
     #[error("invalid DNS settings")]

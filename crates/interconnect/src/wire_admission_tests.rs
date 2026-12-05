@@ -10,7 +10,7 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ADMISSION_TOKEN_BYTES, ChargedBytes, CpuClass, Executor, MemoryClass};
 use nervix_recovery::Discarded as _;
 
 use crate::{PoolClass, request::RequestEnvelope};
@@ -134,7 +134,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
     let (release, released) = oneshot::channel();
     let occupied = executor.clone();
     let occupying_charge = executor
-        .try_reserve(MemoryClass::Bulk, 1)
+        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .assured("the occupying job holds one byte beside its worker");
     let occupying = nervix_primitives::task::spawn(async move {
         occupied
@@ -166,7 +166,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
         bytes,
     ));
     assert!(decoding.as_mut().now_or_never().is_none());
-    assert_eq!(executor.snapshot().bulk_cpu.pending, 1);
+    assert_eq!(executor.snapshot().bulk_cpu.waiting, 1);
     drop(envelope);
     assert_eq!(
         executor.memory(MemoryClass::Bulk).reserved_bytes,
@@ -177,7 +177,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
         "the queued decoder owns both input and output after its caller's envelope ends"
     );
     drop(decoding);
-    assert_eq!(executor.snapshot().bulk_cpu.pending, 0);
+    assert_eq!(executor.snapshot().bulk_cpu.waiting, 0);
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 1);
     release
         .send(())
@@ -203,22 +203,21 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
-/// A full CPU class is backpressure for every frame: when its one worker is busy and its one queue
-/// place is taken, a request frame's encoding and decoding wait for a place exactly as a response
-/// frame's do, and all of them complete once the class frees.
+/// A busy CPU class is backpressure for every frame: when its one worker is busy and another job
+/// waits behind it, a request frame's encoding and decoding wait for a place on the worker exactly
+/// as a response frame's do, and all of them complete once the class frees.
 #[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test]
 async fn a_full_class_holds_request_and_response_frames_back_until_a_place_frees() {
     use std::num::NonZeroUsize;
 
-    use nervix_execution::{ExecutionConfig, PendingJobCounts, WorkerCounts};
+    use nervix_execution::{ExecutionConfig, WorkerCounts};
 
     use crate::request::ResponseEnvelope;
 
     let executor = Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             bulk_cpu: NonZeroUsize::MIN,
-            pending_jobs: PendingJobCounts::uniform(NonZeroUsize::MIN),
             ..WorkerCounts::default()
         },
         ..ExecutionConfig::default()
@@ -247,7 +246,7 @@ async fn a_full_class_holds_request_and_response_frames_back_until_a_place_frees
     let queued = nervix_primitives::task::spawn(async move {
         queued.run_cpu(CpuClass::Bulk, charge, |_, _| ()).await
     });
-    while executor.snapshot().cpu_class(CpuClass::Bulk).pending == 0 {
+    while executor.snapshot().cpu_class(CpuClass::Bulk).waiting == 0 {
         nervix_primitives::task::yield_now().await;
     }
     // Each frame is read together with the room its decoding takes.
@@ -356,16 +355,15 @@ async fn a_full_class_holds_request_and_response_frames_back_until_a_place_frees
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
-/// An executor whose bulk class has one worker and one place in its wait queue.
+/// An executor whose bulk class has one worker.
 fn one_place_executor() -> Executor {
     use std::num::NonZeroUsize;
 
-    use nervix_execution::{ExecutionConfig, PendingJobCounts, WorkerCounts};
+    use nervix_execution::{ExecutionConfig, WorkerCounts};
 
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             bulk_cpu: NonZeroUsize::MIN,
-            pending_jobs: PendingJobCounts::uniform(NonZeroUsize::MIN),
             ..WorkerCounts::default()
         },
         ..ExecutionConfig::default()
@@ -373,9 +371,9 @@ fn one_place_executor() -> Executor {
     .assured("the test changes only worker counts")
 }
 
-/// The bulk class of a [`one_place_executor`] held full: its worker runs a job that waits for the
-/// test, and its one place is taken by a job waiting behind it. A job that refuses on a full class
-/// is refused, and one that waits for a place waits, until the hold is released.
+/// The bulk class of a [`one_place_executor`] held busy: its worker runs a job that waits for the
+/// test, and another job waits behind it, so the next job waits for the worker until the hold is
+/// released.
 struct FullBulkClass {
     release: nervix_primitives::sync::oneshot::Sender<()>,
     occupying: nervix_primitives::task::JoinHandle<()>,
@@ -386,10 +384,10 @@ impl FullBulkClass {
     async fn fill(executor: &Executor) -> Self {
         let (started, has_started) = nervix_primitives::sync::oneshot::channel();
         let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
-        // Each holding job carries a byte of charge, because a model checker's semaphore cannot
+        // Each holding job takes the admission token, because a model checker's semaphore cannot
         // grant zero permits.
         let charge = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("the untouched bulk class has room for one byte");
         let occupier = executor.clone();
         let occupying = nervix_primitives::task::spawn(async move {
@@ -409,7 +407,7 @@ impl FullBulkClass {
             .await
             .assured("the occupying job reports once it holds the worker");
         let charge = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("the bulk class has room for one more byte");
         let queuer = executor.clone();
         let queued = nervix_primitives::task::spawn(async move {
@@ -418,7 +416,7 @@ impl FullBulkClass {
                 .await
                 .assured("the queued job runs once the worker frees");
         });
-        while executor.snapshot().cpu_class(CpuClass::Bulk).pending == 0 {
+        while executor.snapshot().cpu_class(CpuClass::Bulk).waiting == 0 {
             nervix_primitives::task::yield_now().await;
         }
         Self {
@@ -428,8 +426,8 @@ impl FullBulkClass {
         }
     }
 
-    /// Let the occupying job exit, so the queued job takes the worker and frees its place, and
-    /// wait for both.
+    /// Let the occupying job exit, so the job waiting behind it takes the worker, and wait for
+    /// both.
     async fn release(self) {
         self.release
             .send(())
@@ -473,7 +471,7 @@ async fn assert_complete_answer(executor: &Executor, encoded: ChargedBytes) {
 
 /// An answer's encoding on a full class waits for a place, keeping only its own charge, and the
 /// end of its exchange ends the wait with that charge given back. The class refuses nothing on the
-/// answer's account, and the answer never takes a place.
+/// answer's account, and the answer never takes a worker.
 #[cfg(not(feature = "shuttle"))]
 async fn an_ended_exchange_ends_its_answers_wait_for_a_place() {
     let executor = one_place_executor();
@@ -513,8 +511,17 @@ async fn an_ended_exchange_ends_its_answers_wait_for_a_place() {
     full.release().await;
     let after = executor.snapshot().cpu_class(CpuClass::Bulk);
     assert_eq!(
-        after.admitted, before.admitted,
-        "an answer whose exchange ended never took a place"
+        after.admitted,
+        before
+            .admitted
+            .checked_add(1)
+            .assured("a test's executor admits few jobs"),
+        "the answer's encoding was handed to the class once"
+    );
+    assert_eq!(
+        after.completed, before.admitted,
+        "an answer whose exchange ended never took a worker: only the jobs handed to the class \
+         before it ran"
     );
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
@@ -560,92 +567,38 @@ async fn an_answer_waiting_for_a_place_on_a_full_class_takes_the_first_place_tha
     an_answer_takes_the_first_place_that_frees().await;
 }
 
-/// An answer's decoding on a full class waits for a place, but only until its request's own
-/// deadline: then the request fails as timed out, naming the peer and the time it was given, with
-/// every charge of the decoding returned and nothing refused. An answer whose place frees before
-/// the deadline is decoded whole.
+/// An answer's decoding on a full class waits for a place for as long as it takes, holding nothing
+/// back from the class and refusing nothing: the answer carries work its peer already did. Once a
+/// place frees, the answer is decoded whole.
 #[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test]
-async fn an_answers_decoding_waits_for_a_place_until_its_requests_deadline() {
-    use std::time::Duration;
-
-    use nervix_models::ClusterNodeName;
-    use nervix_primitives::time::Instant;
-
-    use crate::TransportError;
-
+async fn an_answers_decoding_waits_for_a_place_and_is_decoded_whole() {
     let executor = one_place_executor();
-    let peer = ClusterNodeName::parse("node-b").assured("the fixture node name is valid");
-    // Each answer is read together with the room its decoding takes.
-    let encoded = || {
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&answer())
-            .assured("the current fixture envelope serializes")
-            .to_vec();
-        let length = u64::try_from(bytes.len()).assured("the fixture envelope's length fits u64");
-        let read = executor
-            .try_reserve(
-                MemoryClass::Bulk,
-                length
-                    .checked_mul(2)
-                    .assured("the fixture and its decoding fit u64"),
-            )
-            .assured("the encoded answer and its decoding fit");
-        let (input, decoding) = read
-            .split(length)
-            .assured("a charge splits at a size it holds");
-        (ChargedBytes::from_owned(bytes, input), decoding)
-    };
+    // The answer is read together with the room its decoding takes.
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&answer())
+        .assured("the current fixture envelope serializes")
+        .to_vec();
+    let length = u64::try_from(bytes.len()).assured("the fixture envelope's length fits u64");
+    let read = executor
+        .try_reserve(
+            MemoryClass::Bulk,
+            length
+                .checked_mul(2)
+                .assured("the fixture and its decoding fit u64"),
+        )
+        .assured("the encoded answer and its decoding fit");
+    let (input, room) = read
+        .split(length)
+        .assured("a charge splits at a size it holds");
     let full = FullBulkClass::fill(&executor).await;
-    let held = executor.memory(MemoryClass::Bulk).reserved_bytes;
-    let timeout = Duration::from_millis(50);
-    let (input, decoding) = encoded();
-    let timed_out = super::decode_answer::<crate::request::ResponseEnvelope>(
-        &executor,
-        CpuClass::Bulk,
-        input,
-        decoding,
-        super::AnswerDeadline {
-            peer: &peer,
-            at: Instant::now()
-                .checked_add(timeout)
-                .assured("a fifty-millisecond deadline fits the monotonic clock"),
-            timeout,
-        },
-    )
-    .await;
-    let error = timed_out
-        .err()
-        .assured("the class stays full past the request's deadline");
-    match error.current_context() {
-        TransportError::RequestTimeout {
-            peer: timed_out_peer,
-            timeout: reported,
-        } => {
-            assert_eq!(timed_out_peer, &peer);
-            assert_eq!(*reported, timeout);
-        }
-        other => panic!("a decoding that outlives its deadline times out: {other:?}"),
-    }
-    assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
-        held,
-        "a timed-out decoding returns its input and output charges"
+    let mut decoding = std::pin::pin!(
+        super::decode_rkyv_within::<crate::request::ResponseEnvelope>(
+            &executor,
+            CpuClass::Bulk,
+            ChargedBytes::from_owned(bytes, input),
+            room,
+        )
     );
-
-    let (input, room) = encoded();
-    let mut decoding = std::pin::pin!(super::decode_answer::<crate::request::ResponseEnvelope>(
-        &executor,
-        CpuClass::Bulk,
-        input,
-        room,
-        super::AnswerDeadline {
-            peer: &peer,
-            at: Instant::now()
-                .checked_add(Duration::from_secs(600))
-                .assured("a ten-minute deadline fits the monotonic clock"),
-            timeout: Duration::from_secs(600),
-        },
-    ));
     assert!(
         decoding.as_mut().now_or_never().is_none(),
         "a full class holds an answer's decoding back"
@@ -775,7 +728,6 @@ fn shuttle_an_answer_waiting_for_a_place_ends_with_its_exchange_or_takes_the_fre
             let class = executor.snapshot().cpu_class(CpuClass::Bulk);
             assert_eq!(class.waiting, 0, "no answer still waits for a place");
             assert_eq!(class.running, 0, "every job left its worker");
-            assert_eq!(class.pending, 0, "no job keeps a place");
             assert_eq!(
                 executor.memory(MemoryClass::Bulk).reserved_bytes,
                 0,
@@ -928,7 +880,6 @@ fn shuttle_a_received_body_waiting_for_a_place_ends_with_its_exchange_or_takes_t
             let class = executor.snapshot().cpu_class(CpuClass::Bulk);
             assert_eq!(class.waiting, 0, "no decoding still waits for a place");
             assert_eq!(class.running, 0, "every job left its worker");
-            assert_eq!(class.pending, 0, "no job keeps a place");
             assert_eq!(
                 executor.memory(MemoryClass::Bulk).reserved_bytes,
                 0,

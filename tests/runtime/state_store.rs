@@ -568,7 +568,7 @@ fn an_earlier_generation_never_addresses_the_current_guest_state() {
 }
 
 /// Purging a domain against its committed identities removes exactly the guest state of the
-/// generations a transition replaced: a concrete-branch transition leaves every other branch in
+/// generations a transition replaced: a branch transition leaves every other branch in
 /// place, and a transition of every branch fences all of them at once, including branches that
 /// exist only as persisted state. The purge survives a restart of the store.
 #[test]
@@ -800,7 +800,7 @@ fn orders_placement(state: RuntimeState, branch_key: Option<BranchKey>) -> Runti
 
 /// Every runtime state keeps its whole identity in its storage key: state that depends on no
 /// schema is keyed by its kind alone, schema-bound state also by its schema fingerprint, and
-/// WASM guest state also by its generation, for unbranched execution and a concrete branch.
+/// WASM guest state also by its generation, for unparametrized execution and a branch.
 #[test]
 fn every_runtime_state_round_trips_through_its_storage_key() {
     let schema = SchemaFingerprint::from_digest([3; 32]);
@@ -944,19 +944,19 @@ fn a_key_that_ends_inside_its_schema_fingerprint_does_not_decode() {
     );
 }
 
-/// An unbranched key ends with its scope, so bytes after it are refused rather than ignored.
+/// An unparametrized key ends with its scope, so bytes after it are refused rather than ignored.
 #[test]
-fn an_unbranched_key_that_continues_after_its_scope_does_not_decode() {
+fn an_unparametrized_key_that_continues_after_its_scope_does_not_decode() {
     let mut key = orders_placement(RuntimeState::KafkaOffset, None).as_storage_key();
     key.push(7);
 
     let error = stored_placement(&key)
         .err()
-        .expect("an unbranched key with trailing bytes must not decode");
+        .expect("an unparametrized key with trailing bytes must not decode");
 
     assert_eq!(
         error.downcast_ref::<StoredStateIssue>(),
-        Some(&StoredStateIssue::KeyAfterUnbranchedScope),
+        Some(&StoredStateIssue::KeyAfterUnparametrizedScope),
         "unexpected error for trailing key bytes: {error:?}"
     );
 }
@@ -976,7 +976,7 @@ fn a_malformed_key_segment_names_its_issue() {
     let mut unknown_scope = orders_placement(RuntimeState::KafkaOffset, None).as_storage_key();
     let scope = unknown_scope
         .last_mut()
-        .expect("an unbranched key ends with its scope");
+        .expect("an unparametrized key ends with its scope");
     *scope = 2;
 
     let guest = orders_placement(
@@ -987,12 +987,12 @@ fn a_malformed_key_segment_names_its_issue() {
         None,
     )
     .as_storage_key();
-    // An unbranched guest key ends with its generation marker, the eight bytes of its
+    // An unparametrized guest key ends with its generation marker, the eight bytes of its
     // generation, the generation separator and its scope.
     let generation_marker = guest
         .len()
         .checked_sub(11)
-        .expect("an unbranched guest key ends with its generation segment and scope");
+        .expect("an unparametrized guest key ends with its generation segment and scope");
     let mut without_generation = guest.clone();
     without_generation.truncate(generation_marker);
     let mut cut_generation = guest.clone();

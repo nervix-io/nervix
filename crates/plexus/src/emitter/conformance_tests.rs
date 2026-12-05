@@ -234,7 +234,7 @@ impl Generated {
         if let Some(batch) = &self.batch {
             words.push(batch.clone());
         }
-        words.push("FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;".to_owned());
+        words.push("FLUSH IMMEDIATE ON GENERAL ERROR LOG;".to_owned());
         words.join(" ")
     }
 

@@ -19,12 +19,7 @@ use thiserror::Error;
 const SYNTHETIC_PREFIX: &str = "nx_";
 
 /// Placeholders that stand for a literal rather than a name.
-///
-/// `alter_operation_separator` is a comma that only matches with an operation keyword behind it, so
-/// applying it alone cannot parse. That is left to be reported like anything else rather than
-/// special-cased away: completion offering a token you cannot type on its own is the wart.
 const LITERAL_FILLERS: &[(&str, &str)] = &[
-    ("alter_operation_separator", ","),
     ("array_length", "4"),
     ("batch_size", "1000"),
     ("byte_size_literal", "1MiB"),
@@ -35,7 +30,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("invocation_number", "1"),
     ("max_fuel", "1000000"),
     ("max_in_flight", "10"),
-    ("max_instances", "16"),
+    ("max_branches", "16"),
     // Drawn so the pair is orderable: a walk that wrote a minimum above the maximum would report
     // the ordering check rather than the branch it set out to reach.
     ("max_pool_size", "8"),
@@ -55,6 +50,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // The unit after a number in an expression makes the number a DURATION literal part.
     ("duration_unit", "s"),
     ("endpoint_path", "'/nx/path'"),
+    ("error_arm_number", "1"),
     ("hostname", "nx-host"),
     ("hostname_label", "nx"),
     ("iceberg_location", "'s3://nx/table'"),
@@ -84,6 +80,8 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("node_id", "nx-node"),
     ("number", "1"),
     ("number_literal", "1"),
+    // An operation is named by the execution reference it was requested under.
+    ("operation_id", "'nx-operation'"),
     ("otel_metric_description", "'nx metric description'"),
     ("otel_metric_name", "'nx.metric'"),
     ("otel_metric_unit", "'1'"),

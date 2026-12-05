@@ -3,10 +3,14 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The staging file layout — the staged schema's Arrow IPC message followed by the
-//!   messages of every staged batch appended after it — creating a staging file, appending staged
-//!   batches where their emitter recorded the file's end and returning each batch's exact byte
-//!   range, cutting a failed append back off, and reading a contiguous span of staged batches back.
-//! - **Depends on.** Arrow IPC encoding and decoding, the filesystem, and `tracing`.
+//!   messages of every staged batch appended after it — creating a staging file and removing again
+//!   one its failed write created, appending staged batches where their emitter recorded the file's
+//!   end and returning each batch's exact byte range, cutting a failed append back off, and reading
+//!   a contiguous span of staged batches back, refusing a file that holds another schema or another
+//!   count of batches than its emitter recorded.
+//! - **Depends on.** Arrow IPC encoding and decoding, the filesystem, the executor's cancellation
+//!   outcome, which an append's caller checks between staged batches, `error-stack`, `meticulous`,
+//!   `thiserror` and `tracing`.
 //! - **Must not know.** Commits, acknowledgements, the catalog, the bulk memory class, the
 //!   executor's workers, or graph state.
 //!

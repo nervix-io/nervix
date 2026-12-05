@@ -1,7 +1,9 @@
 //! Scripted broker and paced ingestor fixtures and contract-level observations.
 //!
 //! Layer: test harness.
-//! - **Owns.** Queued and channel input, typed metadata, lifecycle scripts and transport observations.
+//! - **Owns.** Queued and channel input, typed metadata, lifecycle scripts, the scripted use of the
+//!   host handle an instance is opened, resumed and read with, the domain offsets it commits what
+//!   it acknowledges to, and transport observations.
 //! - **Depends on.** The connector contract, vocabulary and selected execution primitives.
 //! - **Must not know.** Runtime intake adapters, graph planning, real drivers or ACK trees.
 
@@ -11,11 +13,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::*;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, Notify, blocking::Mutex, mpsc, watch};
+
+use crate::ProvisionedTopic;
 
 /// Which intake the loop asked the host for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,10 @@ pub struct IngestorObservations {
     pub rejection_notice: Option<Arc<Notify>>,
     pub unconfirmed_stops: Vec<usize>,
     pub poll_errors: Vec<String>,
+    /// The back-off hint each failed poll in `poll_errors` carried, in the same order.
+    pub poll_error_hints: Vec<Option<BackoffHint>>,
+    /// Every paced poll: the beat it was scheduled for and the instant it was performed at.
+    pub paced_polls: Vec<(Timestamp, nervix_primitives::time::Instant)>,
     pub reported_errors: Vec<String>,
     pub ack_waits: usize,
     pub ack_outcomes: VecDeque<IngestorAcknowledgementOutcome>,
@@ -171,6 +179,27 @@ impl IngestorMessage for FakeMessage {
     }
 }
 
+/// The partition of its domain's offsets a scripted instance commits what it acknowledges to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeOffsetPartition {
+    pub topic: String,
+    pub partition: i32,
+}
+
+impl FakeOffsetPartition {
+    /// The next offset of this partition once the message at `position` is acknowledged.
+    fn after(&self, position: u64) -> DomainOffsetPosition {
+        let next = position
+            .checked_add(1)
+            .assured("the scripted positions are small");
+        DomainOffsetPosition {
+            topic: self.topic.clone(),
+            partition: self.partition,
+            offset: i64::try_from(next).assured("the scripted positions are small"),
+        }
+    }
+}
+
 pub struct FakeIngestor {
     pub input: IngestorInput,
     pub suspend_results: VecDeque<IngestorResult<()>>,
@@ -191,6 +220,17 @@ pub struct FakeIngestor {
     /// Replays each resume leaves pending, as a quiesce released during it would.
     pub replays_pending_after_resume: usize,
     pub resume_gate: Option<Arc<Notify>>,
+    topic: Option<ProvisionedTopic>,
+    /// When set, the instance publishes its failed resumes and reads as its transient status
+    /// through its host handle, announcing this retry, and withdraws the status once a resume
+    /// succeeds, as a connector that reports its own connection does.
+    pub status_retry: Option<std::time::Duration>,
+    /// When set, the instance commits each position it acknowledges to this partition of its
+    /// domain's offsets, through the handle it was opened with, as a connector whose domain keeps
+    /// its positions does.
+    pub offset_partition: Option<FakeOffsetPartition>,
+    /// The handle the instance was opened with, which it keeps for as long as it lives.
+    host: Option<IngestorHost>,
     pub observations: Arc<Mutex<IngestorObservations>>,
 }
 
@@ -201,10 +241,23 @@ impl IngestorConnector for FakeIngestor {
 
     type Plan = FakeIngestorPlan;
 
-    async fn open(plan: &Self::Plan, instance_index: u64) -> IngestorResult<Self> {
-        match plan.instances.lock().remove(&instance_index) {
-            Some(result) => result,
-            None => Err(Report::new(IngestorError::Open { connector: "fake" })),
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let opened = match plan.instances.lock().remove(&instance_index) {
+                Some(result) => result,
+                None => Err(Report::new(IngestorError::Open { connector: "fake" })),
+            };
+            let mut instance = opened?;
+            instance.host = Some(host.clone());
+            Ok(instance)
         }
     }
 
@@ -222,7 +275,7 @@ impl IngestorConnector for FakeIngestor {
             bound = "one synchronous resume observation; guards end before any await"
         )
     )]
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
+    async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
         {
             let mut observations = self.observations.lock();
             observations.resumes += 1;
@@ -243,7 +296,22 @@ impl IngestorConnector for FakeIngestor {
         if let Ok(IngestorResume::Ready) = resumed {
             self.transport_lost = false;
         }
+        if let Some(retry) = self.status_retry {
+            match &resumed {
+                Ok(IngestorResume::Ready) => host.clear_transient_error(),
+                Ok(IngestorResume::Waiting { retry_after }) => host.record_transient_error(
+                    "the scripted transport is waiting".to_string(),
+                    *retry_after,
+                ),
+                Err(error) => host.record_transient_error(format!("{error:#}"), retry),
+            }
+        }
         resumed
+    }
+
+    fn verify_entity<'a>(&'a mut self, _host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        let topic = self.topic.as_ref()?;
+        Some(Box::pin(async move { topic.verify() }))
     }
 
     #[cfg_attr(
@@ -298,6 +366,7 @@ impl BrokerIngestorConnector for FakeIngestor {
     )]
     async fn next_batch(
         &mut self,
+        host: &IngestorHost,
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
@@ -311,7 +380,11 @@ impl BrokerIngestorConnector for FakeIngestor {
             if self.failure_loses_transport {
                 self.transport_lost = true;
             }
-            return Err(Report::new(IngestorError::Read { connector: "fake" }));
+            let failure = Report::new(IngestorError::Read { connector: "fake" });
+            if let Some(retry) = self.status_retry {
+                host.record_transient_error(format!("{failure:#}"), retry);
+            }
+            return Err(failure);
         }
         if self.resume_required {
             self.resume_required = false;
@@ -361,10 +434,24 @@ impl BrokerIngestorConnector for FakeIngestor {
             .lock()
             .acknowledged
             .push(positions.to_vec());
-        match self.acknowledge_results.pop_front() {
-            Some(result) => result,
-            None => Ok(()),
+        if let Some(scripted) = self.acknowledge_results.pop_front() {
+            scripted?;
         }
+        let Some(partition) = &self.offset_partition else {
+            return Ok(());
+        };
+        let offsets = self
+            .host()
+            .domain_offsets()
+            .change_context(IngestorError::Acknowledge { connector: "fake" })?;
+        for position in positions {
+            nervix_primitives::task::consume_budget().await;
+            offsets
+                .commit(partition.after(*position))
+                .await
+                .change_context(IngestorError::Acknowledge { connector: "fake" })?;
+        }
+        Ok(())
     }
 
     #[cfg_attr(
@@ -413,14 +500,15 @@ pub enum IngestorInput {
 }
 
 /// Each configured instance is opened exactly once, including a scripted open refusal.
+#[derive(Clone)]
 pub struct FakeIngestorPlan {
-    instances: Mutex<BTreeMap<u64, IngestorResult<FakeIngestor>>>,
+    instances: Arc<Mutex<BTreeMap<u64, IngestorResult<FakeIngestor>>>>,
 }
 
 impl FakeIngestorPlan {
     pub fn new(instances: BTreeMap<u64, IngestorResult<FakeIngestor>>) -> Self {
         Self {
-            instances: Mutex::new(instances),
+            instances: Arc::new(Mutex::new(instances)),
         }
     }
 }
@@ -444,8 +532,24 @@ impl FakeIngestor {
             replay_rejected: false,
             replays_pending_after_resume: 0,
             resume_gate: None,
+            topic: None,
+            status_retry: None,
+            offset_partition: None,
+            host: None,
             observations,
         }
+    }
+
+    pub fn with_provisioned_topic(mut self, topic: ProvisionedTopic) -> Self {
+        self.topic = Some(topic);
+        self
+    }
+
+    /// The handle this instance was opened with.
+    pub fn host(&self) -> &IngestorHost {
+        self.host
+            .as_ref()
+            .assured("an instance keeps the handle its host opened it with")
     }
 
     pub fn new(messages: mpsc::Receiver<FakeMessage>) -> Self {
@@ -464,13 +568,36 @@ impl FakeIngestor {
 
 #[async_trait]
 impl PacedIngestorConnector for FakeIngestor {
-    async fn poll(&mut self, scheduled_at: Timestamp) -> IngestorResult<IngestorPoll> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness records each paced poll's beat and the instant it ran \
+                      before answering it",
+            key = "one scripted ingestor observation log",
+            bound = "one synchronous poll observation; guards end before any await"
+        )
+    )]
+    async fn poll(
+        &mut self,
+        host: &IngestorHost,
+        scheduled_at: Timestamp,
+    ) -> IngestorResult<IngestorPoll> {
+        self.observations
+            .lock()
+            .paced_polls
+            .push((scheduled_at, nervix_primitives::time::Instant::now()));
         if let Some(shutdown) = &self.stop_after_poll {
             shutdown.send_replace(true);
         }
         if let Some(poll) = self.polls.pop_front() {
             if poll.is_err() && self.failure_loses_transport {
                 self.transport_lost = true;
+            }
+            if let Some(retry) = self.status_retry
+                && let Err(error) = &poll
+            {
+                host.record_transient_error(format!("{error:#}"), retry);
             }
             return poll;
         }
@@ -491,7 +618,7 @@ impl PacedIngestorConnector for FakeIngestor {
                 headers,
                 metadata,
             }],
-            failures: Vec::new(),
+            undecodable: Vec::new(),
             dropped_header_values: 0,
             observed_at: scheduled_at,
         })

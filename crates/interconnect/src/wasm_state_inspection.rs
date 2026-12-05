@@ -20,11 +20,11 @@ use nervix_execution::Executor;
 use nervix_models::{
     ClusterNodeIdentity, DomainName, StateInspectionBranchSelection, StateInspectionOrigin,
     StateInspectionRejection, Unit, WasmBranchStateInspection, WasmProcessorName,
-    WasmStateEntryKey, WasmUnitStatePage,
+    WasmStateEntryKey, WasmUnitStateInspection,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{InterconnectRequest, PoolClass};
+use crate::{DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass};
 
 /// The archived size one branch entry's own facts cannot exceed: its optional 32-byte fingerprint,
 /// checkpoint and recovery with the longest command reference the vocabulary admits, an absent
@@ -58,9 +58,10 @@ pub struct ReadWasmStatePage {
     /// The most session-encoded bytes the returned entries may take together, so the coordinator's
     /// reply stays within the session's transfer bound.
     pub max_bytes: u64,
-    /// How long the owner may spend rendering the descriptions of the entries it returns. An owner
-    /// that runs out stops the page before the next render and reports that entries remain.
-    pub render_budget: Duration,
+    /// The read's remaining time when the caller opened the stream. The caller stops receiving
+    /// at the actual deadline, which also cancels the owner stream. This duration bounds scratch
+    /// execution after the request crosses to a different monotonic clock.
+    pub read_remaining: Duration,
     /// The exact owner process the coordinator resolved for the unit.
     pub target: ClusterNodeIdentity,
 }
@@ -71,7 +72,7 @@ impl ReadWasmStatePage {
     /// The subtraction saturates because a limit too small for even one entry beside those facts
     /// leaves no capacity, which a coordinator refuses rather than paging without progress.
     pub fn entry_capacity(executor: &Executor) -> u64 {
-        let limit = <Self as InterconnectRequest>::CLASS.payload_limit(executor);
+        let limit = Self::CLASS.payload_limit(executor);
         let entries = limit / MAX_ARCHIVED_ENTRY_BYTES;
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
@@ -84,7 +85,7 @@ impl ReadWasmStatePage {
     /// request class's payload limit less the room of two entries, which the unit's own facts and
     /// the reply around them take less than. A limit too small for them leaves no room.
     pub fn entry_room(executor: &Executor) -> u64 {
-        let limit = <Self as InterconnectRequest>::CLASS.payload_limit(executor);
+        let limit = Self::CLASS.payload_limit(executor);
         let facts = 2 * MAX_ARCHIVED_ENTRY_BYTES;
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
@@ -94,17 +95,25 @@ impl ReadWasmStatePage {
     }
 }
 
-/// One unit's facts as its owner read them, and the origin of that read.
+/// Page facts and completed entries in order. The unit header precedes any branch, and a normal
+/// ending tells the coordinator whether the page left part of the selection unread.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct WasmStatePage {
-    pub origin: StateInspectionOrigin,
-    pub page: WasmUnitStatePage,
+pub enum WasmStatePageFrame {
+    Unit {
+        origin: StateInspectionOrigin,
+        state: WasmUnitStateInspection,
+    },
+    Branch(WasmBranchStateInspection),
+    End {
+        more: bool,
+    },
+    Refused(StateInspectionRejection),
 }
 
-impl WasmStatePage {
+impl WasmStatePageFrame {
     /// The archived bytes `entry` takes on its own. An owner sums them to stop rendering before
     /// its reply fills, within [`ReadWasmStatePage::entry_room`]; inside a reply an entry's parts
-    /// may pad differently, so [`ReadWasmStatePageResponse::fits`] is the exact verdict.
+    /// may pad differently, so this accounts for the frame around the entry.
     pub fn archived_entry_bytes(entry: &WasmBranchStateInspection) -> u64 {
         let archived = rkyv::to_bytes::<rkyv::rancor::Error>(entry).assured(
             "an in-memory branch entry serializes into a growable buffer: none of its parts \
@@ -114,31 +123,13 @@ impl WasmStatePage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct ReadWasmStatePageResponse {
-    pub result: Result<WasmStatePage, StateInspectionRejection>,
-}
+impl InterconnectDuplexRequest for ReadWasmStatePage {
+    type Item = ();
+    type Response = WasmStatePageFrame;
 
-impl ReadWasmStatePageResponse {
-    /// Whether this reply, archived, fits the payload limit of its request class, which is what
-    /// sending it requires.
-    pub fn fits(&self, executor: &Executor) -> bool {
-        let archived = rkyv::to_bytes::<rkyv::rancor::Error>(self).assured(
-            "an in-memory reply serializes into a growable buffer: none of its parts refuses, and \
-             every count fits the u64 it is archived as",
-        );
-        let bytes = u64::try_from(archived.len()).assured("an in-memory archive's length fits u64");
-        let limit = <ReadWasmStatePage as InterconnectRequest>::CLASS.payload_limit(executor);
-        bytes <= limit
-    }
-}
-
-impl InterconnectRequest for ReadWasmStatePage {
-    type Response = ReadWasmStatePageResponse;
-
-    const NAME: &'static str = "read_wasm_state_page";
+    const NAME: &'static str = "stream_wasm_state_page";
     const CLASS: PoolClass = PoolClass::Commands;
-    const DEADLINE: crate::RequestDeadline = crate::RequestDeadline::Request;
+    const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
 }
 
 #[cfg(all(
@@ -158,7 +149,7 @@ mod tests {
         WasmRecoveryInspection, WasmSavedStateRejection, WasmStateGeneration,
         WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
         WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
-        WasmUnitStateInspection,
+        WasmUnitStateInspection, WasmUnitStatePage,
     };
 
     use super::*;
@@ -361,7 +352,7 @@ mod tests {
     fn reset(arbitrary: &mut Arbitrary<'_>) -> WasmStateResetInspection {
         let branch = arbitrary.branch_fingerprint();
         let scope = arbitrary.entropy().pick([
-            WasmStateResetScope::Unbranched,
+            WasmStateResetScope::Unparametrized,
             WasmStateResetScope::Branch(branch),
             WasmStateResetScope::AllBranches,
         ]);
@@ -423,7 +414,7 @@ mod tests {
     }
 
     /// Whatever the property's seeds draw, one page with every kind of fact crosses the owner's
-    /// codec intact: a ready branch-scoped reset, an unbranched checkpoint entry and a branch's
+    /// codec intact: a ready branch-scoped reset, an unparametrized checkpoint entry and a branch's
     /// recovery entry, with entries beyond the page.
     #[test]
     fn a_page_with_its_reset_and_both_entry_kinds_round_trips() {
@@ -512,36 +503,47 @@ mod tests {
             },
             more: true,
         };
-        let reply = ReadWasmStatePageResponse {
-            result: Ok(WasmStatePage {
-                origin: StateInspectionOrigin {
-                    node: ClusterNodeIdentity::new(
-                        nervix_models::ClusterNodeName::parse("node-a")
-                            .assured("a literal node name"),
-                        ClusterNodeIncarnation::new(7),
-                    ),
-                    fingerprint: [9; 32],
-                    generation: 2,
-                    revision: 11,
-                    stage: StateInspectionStage::Live,
-                },
-                page,
-            }),
+        let origin = StateInspectionOrigin {
+            node: ClusterNodeIdentity::new(
+                nervix_models::ClusterNodeName::parse("node-a").assured("a literal node name"),
+                ClusterNodeIncarnation::new(7),
+            ),
+            fingerprint: [9; 32],
+            generation: 2,
+            revision: 11,
+            stage: StateInspectionStage::Live,
         };
         runtime.block_on(async {
-            let executor = Executor::default();
-            let class = <ReadWasmStatePage as InterconnectRequest>::CLASS;
-            let (encoded, _charge) = reply
-                .clone()
-                .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
-                .await
-                .assured("a bounded reply encodes");
-            let (decoded, _charge) =
-                ReadWasmStatePageResponse::decode_rkyv(executor, class, encoded)
-                    .await
-                    .assured("the reply decodes");
-            assert_eq!(decoded, reply);
+            for frame in page_frames(origin, page) {
+                assert_wasm_frame_round_trip(frame).await;
+            }
         });
+    }
+
+    fn page_frames(
+        origin: StateInspectionOrigin,
+        page: WasmUnitStatePage,
+    ) -> Vec<WasmStatePageFrame> {
+        let WasmUnitStatePage { mut state, more } = page;
+        let branches = std::mem::take(&mut state.branches);
+        let mut frames = vec![WasmStatePageFrame::Unit { origin, state }];
+        frames.extend(branches.into_iter().map(WasmStatePageFrame::Branch));
+        frames.push(WasmStatePageFrame::End { more });
+        frames
+    }
+
+    async fn assert_wasm_frame_round_trip(frame: WasmStatePageFrame) {
+        let executor = Executor::default();
+        let codec = crate::DuplexCodec::of::<ReadWasmStatePage>(&executor);
+        let encoded = codec
+            .encode(frame.clone())
+            .await
+            .assured("bounded frame encodes");
+        let decoded = codec
+            .decode::<WasmStatePageFrame>(encoded.bytes)
+            .await
+            .assured("stream frame decodes");
+        assert_eq!(decoded.item, frame);
     }
 
     #[test]
@@ -563,7 +565,7 @@ mod tests {
                     control_revision: arbitrary.positive_u64().get(),
                     selection: match arbitrary.entropy().byte() % 3 {
                         0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unbranched,
+                        1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(arbitrary.branch_fingerprint()),
                     },
                     after: match arbitrary.entropy().byte() % 3 {
@@ -574,31 +576,27 @@ mod tests {
                     max_entries: arbitrary.positive_u64().get(),
                     max_sections: arbitrary.entropy().any_u64(),
                     max_bytes: arbitrary.entropy().any_u64(),
-                    render_budget: Duration::from_nanos(arbitrary.entropy().any_u64()),
+                    read_remaining: Duration::from_nanos(arbitrary.entropy().any_u64()),
                     target: target.clone(),
                 };
-                let reply = ReadWasmStatePageResponse {
-                    result: if arbitrary.entropy().flag() {
-                        Err(arbitrary.entropy().pick([
-                            StateInspectionRejection::UnknownEntity,
-                            StateInspectionRejection::InvalidSelection,
-                            StateInspectionRejection::StaleContinuation,
-                            StateInspectionRejection::OwnerUnavailable,
-                            StateInspectionRejection::NotReady,
-                            StateInspectionRejection::Deadline,
-                        ]))
-                    } else {
-                        Ok(WasmStatePage {
-                            origin: StateInspectionOrigin {
-                                node: target,
-                                fingerprint: arbitrary.digest(),
-                                generation: arbitrary.positive_u64().get(),
-                                revision: arbitrary.positive_u64().get(),
-                                stage: StateInspectionStage::Live,
-                            },
-                            page: page(&mut arbitrary),
-                        })
-                    },
+                let frames = if arbitrary.entropy().flag() {
+                    vec![WasmStatePageFrame::Refused(arbitrary.entropy().pick([
+                        StateInspectionRejection::UnknownEntity,
+                        StateInspectionRejection::InvalidSelection,
+                        StateInspectionRejection::StaleContinuation,
+                        StateInspectionRejection::OwnerUnavailable,
+                        StateInspectionRejection::NotReady,
+                        StateInspectionRejection::Deadline,
+                    ]))]
+                } else {
+                    let origin = StateInspectionOrigin {
+                        node: target,
+                        fingerprint: arbitrary.digest(),
+                        generation: arbitrary.positive_u64().get(),
+                        revision: arbitrary.positive_u64().get(),
+                        stage: StateInspectionStage::Live,
+                    };
+                    page_frames(origin, page(&mut arbitrary))
                 };
                 let inherited = crate::DescribeInheritedWasmStateRequest {
                     domain: arbitrary.name(),
@@ -640,116 +638,33 @@ mod tests {
                     assert_message_round_trip(inherited).await;
                     assert_message_round_trip(inherited_reply).await;
                     let executor = Executor::default();
-                    let class = <ReadWasmStatePage as InterconnectRequest>::CLASS;
-                    let (encoded, _charge) = request
-                        .clone()
-                        .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
+                    let codec = crate::DuplexCodec::of::<ReadWasmStatePage>(&executor);
+                    let encoded = codec
+                        .encode(request.clone())
                         .await
                         .assured("a bounded request encodes");
-                    let (decoded, _charge) =
-                        ReadWasmStatePage::decode_rkyv(executor.clone(), class, encoded)
-                            .await
-                            .assured("the request decodes");
-                    assert_eq!(decoded, request);
-                    let (encoded, _charge) = reply
-                        .clone()
-                        .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
+                    let decoded = codec
+                        .decode::<ReadWasmStatePage>(encoded.bytes)
                         .await
-                        .assured("a bounded reply encodes");
-                    let (decoded, _charge) =
-                        ReadWasmStatePageResponse::decode_rkyv(executor, class, encoded)
-                            .await
-                            .assured("the reply decodes");
-                    assert_eq!(decoded, reply);
+                        .assured("the request decodes");
+                    assert_eq!(decoded.item, request);
+                    for frame in frames {
+                        assert_wasm_frame_round_trip(frame).await;
+                    }
                 });
             });
     }
 
     #[test]
-    fn a_reply_of_entry_capacity_largest_entries_fits_its_request_class() {
+    fn an_entry_within_the_admitted_room_fits_a_stream_frame() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .assured("ordinary fixture runtime");
         let executor = Executor::default();
-        let capacity = usize::try_from(ReadWasmStatePage::entry_capacity(&executor))
-            .assured("the capacity of one bounded reply fits usize");
-        let longest = CommandExecutionReference::parse("r".repeat(128))
-            .assured("the reference rule admits 128 bytes");
-        let generation = WasmStateGeneration::try_from(u64::MAX).assured("a positive generation");
-        let mut entries = Vec::with_capacity(capacity);
-        for index in 0..capacity {
-            let mut fingerprint = [0xff; 32];
-            let index = u64::try_from(index).assured("a reply index fits u64");
-            fingerprint[..8].copy_from_slice(&index.to_be_bytes());
-            entries.push(WasmBranchStateInspection {
-                branch: Some(BranchKeyFingerprint::new(fingerprint)),
-                checkpoint: Some(WasmCheckpointState {
-                    generation,
-                    committed_revision: Some(NonZeroU64::MAX),
-                    latest_revision: Some(NonZeroU64::MAX),
-                    stage: WasmCheckpointStage::LocallyDurable,
-                    required_replicas: Some(u32::MAX),
-                    confirmed_replicas: Some(u32::MAX),
-                }),
-                recovery: Some(WasmRecoveryInspection {
-                    generation,
-                    rejection: WasmSavedStateRejection::ApplicationState,
-                    request: longest.clone(),
-                    outcome: WasmStateRecoveryOutcome::Recovered,
-                }),
-                description: None,
-            });
-        }
-        let mut reset = WasmStateReset::publishing(
-            longest.clone(),
-            WasmStateResetScope::Branch(BranchKeyFingerprint::new([0xff; 32])),
-            WasmStateResetReason::RejectedSnapshot,
-        );
-        reset.mark_ready();
-        let reply = ReadWasmStatePageResponse {
-            result: Ok(WasmStatePage {
-                origin: StateInspectionOrigin {
-                    node: ClusterNodeIdentity::new(
-                        nervix_models::ClusterNodeName::parse(&"n".repeat(32))
-                            .assured("a long node name"),
-                        ClusterNodeIncarnation::new(u64::MAX),
-                    ),
-                    fingerprint: [0xff; 32],
-                    generation: u64::MAX,
-                    revision: u64::MAX,
-                    stage: StateInspectionStage::Live,
-                },
-                page: WasmUnitStatePage {
-                    state: WasmUnitStateInspection {
-                        default_generation: generation,
-                        reset: Some(WasmStateResetInspection {
-                            reset,
-                            generation,
-                            readiness: WasmStateResetReadiness::AwaitingUsableExecution,
-                        }),
-                        entries: usize::MAX,
-                        checkpoints: WasmCheckpointCounts::default(),
-                        recoveries: WasmRecoveryCounts::default(),
-                        branches: entries,
-                    },
-                    more: true,
-                },
-            }),
-        };
-        let class = <ReadWasmStatePage as InterconnectRequest>::CLASS;
-        runtime.block_on(async {
-            reply
-                .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
-                .await
-                .assured("a reply of the entry capacity fits the class payload limit");
-        });
-    }
-
-    /// A reply whose one entry carries a failed render with a diagnostic of `length` bytes.
-    fn reply_with_diagnostic(length: usize) -> ReadWasmStatePageResponse {
-        let generation = WasmStateGeneration::try_from(1).assured("a positive generation");
-        let entry = WasmBranchStateInspection {
+        let room = ReadWasmStatePage::entry_room(&executor);
+        let generation = WasmStateGeneration::FIRST;
+        let mut entry = WasmBranchStateInspection {
             branch: Some(BranchKeyFingerprint::new([7; 32])),
             checkpoint: Some(WasmCheckpointState {
                 generation,
@@ -765,84 +680,27 @@ mod tests {
                 revision: NonZeroU64::new(1),
                 render: WasmGuestStateRender::Failed {
                     stage: WasmGuestStateRenderStage::StateDescription,
-                    diagnostic: "d".repeat(length),
+                    diagnostic: String::new(),
                 },
             }),
         };
-        ReadWasmStatePageResponse {
-            result: Ok(WasmStatePage {
-                origin: StateInspectionOrigin {
-                    node: ClusterNodeIdentity::new(
-                        nervix_models::ClusterNodeName::parse("node-a")
-                            .assured("a literal node name"),
-                        ClusterNodeIncarnation::new(1),
-                    ),
-                    fingerprint: [1; 32],
-                    generation: 1,
-                    revision: 1,
-                    stage: StateInspectionStage::Live,
-                },
-                page: WasmUnitStatePage {
-                    state: WasmUnitStateInspection {
-                        default_generation: generation,
-                        reset: None,
-                        entries: 1,
-                        checkpoints: WasmCheckpointCounts::default(),
-                        recoveries: WasmRecoveryCounts::default(),
-                        branches: vec![entry],
-                    },
-                    more: false,
-                },
-            }),
-        }
-    }
-
-    /// `fits` is the encoder's own verdict: at the exact size where a reply stops fitting the class
-    /// payload limit, the encoder accepts the last reply `fits` admits and refuses the first it
-    /// does not.
-    #[test]
-    fn fits_agrees_with_the_encoder_at_the_payload_limit() {
-        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .assured("ordinary fixture runtime");
-        let executor = Executor::default();
-        let class = <ReadWasmStatePage as InterconnectRequest>::CLASS;
-        let limit = usize::try_from(class.payload_limit(&executor))
-            .assured("the class payload limit fits usize");
-        let mut fitting = 0;
-        let mut refused = limit;
-        assert!(reply_with_diagnostic(fitting).fits(&executor));
-        assert!(!reply_with_diagnostic(refused).fits(&executor));
-        while refused - fitting > 1 {
-            let middle = fitting + (refused - fitting) / 2;
-            if reply_with_diagnostic(middle).fits(&executor) {
-                fitting = middle;
-            } else {
-                refused = middle;
-            }
-        }
-        let entry_bytes = WasmStatePage::archived_entry_bytes(
-            &reply_with_diagnostic(fitting)
-                .result
-                .assured("the reply is a page")
-                .page
-                .state
-                .branches[0],
-        );
-        assert!(entry_bytes > ReadWasmStatePage::entry_room(&executor) / 2);
-        runtime.block_on(async {
-            reply_with_diagnostic(fitting)
-                .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
-                .await
-                .assured("the encoder accepts the largest reply fits admits");
-            let refusal = reply_with_diagnostic(refused)
-                .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
-                .await;
-            assert!(
-                refusal.is_err(),
-                "the encoder refuses the first reply fits refuses"
-            );
+        let overhead = WasmStatePageFrame::archived_entry_bytes(&entry);
+        let length = usize::try_from(
+            room.checked_sub(overhead)
+                .assured("the class can hold one entry"),
+        )
+        .assured("one admitted archive fits usize");
+        entry.description = Some(WasmGuestStateDescription {
+            generation,
+            revision: NonZeroU64::new(1),
+            render: WasmGuestStateRender::Failed {
+                stage: WasmGuestStateRenderStage::StateDescription,
+                diagnostic: "d".repeat(length),
+            },
         });
+        assert!(WasmStatePageFrame::archived_entry_bytes(&entry) <= room);
+        runtime.block_on(assert_wasm_frame_round_trip(WasmStatePageFrame::Branch(
+            entry,
+        )));
     }
 }

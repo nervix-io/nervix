@@ -35,6 +35,8 @@ mod materialized_sections;
 mod native_metadata_sections;
 pub(in crate::application) mod restore_storage;
 pub(in crate::application) mod retained;
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests;
 mod state_sections;
 mod stored_materialized_sections;
 
@@ -58,12 +60,13 @@ use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
-    CommandExecutionReference, CoordinationIdentity, DomainName, DomainSchedule, DomainStatus,
-    IngestorName, ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, Timestamp,
+    CommandExecutionReference, CoordinationIdentity, DomainName, DomainStatus, IngestorName,
+    ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, ScheduledDomain,
+    Timestamp,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
-use tracing::info;
+use tracing::{debug, info};
 
 use self::{
     assembly::{PlannedContent, PlannedScope, PlannedSection, plan_sections},
@@ -71,7 +74,7 @@ use self::{
     cut_reach::{CutReach, RequiredNode},
     interconnect::{
         CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
-        FetchCapturedSection,
+        FetchCapturedSection, ReleaseCapturedSections,
     },
     retained::{ArchiveBytes, ArchiveReadFailure, RetainedArtifact, RetainedBackups},
 };
@@ -426,11 +429,11 @@ impl SessionServiceImpl {
                 domain_captured_at,
             )?;
             sections.extend(self.measure_sections(planned).await?);
-            for inventory in inventories {
-                for section in &inventory.sections {
-                    sections.push(self.fetch_captured_section(&inventory, section).await?);
-                }
-            }
+            let fetched = self.fetch_captured_sections(&inventories).await;
+            // Whatever the fetch came to, its owners release what this coordination still has
+            // staged there, so a backup that ends early gives their staging room back at once.
+            self.release_captured_sections(&inventories).await;
+            sections.extend(fetched?);
             let Some(parameters) = capture.parameters.as_ref() else {
                 return Err(Report::new(BackupError::ClusterParametersUnseeded));
             };
@@ -806,20 +809,21 @@ impl SessionServiceImpl {
     async fn read_backup_quiesce_counters(
         &self,
         domain: &DomainName,
-        schedule: Option<&nervix_models::DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<BackupQuiesceCounters, BackupError> {
         let mut totals = BackupQuiesceCounters::default();
-        let Some(schedule) = schedule else {
+        let Some(scheduled) = scheduled else {
             return Ok(totals);
         };
-        for (reference, node) in &schedule.nodes {
-            if reference.kind != ModelKind::Ingestor {
+        for placed in scheduled.nodes() {
+            if placed.node.kind() != ModelKind::Ingestor {
                 continue;
             }
-            let name = IngestorName::from(&reference.identifier);
-            for unit in node.units.keys() {
+            let name = IngestorName::from(&placed.node.identifier);
+            let ingestor = placed.cloned();
+            for unit in ingestor.placement.units.keys() {
                 let (summary, _) = self
-                    .ingestor_summary(domain, &name, node, *unit)
+                    .ingestor_summary(domain, &name, &ingestor, *unit)
                     .await
                     .map_err(|error| {
                         error.change_context(BackupError::CaptureDomain {
@@ -867,9 +871,9 @@ impl SessionServiceImpl {
     async fn refuse_unreached_quiesced_cut(
         &self,
         domain: &DomainName,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<(), BackupError> {
-        let reach = CutReach::of(schedule);
+        let reach = CutReach::of(scheduled);
         if let Some(entity) = reach.unplaced_state() {
             return Err(Report::new(BackupError::state_unplaced(domain, entity)));
         }
@@ -956,15 +960,13 @@ impl SessionServiceImpl {
                     self.handle_backup_capture_request(&node, capture_request)
                         .await
                 } else {
-                    let now = nervix_primitives::time::Instant::now();
-                    let remaining = if deadline > now {
-                        deadline - now
-                    } else {
-                        Duration::ZERO
-                    };
                     self.inner
                         .interconnect
-                        .request_with_timeout(&node, capture_request, remaining)
+                        .request_by(
+                            &node,
+                            capture_request,
+                            nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
+                        )
                         .await
                         .change_context_lazy(|| failed("capture request failed"))?
                 };
@@ -980,7 +982,11 @@ impl SessionServiceImpl {
                 } else {
                     self.inner
                         .interconnect
-                        .request(&node, inventory_request)
+                        .request_by(
+                            &node,
+                            inventory_request,
+                            nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
+                        )
                         .await
                         .change_context_lazy(|| failed("inventory request failed"))?
                 };
@@ -1002,6 +1008,51 @@ impl SessionServiceImpl {
 
     /// Fetches one owner-staged section over the bulk pool, staging and verifying it before its
     /// bytes become part of the assembled archive.
+    /// Fetches every section of `inventories`, in order, until one fails.
+    async fn fetch_captured_sections(
+        &self,
+        inventories: &[StateInventory],
+    ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
+        let mut sections = Vec::new();
+        for inventory in inventories {
+            for section in &inventory.sections {
+                nervix_primitives::task::consume_budget().await;
+                sections.push(self.fetch_captured_section(inventory, section).await?);
+            }
+        }
+        Ok(sections)
+    }
+
+    /// Asks each owner of `inventories` to release the sections their coordination still has
+    /// staged there. The request waits for its owner for as long as the owner lives; an owner that
+    /// left releases them with its run, and a release that fails leaves them to the owner's sweep.
+    async fn release_captured_sections(&self, inventories: &[StateInventory]) {
+        for inventory in inventories {
+            nervix_primitives::task::consume_budget().await;
+            let request = ReleaseCapturedSections {
+                coordination: inventory.coordination.clone(),
+                domain: inventory.domain.clone(),
+            };
+            if &inventory.node == self.inner.consensus.local_node_id() {
+                self.release_staged_backup_sections(&request);
+                continue;
+            }
+            if let Err(error) = self
+                .inner
+                .interconnect
+                .request(&inventory.node, request)
+                .await
+            {
+                debug!(
+                    domain = inventory.domain.as_str(),
+                    owner = %inventory.node,
+                    error = %format_args!("{error:#}"),
+                    "an owner keeps the staged backup sections it could not be asked to release"
+                );
+            }
+        }
+    }
+
     async fn fetch_captured_section(
         &self,
         inventory: &StateInventory,
@@ -1047,11 +1098,13 @@ impl SessionServiceImpl {
             });
         }
         // The immutable owner stage has not been consumed when admission refuses the opening, so
-        // a refusal for capacity alone waits within the opening's one deadline rather than losing
-        // a completed cut. The fetch takes the bulk pool's shared stream and admission, apart
-        // from the Snapshot subquota that the replica catch-up this cut started fills.
+        // a refusal for capacity alone waits and asks again rather than losing a completed cut.
+        // The cut has ended, so the opening has no ceiling of its own: it waits for the owner for
+        // as long as the owner lives. The fetch takes the bulk pool's shared stream and admission,
+        // apart from the Snapshot subquota that the replica catch-up this cut started fills.
         let opening = async {
             loop {
+                nervix_primitives::task::consume_budget().await;
                 match self
                     .inner
                     .interconnect
@@ -1076,15 +1129,7 @@ impl SessionServiceImpl {
                 }
             }
         };
-        let mut body = nervix_primitives::time::timeout(
-            self.inner
-                .interconnect
-                .stream_request_deadline::<FetchCapturedSection>(),
-            opening,
-        )
-        .await
-        .map_err(|_| error("captured section opening exceeded its deadline".to_string()))?
-        .change_context_lazy(failure_context)?;
+        let mut body = opening.await.change_context_lazy(failure_context)?;
         if body.content_length() != section.length {
             return Err(error(
                 "captured section length differs from its inventory".to_string(),
@@ -1271,6 +1316,7 @@ impl SessionServiceImpl {
             .await
             .change_context_lazy(|| resource_unavailable_error(id))?;
         let mut digester = SectionDigester::new();
+        connector.flush().await?;
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = reader
@@ -1303,6 +1349,7 @@ impl SessionServiceImpl {
             .await
             .change_context(BackupError::Staging)?;
         let mut digest = SectionDigester::new();
+        connector.flush().await?;
         while let Some(chunk) = reader
             .next_chunk(
                 self.inner
@@ -1589,7 +1636,9 @@ impl StagingEmitter {
         Ok(())
     }
 
-    /// Writes a chunk the caller already holds under a charge, after what is buffered.
+    /// Writes a chunk the caller already holds under a charge, after what is buffered. A caller
+    /// flushes what is buffered before it holds its first chunk, so this never waits for room for
+    /// buffered bytes while the chunk holds part of the class.
     async fn write_charged(&mut self, chunk: ChargedBytes) -> error_stack::Result<(), BackupError> {
         self.flush().await?;
         self.writer
@@ -1598,6 +1647,7 @@ impl StagingEmitter {
             .change_context(BackupError::Staging)
     }
 
+    /// Writes what is buffered, which waits for its room in the bulk class.
     async fn flush(&mut self) -> error_stack::Result<(), BackupError> {
         if self.buffer.is_empty() {
             return Ok(());

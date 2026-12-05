@@ -2062,8 +2062,7 @@ dependencies = [
 [[package]]
 name = "chitchat"
 version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e25c92757b21f67dbef0518f9359b6c9af187ffbbbbcb9ea73a45034d135100d"
+source = "git+https://github.com/nervix-io/chitchat.git?rev=381e6888e128d6d9b4279e2e2daaaba1c1f66c01#381e6888e128d6d9b4279e2e2daaaba1c1f66c01"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2236,8 +2235,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 [[package]]
 name = "clickhouse"
 version = "0.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6ad2112cf4ad543ceed12e48b779e82e8f3a8172374cac98d59e59feda35c69"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
 dependencies = [
  "bnum 0.13.0",
  "bstr",
@@ -2256,6 +2254,7 @@ dependencies = [
  "lz4_flex 0.14.0",
  "quanta",
  "rand 0.9.5",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2268,8 +2267,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-macros"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff6669899e23cb87b43daf7996f0ea3b9c07d0fb933d745bb7b815b052515ae3"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2280,8 +2278,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-types"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7ddab58fabf3bdde7b6fa401f72b9abc7566ff015264c89aaaa71cf1d173d06"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -2414,21 +2411,6 @@ dependencies = [
  "toml 1.2.1+spec-1.1.0",
  "winnow 1.0.5",
 ]
-
-[[package]]
-name = "conquer-once"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d008a441c0f269f36ca13712528069a86a3e60dffee1d98b976eb3b0b2160b4"
-dependencies = [
- "conquer-util",
-]
-
-[[package]]
-name = "conquer-util"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e763eef8846b13b380f37dfecda401770b0ca4e56e95170237bd7c25c7db3582"
 
 [[package]]
 name = "console"
@@ -5013,8 +4995,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25dd5d1aa2fa92d2c9bc426f72bc16717a27eb73255805beb8845afcca31e58d"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5073,8 +5054,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6adef6989310849467f1d8fdccf4bdb78c736db7c06d302a3b1663a32236373b"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5094,8 +5074,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6de7eea6577fed2290867f7604483e3649297514b873cdac108e0cc7f783c9e1"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6474,6 +6453,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6607,8 +6596,7 @@ dependencies = [
 [[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "366b6ba2b4209ca4bc5ac731ccddf570d09831981eed07e5fbd63564cf0cf1aa"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -6856,7 +6844,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nervix-branch-instances"
+name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
@@ -7012,6 +7000,7 @@ dependencies = [
  "bytes",
  "jni",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7028,6 +7017,7 @@ dependencies = [
  "bolero",
  "bytes",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7101,6 +7091,7 @@ dependencies = [
  "error-stack",
  "itoa",
  "meticulous",
+ "nervix-duration-interchange",
  "nervix-primitives",
  "nervix-simd-kernels",
  "ryu",
@@ -7121,6 +7112,7 @@ dependencies = [
  "error-stack",
  "h2",
  "http",
+ "httpdate",
  "humantime",
  "meticulous",
  "nervix-crypto",
@@ -7162,11 +7154,14 @@ dependencies = [
  "bytes",
  "clickhouse",
  "error-stack",
+ "futures-util",
  "hyper-rustls",
  "hyper-util",
+ "lz4_flex 0.14.0",
  "meticulous",
  "nervix-columnar-json",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7186,9 +7181,12 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-dns",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7202,11 +7200,11 @@ dependencies = [
  "error-stack",
  "http",
  "http-body-util",
- "httpdate",
  "hyper",
  "hyper-util",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-models",
@@ -7282,6 +7280,7 @@ dependencies = [
  "humantime",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
@@ -7307,6 +7306,7 @@ dependencies = [
  "meticulous",
  "mongodb",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7330,8 +7330,8 @@ dependencies = [
  "humantime",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
- "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
@@ -7388,6 +7388,7 @@ dependencies = [
  "meticulous",
  "nervix-arbitrary",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-execution",
  "nervix-models",
@@ -7410,7 +7411,6 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "bolero",
- "chrono",
  "error-stack",
  "faster-hex",
  "flate2",
@@ -7418,8 +7418,8 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
- "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
@@ -7439,7 +7439,6 @@ dependencies = [
 name = "nervix-connector-postgres"
 version = "0.1.0-dev"
 dependencies = [
- "ahash",
  "arrow-array",
  "arrow-schema",
  "async-trait",
@@ -7469,6 +7468,7 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7492,6 +7492,7 @@ dependencies = [
  "futures-util",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7514,10 +7515,10 @@ dependencies = [
  "criterion 0.5.1",
  "error-stack",
  "futures-util",
- "humantime",
  "lapin",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -7552,12 +7553,15 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-crypto-policy",
  "nervix-dns",
+ "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
+ "rcgen",
  "redis",
  "rustls",
  "rustls-pki-types",
@@ -7566,6 +7570,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -7574,10 +7579,10 @@ version = "0.1.0-dev"
 dependencies = [
  "async-trait",
  "bolero",
- "chrono",
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7585,6 +7590,7 @@ dependencies = [
  "sentry-types",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "url",
  "uuid",
 ]
@@ -7603,6 +7609,7 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7633,6 +7640,7 @@ dependencies = [
  "memchr",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7664,6 +7672,7 @@ dependencies = [
  "meticulous",
  "nervix-arbitrary",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-jaq",
  "nervix-model-harness",
@@ -7674,12 +7683,14 @@ dependencies = [
  "prost 0.13.5",
  "prost-reflect",
  "rcgen",
+ "rustls",
  "rustls-pki-types",
  "serde_json",
  "shuttle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "url",
 ]
@@ -7840,6 +7851,17 @@ dependencies = [
  "tower-service",
  "tracing",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "nervix-duration-interchange"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "jiff",
+ "meticulous",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8211,10 +8233,12 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "blake3",
+ "bolero",
  "error-stack",
  "fastrand",
  "meticulous",
  "nervix-approx-into",
+ "nervix-arbitrary",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -8275,6 +8299,7 @@ dependencies = [
  "nervix-client-ffi",
  "nervix-client-host",
  "nervix-client-wire",
+ "nervix-connector-fake",
  "nervix-connector-kafka",
  "nervix-consensus",
  "nervix-crypto",
@@ -8319,6 +8344,8 @@ dependencies = [
  "tokio-util",
  "toml 0.8.2",
  "tonic 0.13.1",
+ "tonic 0.14.9",
+ "tonic-types",
  "tower-service",
  "tracing",
  "ubyte",
@@ -8384,7 +8411,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-bounded-write",
- "nervix-branch-instances",
+ "nervix-branches",
  "nervix-checkpoint-replication",
  "nervix-client-core",
  "nervix-client-wire",
@@ -8416,6 +8443,7 @@ dependencies = [
  "nervix-dataflow-graph",
  "nervix-deadlock",
  "nervix-dns",
+ "nervix-duration-interchange",
  "nervix-execution",
  "nervix-expiry-map",
  "nervix-interconnect",
@@ -8618,6 +8646,7 @@ dependencies = [
  "strum 0.26.3",
  "thiserror 2.0.21",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]
@@ -9079,8 +9108,7 @@ dependencies = [
 [[package]]
 name = "opendal-core"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48dbcef97d3eb7591db2c18d5cae95c836bcce07359b98d98dd6f4e861eb77b7"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "anyhow",
  "asyncband 0.6.7",
@@ -9162,8 +9190,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azdls"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d564484a8f7d091827e825cfc91ed45bd48e64d262451ee041fe843db81bd8a"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "asyncband 0.6.7",
  "base64 0.23.1",
@@ -9183,8 +9210,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azure-common"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcc1bfdac4f54d9018c462dd32ad9e2f68fdf584f825c811550c8ffc87894cd"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "http",
  "opendal-core",
@@ -9207,8 +9233,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-gcs"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da1f2a8c975fd22fea01f0409bcb8774f1ac02ad79863a3490098203121555d3"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9228,8 +9253,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-s3"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c64335f9f24ccb62ac36f1d976342b48611a75ba61979813a4f78a4ebd94de42"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -10259,7 +10283,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-rustls-client-config#39fa340c6a5a2c846cae4cc0cba948975997867c"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-rustls-client-config#0a083ead44efea6a199f556c509410a6c8ec34e3"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -10726,7 +10750,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop#4698fcb05eb5c334b1d6d36dab288ed2af17a5e3"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10743,7 +10767,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop#4698fcb05eb5c334b1d6d36dab288ed2af17a5e3"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
 dependencies = [
  "aws-lc-sys",
  "cmake",
@@ -11170,6 +11194,7 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
+ "mime_guess",
  "once_cell",
  "percent-encoding",
  "pin-project-lite",
@@ -11393,8 +11418,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249896ab27ed630590971738264baa8f722f18965d2e387c706c40a3c2a572cc"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "rustls-native-certs",
@@ -11408,8 +11432,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477c9bbfba8f3aecc7aad31c6de2eacb75822efaa18e7aeecb8d3d8e534fbf07"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "rumqttc-v5-next",
 ]
@@ -11417,8 +11440,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-v5-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dfa6ddcc7a7dd5688f9bf78d8f81cb94f367bce56c055d8d94cf81ecb0518bf"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "bytes",
@@ -13189,7 +13211,6 @@ dependencies = [
  "async-trait",
  "bollard",
  "bytes",
- "conquer-once",
  "docker_credential",
  "either",
  "etcetera",
@@ -13205,7 +13226,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "signal-hook 0.4.6",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -13606,7 +13626,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tonic"
 version = "0.13.1"
-source = "git+https://github.com/nervix-io/grpc-rust.git?rev=86e4a338006f63f9fdef9f397326155cc5238cc7#86e4a338006f63f9fdef9f397326155cc5238cc7"
+source = "git+https://github.com/nervix-io/grpc-rust.git?rev=dba49c9fc39bfbecf6ed42e9a42e797527150b68#dba49c9fc39bfbecf6ed42e9a42e797527150b68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14045,6 +14065,12 @@ name = "ubyte"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f720def6ce1ee2fc44d40ac9ed6d3a59c361c80a75a7aa8e75bb9baed31cf2ea"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

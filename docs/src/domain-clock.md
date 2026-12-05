@@ -590,11 +590,10 @@ receives a fresh snapshot for that execution.
 
 A coordinated WASM state reset does not change the domain lifecycle generation, mapping, authority,
 or logical frontier. Preparing a fresh guest and saving its initial state each use a snapshot from
-the currently installed domain clock. The snapshot belongs only to that initialization operation;
-it is not inherited from the branch instance being replaced. Publication cancels the old branch
-instance and all timeout handles it owned. A fresh initialization may request its own timeouts, but
-no deadline armed by the replaced instance can fire in the new state lifetime even though domain
-logical time continued across the reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
+the currently installed domain clock. Each snapshot applies only to that initialization operation.
+Publication cancels the replaced guest and all its timeout handles. A fresh initialization may
+request its own timeouts. Deadlines armed by the replaced guest end with it as domain logical time
+continues. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
 Checkpoint and reset inspection samples existing state without taking a domain execution snapshot
 or advancing the logical frontier. A reported checkpoint revision and reset generation describe
@@ -613,8 +612,9 @@ commit's logical deadline from it, and a retry or drain forces the commit withou
 
 Emitter branch activity is measured at input acceptance in the domain's coordinate. TTL expiry is
 checked by physical maintenance against domain time, independently for each source's held
-branches. A wait for required materialized state belongs to that held work and ends when its
-branch expires. Removing a branch neither reassigns surviving records' execution snapshots nor
+branches. A wait for required materialized state belongs to that held work, so its branch outlives
+the TTL until the wait ends: the scan that finds the branch held counts its TTL again from that
+scan's domain time. Removing a branch neither reassigns surviving records' execution snapshots nor
 creates a publish for an empty buffer. Force flush, retry and stop retain their existing clock
 ownership; branch maintenance does not turn a physical drain deadline into a logical one.
 The emitter retention owner captures the node's configured branch scan interval at startup;
@@ -657,7 +657,7 @@ An ingest group resolves its event timestamp column once. Admission compares sig
 values against the first and last reached centers in lanes, then tests the exact period remainder
 for values between them. The period reduction is prepared once for that window. A bitmap selects
 accepted Arrow rows and their timestamp and ACK sidecars together. Rejected rows retain their own
-ACKs and follow each output route's message-error policy with class `validation` and operation
+ACKs and are offered to each output route's error arms with class `validation` and operation
 `admit`; a rejected timestamp cannot discard another row of the group. A missing declared timestamp
 is also rejected for that row. The single-timestamp admission check has the same inclusive bounds.
 
@@ -708,9 +708,9 @@ The monotonic timer is an implementation mechanism for waiting; the due predicat
 domain's logical coordinate. Lifecycle changes are checked after every wake. Cancellation is a
 separate typed outcome rather than a clock read.
 
-Reset coordination and its ninety-second initial-checkpoint deadline are physical, monotonic bounds.
-They do not wait for, pause, or re-anchor logical time. A reset that fails before generation
-publication restores the old branch instance with its existing logical deadlines. After generation
+Reset coordination and its initial checkpoint wait on the physical, monotonic clock, with no
+deadline of their own. They do not wait for, pause, or re-anchor logical time. A reset that fails before generation
+publication restores the old branch with its existing logical deadlines. After generation
 publication, recovery completes the fresh lifetime and never recreates the old instance or its
 timers.
 
@@ -726,6 +726,14 @@ misses multiple occurrences, the cadence returns the newest due instant once and
 to the first future boundary. Consumers that need both meanings keep the scheduled due instant
 separate from the fresh execution snapshot taken when work actually runs.
 
+A poll whose predecessor's answer asked to slow down waits on two clocks at once: the physical
+instant the answer's [back-off hint](./connector-contract.md#back-off-hints) names, and the
+cadence's next occurrence. Whichever comes first ends the wait. The physical instant runs the
+deferred poll with its own scheduled due instant; the next occurrence drops the deferred poll, as
+a missed occurrence is dropped, and polls at its own due instant. A paused or slowed paced domain
+therefore never holds a poll longer than its hint asked, and an accelerated one caps the hint at
+one of its own intervals.
+
 [Connector Crates And The Connector Contract](./connector-contract.md#ingestor-boundary) defines
 the paced ingestor's host and connector responsibilities; this chapter owns the cadence's time
 mapping and missed-occurrence behavior.
@@ -736,7 +744,7 @@ The architecture keeps four time classes distinct:
 | --- | --- |
 | Domain logical time | Expressions, explicit domain cadence, collection and flush cadence, TTL, retention, window completion, and guest-requested timeouts |
 | Preserved source time | External event timestamps, broker metadata, and window membership inputs |
-| Physical monotonic time | Network deadlines, retry and backoff, acknowledgements, cancellation, shutdown, drain, state checkpoint deadlines, safety timeouts, and physical batching minima |
+| Physical monotonic time | Network deadlines, retry and backoff, acknowledgements, cancellation, shutdown, drain, state checkpoint waits, safety timeouts, and physical batching minima |
 | Actual UTC | Paced projection input, unpaced domain reads, administrative records, security validity, explicitly external observation fields, and the comparison of a server-supplied HTTP date, such as `Retry-After`, with the present |
 
 Logical and physical deadlines are different types, and neither converts to the other. A

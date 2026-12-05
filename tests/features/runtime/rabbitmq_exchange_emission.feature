@@ -1,10 +1,11 @@
 Feature: RabbitMQ exchange emission and unroutable messages
   A RABBITMQ EXCHANGE emitter publishes to an exchange the operator declared, routing each record by
   the key its ROUTING KEY expression computes for it, and a RABBITMQ QUEUE emitter publishes through
-  the default exchange with its queue's name as the key. An exchange that does not exist leaves the
-  emitter unopened until it is declared. Written MANDATORY, a message the broker cannot route comes
-  back to the emitter, which rejects its record through ON MESSAGE ERROR in every mode; without it
-  the broker drops the message and the emitter reports it delivered.
+  the default exchange with its queue's name as the key. An exchange that does not exist is a
+  misconfiguration that names it, and the emitter publishes nothing until it is declared. Written
+  MANDATORY, a message the broker cannot route comes back to the emitter, which rejects its record
+  through its error arms in every mode; without it the broker drops the message and the emitter
+  reports it delivered.
 
   Scenario Outline: A RabbitMQ exchange emitter routes every record by the key it computes
     Given RabbitMQ is running
@@ -24,7 +25,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge exchange-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -32,9 +33,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -43,7 +43,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -92,7 +91,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge batched-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -100,9 +99,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -112,7 +110,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -148,7 +145,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge provisioned-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -156,9 +153,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -167,13 +163,12 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
       """
-      transient error: RabbitMQ exchange 'provisioned_{{test_id}}' does not exist
+      misconfigured: RABBITMQ EXCHANGE 'provisioned_{{test_id}}' does not exist
       """
     When the operator provisions RabbitMQ exchange "provisioned_{{test_id}}" of type direct
     And the operator binds RabbitMQ queue "provisioned_{{test_id}}" to exchange "provisioned_{{test_id}}" with routing key "order.created"
@@ -185,6 +180,82 @@ Feature: RabbitMQ exchange emission and unroutable messages
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"seq":1,"category":"order.created"}
+      """
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  # The broker answers a publish to an exchange it no longer has by closing the channel with
+  # NOT_FOUND, and takes none of it. The user's write access is withdrawn while the exchange is
+  # declared and bound again, so no attempt publishes between the two.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ exchange emitter names an exchange deleted beneath it and publishes the record it kept once the exchange is back
+    Given RabbitMQ is running
+    And RabbitMQ user "writer-{{test_id}}" connects at placeholder "rabbitmq_writer_addr"
+    And RabbitMQ user "writer-{{test_id}}" may access everything
+    And RabbitMQ exchange "deleted_{{test_id}}" of type direct exists
+    And RabbitMQ queue "deleted_{{test_id}}" is bound to exchange "deleted_{{test_id}}" with routing key "order.created"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "deleted_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64, category STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge deleted-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
+        TO broker EXCHANGE 'deleted_{{test_id}}' ROUTING KEY input.category
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "deleted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1,"category":"order.created"}
+      """
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":1,"category":"order.created"}
+      """
+    When the operator deletes RabbitMQ exchange "deleted_{{test_id}}"
+    And http payload is posted to host "deleted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2,"category":"order.created"}
+      """
+    Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
+      """
+      misconfigured: RABBITMQ EXCHANGE 'deleted_{{test_id}}' does not exist
+      """
+    When the operator lets RabbitMQ user "writer-{{test_id}}" access nothing
+    And the operator provisions RabbitMQ exchange "deleted_{{test_id}}" of type direct
+    And the operator binds RabbitMQ queue "deleted_{{test_id}}" to exchange "deleted_{{test_id}}" with routing key "order.created"
+    Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
+      """
+      misconfigured: RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'deleted_{{test_id}}'
+      """
+    When the operator lets RabbitMQ user "writer-{{test_id}}" access everything
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":2,"category":"order.created"}
+      """
+    And within "30s" DESCRIBE EMITTER "routed" on the leader node contains
+      """
+      misconfigured: -
       """
 
     Examples:
@@ -210,14 +281,15 @@ Feature: RabbitMQ exchange emission and unroutable messages
         seq I64,
         error_code STRING,
         operation STRING,
-        error_message STRING
+        error_message STRING,
+        external_code STRING OPTIONAL
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, category string );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge mandatory-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -225,9 +297,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -238,11 +309,12 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
+              error_message = error.message,
+              external_code = error.external_code
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
@@ -253,7 +325,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "seq":2 | "error_code":"refused" | "operation":"publish" | reply code 312 | NO_ROUTE
+      "seq":2 | "error_code":"refused" | "operation":"publish" | reply code 312 | NO_ROUTE | "external_code":"312"
       """
     And within "30s" the observed broker receives exactly these payloads
       """
@@ -297,8 +369,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge mandatory-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -306,9 +378,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_confirm_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -318,7 +389,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
           MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -364,14 +435,15 @@ Feature: RabbitMQ exchange emission and unroutable messages
         seq I64,
         error_code STRING,
         operation STRING,
-        error_message STRING
+        error_message STRING,
+        external_code STRING OPTIONAL
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, category string );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge deleted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -379,9 +451,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
@@ -391,11 +462,12 @@ Feature: RabbitMQ exchange emission and unroutable messages
           MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
+              error_message = error.message,
+              external_code = error.external_code
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
@@ -415,7 +487,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "seq":2 | "error_code":"refused" | "operation":"publish" | reply code 312 | NO_ROUTE
+      "seq":2 | "error_code":"refused" | "operation":"publish" | reply code 312 | NO_ROUTE | "external_code":"312"
       """
 
     Examples:
@@ -441,7 +513,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge dropped-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -449,9 +521,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
@@ -460,7 +531,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

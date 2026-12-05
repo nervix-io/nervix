@@ -22,19 +22,19 @@ use arch_into::ArchInto;
 use meticulous::ResultExt as _;
 use nervix_dataflow_graph::{DataflowNodeHealth, DataflowNodeStatus};
 use nervix_interconnect::{
-    DataflowNodeStatusEnvelope, DecodeRejectionEnvelope, IngestorDescribeEnvelope,
-    LookupDescribeEnvelope, TransportPositionEnvelope,
+    DataflowNodeStatusEnvelope, DecodeRefuserEnvelope, DecodeRejectionEnvelope,
+    IngestorDescribeEnvelope, LookupDescribeEnvelope, TransportPositionEnvelope,
 };
 use nervix_models::{
-    BranchSelection, CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, FieldPath,
+    CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
+    CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
     HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
-    RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
-    ResourceUsage, ResourceVersionEntries, ScheduledNode, Unit, UnitKind, WasmUnitStateInspection,
-    expression_to_plexus,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
+    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName, PlacementPolicy,
+    ProcessorInputs, ProcessorOutputs, RequestedResourceVersion, ResourceDescription,
+    ResourceEntryContent, ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, Unit,
+    UnitKind, WasmUnitStateInspection, expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -44,7 +44,10 @@ use crate::{
         PlacementEndpointPairPlan, PlacementPlan, PlacementRequireGroupPlan, PlacementRulePlan,
         placement_members,
     },
-    runtime::{DecodeRejection, IngestorDescribe as RuntimeIngestorDescribe, TransportPosition},
+    runtime::{
+        DataflowNodeTransientState, DecodeRefuser, DecodeRejection,
+        IngestorDescribe as RuntimeIngestorDescribe, TransportPosition,
+    },
 };
 
 /// The `source:` lines of an ingestor unit's rate-limit counters, in the families' own names.
@@ -98,9 +101,11 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
             .map(decode_rejection_to_envelope),
         oversized_payloads_total: summary.oversized_payloads_total,
         memory_backpressure_paused: summary.memory_backpressure_paused,
-        transient_error: summary.transient_error,
+        connection_error: summary.connection_error,
+        misconfigured: summary.misconfigured,
         reconnect_backoff: summary.reconnect_backoff,
         reconnect_wait_millis: summary.reconnect_wait_millis,
+        server_backoff: summary.server_backoff,
         kafka_domain_offsets: summary.kafka_domain_offsets.map(|kafka| {
             nervix_interconnect::KafkaDomainOffsetDescribeEnvelope {
                 topic: kafka.topic,
@@ -153,9 +158,11 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
                 .map(decode_rejection_from_envelope),
             oversized_payloads_total: summary.oversized_payloads_total,
             memory_backpressure_paused: summary.memory_backpressure_paused,
-            transient_error: summary.transient_error,
+            connection_error: summary.connection_error,
+            misconfigured: summary.misconfigured,
             reconnect_backoff: summary.reconnect_backoff,
             reconnect_wait_millis: summary.reconnect_wait_millis,
+            server_backoff: summary.server_backoff,
             kafka_domain_offsets: summary.kafka_domain_offsets.map(|kafka| {
                 crate::runtime::KafkaDomainOffsetDescribe {
                     topic: kafka.topic,
@@ -208,9 +215,13 @@ fn decode_rejection_to_envelope(rejection: DecodeRejection) -> DecodeRejectionEn
         }
         None => None,
     };
+    let refused_by = match rejection.refused_by {
+        DecodeRefuser::Codec(codec) => DecodeRefuserEnvelope::Codec(codec),
+        DecodeRefuser::Connector(connector) => DecodeRefuserEnvelope::Connector(connector),
+    };
     DecodeRejectionEnvelope {
         reference: rejection.reference.as_u128(),
-        codec: rejection.codec,
+        refused_by,
         position,
         fields,
         message: rejection.message,
@@ -239,9 +250,13 @@ fn decode_rejection_from_envelope(envelope: DecodeRejectionEnvelope) -> DecodeRe
         }
         None => None,
     };
+    let refused_by = match envelope.refused_by {
+        DecodeRefuserEnvelope::Codec(codec) => DecodeRefuser::Codec(codec),
+        DecodeRefuserEnvelope::Connector(connector) => DecodeRefuser::Connector(connector),
+    };
     DecodeRejection {
         reference: uuid::Uuid::from_u128(envelope.reference),
-        codec: envelope.codec,
+        refused_by,
         position,
         fields: SortedSet::from_unsorted(fields),
         message: envelope.message,
@@ -250,23 +265,25 @@ fn decode_rejection_from_envelope(envelope: DecodeRejectionEnvelope) -> DecodeRe
 }
 
 pub(in crate::application) fn dataflow_node_status_to_envelope(
-    status: DataflowNodeStatus,
-    detail: Option<String>,
-    transient_error: Option<String>,
-    reconnect_backoff: Option<String>,
-    reconnect_wait_millis: Option<u64>,
+    health: DataflowNodeHealth,
+    transient: DataflowNodeTransientState,
 ) -> DataflowNodeStatusEnvelope {
-    let status = match status {
+    let status = match health.status {
         DataflowNodeStatus::Ok => "OK",
         DataflowNodeStatus::Waiting => "WAITING",
         DataflowNodeStatus::Error => "ERROR",
     };
     DataflowNodeStatusEnvelope {
         status: status.to_string(),
-        detail,
-        transient_error,
-        reconnect_backoff,
-        reconnect_wait_millis,
+        detail: health.detail,
+        transient_error: transient.error,
+        misconfigured: transient.misconfigured,
+        reconnect_backoff: transient.reconnect_backoff,
+        reconnect_wait_millis: health
+            .reconnect_wait_millis
+            .or(transient.reconnect_wait_millis),
+        give_up_wait_millis: transient.give_up_wait_millis,
+        server_backoff: transient.server_backoff,
     }
 }
 
@@ -329,7 +346,7 @@ pub(in crate::application) fn format_endpoint_describe_output(
 pub(in crate::application) fn format_ingestor_describe_output(
     name: impl Into<ModelName>,
     ingestor: &CreateIngestor,
-    ingestor_node: &ScheduledNode,
+    ingestor_node: &NodeSchedule,
     unit: Unit,
     summary: &RuntimeIngestorDescribe,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -340,6 +357,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
     ];
     if let nervix_models::UnitKind::Instance(index) = unit.kind() {
         let owner = match ingestor_node
+            .placement
             .unit(unit)
             .and_then(|placement| placement.execution_node())
         {
@@ -361,23 +379,12 @@ pub(in crate::application) fn format_ingestor_describe_output(
     lines.extend(ingestor.input.entity_presentation().describe_lines()?);
     lines.push("batch: none".to_owned());
     let mut flush = Vec::new();
-    let mut errors = vec![
-        ingestor
-            .general_error_policy
-            .to_canonical_plexus()
-            .to_owned(),
-    ];
     for output in ingestor.output_routes.outputs() {
         let policy = match &output.flush_policy {
             Some(policy) => policy.to_canonical_plexus(),
             None => "none".to_owned(),
         };
         flush.push(format!("{}={policy}", output.relay));
-        errors.push(format!(
-            "{}={}",
-            output.relay,
-            output.message_error_policy.to_canonical_plexus()?
-        ));
     }
     lines.push(format!(
         "flush: {}",
@@ -387,7 +394,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
             flush.join("; ")
         }
     ));
-    lines.push(format!("errors: {}", errors.join("; ")));
+    lines.push(format!(
+        "errors: {}",
+        ingestor.general_error_policy.to_canonical_plexus()
+    ));
     lines.push(format!(
         "streams: {}",
         ingestor
@@ -409,6 +419,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
         format!(
             "owner: {}",
             match ingestor_node
+                .placement
                 .unit(unit)
                 .and_then(|placement| placement.execution_node())
             {
@@ -482,16 +493,21 @@ pub(in crate::application) fn format_ingestor_describe_output(
     if let IngestorInput::Client(_) = &ingestor.input {
         lines.extend(format_client_producer_lines(summary));
     }
-    lines.extend(format_processor_output_lines(&ingestor.output_routes));
+    lines.extend(format_processor_output_lines(&ingestor.output_routes)?);
     let memory_backpressure_state = if summary.memory_backpressure_paused {
         "active"
     } else {
         "inactive"
     };
     lines.push(format!("memory-backpressure: {memory_backpressure_state}"));
+    let (transient_error, misconfiguration) = if summary.misconfigured {
+        (None, summary.connection_error.as_deref())
+    } else {
+        (summary.connection_error.as_deref(), None)
+    };
     lines.push(format!(
         "transient error: {}",
-        summary.transient_error.as_deref().unwrap_or("-")
+        transient_error.unwrap_or("-")
     ));
     lines.push(format!(
         "reconnect backoff: {}",
@@ -502,6 +518,15 @@ pub(in crate::application) fn format_ingestor_describe_output(
         None => "-".to_string(),
     };
     lines.push(format!("reconnect wait: {reconnect_wait}"));
+    // The wait the outside system asked for, which defers a paced ingestor's next poll.
+    lines.push(format!(
+        "server back-off: {}",
+        summary.server_backoff.as_deref().unwrap_or("-")
+    ));
+    lines.push(format!(
+        "misconfigured: {}",
+        misconfiguration.unwrap_or("-")
+    ));
 
     if let Some(IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
         offset_mode,
@@ -536,7 +561,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
         } else if let KafkaOffsetMode::Domain = offset_mode {
             lines.push("kafka observed partitions: -".to_string());
             lines.push("kafka rebalance epoch: 0".to_string());
-            for instance_idx in 0..ingestor_node.units.len() {
+            for instance_idx in 0..ingestor_node.placement.units.len() {
                 lines.push(format!("kafka instance {instance_idx} partitions: -"));
             }
         }
@@ -634,17 +659,21 @@ fn format_client_producer_lines(summary: &RuntimeIngestorDescribe) -> Vec<String
     ]
 }
 
-fn format_branch_selection(branched_by: &BranchSelection) -> &str {
-    match branched_by.parametrizer() {
+fn format_node_parametrization(parametrized_by: &NodeParametrization) -> &str {
+    match parametrized_by.parametrizer() {
         Some(name) => name.as_str(),
-        None => "UNBRANCHED",
+        None => "UNPARAMETRIZED",
     }
 }
 
-fn format_output_branch(branch: Option<&nervix_models::OutputBranch>) -> &str {
-    match branch {
-        Some(nervix_models::OutputBranch::BranchedBy { parametrizer, .. }) => parametrizer.as_str(),
-        Some(nervix_models::OutputBranch::Unbranched) => "UNBRANCHED",
+fn format_route_parametrization(
+    parametrization: Option<&nervix_models::RouteParametrization>,
+) -> &str {
+    match parametrization {
+        Some(nervix_models::RouteParametrization::ParametrizedBy { parametrizer, .. }) => {
+            parametrizer.as_str()
+        }
+        Some(nervix_models::RouteParametrization::Unparametrized) => "UNPARAMETRIZED",
         None => "NODE-WIDE",
     }
 }
@@ -663,8 +692,8 @@ pub(in crate::application) fn append_metrics_lines(
 
 pub(in crate::application) fn format_relay_describe_output(
     relay: &nervix_models::CreateRelay,
-    branching: &nervix_models::ResolvedBranching,
-    scheduled_node: Option<&ScheduledNode>,
+    parametrization: &nervix_models::ResolvedParametrization,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> String {
     let mut lines = vec![
         format!("relay: {}", relay.name.as_str()),
@@ -673,21 +702,21 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("schema: {}", relay.schema.as_str()),
-        format!("branched by: {}", {
-            if let Some(branch) = relay.branching.parametrizer() {
+        format!("parametrized by: {}", {
+            if let Some(branch) = relay.parametrization.parametrizer() {
                 branch.as_str()
-            } else if relay.branching.is_unbranched() {
-                "UNBRANCHED"
+            } else if relay.parametrization.is_unparametrized() {
+                "UNPARAMETRIZED"
             } else {
                 "-"
             }
         }),
         format!(
             "branch fields: {}",
-            if branching.is_unbranched() {
+            if parametrization.is_unparametrized() {
                 "-".to_string()
             } else {
-                branching
+                parametrization
                     .field_names()
                     .map(|name| name.as_str())
                     .collect::<Vec<_>>()
@@ -704,55 +733,65 @@ pub(in crate::application) fn format_relay_describe_output(
             }
         ),
     ]);
-    if !branching.is_unbranched() {
+    if !parametrization.is_unparametrized() {
         lines.push("branch-local describe: use WHERE bindings".to_string());
     }
     append_entity_label_lines(&mut lines, &relay.labels);
     lines.join("\n")
 }
 
-fn format_schedule_placement_lines(scheduled_node: Option<&ScheduledNode>) -> Vec<String> {
+fn format_schedule_placement_lines(scheduled_node: Option<&NodeSchedule>) -> Vec<String> {
     if let Some(scheduled_node) = scheduled_node
-        && scheduled_node.is_partitioned()
+        && scheduled_node.placement.is_partitioned()
     {
         return format_partition_placement_lines(scheduled_node);
     }
-    let owner = match scheduled_node.and_then(ScheduledNode::execution_node) {
+    let placed = scheduled_node.map(NodeSchedule::placed);
+    let owner = placement_owner(placed.and_then(|placed| placed.execution_node()));
+    let replicas = match placed {
+        Some(placed) => placed.placement.replica_nodes(),
+        None => Vec::new(),
+    };
+    let replicas = placement_replicas(replicas, ", ");
+    vec![format!("owner: {owner}"), format!("replicas: {replicas}")]
+}
+
+/// The owner of a unit as every placement line writes it: `-` while no node executes the unit.
+pub(in crate::application) fn placement_owner(owner: Option<&ClusterNodeName>) -> &str {
+    match owner {
         Some(owner) => owner.as_str(),
         None => "-",
-    };
-    let mut replicas = "-".to_string();
-    if let Some(scheduled_node) = scheduled_node {
-        let rendered = format_replica_nodes(scheduled_node);
-        if !rendered.is_empty() {
-            replicas = rendered;
-        }
     }
-    vec![format!("owner: {owner}"), format!("replicas: {replicas}")]
+}
+
+/// The replicas of a unit as every placement line writes them, in order and separated by
+/// `separator`: `-` when the unit has none.
+pub(in crate::application) fn placement_replicas<'a>(
+    replicas: impl IntoIterator<Item = &'a ClusterNodeName>,
+    separator: &str,
+) -> String {
+    let names = replicas
+        .into_iter()
+        .map(ClusterNodeName::as_str)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "-".to_owned()
+    } else {
+        names.join(separator)
+    }
 }
 
 /// The partition count of a partitioned relay, then one line per partition naming its owner and
 /// its state replicas, in partition order.
-fn format_partition_placement_lines(scheduled_node: &ScheduledNode) -> Vec<String> {
-    let mut lines = vec![format!("partitions: {}", scheduled_node.units.len())];
-    for (unit, scheduled) in &scheduled_node.units {
+fn format_partition_placement_lines(scheduled_node: &NodeSchedule) -> Vec<String> {
+    let units = &scheduled_node.placement.units;
+    let mut lines = vec![format!("partitions: {}", units.len())];
+    for (unit, scheduled) in units {
         let nervix_models::UnitKind::Partition(partition) = unit.kind() else {
             continue;
         };
-        let owner = match scheduled_node.unit_execution_node(*unit) {
-            Some(owner) => owner.as_str(),
-            None => "-",
-        };
-        let replicas = scheduled
-            .replica_nodes()
-            .iter()
-            .map(|node| node.as_str())
-            .collect::<Vec<_>>();
-        let replicas = if replicas.is_empty() {
-            "-".to_string()
-        } else {
-            replicas.join(",")
-        };
+        let owner = placement_owner(scheduled_node.placed().unit_execution_node(*unit));
+        let replicas = placement_replicas(scheduled.replica_nodes(), ",");
         lines.push(format!(
             "partition {partition}: owner={owner} replicas={replicas}"
         ));
@@ -760,16 +799,41 @@ fn format_partition_placement_lines(scheduled_node: &ScheduledNode) -> Vec<Strin
     lines
 }
 
-fn format_replica_nodes(scheduled_node: &ScheduledNode) -> String {
-    scheduled_node
-        .replica_nodes()
-        .iter()
-        .map(|node| node.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+/// One line per error arm with its number, after `owner`, or one line that says there is none.
+pub(in crate::application) fn format_error_arm_lines(
+    owner: &str,
+    arms: &ErrorArms,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    if arms.is_empty() {
+        return Ok(vec![format!("{owner}error arms: none")]);
+    }
+    let mut lines = Vec::with_capacity(arms.len());
+    for (position, arm) in arms.numbered() {
+        lines.push(format!(
+            "{owner}error arm {position}: {}",
+            arm.to_canonical_plexus()?
+        ));
+    }
+    Ok(lines)
 }
 
-fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {
+/// The error arms of every route, after the route's number.
+pub(in crate::application) fn format_route_error_arm_lines(
+    outputs: &ProcessorOutputs,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    let mut lines = Vec::new();
+    for (index, output) in outputs.outputs().enumerate() {
+        lines.extend(format_error_arm_lines(
+            &format!("output {index} "),
+            &output.error_arms,
+        )?);
+    }
+    Ok(lines)
+}
+
+fn format_processor_output_lines(
+    outputs: &ProcessorOutputs,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
     let mut lines = Vec::new();
     let output_count = outputs.outputs().count();
     lines.push(format!("outputs: {output_count}"));
@@ -784,18 +848,22 @@ fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {
             None => "none".to_string(),
         };
         lines.push(format!(
-            "output {index}: into={} construction={} branch={} flush={flush}",
+            "output {index}: into={} construction={} parametrized_by={} flush={flush}",
             output.relay.as_str(),
             if !output.construction.is_empty() {
                 "present"
             } else {
                 "none"
             },
-            format_output_branch(output.branch.as_ref())
+            format_route_parametrization(output.parametrization.as_ref())
         ));
+        lines.extend(format_error_arm_lines(
+            &format!("output {index} "),
+            &output.error_arms,
+        )?);
     }
 
-    lines
+    Ok(lines)
 }
 
 fn processor_input_names(inputs: &ProcessorInputs) -> String {
@@ -809,7 +877,7 @@ fn processor_input_names(inputs: &ProcessorInputs) -> String {
 
 pub(in crate::application) fn format_lookup_describe_output(
     name: impl Into<ModelName>,
-    scheduled_node: &ScheduledNode,
+    scheduled_node: &NodeSchedule,
     summary: &LookupDescribeEnvelope,
 ) -> String {
     let name = name.into();
@@ -829,7 +897,7 @@ pub(in crate::application) fn format_lookup_describe_output(
         format!("codec: {}", summary.decode_using_codec.as_str()),
         format!("entries: {}", summary.entry_count),
     ]);
-    append_entity_label_lines(&mut lines, scheduled_node.config.labels());
+    append_entity_label_lines(&mut lines, scheduled_node.node.config.labels());
     lines.join("\n")
 }
 
@@ -846,8 +914,8 @@ fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
 pub(in crate::application) fn format_deduplicator_describe_output(
     name: impl Into<ModelName>,
     deduplicator: &CreateDeduplicator,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("deduplicator: {}", name.as_str()),
@@ -883,16 +951,16 @@ pub(in crate::application) fn format_deduplicator_describe_output(
         ),
         format!("  max time: {}", deduplicator.max_time),
     ]);
-    lines.extend(format_processor_output_lines(&deduplicator.output_routes));
+    lines.extend(format_processor_output_lines(&deduplicator.output_routes)?);
     append_entity_label_lines(&mut lines, &deduplicator.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_junction_describe_output(
     name: impl Into<ModelName>,
     junction: &CreateJunction,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("junction: {}", name.as_str()),
@@ -901,7 +969,10 @@ pub(in crate::application) fn format_junction_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("from: {}", processor_input_names(&junction.from)),
-        format!("branch: {}", format_branch_selection(&junction.branched_by)),
+        format!(
+            "parametrized by: {}",
+            format_node_parametrization(&junction.parametrized_by)
+        ),
         format!("mode: {}", junction.mode.as_ref()),
         format!(
             "filter-where: {}",
@@ -913,16 +984,16 @@ pub(in crate::application) fn format_junction_describe_output(
         ),
         "branch-local: true".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&junction.output_routes));
+    lines.extend(format_processor_output_lines(&junction.output_routes)?);
     append_entity_label_lines(&mut lines, &junction.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_reingestor_describe_output(
     name: impl Into<ModelName>,
     reingestor: &CreateReingestor,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("reingestor: {}", name.as_str()),
@@ -941,16 +1012,16 @@ pub(in crate::application) fn format_reingestor_describe_output(
             }
         ),
     ]);
-    lines.extend(format_processor_output_lines(&reingestor.output_routes));
+    lines.extend(format_processor_output_lines(&reingestor.output_routes)?);
     append_entity_label_lines(&mut lines, &reingestor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_correlator_describe_output(
     name: impl Into<ModelName>,
     correlator: &CreateCorrelator,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("correlator: {}", name.as_str()),
@@ -961,8 +1032,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("left: {}", processor_input_names(&correlator.left)),
         format!("right: {}", processor_input_names(&correlator.right)),
         format!(
-            "branch: {}",
-            format_branch_selection(&correlator.branched_by)
+            "parametrized by: {}",
+            format_node_parametrization(&correlator.parametrized_by)
         ),
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),
@@ -989,12 +1060,14 @@ pub(in crate::application) fn format_correlator_describe_output(
             format_correlation_timeout_action(&correlator.timeout_policy.right)
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+        // The records a correlator holds live only in its running branch tasks: no snapshot
+        // persists them and no replica copies them.
+        "persistent state: false".to_string(),
+        "replicated state: false".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&correlator.output_routes));
+    lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 fn format_correlation_timeout_action(action: &nervix_models::CorrelationTimeoutAction) -> String {
@@ -1009,8 +1082,8 @@ fn format_correlation_timeout_action(action: &nervix_models::CorrelationTimeoutA
 pub(in crate::application) fn format_reorderer_describe_output(
     name: impl Into<ModelName>,
     reorderer: &CreateReorderer,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("reorderer: {}", name.as_str()),
@@ -1031,12 +1104,14 @@ pub(in crate::application) fn format_reorderer_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+        // The rows a reorderer holds live only in its running branch tasks: no snapshot persists
+        // them and no replica copies them.
+        "persistent state: false".to_string(),
+        "replicated state: false".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&reorderer.output_routes));
+    lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// Whether an emitter instance's task runs on the node it is scheduled on.
@@ -1096,7 +1171,7 @@ pub(in crate::application) fn format_emitter_describe_output(
     name: impl Into<ModelName>,
     emitter: &CreateEmitter,
     payload: &EmitterPayloadPresentation,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
     status: Option<&DataflowNodeStatusEnvelope>,
     instances: &[EmitterInstanceSummary],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -1131,9 +1206,10 @@ pub(in crate::application) fn format_emitter_describe_output(
         "flush: {}",
         emitter.flush_policy.to_canonical_plexus()
     ));
+    lines.extend(format_error_arm_lines("", &emitter.error_arms)?);
     lines.push(format!(
         "errors: {}",
-        emitter.error_policies.to_canonical_plexus()?
+        emitter.general_error_policy.to_canonical_plexus()
     ));
     lines.extend([
         format!(
@@ -1184,15 +1260,19 @@ pub(in crate::application) fn format_emitter_describe_output(
         }
     }
     if let Some(status) = status {
+        // A destination refusing writes as it is configured is retried like an outage, but an
+        // operator repairs it, so it reads as a misconfiguration rather than a transient error.
+        let (transient_error, misconfiguration) = if status.misconfigured {
+            (None, status.transient_error.as_deref())
+        } else {
+            (status.transient_error.as_deref(), None)
+        };
         lines.extend([
             format!("status: {}", status.status),
             // What the node is doing when it is neither working nor broken, such as waiting for a
             // connection from a shared client's pool.
             format!("detail: {}", status.detail.as_deref().unwrap_or("-")),
-            format!(
-                "transient error: {}",
-                status.transient_error.as_deref().unwrap_or("-")
-            ),
+            format!("transient error: {}", transient_error.unwrap_or("-")),
             format!(
                 "reconnect backoff: {}",
                 status.reconnect_backoff.as_deref().unwrap_or("-")
@@ -1200,6 +1280,20 @@ pub(in crate::application) fn format_emitter_describe_output(
             format!(
                 "reconnect wait: {}",
                 match status.reconnect_wait_millis {
+                    Some(millis) => format!("{millis}ms"),
+                    None => "-".to_string(),
+                }
+            ),
+            // The wait the outside system asked for, which the retry honours up to its MAX.
+            format!(
+                "server back-off: {}",
+                status.server_backoff.as_deref().unwrap_or("-")
+            ),
+            // A refusal of the configured writes and the give-up clock follow the retry delay.
+            format!("misconfigured: {}", misconfiguration.unwrap_or("-")),
+            format!(
+                "give up in: {}",
+                match status.give_up_wait_millis {
                     Some(millis) => format!("{millis}ms"),
                     None => "-".to_string(),
                 }
@@ -1214,8 +1308,8 @@ pub(in crate::application) fn format_window_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &CreateWindowProcessor,
     aggregate: &WindowAggregateProgram,
-    scheduled_node: Option<&ScheduledNode>,
-) -> String {
+    scheduled_node: Option<&NodeSchedule>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("window processor: {}", name.as_str()),
@@ -1238,21 +1332,21 @@ pub(in crate::application) fn format_window_processor_describe_output(
         "branch-local: true".to_string(),
         format!("aggregate structures: {}", aggregate.demands().len()),
     ]);
-    lines.extend(format_processor_output_lines(&processor.output_routes));
+    lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
     for demand in aggregate.demands() {
         lines.extend(format_window_aggregate_demand(demand, &references));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_wasm_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &nervix_models::CreateWasmProcessor,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
     summaries: &[(Unit, WasmUnitStateInspection)],
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("wasm processor: {}", name.as_str()),
@@ -1289,7 +1383,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         "persistent state: true".to_string(),
         "replicated state: true".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&processor.output_routes));
+    lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.
     for (unit, summary) in summaries {
@@ -1299,7 +1393,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// The text `DESCRIBE RESOURCE <name>` prints for `description`.
@@ -1706,6 +1800,29 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
+    /// A reorderer's held rows and a correlator's held records live only in their running branch
+    /// tasks, so their descriptions say that no snapshot persists them and no replica copies them.
+    #[test]
+    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_neither_persisted_nor_replicated() {
+        let entropy = [0_u8; 256];
+        let mut arbitrary =
+            nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
+        let name = ModelName::parse("held").assured("a literal model name");
+        let reorderer =
+            format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
+        let correlator =
+            format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
+        for description in [reorderer, correlator] {
+            let description = description.assured("a generated model renders as canonical Plexus");
+            assert!(
+                description.contains(
+                    "branch-local: true\npersistent state: false\nreplicated state: false\n"
+                ),
+                "{description}"
+            );
+        }
+    }
+
     #[test]
     fn a_resource_description_renders_every_version_entry_and_usage() {
         let version = |number: u64, entries: ResourceVersionEntries| {
@@ -1836,9 +1953,11 @@ mod tests {
             last_decode_rejection: None,
             oversized_payloads_total: 0,
             memory_backpressure_paused: false,
-            transient_error: None,
+            connection_error: None,
+            misconfigured: false,
             reconnect_backoff: None,
             reconnect_wait_millis: None,
+            server_backoff: None,
             kafka_domain_offsets: None,
             client_producers: None,
             rate_limit: None,
@@ -1854,7 +1973,7 @@ mod tests {
             ),
         ] {
             let mut scheduled = scheduled_node("samples", ModelKind::Ingestor);
-            let Model::Ingestor(ingestor) = scheduled.config.as_mut() else {
+            let Model::Ingestor(ingestor) = scheduled.node.config.as_mut() else {
                 panic!("the fixture constructs an ingestor");
             };
             let IngestorInput::Transport(input) = &mut ingestor.input else {
@@ -1871,7 +1990,7 @@ mod tests {
                 quiesce: IngestQuiesceMode::Suspend,
             }
             .into();
-            let Model::Ingestor(ingestor) = scheduled.config.as_ref() else {
+            let Model::Ingestor(ingestor) = scheduled.node.config.as_ref() else {
                 panic!("the fixture constructs an ingestor");
             };
 
@@ -1902,7 +2021,7 @@ mod tests {
 
         let scheduled = scheduled_node("intake", ModelKind::Ingestor);
         assert_eq!(
-            placement_members(std::slice::from_ref(scheduled.config.as_ref())),
+            placement_members(std::slice::from_ref(scheduled.node.config.as_ref())),
             vec![placement_member("intake", ModelKind::Ingestor)]
         );
 
@@ -1933,7 +2052,7 @@ mod tests {
             .into(),
         ];
         for source in sources {
-            let mut model = scheduled.config.clone();
+            let mut model = scheduled.node.config.clone();
             let Model::Ingestor(ingestor) = model.as_mut() else {
                 panic!("the fixture constructs an ingestor");
             };

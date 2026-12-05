@@ -21,19 +21,21 @@ use std::collections::BTreeSet;
 
 use arch_into::ArchInto;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_consensus::LeaderTenure;
 use nervix_interconnect::{
     DomainDrainStatusEnvelope, DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope,
     EntityDrainStatusEnvelope, EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
     EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
-    EntityGateRequest as RemoteEntityGateRequest, RemoteOperationFailure, RemoteOperationSubject,
+    EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
+    RemoteOperationSubject,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind,
     PauseRequirement, QuiesceSubgraph, RelayName, UnitKind,
 };
-use nervix_primitives::time::{interval, sleep};
+use nervix_primitives::time::{interval, sleep, sleep_until};
 use tracing::{debug, warn};
 
 use super::{
@@ -67,6 +69,8 @@ pub(in crate::application) enum EntityGateControlError {
     LocalRelease { domain: DomainName },
     #[error("server stopped while releasing entity gates in domain '{domain}'")]
     ReleaseInterrupted { domain: DomainName },
+    #[error("failed to record the barrier that follows what this node proposed")]
+    ProposalBarrier,
 }
 
 #[derive(Debug, Clone)]
@@ -194,24 +198,63 @@ impl std::fmt::Display for DrainOutstanding {
     }
 }
 
+/// What is known of the planned move a cluster gate was engaged for, which its participants end
+/// their holds by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) enum HoldSettlement {
+    /// No schedule depends on the hold: none was proposed under it, or the proposed one was
+    /// refused. Each participant ends its hold as soon as it is released.
+    Unproposed,
+    /// A schedule that moves what the hold keeps was proposed under this leadership and may still
+    /// be recorded, so no participant may end its hold yet.
+    Proposed(LeaderTenure),
+    /// What became of the move is settled at this revision. Each participant ends its hold once it
+    /// has applied the revision and runs the held units where the committed schedule places them.
+    SettledAt(u64),
+}
+
+impl HoldSettlement {
+    /// What a release of the gate's holds follows, or nothing while its move may still be recorded.
+    const fn release(&self) -> Option<HoldRelease> {
+        match self {
+            Self::Unproposed => Some(HoldRelease::AtOnce),
+            Self::Proposed(_) => None,
+            Self::SettledAt(revision) => Some(HoldRelease::SettledAt(*revision)),
+        }
+    }
+}
+
+/// What a participant's release of its hold follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldRelease {
+    /// Nothing: the hold ends as soon as it is released.
+    AtOnce,
+    /// The revision what became of the hold's planned move is settled at.
+    SettledAt(u64),
+}
+
+impl HoldRelease {
+    /// The revision the release follows, if it follows one.
+    const fn settled_at(self) -> Option<u64> {
+        match self {
+            Self::AtOnce => None,
+            Self::SettledAt(revision) => Some(revision),
+        }
+    }
+}
+
 pub(in crate::application) struct ClusterEntityGate {
     pub(in crate::application) coordination: CoordinationIdentity,
     pub(in crate::application) domain: DomainName,
     /// Nodes whose gate engagement was attempted and not yet released. Membership decides both
     /// what still needs releasing and what a repeated attempt must not duplicate, so this is a set.
     nodes: BTreeSet<ClusterNodeName>,
-    /// What every node holds, which a renewal engages again with a later deadline.
-    held: Option<HeldEntityGateScope>,
+    purpose: EntityGatePurpose,
+    settlement: HoldSettlement,
+    /// Nodes the caller no longer waits for, whose release is sent again until they confirm it.
+    background_releases: BTreeSet<ClusterNodeName>,
     impact_attempt: Option<QuiescenceAttempt>,
     release_owner: Option<SessionServiceImpl>,
-}
-
-/// The relays, entities and purpose of a cluster gate, as each node it engaged holds them.
-struct HeldEntityGateScope {
-    relays: Vec<RelayName>,
-    targets: EntityGateTargets,
-    purpose: EntityGatePurpose,
-    reason: &'static str,
 }
 
 enum EntityGateEngagementOutcome {
@@ -229,16 +272,11 @@ impl EntityGateEngagementOutcome {
     }
 }
 
-/// A node that refused to renew a cluster gate, and why.
-pub(in crate::application) struct RefusedEntityGateRenewal {
-    pub(in crate::application) node: ClusterNodeName,
-    pub(in crate::application) reason: String,
-}
-
 struct PendingClusterEntityGateRelease {
     coordination: CoordinationIdentity,
     domain: DomainName,
     nodes: BTreeSet<ClusterNodeName>,
+    settlement: HoldSettlement,
 }
 
 /// One entity-gate engagement the leader asks a node to perform: the operation it belongs to, the
@@ -292,12 +330,15 @@ impl ClusterEntityGate {
         service: &SessionServiceImpl,
         coordination: CoordinationIdentity,
         domain: &DomainName,
+        purpose: EntityGatePurpose,
     ) -> Self {
         Self {
             coordination,
             domain: domain.clone(),
             nodes: BTreeSet::new(),
-            held: None,
+            purpose,
+            settlement: HoldSettlement::Unproposed,
+            background_releases: BTreeSet::new(),
             impact_attempt: None,
             release_owner: Some(service.clone()),
         }
@@ -314,6 +355,28 @@ impl ClusterEntityGate {
         self.nodes.remove(node);
     }
 
+    /// Records what is known of the gate's planned move, which its participants end their holds by.
+    pub(in crate::application) fn settle(&mut self, settlement: HoldSettlement) {
+        self.settlement = settlement;
+    }
+
+    /// Takes a node that cannot confirm its release off the releases the caller waits for.
+    ///
+    /// The hold of a planned move has no deadline once its coordinator took it up, so its release is
+    /// sent again until the node confirms it. Any other hold ends at its deadline.
+    fn leave_to_background(&mut self, node: ClusterNodeName) {
+        self.nodes.remove(&node);
+        if self.purpose == EntityGatePurpose::OwnershipHandoff {
+            self.background_releases.insert(node);
+        }
+    }
+
+    /// Ends the caller's wait for releases. What it left to the background is sent again there.
+    fn finish_releases(&mut self) {
+        self.nodes = std::mem::take(&mut self.background_releases);
+        self.schedule_remaining_releases();
+    }
+
     pub(in crate::application) fn nodes(&self) -> Vec<ClusterNodeName> {
         self.nodes.iter().cloned().collect()
     }
@@ -326,18 +389,17 @@ impl ClusterEntityGate {
         let Some(owner) = self.release_owner.take() else {
             return;
         };
-        if self.nodes.is_empty() {
+        let mut nodes = std::mem::take(&mut self.nodes);
+        nodes.append(&mut self.background_releases);
+        if nodes.is_empty() {
             return;
         }
         owner.schedule_cluster_entity_gate_release(PendingClusterEntityGateRelease {
             coordination: self.coordination.clone(),
             domain: self.domain.clone(),
-            nodes: std::mem::take(&mut self.nodes),
+            nodes,
+            settlement: self.settlement.clone(),
         });
-    }
-
-    pub(in crate::application) fn defer_release_to_lease_deadline(mut self) {
-        self.release_owner = None;
     }
 }
 
@@ -367,10 +429,13 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Ask `node_id` how far its part of `domain` drained. The answer waits for a live node until
+    /// `deadline`, the drain's own ceiling.
     pub(in crate::application) async fn domain_drain_status_on_node(
         &self,
         node_id: &ClusterNodeName,
         domain: &DomainName,
+        deadline: nervix_primitives::time::Instant,
     ) -> error_stack::Result<DomainDrainStatusEnvelope, EntityGateControlError> {
         if node_id == self.inner.consensus.local_node_id() {
             self.inner.runtime.force_flush_domain_if_idle(domain);
@@ -378,12 +443,12 @@ impl SessionServiceImpl {
         }
         self.inner
             .interconnect
-            .request_with_timeout(
+            .request_by(
                 node_id,
                 RemoteDomainDrainStatusRequest {
                     domain: domain.clone(),
                 },
-                self.coordination_rpc_timeout(),
+                ExchangeDeadline::OperationCeiling(deadline),
             )
             .await
             .change_context(EntityGateControlError::Request {
@@ -408,6 +473,11 @@ impl SessionServiceImpl {
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
     ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
+        // A drained reading takes the hold of a planned move up, after which no deadline ends the
+        // hold, so only the node that leads may read it.
+        if purpose == EntityGatePurpose::OwnershipHandoff {
+            self.require_leading_coordinator(coordination, domain)?;
+        }
         let status = self
             .inner
             .runtime
@@ -479,7 +549,6 @@ impl SessionServiceImpl {
             let remaining =
                 deadline.saturating_duration_since(nervix_primitives::time::Instant::now());
             let deadline_millis = u64::try_from(remaining.as_millis().max(1)).unwrap_or(u64::MAX);
-            let reply_timeout = remaining.min(self.coordination_rpc_timeout());
             #[cfg(feature = "testing")]
             let broken_stream = purpose == EntityGatePurpose::OwnershipHandoff
                 && self
@@ -504,18 +573,22 @@ impl SessionServiceImpl {
                     reason: "injected broken interconnect stream".to_string(),
                 }))
             } else if lost_request {
-                // A link that loses the request delivers nothing, so the reply times out.
-                sleep(reply_timeout).await;
-                Err(Report::new(nervix_interconnect::RequestError::Timeout {
+                // A link that loses the request delivers nothing, so the engagement waits for
+                // its answer until the gate's own deadline.
+                sleep_until(deadline).await;
+                Err(Report::new(nervix_interconnect::RequestError::DeadlinePassed {
                     node: node_id.clone(),
                     request:
                         <RemoteEntityGateRequest as nervix_interconnect::InterconnectRequest>::NAME,
-                    timeout: reply_timeout,
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
                 }))
             } else {
+                // The participant answers once its gate holds. A participant that is slow while
+                // it lives costs the engagement latency; only its liveness, or the gate's own
+                // deadline, ends the wait.
                 self.inner
                     .interconnect
-                    .request_with_timeout(
+                    .request_by(
                         node_id,
                         RemoteEntityGateRequest {
                             coordination: coordination.clone(),
@@ -526,24 +599,12 @@ impl SessionServiceImpl {
                             deadline_millis,
                             reason: reason.to_string(),
                         },
-                        reply_timeout,
+                        ExchangeDeadline::OperationCeiling(deadline),
                     )
                     .await
             };
             match response {
                 Ok(response) => break response,
-                Err(error)
-                    if purpose == EntityGatePurpose::OwnershipHandoff
-                        && matches!(
-                            error.current_context(),
-                            nervix_interconnect::RequestError::Timeout { .. }
-                        )
-                        && nervix_primitives::time::Instant::now() < deadline =>
-                {
-                    // Await the same receiver-owned admission fence. Its flush request and
-                    // activation lease remain unchanged when a response is lost.
-                    nervix_primitives::task::consume_budget().await;
-                }
                 Err(error)
                     if purpose == EntityGatePurpose::OwnershipHandoff
                         && matches!(
@@ -614,10 +675,9 @@ impl SessionServiceImpl {
             }
             return Ok(status);
         }
-        let remaining = deadline.saturating_duration_since(nervix_primitives::time::Instant::now());
         self.inner
             .interconnect
-            .request_with_timeout(
+            .request_by(
                 node_id,
                 RemoteEntityDrainStatusRequest {
                     coordination: coordination.clone(),
@@ -626,7 +686,7 @@ impl SessionServiceImpl {
                     targets: targets.clone(),
                     purpose,
                 },
-                remaining.min(self.coordination_rpc_timeout()),
+                ExchangeDeadline::OperationCeiling(deadline),
             )
             .await
             .change_context(EntityGateControlError::Request {
@@ -648,12 +708,11 @@ impl SessionServiceImpl {
         node_id: &ClusterNodeName,
         coordination: &CoordinationIdentity,
         domain: &DomainName,
+        release: HoldRelease,
     ) -> error_stack::Result<(), EntityGateControlError> {
         if node_id == self.inner.consensus.local_node_id() {
             return self
-                .inner
-                .runtime
-                .release_entity_gate_operation(coordination, domain)
+                .release_local_entity_gate(coordination, domain, release.settled_at())
                 .await
                 .change_context(EntityGateControlError::LocalRelease {
                     domain: domain.clone(),
@@ -666,6 +725,7 @@ impl SessionServiceImpl {
                 RemoteEntityGateReleaseRequest {
                     coordination: coordination.clone(),
                     domain: domain.clone(),
+                    settled_at: release.settled_at(),
                 },
             )
             .await
@@ -692,29 +752,67 @@ impl SessionServiceImpl {
 
     async fn retry_cluster_entity_gate_release(
         &self,
-        mut release: PendingClusterEntityGateRelease,
+        mut pending: PendingClusterEntityGateRelease,
     ) {
-        while !release.nodes.is_empty() {
+        let Some(release) = self.settled_release(&pending.settlement).await else {
+            return;
+        };
+        while !pending.nodes.is_empty() {
             nervix_primitives::task::consume_budget().await;
-            let nodes = release.nodes.clone();
+            // A node that left the cluster holds nothing a release could end.
+            let topology = self.inner.consensus.schedule_topology();
+            #[cfg(feature = "testing")]
+            let pending_before_membership_check =
+                release.settled_at().map(|_| pending.nodes.clone());
+            pending
+                .nodes
+                .retain(|node| topology.members().contains(node));
+            #[cfg(feature = "testing")]
+            if let Some(before) = pending_before_membership_check {
+                for departed in before.difference(&pending.nodes) {
+                    self.inner
+                        .runtime
+                        .fault_injection()
+                        .record_ownership_handoff_release(
+                            &pending.domain,
+                            departed,
+                            crate::OwnershipHandoffReleaseEvent::ParticipantLeft,
+                        );
+                }
+            }
+            let nodes = pending.nodes.clone();
             for node in nodes {
                 nervix_primitives::task::consume_budget().await;
                 let result = nervix_primitives::select! {
                     _ = self.inner.drain_support_shutdown.cancelled() => return,
                     result = self.release_entity_gate_on_node(
                         &node,
-                        &release.coordination,
-                        &release.domain,
+                        &pending.coordination,
+                        &pending.domain,
+                        release,
                     ) => result,
                 };
                 match result {
                     Ok(()) => {
-                        release.nodes.remove(&node);
+                        pending.nodes.remove(&node);
                     }
                     Err(error) => {
+                        #[cfg(feature = "testing")]
+                        if release.settled_at().is_some()
+                            && error.contains::<nervix_interconnect::RequestError>()
+                        {
+                            self.inner
+                                .runtime
+                                .fault_injection()
+                                .record_ownership_handoff_release(
+                                    &pending.domain,
+                                    &node,
+                                    crate::OwnershipHandoffReleaseEvent::RetryUnanswered,
+                                );
+                        }
                         debug!(
-                            domain = release.domain.as_str(),
-                            coordination = %release.coordination,
+                            domain = pending.domain.as_str(),
+                            coordination = %pending.coordination,
                             %node,
                             error = %format_args!("{error:#}"),
                             "entity gate release retry remains pending"
@@ -722,7 +820,7 @@ impl SessionServiceImpl {
                     }
                 }
             }
-            if release.nodes.is_empty() {
+            if pending.nodes.is_empty() {
                 return;
             }
             nervix_primitives::select! {
@@ -732,52 +830,64 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Renews `gate` on every node that holds it until `lease` from now, engaging each again with
-    /// the same identity and scope, as a coordinator keeping a committed change's hold does.
-    /// Answers each node that no longer holds the gate, with why: its hold ends at its lease.
-    pub(in crate::application) async fn renew_cluster_entity_gates(
-        &self,
-        gate: &ClusterEntityGate,
-        lease: std::time::Duration,
-    ) -> Vec<RefusedEntityGateRenewal> {
-        let Some(held) = gate.held.as_ref() else {
-            return Vec::new();
-        };
-        let mut refused = Vec::new();
-        let Some(deadline) = nervix_primitives::time::Instant::now().checked_add(lease) else {
-            for node in &gate.nodes {
-                refused.push(RefusedEntityGateRenewal {
-                    node: node.clone(),
-                    reason: "the renewed lease exceeds the monotonic clock".to_owned(),
-                });
-            }
-            return refused;
-        };
-        for node in &gate.nodes {
-            nervix_primitives::task::consume_budget().await;
-            let outcome = self
-                .engage_entity_gate_on_node(
-                    node,
-                    EntityGateEngagement {
-                        coordination: &gate.coordination,
-                        domain: &gate.domain,
-                        relays: &held.relays,
-                        targets: &held.targets,
-                        purpose: held.purpose,
-                        deadline,
-                        reason: held.reason,
-                    },
-                )
-                .await;
-            if let EntityGateEngagementOutcome::Confirmed = outcome {
-                continue;
-            }
-            refused.push(RefusedEntityGateRenewal {
-                node: node.clone(),
-                reason: outcome.message().to_owned(),
-            });
+    /// What a release of holds under `settlement` follows, once their move can no longer be
+    /// recorded later, or nothing when this node stops first.
+    async fn settled_release(&self, settlement: &HoldSettlement) -> Option<HoldRelease> {
+        if let HoldSettlement::Proposed(tenure) = settlement {
+            let revision = self.settle_proposed_move(tenure).await?;
+            return Some(HoldRelease::SettledAt(revision));
         }
-        refused
+        settlement.release()
+    }
+
+    /// Waits until what became of a schedule proposed under `tenure` is settled, and answers a
+    /// revision it is settled at: one that follows every entry of it that is ever recorded. Answers
+    /// nothing when this node stops first.
+    ///
+    /// The leader of `tenure` records a barrier after what it proposed. Once another leadership
+    /// follows, its first entry is that barrier, on this node as on every other.
+    async fn settle_proposed_move(&self, tenure: &LeaderTenure) -> Option<u64> {
+        let mut applied = self.inner.consensus.subscribe_applied();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the reads below, so an entry applied after them wakes the wait.
+            drop(applied.borrow_and_update());
+            if self.inner.consensus.has_applied_past(tenure) {
+                return Some(self.inner.consensus.current_revision().await);
+            }
+            if self.inner.consensus.observed_end_of(tenure).is_none() {
+                match self.record_proposal_barrier().await {
+                    Ok(revision) => return Some(revision),
+                    Err(error) => debug!(
+                        error = %format_args!("{error:#}"),
+                        "the barrier that settles a proposed planned move will be recorded again"
+                    ),
+                }
+            }
+            nervix_primitives::select! {
+                _ = self.inner.drain_support_shutdown.cancelled() => return None,
+                changed = applied.changed() => changed.assured(
+                    "the consensus observer retains its applied-revision sender for the server \
+                     lifetime",
+                ),
+                _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
+            }
+        }
+    }
+
+    /// Records an entry that changes nothing and follows whatever this node proposed before, and
+    /// answers its revision.
+    async fn record_proposal_barrier(&self) -> error_stack::Result<u64, EntityGateControlError> {
+        let authority = self
+            .inner
+            .interconnect
+            .next_coordination_identity()
+            .change_context(EntityGateControlError::ProposalBarrier)?;
+        self.inner
+            .consensus
+            .establish_ownership_handoff_reconciliation(authority)
+            .await
+            .change_context(EntityGateControlError::ProposalBarrier)
     }
 
     pub(in crate::application) async fn engage_cluster_entity_gates(
@@ -937,7 +1047,7 @@ impl SessionServiceImpl {
                     reason: format!("failed to allocate coordination identity: {error}"),
                 })
             })?;
-        let mut gate = ClusterEntityGate::new(self, coordination.clone(), domain);
+        let mut gate = ClusterEntityGate::new(self, coordination.clone(), domain, purpose);
         gate.impact_attempt = impact
             .as_ref()
             .map(|(impact, requirement)| impact.request(requirement.clone()));
@@ -967,12 +1077,6 @@ impl SessionServiceImpl {
             EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
             EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
         };
-        gate.held = Some(HeldEntityGateScope {
-            relays: relays.to_vec(),
-            targets: targets.clone(),
-            purpose,
-            reason,
-        });
         let mut engaged_node = false;
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
@@ -1191,10 +1295,20 @@ impl SessionServiceImpl {
         mut gate: ClusterEntityGate,
     ) -> bool {
         let domain = gate.domain.clone();
+        let Some(release) = gate.settlement.release() else {
+            warn!(
+                domain = domain.as_str(),
+                coordination = %gate.coordination,
+                "a planned move's schedule may still be recorded; its hold is released once that \
+                 is settled"
+            );
+            gate.schedule_remaining_releases();
+            return false;
+        };
         for node in gate.nodes.clone() {
             nervix_primitives::task::consume_budget().await;
             match self
-                .release_entity_gate_on_node(&node, &gate.coordination, &domain)
+                .release_entity_gate_on_node(&node, &gate.coordination, &domain, release)
                 .await
             {
                 Ok(()) => gate.mark_released(&node),
@@ -1229,7 +1343,7 @@ impl SessionServiceImpl {
             impact.uncertain(
                 attempt,
                 nervix_models::ImpactDiagnosticKind::Recovery,
-                "entity gate release remains pending until its lease deadline",
+                "entity gate release remains pending until the node confirms it or its hold ends",
             );
         }
         released
@@ -1239,6 +1353,11 @@ impl SessionServiceImpl {
         &self,
         mut gate: ClusterEntityGate,
     ) -> error_stack::Result<bool, EntityGateControlError> {
+        let Some(release) = self.settled_release(&gate.settlement).await else {
+            return Err(Report::new(EntityGateControlError::ReleaseInterrupted {
+                domain: gate.domain.clone(),
+            }));
+        };
         let mut every_release_confirmed = true;
         while !gate.nodes.is_empty() {
             nervix_primitives::task::consume_budget().await;
@@ -1253,11 +1372,11 @@ impl SessionServiceImpl {
                 if node != *self.inner.consensus.local_node_id() && !available_nodes.contains(&node)
                 {
                     every_release_confirmed = false;
-                    gate.mark_released(&node);
+                    gate.leave_to_background(node);
                     continue;
                 }
                 if self
-                    .release_entity_gate_on_node(&node, &gate.coordination, &gate.domain)
+                    .release_entity_gate_on_node(&node, &gate.coordination, &gate.domain, release)
                     .await
                     .is_ok()
                 {
@@ -1265,7 +1384,7 @@ impl SessionServiceImpl {
                 }
             }
             if gate.nodes.is_empty() {
-                gate.release_owner = None;
+                gate.finish_releases();
                 return Ok(every_release_confirmed);
             }
             nervix_primitives::select! {
@@ -1277,7 +1396,7 @@ impl SessionServiceImpl {
                 _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
             }
         }
-        gate.release_owner = None;
+        gate.finish_releases();
         Ok(every_release_confirmed)
     }
 
@@ -1296,8 +1415,8 @@ impl SessionServiceImpl {
                         impact.uncertain(
                             attempt,
                             nervix_models::ImpactDiagnosticKind::Recovery,
-                            "an unavailable node could not confirm entity gate release; its lease \
-                             owns cleanup",
+                            "an unavailable node could not confirm entity gate release; its hold \
+                             ends on its own or once the node confirms the release",
                         );
                     }
                 }
@@ -1370,16 +1489,23 @@ mod tests {
             path,
         } = build_test_service(false).await;
         let domain: DomainName = named("accounts");
-        let peer: ClusterNodeName = named("unavailable_peer");
+        let peer: ClusterNodeName = named("departed_peer");
+        // Membership lists this node alone: the participant left the cluster, so every exchange
+        // with it ends, whether or not it names a ceiling.
+        super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
         let coordination = service
             .inner
             .interconnect
             .next_coordination_identity()
             .expect("the test transport has coordination capacity");
         let error = service
-            .domain_drain_status_on_node(&peer, &domain)
+            .domain_drain_status_on_node(
+                &peer,
+                &domain,
+                nervix_primitives::time::Instant::now() + Duration::from_secs(2),
+            )
             .await
-            .expect_err("the participant has no transport route");
+            .expect_err("a participant that left cannot answer domain drain status");
         assert!(
             matches!(error.current_context(), EntityGateControlError::Request { operation: EntityGateControlOperation::DomainDrainStatus, domain: actual_domain, node } if actual_domain == &domain && node == &peer)
         );
@@ -1407,7 +1533,7 @@ mod tests {
         ));
         assert!(error.contains::<nervix_interconnect::RequestError>());
         let error = service
-            .release_entity_gate_on_node(&peer, &coordination, &domain)
+            .release_entity_gate_on_node(&peer, &coordination, &domain, HoldRelease::AtOnce)
             .await
             .expect_err("the participant cannot acknowledge the release");
         assert!(matches!(
@@ -1487,7 +1613,7 @@ mod tests {
             .await
             .expect("the engaged scope can be observed");
         let error = service
-            .release_entity_gate_on_node(local, &coordination, &wrong_domain)
+            .release_entity_gate_on_node(local, &coordination, &wrong_domain, HoldRelease::AtOnce)
             .await
             .expect_err("a release must name the held domain");
         assert!(
@@ -1506,7 +1632,12 @@ mod tests {
                 .runtime
                 .entity_gate_operation_is_held(&coordination)
         );
-        let mut gate = ClusterEntityGate::new(&service, coordination.clone(), &domain);
+        let mut gate = ClusterEntityGate::new(
+            &service,
+            coordination.clone(),
+            &domain,
+            EntityGatePurpose::ModelAlteration,
+        );
         gate.record_attempt(local.clone());
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
@@ -1572,7 +1703,12 @@ mod tests {
                     .runtime
                     .entity_gate_operation_is_held(&coordination)
             );
-            let mut gate = ClusterEntityGate::new(&service, coordination.clone(), &domain);
+            let mut gate = ClusterEntityGate::new(
+                &service,
+                coordination.clone(),
+                &domain,
+                EntityGatePurpose::ModelAlteration,
+            );
             gate.record_attempt(service.inner.consensus.local_node_id().clone());
             gates.push(gate);
             coordinations.push(coordination);

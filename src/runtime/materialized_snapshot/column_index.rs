@@ -27,8 +27,8 @@ use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
-    MaterializedSnapshotError, SEALED_SNAPSHOT_MAGIC, SealedRecordIdentities, SealedSectionKind,
-    SealedSnapshotHeader, SealedSnapshotSummary, SliceCursor, decode_aligned_rkyv,
+    MaterializedSnapshotError, SealedRecordIdentities, SealedSectionKind, SealedSnapshotSummary,
+    SliceCursor, decode_aligned_rkyv,
 };
 use crate::{
     runtime::{BranchKey, snapshot_staging::MappedArtifact},
@@ -81,20 +81,8 @@ impl ColumnarCheckpointIndex {
             let payload = bytes.get(range.clone()).ok_or_else(|| {
                 MaterializedSnapshotError::decoding("window column container is truncated")
             })?;
-            let mut cursor = SliceCursor { payload, offset: 0 };
-            if cursor.take(SEALED_SNAPSHOT_MAGIC.len(), "magic")? != SEALED_SNAPSHOT_MAGIC {
-                return Err(Report::new(MaterializedSnapshotError::NotASnapshot));
-            }
-            let length = u64::from(cursor.take_u32("header length")?);
-            if length > header_limit {
-                return Err(Report::new(MaterializedSnapshotError::HeaderTooLarge {
-                    size: length,
-                    limit: header_limit,
-                }));
-            }
-            let length = usize::try_from(length).map_err(MaterializedSnapshotError::decoding)?;
-            let header =
-                decode_aligned_rkyv::<SealedSnapshotHeader>(cursor.take(length, "header")?)?;
+            let mut cursor = SliceCursor::new(payload);
+            let header = cursor.take_header(header_limit)?;
             let rows =
                 usize::try_from(header.records).map_err(MaterializedSnapshotError::decoding)?;
             let count =

@@ -36,9 +36,11 @@ impl FaultInjection {
         self.release_command_pause(&input_point(processor, polled));
     }
 
-    /// A scenario fills a class between these two barriers. Polling once while it is full makes
-    /// both immediate refusal and waiting deterministic; the scenario can release the class
-    /// before resuming this future without racing the attempt against that release.
+    /// A scenario fills a class or a semaphore between these two barriers. Polling once while it
+    /// is full makes both immediate refusal and waiting deterministic; the scenario can release the
+    /// class or semaphore before resuming this future without racing the attempt against that
+    /// release. A freed worker runs the waiting job while the future stays paused; a freed permit
+    /// is granted to it and the job runs once the future is resumed.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -57,21 +59,21 @@ impl FaultInjection {
     )]
     pub(crate) async fn run_accepted_processor_input<F: Future>(
         &self,
-        processor: DomainNodeRef,
+        processor: &DomainNodeRef,
         future: F,
     ) -> F::Output {
         let armed = self
             .inner
             .command_pauses
-            .contains_key(&input_point(&processor, false));
+            .contains_key(&input_point(processor, false));
         let mut future = std::pin::pin!(future);
         if !armed {
             return future.await;
         }
-        self.pause_command_if_armed(input_point(&processor, false))
+        self.pause_command_if_armed(input_point(processor, false))
             .await;
         let first = futures_util::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
-        self.pause_command_if_armed(input_point(&processor, true))
+        self.pause_command_if_armed(input_point(processor, true))
             .await;
         match first {
             Poll::Ready(output) => output,

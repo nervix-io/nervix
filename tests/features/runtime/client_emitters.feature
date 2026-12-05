@@ -3,7 +3,7 @@ Feature: Client emitters
   acknowledge their processing before an attached producer completes.
 
   @client_emitter @emitter_payload_observations
-  Scenario Outline: A client emitter keeps two source relays and two concrete branches distinct
+  Scenario Outline: A client emitter keeps two source relays and two branches distinct
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -13,24 +13,23 @@ Feature: Client emitters
       CREATE SCHEMA outgoing (id STRING, cents I64);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA incoming BRANCHED BY tenants;
-      CREATE RELAY invoices SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE RELAY invoices SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR ingestor_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
-        TO invoices INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH IMMEDIATE
+        TO invoices INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders, invoices
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -49,7 +48,7 @@ Feature: Client emitters
     Then batch "two tenants" remains pending for "200ms"
     When output batch "third" is acknowledged
     And consumer "output" reads output batch "fourth"
-    Then output batches "first, second, third, fourth" cover both sources and concrete branches
+    Then output batches "first, second, third, fourth" cover both sources and branches
     And batch "two tenants" remains pending for "200ms"
     When output batch "fourth" is acknowledged
     Then batch "two tenants" completes
@@ -85,24 +84,22 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER first_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER second_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -136,18 +133,17 @@ Feature: Client emitters
       CREATE PACED DOMAIN {{domain}} WITH PERIOD 100ms SKEW 100ms;
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to the leader node
@@ -190,18 +186,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -241,15 +236,14 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -305,20 +299,19 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "entry"
@@ -377,7 +370,7 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, secret STRING SENSITIVE);
       CREATE SCHEMA outgoing (id STRING, secret STRING);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       """
     And client "app" is connected to the leader node
     When client "app" fails to execute these Plexus commands
@@ -386,8 +379,7 @@ Feature: Client emitters
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET secret = input.secret
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -399,8 +391,7 @@ Feature: Client emitters
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET secret = leak_sensitive(input.secret)
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   @client_emitter
@@ -412,7 +403,7 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -420,9 +411,8 @@ Feature: Client emitters
         TIMESTAMP NOW
         TO orders
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -430,8 +420,7 @@ Feature: Client emitters
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -473,7 +462,7 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -481,9 +470,8 @@ Feature: Client emitters
         TIMESTAMP NOW
         TO orders
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -491,8 +479,7 @@ Feature: Client emitters
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -528,19 +515,18 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         DETACHED
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -576,18 +562,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -613,7 +598,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario Outline: Application rejection finishes the batch through the message error policy
+  Scenario Outline: Application rejection finishes the batch through the error arms
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -621,18 +606,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -656,7 +640,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario: One Arrow row larger than the client batch byte limit follows the message error policy
+  Scenario: One Arrow row larger than the client batch byte limit follows the error arms
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -664,18 +648,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1KiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1KiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -696,18 +679,17 @@ Feature: Client emitters
       CREATE PACED DOMAIN {{domain}} WITH PERIOD 100ms SKEW 100ms;
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to the leader node
@@ -765,18 +747,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -843,13 +824,12 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -885,13 +865,13 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -934,18 +914,17 @@ Feature: Client emitters
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "before" is connected to the server process

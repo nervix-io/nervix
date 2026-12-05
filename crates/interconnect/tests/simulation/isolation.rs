@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness outside the product layer order.
 //!
-//! - **Owns.** The three-host stalled-peer plan, its bounded request fixtures, and the capacity
-//!   bounds every owner observation of that plan is checked against.
+//! - **Owns.** The three-host stalled-peer plan, including an occupied connector permit during
+//!   replication, its bounded request fixtures and the capacity bounds it checks.
 //! - **Depends on.** The transport fixture, the production request, stream and relay APIs, the
 //!   transport and executor snapshots, and Turmoil link holds.
 //! - **Must not know.** Runtime graphs, persistent stores, or connector behavior.
@@ -16,7 +16,7 @@ use std::{
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{ExecutionConfig, ExecutorSnapshot, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, WorkerCounts};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
     RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
@@ -27,7 +27,7 @@ use nervix_primitives::{
     sync::{blocking::Mutex, oneshot},
     task::JoinHandle,
 };
-use strum::{EnumCount as _, IntoEnumIterator as _};
+use strum::EnumCount as _;
 
 use super::*;
 
@@ -37,23 +37,24 @@ const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
 const MANAGEMENT_SHARED_STREAMS: usize = 32;
-/// Jobs one hub worker class may hold waiting, small enough for one burst to fill it.
-const HUB_PENDING_JOBS: usize = 8;
-/// Burst requests beyond what one worker and its full wait queue hold, which wait for a place.
-const WAITING_JOBS: usize = 2;
+/// Burst requests beyond the one the hub's bulk worker runs, which wait for that worker.
+const WAITING_JOBS: usize = 10;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// Twice the default bulk receive window, so an unread stream stops at its window with as much
 /// again left to send.
 const STREAM_BYTES: u64 = 2 * 1024 * 1024;
 /// The current serialized grant for this fixture's names, unit, decoded-size claim, empty row
-/// metadata, the captured acknowledgement timing group and one registrar.
-const HELD_RELAY_METADATA_BYTES: u64 = 248;
-/// How long one more shared management request waits for a stream on the saturated connection.
+/// metadata, original routed message position, captured acknowledgement timing group and one
+/// registrar.
+const HELD_RELAY_METADATA_BYTES: u64 = 232;
+/// How long one more shared management request waits for a stream on the saturated connection,
+/// and one more resource stream for a reserved stream, before its caller stops waiting.
 const SLOT_WAIT: Duration = Duration::from_millis(250);
 /// The interval between reads inside a condition wait: one simulation tick.
 const POLL: Duration = Duration::from_millis(1);
-/// How far a release may fall from its documented deadline: the observation interval on each side.
-const DEADLINE_SLACK: Duration = Duration::from_millis(2);
+/// How long the hub watches two unread streams on a live connection before their reader reads
+/// them: far longer than any per-stream timer could have held them.
+const STALLED_STREAM_HOLD: Duration = Duration::from_secs(30);
 
 /// A shared management operation the stalled peer accepts and never answers.
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -67,8 +68,6 @@ impl InterconnectRequest for StalledOperation {
 
     const NAME: &'static str = "simulation_stalled_operation";
     const CLASS: PoolClass = PoolClass::Management;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Transfer;
 }
 
 /// A shared management operation answered at once.
@@ -85,8 +84,6 @@ impl InterconnectRequest for ManagementProbe {
 
     const NAME: &'static str = "simulation_management_probe";
     const CLASS: PoolClass = PoolClass::Management;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Coordination;
 }
 
 /// A management operation on the reserved relay-cancellation streams.
@@ -102,8 +99,6 @@ impl InterconnectRequest for CancellationProbe {
     const NAME: &'static str = "simulation_cancellation_probe";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Cancellation;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Coordination;
 }
 
 /// A management operation on the reserved discovery streams gossip uses.
@@ -119,8 +114,6 @@ impl InterconnectRequest for DiscoveryProbe {
     const NAME: &'static str = "simulation_discovery_probe";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Discovery;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Coordination;
 }
 
 /// A typed request on the bulk pool, encoded and decoded by the bulk CPU class.
@@ -135,8 +128,25 @@ impl InterconnectRequest for BulkProbe {
 
     const NAME: &'static str = "simulation_bulk_probe";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Request;
+}
+
+/// One follower append in the transport's consensus replication subquota.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct AppendProbe {
+    last_index: u64,
+}
+
+#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq)]
+struct AppendReceipt {
+    last_index: u64,
+}
+
+impl InterconnectRequest for AppendProbe {
+    type Response = AppendReceipt;
+
+    const NAME: &'static str = "simulation_consensus_append";
+    const CLASS: PoolClass = PoolClass::Replication;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Append;
 }
 
 /// A flow-controlled resource stream the hub produces in charged chunks.
@@ -146,29 +156,22 @@ struct ResourceStream;
 impl InterconnectStreamRequest for ResourceStream {
     const NAME: &'static str = "simulation_resource_stream";
     const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
-    const DEADLINE: nervix_interconnect::RequestDeadline =
-        nervix_interconnect::RequestDeadline::Coordination;
 }
 
-/// Worker counts fixed independently of the machine, so every replay admits the same jobs.
-fn executor(pending_jobs: usize) -> Executor {
+/// Worker and permit counts fixed independently of the machine, so every replay admits the same
+/// jobs.
+fn executor() -> Executor {
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: NonZeroUsize::MIN,
-            credentials_cpu: NonZeroUsize::MIN,
             data_cpu: NonZeroUsize::MIN,
-            extension_cpu: NonZeroUsize::MIN,
             bulk_cpu: NonZeroUsize::MIN,
-            consensus_storage: NonZeroUsize::MIN,
-            filesystem_storage: NonZeroUsize::MIN,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(
-                NonZeroUsize::MIN,
-            ))
-            .expect("one worker fits the primitive permit bound"),
-            pending_jobs: nervix_execution::PendingJobCounts::uniform(
-                NonZeroUsize::new(pending_jobs).assured("fixture queues are nonzero"),
-            ),
         },
+        permits: CpuPermitCounts {
+            data_path: NonZeroUsize::MIN,
+            password: NonZeroUsize::MIN,
+        },
+        connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
     })
     .assured("the fixture keeps the default budgets and operation limits")
@@ -222,31 +225,18 @@ async fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
 #[derive(Debug, Clone, Copy)]
 struct HostBounds {
     peers: usize,
-    pending_jobs: usize,
 }
 
 impl HostBounds {
-    /// The documented node-wide admissions of one direction at the standard node capacity.
-    fn admissions(subquota: RequestSubquota) -> usize {
-        match subquota {
-            RequestSubquota::Shared => TransportOptions::default().incoming_queue_capacity,
-            RequestSubquota::Liveness => {
-                nervix_interconnect::TransportSettings::default().health_probes()
-            }
-            RequestSubquota::Cancellation | RequestSubquota::Terminal => {
-                TransportOptions::default().completion_request_quota
-            }
-            RequestSubquota::Append
-            | RequestSubquota::Resource
-            | RequestSubquota::Snapshot
-            | RequestSubquota::Discovery
-            | RequestSubquota::Progress
-            | RequestSubquota::Admission => TransportOptions::default().request_quota,
-        }
+    /// The documented node-wide admissions of the shared queue in one direction: the incoming
+    /// queue. A request of a reserved kind waits for a stream slot of its kind instead, which the
+    /// lease bound below covers.
+    fn shared_admissions() -> usize {
+        TransportOptions::default().incoming_queue_capacity
     }
 
-    /// No pool, stream partition, admission quota, worker queue or memory budget exceeds its
-    /// configured bound.
+    /// No pool, stream partition, shared admission queue or memory budget exceeds its configured
+    /// bound, and no worker class runs more jobs than it has workers.
     fn check(self, host: &str, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self
@@ -272,31 +262,22 @@ impl HostBounds {
             );
         }
         for direction in [ConnectionDirection::Outbound, ConnectionDirection::Inbound] {
-            for subquota in RequestSubquota::iter() {
-                let pending = observation.pending(direction, subquota);
-                assert!(
-                    pending <= Self::admissions(subquota),
-                    "{host} admitted {pending} {direction:?} {subquota:?} requests: \
-                     {observation:?}"
-                );
-            }
+            let pending = observation.pending(direction, RequestSubquota::Shared);
+            assert!(
+                pending <= Self::shared_admissions(),
+                "{host} admitted {pending} {direction:?} shared requests: {observation:?}"
+            );
         }
         let executor = &observation.executor;
-        for workers in [
-            executor.control_cpu,
-            executor.credentials_cpu,
-            executor.data_cpu,
-            executor.extension_cpu,
-            executor.bulk_cpu,
-            executor.consensus_storage,
-            executor.filesystem_storage,
-        ] {
+        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
             assert!(
                 workers.running <= workers.workers,
                 "{host}: {observation:?}"
             );
+        }
+        for (_, permits) in executor.semaphores() {
             assert!(
-                workers.pending <= self.pending_jobs,
+                permits.running <= permits.permits,
                 "{host}: {observation:?}"
             );
         }
@@ -365,7 +346,7 @@ impl Observation {
         self.transport.counters.bulk_bytes[PoolClass::Bulk.index()][TransferDirection::Sent.index()]
     }
 
-    /// Nothing is leased, admitted, queued, running or charged.
+    /// Nothing is leased, admitted, waiting, running or charged.
     fn assert_released(&self, host: &str) {
         assert!(
             self.transport
@@ -385,15 +366,13 @@ impl Observation {
         assert_eq!(self.transport.relay_attempts, 0, "{host}: {self:?}");
         assert_eq!(self.transport.relay_grants, 0, "{host}: {self:?}");
         let executor = &self.executor;
-        for workers in [
-            executor.control_cpu,
-            executor.credentials_cpu,
-            executor.data_cpu,
-            executor.extension_cpu,
-            executor.bulk_cpu,
-        ] {
+        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
             assert_eq!(workers.running, 0, "{host}: {self:?}");
-            assert_eq!(workers.pending, 0, "{host}: {self:?}");
+            assert_eq!(workers.waiting, 0, "{host}: {self:?}");
+        }
+        for (_, permits) in executor.semaphores() {
+            assert_eq!(permits.running, 0, "{host}: {self:?}");
+            assert_eq!(permits.waiting, 0, "{host}: {self:?}");
         }
         for budget in [
             executor.management_memory,
@@ -490,10 +469,7 @@ struct PeerHost {
 }
 
 impl PeerHost {
-    const BOUNDS: HostBounds = HostBounds {
-        peers: 1,
-        pending_jobs: 1024,
-    };
+    const BOUNDS: HostBounds = HostBounds { peers: 1 };
 
     async fn serve(mut self, mut commands: mpsc::Receiver<PeerCommand>) -> Result<(), io::Error> {
         while let Some(command) = commands.recv().await {
@@ -579,6 +555,12 @@ impl PeerHost {
             .assured("the hub answers shared management work");
         assert_eq!(probe.peer, *self.transport.node_id());
         assert_liveness(&self.transport, &self.hub).await;
+        let append = self
+            .transport
+            .request(&self.hub, AppendProbe { last_index: 2 })
+            .await
+            .assured("the hub answers replication while its connector permit is occupied");
+        assert_eq!(append.last_index, 2);
         let batch = self
             .transport
             .request(&self.hub, BatchRequest { ipc: arrow_batch() })
@@ -623,7 +605,7 @@ impl PeerHost {
         self.observe();
         self.trace.record(
             self.name,
-            format!("management, liveness, commands and relay {delivery:?} completed"),
+            format!("management, liveness, replication, commands and relay {delivery:?} completed"),
         );
     }
 
@@ -693,7 +675,13 @@ impl PeerHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_stream(&self.hub, ResourceStream)
+            .request_stream_by(
+                &self.hub,
+                ResourceStream,
+                nervix_interconnect::ExchangeDeadline::Caller(
+                    nervix_primitives::time::Instant::now() + SLOT_WAIT,
+                ),
+            )
             .await
         {
             Ok(_) => panic!("both reserved resource streams are leased"),
@@ -702,6 +690,16 @@ impl PeerHost {
         assert!(
             matches!(error.current_context(), RequestError::Stream { .. }),
             "{error:?}"
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<TransportError>(),
+                Some(TransportError::DeadlinePassed {
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
+                    ..
+                })
+            ),
+            "the third stream ends at its caller's deadline: {error:?}"
         );
         let waited = turmoil::elapsed()
             .checked_sub(started)
@@ -731,8 +729,10 @@ impl PeerHost {
                             .checked_add(length)
                             .assured("streams are bounded by their declared length");
                     }
-                    Ok(None) => panic!("a stream the hub reset cannot complete"),
-                    Err(_) => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        panic!("a held stream on a live connection completes: {error:?}")
+                    }
                 }
             }
         }
@@ -746,7 +746,9 @@ impl PeerHost {
         assert_eq!(observation.executor.bulk_window_memory.reserved_bytes, 0);
         self.trace.record(
             self.name,
-            format!("unread streams ended after {received} bytes; leases and windows returned"),
+            format!(
+                "held streams read to their end, {received} bytes; leases and windows returned"
+            ),
         );
         received
     }
@@ -783,11 +785,13 @@ impl PeerHost {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,
             delivery,
-            kind: RelayPayloadKind::Routed,
+            route: nervix_interconnect::RelayPayloadRoute::Routed(
+                nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+            ),
             domain: DomainName::parse("simulated").assured("fixture domain is valid"),
             relay: RelayName::parse("records").assured("fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unbranched,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc,
             metadata: Vec::new(),
             acks: Vec::new(),
@@ -797,7 +801,7 @@ impl PeerHost {
 
     async fn shut_down(&mut self) -> Duration {
         let started = turmoil::elapsed();
-        self.transport.shutdown().await;
+        self.transport.shutdown(super::teardown_ceiling()).await;
         let took = turmoil::elapsed()
             .checked_sub(started)
             .assured("simulated time does not run backwards");
@@ -907,10 +911,7 @@ struct HubHost {
 }
 
 impl HubHost {
-    const BOUNDS: HostBounds = HostBounds {
-        peers: 2,
-        pending_jobs: HUB_PENDING_JOBS,
-    };
+    const BOUNDS: HostBounds = HostBounds { peers: 2 };
 
     async fn run(mut self) -> Result<(), io::Error> {
         self.connect().await;
@@ -1039,14 +1040,26 @@ impl HubHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_with_timeout(&self.stalled.node, StalledOperation, SLOT_WAIT)
+            .request_by(
+                &self.stalled.node,
+                StalledOperation,
+                nervix_interconnect::ExchangeDeadline::Caller(
+                    nervix_primitives::time::Instant::now() + SLOT_WAIT,
+                ),
+            )
             .await
         {
             Ok(_) => panic!("the stalled peer never answers"),
             Err(error) => error,
         };
         assert!(
-            matches!(error.current_context(), RequestError::Timeout { timeout, .. } if *timeout == SLOT_WAIT),
+            matches!(
+                error.current_context(),
+                RequestError::DeadlinePassed {
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
+                    ..
+                }
+            ),
             "{error:?}"
         );
         let waited = Self::since(started);
@@ -1106,16 +1119,16 @@ impl HubHost {
             .record(HUB, "the healthy peer's pools served the hub and the peer");
     }
 
-    /// One burst fills the bulk worker's wait queue. The burst beyond it waits for a place, each
-    /// request holding only its own charge, while a control job in the same pass starts at once;
-    /// every request of the burst is answered once the class drains.
+    /// One burst finds the bulk worker busy with the first of its requests, and the rest wait for
+    /// that worker, each holding only its own charge, while a control job in the same pass starts
+    /// at once; every request of the burst is answered once the class drains.
     async fn saturate_bulk_execution(&mut self) {
         let before = self.observe();
         let mut single = Box::pin(self.transport.request(&self.healthy.node, BulkProbe));
         assert!(poll_once(single.as_mut()).await.is_pending());
         let one = self.observe();
         assert_eq!(one.executor.bulk_cpu.running, 1);
-        assert_eq!(one.executor.bulk_cpu.pending, 0);
+        assert_eq!(one.executor.bulk_cpu.waiting, 0);
         let charge = one
             .executor
             .bulk_memory
@@ -1127,12 +1140,7 @@ impl HubHost {
             .await
             .assured("an uncontended bulk request completes");
 
-        let admitted = HUB_PENDING_JOBS
-            .checked_add(1)
-            .assured("one worker beside the queue");
-        let burst_size = admitted
-            .checked_add(WAITING_JOBS)
-            .assured("the burst is small");
+        let burst_size = WAITING_JOBS.checked_add(1).assured("the burst is small");
         let requests =
             (0..burst_size).map(|_| self.transport.request(&self.healthy.node, BulkProbe));
         let mut burst = Box::pin(join_all(requests));
@@ -1142,10 +1150,9 @@ impl HubHost {
         let saturated = self.observe();
         let bulk = saturated.executor.bulk_cpu;
         assert_eq!(bulk.running, 1, "{saturated:?}");
-        assert_eq!(bulk.pending, HUB_PENDING_JOBS, "{saturated:?}");
         assert_eq!(
             bulk.waiting, WAITING_JOBS,
-            "the burst beyond the full queue waits for a place: {saturated:?}"
+            "the burst beyond the running request waits for the worker: {saturated:?}"
         );
         let burst_charge = charge
             .checked_mul(u64::try_from(burst_size).assured("the burst is small"))
@@ -1155,13 +1162,10 @@ impl HubHost {
             "each request of the burst holds only its own charge: {saturated:?}"
         );
         assert_eq!(saturated.executor.control_cpu.running, 1, "{saturated:?}");
-        assert_eq!(saturated.executor.control_cpu.pending, 0, "{saturated:?}");
+        assert_eq!(saturated.executor.control_cpu.waiting, 0, "{saturated:?}");
         self.trace.record(
             HUB,
-            format!(
-                "bulk worker busy with {HUB_PENDING_JOBS} queued and {WAITING_JOBS} waiting; \
-                 control job started"
-            ),
+            format!("bulk worker busy with {WAITING_JOBS} waiting; control job started"),
         );
 
         let (results, liveness) = tokio::join!(burst, control);
@@ -1170,7 +1174,8 @@ impl HubHost {
         for (index, result) in results.iter().enumerate() {
             if let Err(error) = result {
                 panic!(
-                    "bulk request {index} of the burst is answered once a place frees: {error:?}"
+                    "bulk request {index} of the burst is answered once the worker frees: \
+                     {error:?}"
                 );
             }
         }
@@ -1178,7 +1183,6 @@ impl HubHost {
         self.wait_until("the bulk class drained", |observation| {
             let bulk = observation.executor.bulk_cpu;
             bulk.running == 0
-                && bulk.pending == 0
                 && bulk.waiting == 0
                 && observation.executor.bulk_memory.reserved_bytes == bulk_before
         })
@@ -1187,9 +1191,11 @@ impl HubHost {
             .record(HUB, format!("{burst_size} bulk requests answered; drained"));
     }
 
-    /// The stalled peer opens resource streams and never reads them. HTTP/2 flow control stops
-    /// the hub after one bulk receive window each, the progress deadline returns their admissions
-    /// and memory, and the healthy peer's stream is unaffected throughout.
+    /// The stalled peer opens resource streams and reads nothing of them for a long time. HTTP/2
+    /// flow control stops the hub after one bulk receive window each, and the streams keep their
+    /// admissions and the chunks their windows refused for as long as their live reader holds them
+    /// back. The healthy peer's stream is unaffected throughout, and the stalled streams complete
+    /// once their reader reads them.
     async fn stall_bulk_flow_control(&mut self) {
         let options = TransportOptions::default();
         let window = options
@@ -1215,8 +1221,8 @@ impl HubHost {
         };
 
         // The hub is read every tick from before each stream opens, so the moment its window runs
-        // out, and with it the start of the progress deadline, is observed within one tick.
-        let ((), (_, first_stalled_at)) = tokio::join!(
+        // out is observed within one tick.
+        let ((), _) = tokio::join!(
             self.stalled.call(PeerCommand::StallStream),
             self.wait_until_at(
                 "the first unread stream to fill its window",
@@ -1261,7 +1267,7 @@ impl HubHost {
             "the hub holds the chunk the window refused: {first:?}"
         );
 
-        let ((), (_, second_stalled_at)) = tokio::join!(
+        let ((), _) = tokio::join!(
             self.stalled.call(PeerCommand::StallStream),
             self.wait_until_at(
                 "the second unread stream to fill its window",
@@ -1290,10 +1296,7 @@ impl HubHost {
         );
 
         let waited = self.stalled.call(PeerCommand::OverflowResourceSlots).await;
-        assert!(
-            waited >= ResourceStream::DEADLINE.declared_default(),
-            "{waited:?}"
-        );
+        assert!(waited >= SLOT_WAIT, "{waited:?}");
         let read = self.healthy.call(PeerCommand::ReadStream).await;
         assert_eq!(read, STREAM_BYTES);
         let during = self.observe();
@@ -1313,44 +1316,43 @@ impl HubHost {
             "the healthy peer read a whole stream while both stalled streams were held",
         );
 
+        // A reader on a live connection that reads nothing holds its streams back, however long
+        // it reads nothing: each keeps its admission and the chunk its window refused.
+        nervix_primitives::time::sleep(STALLED_STREAM_HOLD).await;
+        let held = self.observe();
+        assert_eq!(
+            held.pending(ConnectionDirection::Inbound, RequestSubquota::Resource),
+            2,
+            "a stalled stream ended on a live connection: {held:?}"
+        );
+        assert_eq!(
+            held.executor.bulk_memory.reserved_bytes, both_streams,
+            "a stalled stream returned its memory on a live connection: {held:?}"
+        );
+        self.trace.record(
+            HUB,
+            format!("both stalled streams stay held after {STALLED_STREAM_HOLD:?}"),
+        );
+
+        let received = self.stalled.call(PeerCommand::ReleaseStreams).await;
+        assert_eq!(
+            received,
+            STREAM_BYTES
+                .checked_mul(2)
+                .assured("two fixture streams are small"),
+            "the stalled peer receives both whole streams once it reads them"
+        );
         self.wait_until(
-            "the first stalled stream's progress deadline",
-            |observation| {
-                observation.pending(ConnectionDirection::Inbound, RequestSubquota::Resource) < 2
-            },
-        )
-        .await;
-        let first_held = Self::since(first_stalled_at);
-        self.wait_until(
-            "the second stalled stream's progress deadline",
+            "both read streams to return their admission and memory",
             |observation| {
                 observation.pending(ConnectionDirection::Inbound, RequestSubquota::Resource) == 0
                     && observation.executor.bulk_memory.reserved_bytes == bulk_before
             },
         )
         .await;
-        let second_held = Self::since(second_stalled_at);
-        for held in [first_held, second_held] {
-            assert!(
-                held.abs_diff(options.progress_timeout) <= DEADLINE_SLACK,
-                "a stalled stream returned its admission after {held:?}"
-            );
-        }
         self.trace.record(
             HUB,
-            format!(
-                "stalled streams released their admission and memory at the {:?} progress deadline",
-                options.progress_timeout
-            ),
-        );
-
-        let received = self.stalled.call(PeerCommand::ReleaseStreams).await;
-        assert_eq!(
-            received,
-            window
-                .checked_mul(2)
-                .assured("two stream windows are small"),
-            "the stalled peer receives exactly what its windows let through before the resets"
+            "the read streams completed and returned their admissions and memory",
         );
     }
 
@@ -1445,6 +1447,15 @@ impl HubHost {
     async fn hold_stalled_link(&mut self) {
         turmoil::hold(HUB, STALLED);
         self.trace.record(HUB, "link to the stalled peer held");
+        // Beside the shared streams the stalled peer's operations hold, a progress report the hub
+        // sent that peer while it held the peer's relay can still wait for its answer: a report
+        // waits for as long as its peer lives, and the stalled peer never drains what it receives.
+        // Whatever else the hub holds, the expired probe gives back exactly its own stream.
+        let held = self.observe().leased(PoolClass::Management);
+        assert!(
+            held >= MANAGEMENT_SHARED_STREAMS,
+            "the stalled peer's operations hold every shared management stream: {held}"
+        );
         assert_liveness_timeout(&self.transport, &self.stalled.node).await;
         let expired = self.observe();
         assert_eq!(
@@ -1453,7 +1464,8 @@ impl HubHost {
         );
         assert_eq!(
             expired.leased(PoolClass::Management),
-            MANAGEMENT_SHARED_STREAMS
+            held,
+            "the expired probe gave back its stream: {expired:?}"
         );
         self.exchange_with_healthy().await;
         self.trace.record(
@@ -1562,8 +1574,11 @@ impl HubHost {
     async fn finish(&mut self) {
         self.exchange_with_healthy().await;
         let took = self.healthy.call(PeerCommand::Shutdown).await;
-        assert!(took < TransportOptions::default().shutdown_drain_timeout);
-        self.transport.shutdown().await;
+        assert!(
+            took < HOST_DEADLINE,
+            "the healthy peer's teardown ended without its ceiling forcing it: {took:?}"
+        );
+        self.transport.shutdown(super::teardown_ceiling()).await;
         while self.ingress.incoming.try_recv().is_ok() {
             nervix_primitives::task::consume_budget().await;
         }
@@ -1598,7 +1613,7 @@ struct PeerPlan {
 
 impl PeerPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let executor = executor(PeerHost::BOUNDS.pending_jobs);
+        let executor = executor();
         let (transport, incoming) =
             bind_host(self.name, self.credentials, self.seed, executor.clone()).await;
         transport
@@ -1673,9 +1688,29 @@ struct HubPlan {
 
 impl HubPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let executor = executor(HUB_PENDING_JOBS);
+        let executor = executor();
         let (transport, incoming) =
             bind_host(HUB, self.credentials, self.seed, executor.clone()).await;
+        let stalled_connector = executor.connector_blocking_permit().await;
+        let lane = executor.ordered_consensus_io();
+        let append_executor = executor.clone();
+        transport
+            .register_handler::<AppendProbe, _, _>(move |_, append| {
+                let io = lane.clone();
+                let executor = append_executor.clone();
+                async move {
+                    assert_eq!(executor.connector_blocking().available, 0);
+                    io.run(
+                        executor.charge_nothing(MemoryClass::Commands),
+                        move |_, _| AppendReceipt {
+                            last_index: append.last_index,
+                        },
+                    )
+                    .await
+                    .assured("the ordered I/O lane runs during the stalled connector call")
+                }
+            })
+            .assured("each handler is registered once per transport");
         transport
             .register_handler::<LivenessRequest, _, _>(|context, _| async move {
                 LivenessResponse {
@@ -1738,7 +1773,9 @@ impl HubPlan {
             handlers: self.handlers,
             held: Vec::new(),
         };
-        hub.run().await
+        let outcome = hub.run().await;
+        drop(stalled_connector);
+        outcome
     }
 }
 
@@ -1861,8 +1898,9 @@ fn stalled_peer_cannot_consume_unrelated_capacity_or_leak_reservations() {
     let scenario = Scenario {
         name: "stalled peer isolation",
         fault_plan: "one peer accepts shared management work and never answers while another \
-                     keeps exchanging every traffic class with the hub; the hub then holds the \
-                     stalled link, lets that peer depart and tears it down",
+                     keeps exchanging every traffic class with the hub, whose connector admission \
+                     is occupied; the hub then holds the stalled link and tears down the departed \
+                     peer",
         seeds: &[91, 92, 93],
     };
     scenario.check(isolation_config, stalled_peer_plan);

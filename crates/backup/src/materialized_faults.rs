@@ -66,13 +66,13 @@ impl Case {
             .iter()
             .find_map(|state| match state {
                 State::Materialized(value)
-                    if value.descriptor.entity.as_str() == "unbranched_materialized" =>
+                    if value.descriptor.entity.as_str() == "unparametrized_materialized" =>
                 {
                     Some(value)
                 }
                 _ => None,
             })
-            .assured("a stateful case has one unbranched materialized row");
+            .assured("a stateful case has one unparametrized materialized row");
         let descriptor = &value.descriptor;
         let path = SectionPath::materialized_descriptor(
             &descriptor.domain,

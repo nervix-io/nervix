@@ -19,10 +19,12 @@
 use std::collections::BTreeMap;
 
 use nervix_consensus::{ClusterIdentity, GossipNode, Observer};
+use nervix_execution::CpuSemaphore;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CudaProviderRegistration, Detected, GpuInventory,
-    NodeCapabilityRecord, NodePrerequisites, NodeProperties, NodeTags, OnnxRuntimeDetection,
-    PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _, timing_text,
+    NodeCapabilityRecord, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
+    OnnxRuntimeDetection, PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _,
+    timing_text,
 };
 
 use crate::cluster;
@@ -44,12 +46,14 @@ pub(in crate::application) async fn describe_cluster(
         },
         None => None,
     };
+    let committed = consensus.committed_node_observations();
     let description = ClusterDescription {
         identity: consensus.cluster_identity(),
         leader,
         leader_record,
         nodes,
-        records: consensus.node_records(),
+        losses: committed.losses,
+        records: committed.records,
     };
     let mut lines = description.lines();
     for (peer, record) in interconnect.peer_capability_records() {
@@ -73,13 +77,22 @@ impl LocalExecutionDescription<'_> {
         let runtime = self.runtime;
         let mut lines = Vec::new();
         lines.push("local execution capacity:".to_string());
-        let snapshot = runtime.executor().snapshot();
+        let executor = runtime.executor();
+        let blocking = executor.blocking_capacity();
+        let snapshot = executor.snapshot();
+        lines.push(format!(
+            "  blocking execution: threads={} connector_permits={} data_path_permits={} \
+             password_permits={}",
+            blocking.threads(),
+            blocking.connector_permits().value(),
+            snapshot.semaphore(CpuSemaphore::DataPath).permits,
+            snapshot.semaphore(CpuSemaphore::Password).permits,
+        ));
         for (class, workers) in snapshot.worker_classes() {
             lines.push(format!(
-                "  execution workers: class={} workers={} pending_jobs={}",
+                "  execution workers: class={} workers={}",
                 class.as_str(),
-                workers.workers,
-                workers.queue_capacity
+                workers.workers
             ));
         }
         for (class, memory) in snapshot.memory_classes() {
@@ -109,6 +122,7 @@ struct ClusterDescription {
     leader: Option<ClusterNodeName>,
     leader_record: Option<NodePrerequisites>,
     nodes: BTreeMap<ClusterNodeName, GossipNode>,
+    losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
 }
 
@@ -138,6 +152,7 @@ impl ClusterDescription {
                     "  incarnation: {}",
                     committed.record.identity().incarnation()
                 ));
+                lines.extend(self.losses.get(node_id).map(loss_line));
                 lines.push(capability_line(&committed.record.claim));
                 lines.push(interconnect_line(&committed.record.claim));
                 lines.extend(infrastructure_lines(&committed.record.claim));
@@ -197,6 +212,7 @@ impl ClusterDescription {
             lines.push(format!("node: {node_id}"));
         }
         lines.push(format!("  incarnation: {}", node.incarnation));
+        lines.extend(self.losses.get(node_id).map(loss_line));
         let committed = self.records.get(node_id);
         match committed {
             Some(committed) if committed.record.identity().incarnation() == node.incarnation => {
@@ -276,6 +292,16 @@ fn bounds_line(bounds: PeerReceiveBounds) -> String {
         bounds.relay_decoded_bytes,
         bounds.bulk_chunk_bytes,
         bounds.bulk_window_bytes
+    )
+}
+
+/// The verdict that a node's run is lost: the run, since when, and the leader term that recorded it.
+pub(super) fn loss_line(loss: &NodeLoss) -> String {
+    format!(
+        "  lost: incarnation {} since {} (leader term {})",
+        loss.incarnation,
+        loss.since.to_rfc3339(),
+        loss.term
     )
 }
 
@@ -496,21 +522,13 @@ fn detected_line(detected: Detected<&PropertyText>) -> String {
 fn interconnect_line(record: &NodeCapabilityRecord) -> String {
     let capacity = record.capabilities.interconnect;
     format!(
-        "  interconnect: max-peers={} request-quota={} health-probes={} max-connections={} \
-         handshakes={} queue={} completion={} stream-window={} connection-window={} setup={} \
-         request={} progress={} backoff={} max-backoff={} jitter-permille={}",
-        capacity.max_peers,
-        capacity.request_quota,
-        capacity.health_probes,
-        capacity.max_connections,
+        "  interconnect: handshakes={} queue={} stream-window={} connection-window={} setup={} \
+         backoff={} max-backoff={} jitter-permille={}",
         capacity.concurrent_handshakes,
         capacity.incoming_queue_capacity,
-        capacity.completion_quota,
         capacity.stream_window_bytes,
         capacity.connection_window_bytes,
         timing_text(capacity.connection_setup_timeout),
-        timing_text(capacity.request_timeout),
-        timing_text(capacity.progress_timeout),
         timing_text(capacity.reconnect_backoff),
         timing_text(capacity.max_reconnect_backoff),
         capacity.reconnect_jitter_permille
@@ -664,6 +682,7 @@ mod tests {
     fn a_node_whose_timing_differs_from_the_leader_is_marked_with_both_values() {
         let description = ClusterDescription {
             records: BTreeMap::new(),
+            losses: BTreeMap::new(),
             identity: None,
             leader: Some(name("node-1")),
             leader_record: Some(record(250)),
@@ -690,6 +709,7 @@ mod tests {
     fn without_a_leader_record_no_drift_is_claimed() {
         let description = ClusterDescription {
             records: BTreeMap::new(),
+            losses: BTreeMap::new(),
             identity: None,
             leader: None,
             leader_record: None,
@@ -708,6 +728,7 @@ mod tests {
     fn matching_timings_report_no_drift() {
         let description = ClusterDescription {
             records: BTreeMap::new(),
+            losses: BTreeMap::new(),
             identity: None,
             leader: Some(name("node-1")),
             leader_record: Some(record(250)),
@@ -739,6 +760,74 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn a_recorded_loss_is_described_with_its_run_and_since_when_listed_or_departed() {
+        use nervix_arbitrary::{Arbitrary, Domain};
+        use nervix_models::{ClusterNodeIdentity, Timestamp};
+
+        let record = |node: &str, incarnation| {
+            let mut committed = Arbitrary::new(&[], Domain::Vocabulary).committed_node_record();
+            committed.record.claim.identity =
+                ClusterNodeIdentity::new(name(node), ClusterNodeIncarnation::new(incarnation));
+            (name(node), committed)
+        };
+        let loss = |incarnation| NodeLoss {
+            incarnation: ClusterNodeIncarnation::new(incarnation),
+            since: Timestamp::from_unix_nanos(1_790_000_000_500_000_000),
+            term: 5,
+        };
+        let description = ClusterDescription {
+            identity: None,
+            leader: None,
+            leader_record: None,
+            nodes: BTreeMap::from([
+                (name("node-1"), node("node-1", 1, None)),
+                (name("node-2"), node("node-2", 2, None)),
+            ]),
+            losses: BTreeMap::from([(name("node-2"), loss(2)), (name("node-3"), loss(3))]),
+            records: BTreeMap::from([
+                record("node-1", 1),
+                record("node-2", 2),
+                record("node-3", 3),
+            ]),
+        };
+        let lines = description.lines();
+        let line_after = |header: &str| {
+            let at = lines
+                .iter()
+                .position(|line| line == header)
+                .expect("the node is described");
+            let incarnation_line = at.checked_add(1).expect("a short description");
+            lines
+                .get(
+                    incarnation_line
+                        .checked_add(1)
+                        .expect("a short description"),
+                )
+                .cloned()
+        };
+        assert_eq!(
+            line_after("node: node-2"),
+            Some(
+                "  lost: incarnation 2 since 2026-09-21T14:13:20.500Z (leader term 5)".to_string()
+            )
+        );
+        assert_eq!(
+            line_after("node: node-3 (departed)"),
+            Some(
+                "  lost: incarnation 3 since 2026-09-21T14:13:20.500Z (leader term 5)".to_string()
+            )
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  lost: "))
+                .count(),
+            2,
+            "a node without a verdict shows none"
+        );
     }
 
     #[test]
@@ -826,6 +915,7 @@ mod tests {
                 (name("node-2"), node("node-2", 2, None)),
                 (name("node-3"), node("node-3", 3, None)),
             ]),
+            losses: BTreeMap::new(),
             records: [first.clone(), second.clone(), stale, departed.clone()]
                 .into_iter()
                 .map(|claim| (claim.identity.node_id().clone(), committed(claim, 7, "")))
@@ -978,6 +1068,7 @@ mod tests {
                 (name("node-2"), node("node-2", 5, Some(record(250)))),
                 (name("node-3"), node("node-3", 6, None)),
             ]),
+            losses: BTreeMap::new(),
             records: BTreeMap::from([
                 (name("node-1"), committed(claim("node-1", 1), 3, "")),
                 (name("node-2"), gpu_node),

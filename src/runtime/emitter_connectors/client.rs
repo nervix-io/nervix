@@ -1,8 +1,9 @@
-//! Client emitter composition from its typed start plan.
+//! Client consumer emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Client connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Opening the server-owned client consumer, which application sessions read.
+//! - **Depends on.** The composition path, the host's client emitter endpoint and the decided start
+//!   plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,21 +11,25 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::*;
+use async_trait::async_trait;
 
-impl EmitterConnectorStarter {
-    pub(super) fn client(
-        connector: &ClientConsumerEmitterPlan,
-        context: &EmitterConnectorContext,
-        output_schema: &Arc<CompiledSchema>,
-        plan: &EmitterStartPlan,
+use super::{
+    super::*,
+    composition::{ComposedEmitter, EmitterUnit},
+};
+
+#[async_trait]
+impl ComposedEmitter for ClientConsumerEmitterPlan {
+    async fn open(
+        &self,
+        unit: &EmitterUnit<'_>,
     ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Box::new(ClientConsumerConnector::new(
-            context,
-            connector,
-            output_schema.clone(),
-            plan.retry_policy,
-        ));
-        Ok(opened)
+        Ok(Box::new(ClientConsumerConnector::new(
+            unit.context,
+            self,
+            unit.output_schema.clone(),
+            unit.plan.retry_policy,
+            unit.plan.give_up_after,
+        )))
     }
 }

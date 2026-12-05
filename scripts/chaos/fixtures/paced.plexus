@@ -27,9 +27,9 @@ CREATE SCHEMA chaos_paced_branch_key (
   branch_name STRING
 );
 
-CREATE PARAMETRIZER chaos_paced_branch SCHEMA chaos_paced_branch_key TTL 5m MAX INSTANCES 16 EVICT LRU;
+CREATE PARAMETRIZER chaos_paced_branch SCHEMA chaos_paced_branch_key TTL 5m MAX BRANCHES 16 EVICT LRU;
 
-CREATE RELAY chaos_paced_records SCHEMA chaos_paced_record BRANCHED BY chaos_paced_branch CAPACITY 1;
+CREATE RELAY chaos_paced_records SCHEMA chaos_paced_record PARAMETRIZED BY chaos_paced_branch CAPACITY 1;
 
 CREATE KAFKA CLIENT chaos_paced_kafka
   CONFIG {
@@ -43,9 +43,8 @@ CREATE KAFKA TOPIC INGESTOR chaos_paced_ingestor
   TO chaos_paced_records
     INHERIT ALL
     SET received_at = now()
-    BRANCHED BY chaos_paced_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_paced_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_paced_window (
@@ -71,22 +70,21 @@ CREATE WIRE JSON CODEC chaos_paced_window_json
   TO SCHEMA chaos_paced_window
   ENCODE opened_at AS RFC3339, closed_at AS RFC3339;
 
-CREATE RELAY chaos_paced_windows SCHEMA chaos_paced_window BRANCHED BY chaos_paced_branch CAPACITY 1;
+CREATE RELAY chaos_paced_windows SCHEMA chaos_paced_window PARAMETRIZED BY chaos_paced_branch CAPACITY 1;
 
 CREATE WINDOW PROCESSOR chaos_paced_window_processor
   FROM chaos_paced_records
   DETACHED
   WIDTH 8s DURATION
   STEP 8s DURATION
-  BRANCHED BY chaos_paced_branch
+  PARAMETRIZED BY chaos_paced_branch
   TO chaos_paced_windows
     SET branch_name = first(input.branch_name),
         records = count(input.sequence),
         first_sequence = min(input.sequence),
         last_sequence = max(input.sequence),
         opened_at = min(input.received_at),
-        closed_at = now()
-    ON MESSAGE ERROR LOG;
+        closed_at = now();
 
 CREATE KAFKA TOPIC EMITTER chaos_paced_emitter
   FROM chaos_paced_windows
@@ -96,7 +94,6 @@ CREATE KAFKA TOPIC EMITTER chaos_paced_emitter
     ENCODE USING chaos_paced_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

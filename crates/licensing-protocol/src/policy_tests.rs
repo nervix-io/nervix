@@ -280,7 +280,7 @@ fn further_reductions_protect_only_new_amounts_and_keep_each_deadline() {
     .assured("first reduction");
     assert_eq!(first.len(), 1);
     assert_eq!(
-        first[0].affected[0]
+        quota_entries(&first[0])[0]
             .additional_allowance()
             .assured("first grant amount"),
         3
@@ -298,7 +298,7 @@ fn further_reductions_protect_only_new_amounts_and_keep_each_deadline() {
     )
     .assured("further reduction");
     assert_eq!(
-        second[0].affected[0]
+        quota_entries(&second[0])[0]
             .additional_allowance()
             .assured("only newly affected amount"),
         1
@@ -421,7 +421,7 @@ fn improvements_safe_reductions_expiry_and_deadline_overflow_are_explicit() {
     .assured("both affected quotas share one deadline")
     .pop()
     .assured("one quota transition");
-    assert_eq!(transition.affected.len(), 2);
+    assert_eq!(quota_entries(&transition).len(), 2);
     round_trip(&transition);
 }
 
@@ -458,7 +458,7 @@ fn tick_and_release_assess_a_reduction_without_inventing_a_conditions_revision()
         assert_eq!(transition.trigger, trigger);
         assert_eq!(transition.started_at, at(10));
         assert_eq!(transition.deadline, at(110));
-        assert_eq!(transition.affected[0].usage, 2);
+        assert_eq!(quota_entries(transition)[0].usage, 2);
     }
 }
 
@@ -536,4 +536,301 @@ fn organization_suspension_uses_free_usage_with_an_active_license() {
     assert_eq!(resolved.status(), DecisionStatus::Suspended);
     assert_eq!(resolved.values().usage, FREE_POLICY.usage());
     assert_eq!(resolved.values().operating, plan.operating);
+}
+
+/// Usage conditions with the free policy's quotas and the named capabilities enabled.
+fn enabling(names: &[&str]) -> UsageConditions {
+    let mut usage = usage(Quota::Unlimited, Quota::Unlimited);
+    for name in names {
+        usage.capabilities.insert(
+            (*name).to_owned(),
+            ConditionValue::Known(Capability::Enabled),
+        );
+    }
+    usage
+}
+
+fn assess(
+    previous: &UsageConditions,
+    target: &UsageConditions,
+    held: &[Transition],
+    usage: &UsageSnapshot,
+    change: ImpactContext,
+) -> Vec<Transition> {
+    assess_impact(
+        EffectiveUsage {
+            conditions: previous,
+            transitions: held,
+        },
+        ImpactTarget::Usage(target),
+        usage,
+        policy(),
+        change,
+        limits().bytes,
+    )
+    .assured("bounded fixture conditions have representable graces")
+}
+
+fn removed(names: &[&str]) -> AffectedConditions {
+    AffectedConditions::Capabilities(
+        names
+            .iter()
+            .map(|name| AffectedCapability {
+                condition: (*name).to_owned(),
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn removing_an_enabled_capability_whose_removal_affects_existing_use_keeps_it_for_its_grace() {
+    let previous = enabling(&[LICENSING_DUMMY, STORAGE_ENCRYPTION]);
+    let target = enabling(&[]);
+    let transitions = assess(&previous, &target, &[], &counts(0, 0), context(1, 2, 10));
+    assert_eq!(transitions.len(), 1);
+    let transition = &transitions[0];
+    assert_eq!(
+        transition.affected,
+        removed(&[STORAGE_ENCRYPTION]),
+        "licensing.dummy's removal affects no existing use, so it is not kept"
+    );
+    assert_eq!(transition.started_at, at(10));
+    assert_eq!(
+        transition.deadline,
+        at(60),
+        "the capability removal grace, not the quota reduction grace, sets the deadline"
+    );
+    assert_eq!(transition.reason, TransitionReason::PlanChanged);
+    round_trip(transition);
+    assert_eq!(
+        assess(&previous, &target, &[], &counts(0, 0), context(1, 2, 10)),
+        transitions,
+        "the same replicated inputs give the same transition and identity"
+    );
+    let mut zero = policy();
+    zero.capability_removal_grace_seconds = 0;
+    let immediate = assess_impact(
+        EffectiveUsage {
+            conditions: &previous,
+            transitions: &[],
+        },
+        ImpactTarget::Usage(&target),
+        &counts(0, 0),
+        zero,
+        context(1, 2, 10),
+        limits().bytes,
+    )
+    .assured("a zero grace is representable");
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(
+        immediate[0].deadline, immediate[0].started_at,
+        "a zero grace keeps nothing past its start"
+    );
+}
+
+#[test]
+fn a_change_that_reduces_a_quota_and_removes_a_capability_starts_one_transition_of_each_kind() {
+    let previous = enabling(&[STORAGE_ENCRYPTION]);
+    let target = usage(Quota::Bounded { value: 4 }, Quota::Unlimited);
+    let transitions = assess(&previous, &target, &[], &counts(7, 0), context(1, 2, 10));
+    assert_eq!(transitions.len(), 2);
+    let [quotas, capabilities] = &transitions[..] else {
+        panic!("one transition of each kind: {transitions:?}");
+    };
+    assert_eq!(quota_entries(quotas).len(), 1);
+    assert_eq!(quotas.deadline, at(110));
+    assert_eq!(capabilities.affected, removed(&[STORAGE_ENCRYPTION]));
+    assert_eq!(capabilities.deadline, at(60));
+    assert_eq!(quotas.started_at, capabilities.started_at);
+    assert_eq!(quotas.trigger, capabilities.trigger);
+    assert_ne!(
+        quotas.transition_id, capabilities.transition_id,
+        "each kind's transition has its own identity"
+    );
+    let with_both = EffectiveUsage {
+        conditions: &target,
+        transitions: &transitions,
+    }
+    .quota(FIXTURE_QUOTA, quotas.started_at)
+    .assured("the fixture quota resolves");
+    let with_the_quota_transition = EffectiveUsage {
+        conditions: &target,
+        transitions: std::slice::from_ref(quotas),
+    }
+    .quota(FIXTURE_QUOTA, quotas.started_at)
+    .assured("the fixture quota resolves");
+    assert_eq!(
+        with_both, with_the_quota_transition,
+        "a capability transition never changes a quota's effective allowance"
+    );
+    assert_eq!(with_both, Quota::Bounded { value: 7 });
+}
+
+#[test]
+fn only_a_capability_the_conditions_in_force_enable_and_the_target_takes_away_is_removed() {
+    let enabled = enabling(&[STORAGE_ENCRYPTION]);
+    let disabled = enabling(&[]);
+    let mut left_out = enabling(&[]);
+    left_out.capabilities.remove(STORAGE_ENCRYPTION);
+    assert!(
+        assess(&disabled, &disabled, &[], &counts(0, 0), context(1, 2, 0)).is_empty(),
+        "a capability already disabled, such as one under an earlier grace, is not removed again"
+    );
+    assert!(
+        assess(&enabled, &enabled, &[], &counts(0, 0), context(1, 2, 0)).is_empty(),
+        "a target that keeps the capability enabled removes nothing"
+    );
+    assert!(
+        assess(&disabled, &enabled, &[], &counts(0, 0), context(1, 2, 0)).is_empty(),
+        "enabling a capability is an improvement"
+    );
+    assert_eq!(
+        assess(&enabled, &left_out, &[], &counts(0, 0), context(1, 2, 0))[0].affected,
+        removed(&[STORAGE_ENCRYPTION]),
+        "a capability the target leaves out is disabled"
+    );
+    assert!(
+        assess(&enabled, &disabled, &[], &counts(0, 0), context(2, 2, 0)).is_empty(),
+        "a repeated decision revision changes no transition"
+    );
+    let expired = assess_impact(
+        EffectiveUsage {
+            conditions: &enabled,
+            transitions: &[],
+        },
+        ImpactTarget::Expired,
+        &counts(0, 0),
+        policy(),
+        context(1, 2, 0),
+        limits().bytes,
+    )
+    .assured("expiry assesses nothing");
+    assert!(
+        expired.is_empty(),
+        "an expired activation receives no grace"
+    );
+    for trigger in [
+        TransitionTrigger::Tick {
+            decision_id: id(71),
+        },
+        TransitionTrigger::Release { request_id: id(72) },
+    ] {
+        let mut change = context(7, 7, 10);
+        change.trigger = trigger.clone();
+        let transitions = assess(&enabled, &disabled, &[], &counts(0, 0), change);
+        assert_eq!(transitions.len(), 1, "missing transition for {trigger:?}");
+        assert_eq!(transitions[0].trigger, trigger);
+        assert_eq!(transitions[0].deadline, at(60));
+    }
+}
+
+#[test]
+fn a_transition_carries_its_kind_in_the_shape_of_its_entries() {
+    let quota = fixture_transition(TransitionTrigger::Decision {
+        decision_id: id(100),
+    });
+    assert_eq!(
+        serde_json::to_value(&quota.affected).assured("complete quota entries"),
+        serde_json::json!([{
+            "condition": FIXTURE_QUOTA,
+            "previous": {"kind": "unlimited"},
+            "target": {"kind": "bounded", "value": 3},
+            "usage": 7,
+        }]),
+        "a quota entry keeps its signed shape"
+    );
+    let capability = capability_transition(TransitionTrigger::Decision {
+        decision_id: id(100),
+    });
+    assert_eq!(
+        serde_json::to_value(&capability.affected).assured("complete capability entries"),
+        serde_json::json!([{"condition": STORAGE_ENCRYPTION}]),
+        "a removed capability names only its condition"
+    );
+    round_trip(&quota);
+    round_trip(&capability);
+    for refused in [
+        serde_json::json!([
+            {"condition": STORAGE_ENCRYPTION},
+            {
+                "condition": FIXTURE_QUOTA,
+                "previous": {"kind": "unlimited"},
+                "target": {"kind": "bounded", "value": 3},
+                "usage": 7,
+            },
+        ]),
+        serde_json::json!([{"condition": STORAGE_ENCRYPTION, "state": "disabled"}]),
+        serde_json::json!({"condition": STORAGE_ENCRYPTION}),
+    ] {
+        assert!(
+            serde_json::from_value::<AffectedConditions>(refused.clone()).is_err(),
+            "{refused} is not a list of entries of one kind"
+        );
+    }
+}
+
+#[test]
+fn committed_entries_keep_only_conditions_their_catalog_entry_protects() {
+    assert!(removed(&[STORAGE_ENCRYPTION]).check_entries().is_ok());
+    assert!(
+        quota_entries(&fixture_transition(TransitionTrigger::Tick {
+            decision_id: id(1)
+        }))
+        .iter()
+        .all(|entry| entry.additional_allowance().is_ok())
+    );
+    for (refused, why) in [
+        (removed(&[]), "a transition keeps at least one condition"),
+        (
+            AffectedConditions::Quotas(Vec::new()),
+            "a transition keeps at least one condition",
+        ),
+        (
+            removed(&[LICENSING_DUMMY]),
+            "licensing.dummy's removal affects no existing use",
+        ),
+        (
+            removed(&["storage.unreleased"]),
+            "a transition keeps no capability the catalog does not declare",
+        ),
+        (
+            removed(&[STORAGE_ENCRYPTION, STORAGE_ENCRYPTION]),
+            "a transition names a capability once",
+        ),
+    ] {
+        assert!(refused.check_entries().is_err(), "{why}");
+    }
+}
+
+#[test]
+fn the_catalog_declares_storage_encryption_a_capability_whose_removal_affects_existing_use() {
+    let definition =
+        Catalog::definition(STORAGE_ENCRYPTION).assured("the catalog declares storage.encryption");
+    assert_eq!(
+        definition.shape,
+        ConditionShape::Capability {
+            affects_existing: true
+        }
+    );
+    assert_eq!(definition.scope(), Scope::Cluster);
+    assert_eq!(
+        Catalog::definition(LICENSING_DUMMY)
+            .assured("the catalog declares licensing.dummy")
+            .shape,
+        ConditionShape::Capability {
+            affects_existing: false
+        }
+    );
+    assert_eq!(
+        FREE_POLICY
+            .usage()
+            .capability(STORAGE_ENCRYPTION)
+            .assured("the free policy lists every capability"),
+        Capability::Disabled,
+        "the free policy grants no encryption permission"
+    );
+    assert!(
+        Catalog::validate(&plan(), true, false, false).is_ok(),
+        "a plan that leaves storage.encryption out stays complete"
+    );
 }

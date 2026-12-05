@@ -617,8 +617,10 @@ impl PlacementTopology {
         source: NodeRef,
         destination: NodeRef,
     ) -> PlacementEndpointAnalysis {
+        // A domain's graph has no loops, so no path leads from a node back to itself, and a pair
+        // that names one node on both sides connects nothing.
         let connecting_path = if source == destination {
-            self.cycle_path(&source)
+            None
         } else {
             self.path(&source, &destination)
         };
@@ -701,20 +703,6 @@ impl PlacementTopology {
                     return Some(path);
                 }
                 pending.push_back(target.clone());
-            }
-        }
-        None
-    }
-
-    fn cycle_path(&self, start: &NodeRef) -> Option<Vec<NodeRef>> {
-        for target in self.adjacency.get(start).into_iter().flatten() {
-            if target == start {
-                return Some(vec![start.clone(), start.clone()]);
-            }
-            if let Some(path) = self.path(target, start) {
-                let mut cycle = vec![start.clone()];
-                cycle.extend(path);
-                return Some(cycle);
             }
         }
         None
@@ -970,8 +958,8 @@ mod tests {
         mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
-            client_model, endpoint, full_graph_batch, ingestor, named, placement, relay,
-            relay_branched_like, scheduled_node, syslog_client, temp_db_path, vhost,
+            client_model, endpoint, full_graph_batch, ingestor, named, node_placement, placement,
+            relay, relay_parametrized_like, syslog_client, temp_db_path, vhost,
         },
     };
 
@@ -1248,7 +1236,7 @@ mod tests {
         let domain = DomainName::parse("placement_materialized_state").expect("valid domain");
         let mut models = full_graph_batch();
         let Model::Relay(mut profiles) =
-            relay_branched_like("profiles", "event_schema", "notifications")
+            relay_parametrized_like("profiles", "event_schema", "notifications")
         else {
             unreachable!("relay helper must build a relay")
         };
@@ -1610,23 +1598,23 @@ mod tests {
                 ]),
             )
             .assured("the fixture topology resolves");
-        let owner = scheduled_node(&schedule, ModelKind::Ingestor, "ing")
+        let owner = node_placement(&schedule, ModelKind::Ingestor, "ing")
             .assigned_single_node()
             .expect("ingestor should be assigned");
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
             Some(owner)
         );
 
@@ -1634,42 +1622,17 @@ mod tests {
     }
 
     #[test]
-    fn placement_cycle_corridor_captures_the_whole_cycle_with_member_witnesses() {
-        let cycle_a = NodeRef::new(ModelKind::Reingestor, named::<ModelName>("cycle_a"));
-        let cycle_b = NodeRef::new(ModelKind::Reingestor, named::<ModelName>("cycle_b"));
-        let cycle_c = NodeRef::new(ModelKind::Reingestor, named::<ModelName>("cycle_c"));
-        let tail = NodeRef::new(ModelKind::Emitter, named::<ModelName>("tail"));
+    fn a_pair_naming_one_node_on_both_sides_covers_nothing() {
+        let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("orders"));
+        let junction = NodeRef::new(ModelKind::Junction, named::<ModelName>("forward"));
         let topology = PlacementTopology {
-            adjacency: HashMap::from_iter([
-                (cycle_a.clone(), vec![cycle_b.clone(), tail]),
-                (cycle_b.clone(), vec![cycle_c.clone()]),
-                (cycle_c.clone(), vec![cycle_a.clone()]),
-            ]),
-            reverse: HashMap::from_iter([
-                (cycle_a.clone(), vec![cycle_c.clone()]),
-                (cycle_b.clone(), vec![cycle_a.clone()]),
-                (cycle_c.clone(), vec![cycle_b.clone()]),
-            ]),
+            adjacency: HashMap::from_iter([(relay.clone(), vec![junction.clone()])]),
+            reverse: HashMap::from_iter([(junction.clone(), vec![relay.clone()])]),
         };
 
-        let endpoint = topology.endpoint_analysis(cycle_a.clone(), cycle_a.clone());
-        assert_eq!(
-            endpoint.corridor,
-            vec![cycle_a, cycle_b.clone(), cycle_c.clone()]
-        );
-        assert_eq!(
-            endpoint
-                .witnesses
-                .iter()
-                .map(|(captured, _)| captured)
-                .collect::<Vec<_>>(),
-            vec![&cycle_b, &cycle_c]
-        );
-        assert!(endpoint.witnesses.iter().all(|(_, path)| {
-            path.first() == path.last()
-                && path
-                    .first()
-                    .is_some_and(|member| member.identifier == named("cycle_a"))
-        }));
+        let endpoint = topology.endpoint_analysis(junction.clone(), junction);
+
+        assert!(endpoint.corridor.is_empty());
+        assert!(endpoint.witnesses.is_empty());
     }
 }

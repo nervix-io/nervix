@@ -22,8 +22,8 @@ use prost_reflect::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    CompiledSignalingProtocol, CompiledSignalingWire, JaqNativeFormat, SignalingProtobufError,
-    decode_protobuf_payload, encode_protobuf_payload,
+    CompiledSignalingProtocol, JaqNativeFormat, SignalingProtobufDescriptors,
+    SignalingProtobufError, SignalingWire, decode_protobuf_payload, encode_protobuf_payload,
 };
 
 const LIST_LIMIT: usize = 8;
@@ -58,14 +58,14 @@ fn acknowledgement_descriptor() -> MessageDescriptor {
 fn bolero_acknowledgement_frames_preserve_the_complete_outcome_value() {
     let descriptor = acknowledgement_descriptor();
     let wires = [
-        CompiledSignalingWire::Native(JaqNativeFormat::Raw),
-        CompiledSignalingWire::Native(JaqNativeFormat::Json),
-        CompiledSignalingWire::Native(JaqNativeFormat::Yaml),
-        CompiledSignalingWire::Native(JaqNativeFormat::Cbor),
-        CompiledSignalingWire::Protobuf {
+        SignalingWire::Native(JaqNativeFormat::Raw),
+        SignalingWire::Native(JaqNativeFormat::Json),
+        SignalingWire::Native(JaqNativeFormat::Yaml),
+        SignalingWire::Native(JaqNativeFormat::Cbor),
+        SignalingWire::Protobuf(SignalingProtobufDescriptors {
             send: descriptor.clone(),
             wait: descriptor,
-        },
+        }),
     ];
     let protocols = wires.map(|wire| CompiledSignalingProtocol {
         wire,
@@ -90,12 +90,10 @@ fn bolero_acknowledgement_frames_preserve_the_complete_outcome_value() {
                             .decode_frame(text.as_bytes(), true)
                             .assured("the outbound text is valid in its declared wire format");
                         match &protocol.wire {
-                            CompiledSignalingWire::Native(JaqNativeFormat::Raw) => {
-                                serde_json::from_str(
-                                    value.as_str().assured("RAW carries the object's JSON text"),
-                                )
-                                .assured("the complete JSON object is encoded in RAW text")
-                            }
+                            SignalingWire::Native(JaqNativeFormat::Raw) => serde_json::from_str(
+                                value.as_str().assured("RAW carries the object's JSON text"),
+                            )
+                            .assured("the complete JSON object is encoded in RAW text"),
                             _ => value,
                         }
                     }

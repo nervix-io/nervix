@@ -34,7 +34,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 #[cfg(test)]
 use nervix_execution::CpuClass;
-use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass, StorageClass};
+use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
     ClusterNodeName, ResourceEntryContent, ResourceId, ResourceManifestEntry, ResourceName,
     ResourceVersion, Timestamp,
@@ -94,7 +94,7 @@ pub struct ResourceArchiveReader {
     executor: Executor,
 }
 
-/// One temporary archive assembled from bounded, admitted chunks on filesystem workers.
+/// One temporary archive assembled from bounded, admitted chunks on blocking threads.
 pub struct ResourceArchiveStager {
     path: Option<tempfile::TempPath>,
     file: Option<fs::File>,
@@ -355,29 +355,25 @@ impl ResourceArchiveReader {
             .assured("an archive reader returns its file after every completed storage job");
         let read = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |charge, cancellation| {
-                    let mut file = file;
-                    let result = if cancellation.is_cancelled() {
-                        Err(Report::new(ResourceStoreError::Cancelled))
-                    } else {
-                        match usize::try_from(wanted) {
-                            Ok(wanted) => {
-                                let mut bytes = vec![0_u8; wanted];
-                                match file.read_exact(&mut bytes) {
-                                    Ok(()) => Ok(ChargedBytes::from_owned(bytes, charge)),
-                                    Err(cause) => Err(Report::new(cause)
-                                        .change_context(ResourceStoreError::ArchiveTruncated)),
-                                }
+            .run_blocking(reservation, move |charge, cancellation| {
+                let mut file = file;
+                let result = if cancellation.is_cancelled() {
+                    Err(Report::new(ResourceStoreError::Cancelled))
+                } else {
+                    match usize::try_from(wanted) {
+                        Ok(wanted) => {
+                            let mut bytes = vec![0_u8; wanted];
+                            match file.read_exact(&mut bytes) {
+                                Ok(()) => Ok(ChargedBytes::from_owned(bytes, charge)),
+                                Err(cause) => Err(Report::new(cause)
+                                    .change_context(ResourceStoreError::ArchiveTruncated)),
                             }
-                            Err(_) => Err(Report::new(ResourceStoreError::ReadArchive)),
                         }
-                    };
-                    ArchiveRead { file, result }
-                },
-            )
+                        Err(_) => Err(Report::new(ResourceStoreError::ReadArchive)),
+                    }
+                };
+                ArchiveRead { file, result }
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)?;
         self.file = Some(read.file);
@@ -422,35 +418,32 @@ impl ResourceArchiveStager {
             .hasher
             .take()
             .assured("an archive stager returns its hasher after every completed storage job");
-        let write =
-            self.executor
-                .run_storage(
-                    StorageClass::Filesystem,
-                    reservation,
-                    move |_charge, cancellation| {
-                        let mut file = file;
-                        let mut hasher = hasher;
-                        let result = if cancellation.is_cancelled() {
-                            Err(Report::new(ResourceStoreError::Cancelled))
-                        } else {
-                            match file.write_all(&chunk) {
-                                Ok(()) => {
-                                    hasher.update(&chunk);
-                                    Ok(())
-                                }
-                                Err(cause) => Err(Report::new(cause)
-                                    .change_context(ResourceStoreError::WriteArchive)),
-                            }
-                        };
-                        ArchiveStageWrite {
-                            file,
-                            hasher,
-                            result,
+        let write = self
+            .executor
+            .run_blocking(reservation, move |_charge, cancellation| {
+                let mut file = file;
+                let mut hasher = hasher;
+                let result = if cancellation.is_cancelled() {
+                    Err(Report::new(ResourceStoreError::Cancelled))
+                } else {
+                    match file.write_all(&chunk) {
+                        Ok(()) => {
+                            hasher.update(&chunk);
+                            Ok(())
                         }
-                    },
-                )
-                .await
-                .change_context(ResourceStoreError::JoinBlockingTask)?;
+                        Err(cause) => {
+                            Err(Report::new(cause).change_context(ResourceStoreError::WriteArchive))
+                        }
+                    }
+                };
+                ArchiveStageWrite {
+                    file,
+                    hasher,
+                    result,
+                }
+            })
+            .await
+            .change_context(ResourceStoreError::JoinBlockingTask)?;
         self.file = Some(write.file);
         self.hasher = Some(write.hasher);
         write.result?;
@@ -475,26 +468,22 @@ impl ResourceArchiveStager {
             .assured("an unfinished archive stager owns its hasher");
         let archive_bytes = self.archive_bytes;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(ResourceStoreError::Cancelled));
-                    }
-                    let mut file = file;
-                    file.flush()
-                        .change_context(ResourceStoreError::WriteArchive)?;
-                    file.sync_all()
-                        .change_context(ResourceStoreError::WriteArchive)?;
-                    let hash = hasher.finalize();
-                    Ok(StagedResourceArchive {
-                        path,
-                        root_checksum: encode_hex(hash.as_bytes()),
-                        archive_bytes,
-                    })
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(ResourceStoreError::Cancelled));
+                }
+                let mut file = file;
+                file.flush()
+                    .change_context(ResourceStoreError::WriteArchive)?;
+                file.sync_all()
+                    .change_context(ResourceStoreError::WriteArchive)?;
+                let hash = hasher.finalize();
+                Ok(StagedResourceArchive {
+                    path,
+                    root_checksum: encode_hex(hash.as_bytes()),
+                    archive_bytes,
+                })
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)?
     }
@@ -526,8 +515,7 @@ impl ResourceBundleStager {
         let destination = root.join(&relative);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 reservation,
                 move |_charge, cancellation| -> Result<(), Report<ResourceStoreError>> {
                     cancellation
@@ -589,21 +577,17 @@ impl ResourceBundleStager {
         let destination = root.join(relative);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-                    let mut file = OpenOptions::new()
-                        .append(true)
-                        .open(destination)
-                        .change_context(ResourceStoreError::WriteArchive)?;
-                    file.write_all(&chunk)
-                        .change_context(ResourceStoreError::WriteArchive)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(destination)
+                    .change_context(ResourceStoreError::WriteArchive)?;
+                file.write_all(&chunk)
+                    .change_context(ResourceStoreError::WriteArchive)
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
         self.extracted_bytes = next_extracted_bytes;
@@ -628,22 +612,18 @@ impl ResourceBundleStager {
             .assured("an unfinished resource bundle stager owns its staging tree");
         let limits = self.limits;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    let result = build_bundle_archive(&root, limits, cancellation);
-                    let cleanup = remove_tree_after_failure(&root);
-                    match (result, cleanup) {
-                        (Ok(archive), Ok(())) => Ok(archive),
-                        (Err(error), Ok(())) => Err(error),
-                        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-                        (Err(error), Err(cleanup_error)) => {
-                            Err(cleanup_error.attach_printable(error.to_string()))
-                        }
+            .run_blocking(reservation, move |_charge, cancellation| {
+                let result = build_bundle_archive(&root, limits, cancellation);
+                let cleanup = remove_tree_after_failure(&root);
+                match (result, cleanup) {
+                    (Ok(archive), Ok(())) => Ok(archive),
+                    (Err(error), Ok(())) => Err(error),
+                    (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+                    (Err(error), Err(cleanup_error)) => {
+                        Err(cleanup_error.attach_printable(error.to_string()))
                     }
-                },
-            )
+                }
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)?
     }
@@ -656,11 +636,9 @@ impl ResourceBundleStager {
             .take()
             .assured("an unfinished resource bundle stager owns its staging tree");
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| remove_tree_after_failure(&root),
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                remove_tree_after_failure(&root)
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
         Ok(())
@@ -685,9 +663,7 @@ impl Drop for ResourceBundleStager {
                 let reservation = executor
                     .charge_nothing(MemoryClass::Bulk);
                 executor
-                    .run_storage(
-                        StorageClass::Filesystem,
-                        reservation,
+                    .run_blocking(reservation,
                         move |_charge, _cancellation| remove_tree_after_failure(&root),
                     )
                     .await
@@ -814,8 +790,7 @@ impl ResourceStore {
         let parent = self.root.clone();
         let root = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 reservation,
                 move |_charge, cancellation| -> Result<PathBuf, Report<ResourceStoreError>> {
                     cancellation
@@ -850,22 +825,18 @@ impl ResourceStore {
         let parent = self.root.clone();
         let opened = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(ResourceStoreError::Cancelled));
-                    }
-                    let temporary = tempfile::Builder::new()
-                        .prefix(".archive-")
-                        .suffix(".staging")
-                        .tempfile_in(parent)
-                        .change_context(ResourceStoreError::WriteArchive)?;
-                    let (file, path) = temporary.into_parts();
-                    Ok(OpenArchiveStager { path, file })
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(ResourceStoreError::Cancelled));
+                }
+                let temporary = tempfile::Builder::new()
+                    .prefix(".archive-")
+                    .suffix(".staging")
+                    .tempfile_in(parent)
+                    .change_context(ResourceStoreError::WriteArchive)?;
+                let (file, path) = temporary.into_parts();
+                Ok(OpenArchiveStager { path, file })
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
         Ok(ResourceArchiveStager {
@@ -883,11 +854,9 @@ impl ResourceStore {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let root = self.root.clone();
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| cleanup_staging_paths(&root, 2, cancellation),
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                cleanup_staging_paths(&root, 2, cancellation)
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
         Ok(())
@@ -959,13 +928,9 @@ impl ResourceStore {
         let staging_root = self.staging_root(id);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    remove_resource_paths(&install_root, &staging_root, cancellation)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                remove_resource_paths(&install_root, &staging_root, cancellation)
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
         Ok(())
@@ -981,8 +946,7 @@ impl ResourceStore {
         let archive_path = self.archive_path(id);
         let opened = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 reservation,
                 move |_charge, cancellation| -> Result<OpenArchive, Report<ResourceStoreError>> {
                     if cancellation.is_cancelled() {
@@ -1028,28 +992,22 @@ impl ResourceStore {
         let chunk_bytes = usize::try_from(self.executor.limits().bulk_chunk_bytes.as_u64())
             .change_context(ResourceStoreError::ReadFile)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(ResourceStoreError::Cancelled));
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(ResourceStoreError::Cancelled));
+                }
+                let file = match fs::File::open(manifest_path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(Report::new(error).change_context(ResourceStoreError::ReadFile));
                     }
-                    let file = match fs::File::open(manifest_path) {
-                        Ok(file) => file,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                        Err(error) => {
-                            return Err(
-                                Report::new(error).change_context(ResourceStoreError::ReadFile)
-                            );
-                        }
-                    };
-                    let reader = std::io::BufReader::with_capacity(chunk_bytes, file);
-                    let manifest = serde_json::from_reader(reader)
-                        .change_context(ResourceStoreError::SerializeManifest)?;
-                    Ok(Some(manifest))
-                },
-            )
+                };
+                let reader = std::io::BufReader::with_capacity(chunk_bytes, file);
+                let manifest = serde_json::from_reader(reader)
+                    .change_context(ResourceStoreError::SerializeManifest)?;
+                Ok(Some(manifest))
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)?
     }
@@ -1145,21 +1103,17 @@ impl ResourceStore {
         let limits = self.limits();
         let chunk_bytes = self.executor.limits().bulk_chunk_bytes.as_u64();
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    install_archive(
-                        install,
-                        &source,
-                        &root_checksum,
-                        limits,
-                        chunk_bytes,
-                        expected_resource.as_ref(),
-                        cancellation,
-                    )
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                install_archive(
+                    install,
+                    &source,
+                    &root_checksum,
+                    limits,
+                    chunk_bytes,
+                    expected_resource.as_ref(),
+                    cancellation,
+                )
+            })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)?
     }

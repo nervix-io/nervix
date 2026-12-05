@@ -28,7 +28,7 @@ curl http://127.0.0.1:<observability-port>/metrics
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
-relay is branched by high-cardinality values such as tenant, user, account, or device id. Branch
+relay is parametrized by high-cardinality values such as tenant, user, account, or device id. Branch
 lifecycle metrics identify the parametrizer, not the concrete key. A partitioned relay or processor's series
 carry its partition, whose cardinality is bounded by the partition count its parametrizer declares.
 
@@ -67,12 +67,13 @@ shared emitter pipeline with `relay="-"` because one flush may contain work from
 
 An emitter's sent metrics count the records its destination delivered, each once, however many
 attempts it took: a flush that completes after retries counts its delivered records once, and a
-record the destination refused follows `ON MESSAGE ERROR` and is not sent. When a flush fails for
-good, the records its emitter delivered before the failure are counted as its other records are routed
-to their error policy. An emitter that publishes on its own commit, such as Iceberg, counts what each
-commit publishes. Sent bytes measure a delivered record's payload as the emitter's buffer measures
-it; an HTTP request's method, target and headers are not payload, and a request without a body
-carries none. See [HTTP inspection and metrics](./emitters.md#http-inspection-and-metrics).
+record the destination refused is offered to the emitter's error arms and is not sent. When a flush
+fails for good, the records its emitter delivered before the failure are counted as its other
+records are offered to their error arms. An emitter that publishes on its own commit, such as
+Iceberg, counts what each commit publishes. Sent bytes measure a delivered record's payload as the
+emitter's buffer measures it; an HTTP request's method, target and headers are not payload, and a
+request without a body carries none. See [HTTP inspection and
+metrics](./emitters.md#http-inspection-and-metrics).
 
 `DESCRIBE` output uses the same concepts but renders `physical_node_id` as `physical_node` for readability.
 
@@ -91,7 +92,7 @@ withdrawn when that owner ends, as when the partition moves to another node.
 
 Processor input, output, latency and branch-aggregated series carry the processor unit's partition.
 `DESCRIBE` gathers those series from each unit's execution owner; state replicas do not repeat a
-sibling owner's series. Concrete branch keys remain outside the Prometheus label set.
+sibling owner's series. Branch keys remain outside the Prometheus label set.
 
 Example `DESCRIBE INGESTOR` edge metric section:
 
@@ -115,21 +116,22 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   `DESCRIBE` track batch sizes through 65,536 messages.
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
-- `nervix_branch_instances`: current concrete branch keys with at least one runtime instance on the
-  physical node
-- `nervix_branch_evictions_total`: total concrete branches evicted on the physical node, split by
+- `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record a route's `ON MESSAGE ERROR` received and every payload an
-  ingestor's codec or `RATE LIMIT` rejected, whatever the policy did with them. A failure that ends a
-  node's work without a record, which only `ON GENERAL ERROR` reports, is not counted here. `class` is one of the ten
-  [error classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
-  `evaluation`, `limit`, `refused`, `unavailable`, `throttled`, `timeout`, `interrupted`,
-  `internal`), `node_kind` the node's kind in its snake_case name (`junction`, `emitter`,
-  `window_processor`) and `operation` the work that failed (`set`, `publish`, `decode`,
-  `rate_limit`, `window`, ...). A node exposes a series only for a class and operation it has
-  produced, and its series leave with the node. Decode and `RATE LIMIT` rejections count here under
-  their ingestor beside their own families. No label carries a branch key or a payload value.
+  graph node handled, every record offered to a route's error arms and every payload an ingestor's
+  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
+  that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
+  here. `class` is one of the eleven [error
+  classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
+  `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
+  `interrupted`, `internal`), `node_kind` the node's kind in its snake_case name (`junction`,
+  `emitter`, `window_processor`) and `operation` the work that failed (`set`, `parametrization`,
+  `publish`, `decode`, `rate_limit`, `window`, ...). A node exposes a series only for a class and
+  operation it has produced, and its series leave with the node. Decode and `RATE LIMIT`
+  rejections count here under their ingestor beside their own families. No label carries a branch
+  key or a payload value.
 - `nervix_placement_violating_units{domain}`: units of the domain whose live owner a winning
   `REQUIRE NODES` rule does not admit, as the physical node observes the committed schedule and
   node records
@@ -255,6 +257,22 @@ no refusal event to these four reasons. No execution identity, domain or user ap
 See [Bounded History And Expired Identities](./client-session-protocol.md#bounded-history-and-expired-identities)
 for retention and admission semantics.
 
+## Waiting Operations
+
+An operation an operator requested, such as a `STOP`, waits with no time limit of its own. Every node
+exposes the requests its applied state holds:
+
+| Family | Kind and labels | Meaning |
+| --- | --- | --- |
+| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`) | Requests that still wait. |
+| `nervix_waiting_operations_oldest_seconds` | Gauge, `domain` and `kind` | How long the oldest of them has waited, on the observing node's clock. |
+
+A domain without a waiting request has no series. The gauges describe replicated state, so use the
+leader's values rather than summing copies across nodes. Alert on the second when a forgotten wait
+should be noticed; no operation id, request or user appears in a label. `SHOW OPERATIONS` names the
+ids, and [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) ends them.
+
 ## Licensing Metrics
 
 The `nervix_licensing_` families expose the published policy and the leader's licensing requests.
@@ -286,8 +304,13 @@ that bound. A signed acknowledgement replaces the grant; an administrator extens
 deadline. No metric or licensing deadline removes existing domains or cluster members.
 An invalid or unverifiable response increments `rejected_by_cluster`; typed service refusals increment
 `refused_by_service`, and failed transport attempts record `unreachable` or `timeout`. A request is
-`committed` after its verified decision applies. Counters describe attempts on this process and
-supply no licensing authority.
+`committed` after its verified decision applies. When an operator's release supersedes a refresh,
+before or after its answer arrives, that ending counts no outcome; its earlier failed attempts
+keep theirs. An answer the leader could not write, because leadership moved or it could not confirm
+its lease, counts no outcome either, and neither does one the cluster refused after the tenure its
+request was decided in had ended: the cluster decided nothing about it. The connectivity
+observation still records that the service answered, and the repeated or resumed operation counts
+the outcome it reaches. Counters describe attempts on this process and supply no licensing authority.
 
 See [Cluster Licensing](node-settings.md#cluster-licensing) for `DESCRIBE LICENSE` and the
 committed node/domain usage definitions.
@@ -374,14 +397,14 @@ Every node also exposes its own interconnection: the authenticated HTTP/2 pools 
 traffic over, the execution admission every variable-size operation passes through, its consensus
 retention, the reactor delay they share, and the timing drift it sees between its peers and the
 leader. These series describe the exporting node only, so they carry no node label, and they are
-aggregated by dimensions whose value sets are fixed: `class`, `direction`, `operation`, `reason`,
-and `outcome`. None of them carries a branch key, a peer identity, a domain, or an operation
+aggregated by dimensions whose value sets are fixed: `class`, `semaphore`, `direction`,
+`operation`, `reason`, and `outcome`. None of them carries a branch key, a peer identity, a domain, or an operation
 identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `credentials_cpu`, `data_cpu`, `extension_cpu`,
-`bulk_cpu`, `consensus_storage`, `filesystem_storage`, `connector_storage` for workers. Execution byte-limit
+`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `data_cpu` and
+`bulk_cpu` for CPU workers. `semaphore` names a CPU semaphore: `data_path` or `password`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -400,8 +423,9 @@ Transport pools:
   differs, or a timing is outside the bound two nodes may hold apart
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
-- `nervix_interconnect_quota_failures_total`: requests refused because their reserved subquota was
-  full, by `direction` and `operation`
+- `nervix_interconnect_quota_failures_total`: requests refused because every place of the shared
+  admission queue was held, by `direction` and `operation`; a request of a reserved subquota waits
+  for a stream slot instead, so only `operation="shared"` counts refusals
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
   requests completed and the round trip they took, by `operation`. Divide the seconds by the count
   for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
@@ -425,8 +449,9 @@ Relay admission:
   `direction="outbound"` the refusals this node received for its own deliveries. The capacity
   reasons, `memory`, `queue_item`, `terminal_outcome` and `channel_busy`, hold the delivery back,
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
-  waiting for the receiver's room, and its ingestors are held with them. Every other reason fails the
-  delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
+  waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
+  with `queue_item`, from the end of its relay intake until its interconnect stops. Every other reason
+  fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`
   (`admitted`, `rejected`, `cancelled`), and the time they spent between an accepted reservation
@@ -440,13 +465,10 @@ Relay admission:
 
 Execution admission:
 
-Worker series include the `connector_storage` class. Its running and pending jobs show Kafka
-ingestor control calls, consumer-group commits and the destruction of retired consumers and producers
-waiting on their broker, independently of `filesystem_storage` and `consensus_storage`. A commit may
-keep its worker after its caller's thirty-second deadline; the next commit from that instance waits
-for the same job. A retired consumer whose group coordinator does not answer keeps its worker for up
-to five seconds, and a retired producer keeps one for its polling thread's last poll and up to half
-a second of flushing; see [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
+Startup logs and `DESCRIBE CLUSTER` report the configured connector blocking permits and derived
+blocking-thread ceiling. Connector interaction metrics describe the outcomes of the external calls.
+See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
+lifetimes when a broker stops answering.
 
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
@@ -455,23 +477,35 @@ a second of flushing; see [Kafka client retirement](./connector-contract.md#kafk
   class was closed. A charge that waits for room is not refused, and an optional charge that finds
   no room, such as a retained read view, is not counted.
 - `nervix_execution_operation_limit_bytes` and `nervix_execution_resident_replication_batches`: resolved relay/bulk byte ceilings and replication window.
-- `nervix_execution_queue_capacity`: configured waiting places for each worker class. Workers,
-  queues and memory capacities report the actual [resolved execution settings](node-settings.md#execution-capabilities).
-- `nervix_execution_workers`, `nervix_execution_jobs_running`, `nervix_execution_jobs_pending`: how
-  many jobs one class may have on the blocking pool at once, how many it holds, and how many wait
-- `nervix_execution_jobs_waiting`: jobs that found their class's wait queue full and wait for a
-  place in it. Every job waits this way, requests included, so a nonzero value is backpressure,
-  never loss: the jobs take the places the class frees, in the order they asked, and a caller that
-  stops waiting gives its place up
+- `nervix_execution_workers` and `nervix_execution_jobs_running`: how many jobs one class may have
+  on the blocking pool at once, and how many it holds. Workers and memory capacities report the
+  actual [resolved execution settings](node-settings.md#execution-capabilities).
+- `nervix_execution_jobs_waiting`: jobs that found every worker of their class busy and wait for
+  one. Every job waits this way, requests included, and nothing bounds how many wait, so a nonzero
+  value is backpressure, never loss: workers take the waiting jobs in the order they asked, and a
+  caller that stops waiting gives up its turn
 - `nervix_execution_jobs_total` and `nervix_execution_jobs_completed_total`: jobs admitted and jobs
-  that left a worker. No job is refused for a full queue
+  that left a worker. No job is refused for busy workers
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
-snapshots hold that class through installation or source evaluation and dispatch. Both read
+snapshots hold that class until a state is built from them, or through source evaluation and
+dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
 - `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
   admitted jobs spent waiting for a worker, and time completed jobs spent holding one
+- `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
+  semaphore lets run on the blocking pool at once, and how many permits are held now, by running
+  jobs or by jobs granted one that their task has not taken yet. The permits report the actual
+  [resolved execution settings](node-settings.md#execution-capabilities).
+- `nervix_execution_permit_jobs_waiting`: jobs that found every permit of their semaphore held and
+  wait for one, until their task takes the permit granted to them. Every job waits this way, and nothing bounds how many wait, so a nonzero value is
+  backpressure, never loss: permits go to the waiting jobs in the order they asked, and a caller
+  that stops waiting gives up its place
+- `nervix_execution_permit_jobs_total` and `nervix_execution_permit_jobs_completed_total`: jobs a
+  semaphore granted a permit, and jobs that gave theirs back. No job is refused for held permits
+- `nervix_execution_permit_wait_seconds_total` and `nervix_execution_permit_work_seconds_total`:
+  time admitted jobs spent waiting for a permit, and time jobs spent running while they held one
 
 Node scheduling:
 
@@ -513,7 +547,7 @@ Cluster prerequisites:
   values, as [Node Settings](./node-settings.md#prerequisites-at-join) describes
 
 These series answer two operational questions directly. A class that is saturated shows a reserved
-byte count at its capacity, or running jobs at its worker count with pending jobs behind them,
+byte count at its capacity, or running jobs at its worker count with waiting jobs behind them,
 while the other classes stay free — that is the isolation the pools exist for. A control answer
 arriving late while bulk work runs shows up as reactor delay and as request seconds rising for the
 `shared` or `liveness` operation, not as a connection failure.
@@ -615,7 +649,9 @@ due staged commit, including each retry. It never counts one attempt per record.
   the operation
 - `transient`: an existing retryable publish failure, a stop deadline or shutdown while stalled,
   or cancellation of an attempt before it has a definitive answer
-- `misconfigured`: the connector returned the host's invalid-connector-configuration outcome
+- `misconfigured`: the destination refused the write as the emitter is configured, which the host
+  retries at the emitter's retry maximum while `DESCRIBE EMITTER` shows the refusal on its
+  `misconfigured:` line
 - `violation`: a terminal preparation or connector-contract failure, including an unknown or
   repeated record answer
 
@@ -644,12 +680,13 @@ The two wait counters preserve fractional seconds.
 
 | Family | Additional label | Meaning |
 | --- | --- | --- |
-| `nervix_emitter_records_rejected_total` | `code="refused\|limit\|validation\|evaluation\|codec"` | Source rows definitively rejected: refused by the destination, over a size limit, holding a value that does not fit, whose expression could not be computed, or that the codec could not encode. `code` is the [error class](./errors-and-diagnostics.md#the-message-error-record) of the row's own message error, the one its error route reads as `error.class`, so the two never disagree; a rejection is always of the `REJECTED` group. The host counts a row when its message-error handling settles its rejection. |
-| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure. Delivered, rejected and connector-staged rows are excluded. |
+| `nervix_emitter_records_rejected_total` | `code="refused\|limit\|destination_limit\|validation\|evaluation\|codec"` | Source rows definitively rejected: refused by the destination, over a limit Nervix declares such as `MAX SIZE`, larger than the destination can take, holding a value that does not fit, whose expression could not be computed, or that the codec could not encode. `code` is the [error class](./errors-and-diagnostics.md#the-message-error-record) of the row's own message error, the one its error route reads as `error.class`, so the two never disagree; a rejection is always of the `REJECTED` group. The host counts a row when its message-error handling settles its rejection. |
+| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure or after the emitter gave them up. Delivered, rejected and connector-staged rows are excluded. |
 | `nervix_emitter_records_retried_total` | None | Unresolved source rows selected by each retried host publish attempt, after transport acquisition. Drain retries count too. A staged commit alone presents no source rows again. |
 | `nervix_emitter_retries_total` | `cause="publish\|connect\|commit"` | Successfully scheduled retry deferrals and inline retry waits, classified by the typed operation being retried. |
 | `nervix_emitter_retry_wait_seconds_total` | None | Sum of the delays actually scheduled for those retries, rather than elapsed time or a suggested backoff. |
-| `nervix_emitter_opens_total` | `outcome="succeeded\|failed"` | Initial transport acquisition and every retained transport reacquisition. Failed local preparation counts once; successful local preparation delegates the outcome to acquisition. A ready instance requires no new acquisition. A cancelled acquisition counts as failed. |
+| `nervix_emitter_give_ups_total` | None | Units of work the host stopped retrying because the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) passed since their first failed attempt: each buffered batch whose remaining rows failed as `unavailable`, and each staged commit whose rows the emitter dropped. A unit given up together with another because they share a retained payload counts once of its own. |
+| `nervix_emitter_opens_total` | `outcome="succeeded\|failed\|misconfigured"` | Initial transport acquisition and every retained transport reacquisition. Failed local preparation counts once; successful local preparation delegates the outcome to acquisition. A ready instance requires no new acquisition. A cancelled acquisition counts as failed. A typed refusal of the setup counts as misconfigured. |
 | `nervix_emitter_pool_waits_total` | None | Pending pooled-connection borrows that ended by success, failure or cancellation, attributed to the borrowing emitter. A borrow ready on its first poll contributes zero. |
 | `nervix_emitter_pool_wait_seconds_total` | None | Elapsed monotonic wall seconds of those pending borrows, including failed and cancelled waits. |
 | `nervix_emitter_confirmation_timeouts_total` | None | Host publish or commit attempts whose typed report contains `ConfirmationWindowError::AnswerTimedOut`, counted once per attempt. |
@@ -720,12 +757,14 @@ that measurement. Structured message errors and existing error-relay traffic rem
 evidence; payload counters do not define a second error classification or count those rows as sent.
 
 Work states overlap. `buffered` counts rows of Arrow carriers the host still holds, including rows
-already prepared or partly answered until those carriers leave the buffer. `prepared` counts the
-source members of retained payloads. `in_flight` counts source rows handed to a connector in an
-active write; a native row write can have in-flight rows without host-retained prepared bytes.
-`staged` counts rows waiting for a separate commit. Do not sum these states. Owner destruction
-withdraws its gauge contribution, including cancellation and terminal teardown, while counters keep
-their process-local history across task restarts.
+already prepared or partly answered until those carriers leave the buffer, so a [stop's
+report](./domains-and-time.md#stopping-a-domain), which counts only the rows among them that are not
+delivered, can name fewer. `prepared` counts the source members of retained payloads. `in_flight`
+counts source rows handed to a connector in an active write, which is one request for an HTTP
+emitter; a native row write can have in-flight rows without host-retained prepared bytes. `staged`
+counts rows waiting for a separate commit. Do not sum these states. Owner destruction withdraws its
+gauge contribution, including cancellation and terminal teardown, while counters keep their
+process-local history across task restarts.
 
 ### Ingestor Source Interactions
 
@@ -744,9 +783,10 @@ A returned nonempty message batch is `delivered`; a successful answer carrying n
 an oversized-only answer, a resume request or end of input, is `empty`. A read returning an error is
 `failed`. A broker's interrupted answer is `interrupted` even when it returns a gathered prefix;
 that prefix still contributes its raw payloads and bytes and follows the existing intake path.
-A paced poll cancelled by a quiesce change or stop is `interrupted`. Partial per-record poll
-failures retain their existing error reporting; the poll's payload presence determines its
-successful read outcome. A driver error that prevents a poll is `failed`.
+A paced poll cancelled by a quiesce change or stop is `interrupted`. A message a poll read that its
+connector cannot decode is a [decode rejection](ingestors.md#when-the-codec-refuses-a-payload)
+rather than a failed poll, and the payloads the poll returned beside it decide whether it is
+`delivered` or `empty`. A driver error that prevents a poll is `failed`.
 
 Raw payload and byte totals measure the batches a broker read or paced poll returned, before
 decoding, filtering, timestamp admission or waiting for unfolding capacity. Replaying a retained
@@ -767,7 +807,7 @@ route, under the outcome that ingestor reached:
 | `accepted` | took it in: in `MODE NO ACK` it dispatched it into its graph or its endpoint `BUFFER` retained it (HTTP 202); in `MODE ACK` its acknowledgement root completed (HTTP 200, `completed`). |
 | `busy` | had no free slot in its `MODE ACK MAX` response window or could not fit an acknowledged request in the pause buffer (HTTP 503, `not_admitted` with `busy`). |
 | `refused` | refused new intake under quiesce, overflowed or ended a waiting `MODE NO ACK` request (HTTP 503), or in `MODE ACK` one of its routes refused the decoded input (HTTP 400). |
-| `not_admitted` | could not unfold an HTTP body at all, because the node is stopping or the unfolding needs a charge larger than its whole memory class, or removed a waiting acknowledged body when its deadline or intake ended (HTTP 503). The first also counts in `nervix_ingestor_unfolding_refused_total`. Otherwise a body waits for an extension-worker place while its request lasts, as a WebSocket frame in `MODE NO ACK` does. |
+| `not_admitted` | could not unfold an HTTP body at all, because the node is stopping or the unfolding needs a charge larger than its whole memory class, or removed a waiting acknowledged body when its deadline or intake ended (HTTP 503). The first also counts in `nervix_ingestor_unfolding_refused_total`. Otherwise a body waits for a data-path permit while its request lasts, as a WebSocket frame in `MODE NO ACK` does. |
 | `decode_rejected` | consumed it as a decode rejection because its codec refused the payload, which `nervix_ingestor_decode_rejections_total` counts too (HTTP 202 in `MODE NO ACK`, 400 in `MODE ACK`). |
 | `processing_failed` | admitted it without completing it: its `MODE NO ACK` dispatch into the graph failed (HTTP 202), or its `MODE ACK` acknowledgement root failed, its `ACK TIMEOUT` expired or its intake stopped while the response was held (HTTP 503). |
 
@@ -805,14 +845,14 @@ decode rejection is also available separately as a diagnostic.
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |
 | `nervix_ingestor_transport_redeliveries_total` | Counter | Pending settlement positions discarded after a RabbitMQ, SQS or MQTT ingestor reconnects because its broker will redeliver the unconfirmed positions. |
-| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, each reported under `ON GENERAL ERROR`. |
+| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each reported under `ON GENERAL ERROR`. |
 | `nervix_ingestor_oversized_payloads_total` | Counter | Payloads dropped because they exceeded the entity's message-size bound, such as a Syslog UDP datagram above `max_message_size`. |
 
 These three additional counters are available in `/metrics`:
 
 | Family | Meaning |
 | --- | --- |
-| `nervix_ingestor_unfolding_refused_total` | Endpoint request bodies answered as refused because the node could not unfold them at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Their senders send them again. Every payload, endpoint bodies included, otherwise waits for a place, and waiting leaves the count unchanged. [When The Extension Workers Are Full](ingestors.md#when-the-extension-workers-are-full) explains the admission paths. |
+| `nervix_ingestor_unfolding_refused_total` | Endpoint request bodies answered as refused because the node could not unfold them at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Their senders send them again. Every payload, endpoint bodies included, otherwise waits for a data-path permit, and waiting leaves the count unchanged. [When Every Data-Path Permit Is Held](ingestors.md#when-every-data-path-permit-is-held) explains the admission paths. |
 | `nervix_ingestor_header_values_dropped_total` | Invalid UTF-8 header values skipped while retaining their valid siblings and the payload. Applies to `HTTP REQUEST` responses, `HTTP ENDPOINT` requests and `WEBSOCKETS ENDPOINT` upgrades. Requests and upgrades count once per invalid value for each bound ingestor. |
 | `nervix_ingestor_read_ahead_dropped_payloads_total` | QoS 0 publishes that exceed the separate read-ahead quota of an ACK-mode MQTT ingestor, counted immediately, including during a downstream acknowledgement wait. [MQTT ingestor connections](connector-contract.md#mqtt-ingestor-connections) owns the bound. |
 
@@ -828,12 +868,12 @@ with its full selector and `total`, `count` and `sum_seconds` for the duration h
 | Family | Additional labels | Meaning |
 | --- | --- | --- |
 | `nervix_ingestor_ack_outcomes_total` | `outcome="acknowledged\|failed\|timed_out\|shutdown"` | One per acknowledgement wait the ingestor settled: a batch under batch settlement, or each delivery a RabbitMQ `ACK PARALLEL` ingestor settles individually. `failed` is a tree the graph failed, such as an emitter that refused a record; `timed_out` is a tree that reported no progress for the ingestor's `ACK TIMEOUT`; `shutdown` is a wait that the ingestor's stop ended. |
-| `nervix_ingestor_transport_acknowledgements_total` | `operation="acknowledge\|reject"`, `outcome="succeeded\|failed"` | Every acknowledgement or rejection of read positions the ingestor's transport completed, including a rejection the host retries after resuming. |
+| `nervix_ingestor_transport_acknowledgements_total` | `operation="acknowledge\|reject"`, `outcome="succeeded\|failed\|misconfigured"` | Every acknowledgement or rejection of read positions the ingestor's transport completed, including a rejection the host retries after resuming. |
 | `nervix_ingestor_transport_acknowledgement_duration_seconds` | `operation="acknowledge\|reject"` | Elapsed wall seconds of each of those transport operations, such as a Kafka consumer-group commit or an SQS deletion, failed operations included. |
-| `nervix_ingestor_resumes_total` | `outcome="ready\|waiting\|failed"` | Every resume of the ingestor's connector that completed: ready to read, waiting for an external assignment, or failed. A resume a stop or a quiesce change ended before it completed is not counted. |
+| `nervix_ingestor_resumes_total` | `outcome="ready\|waiting\|failed\|misconfigured"` | Every completed resume of the ingestor's connector. It can become ready, wait for an external assignment, fail, or receive a typed refusal of the setup. A resume that was cancelled before completion does not count. |
 | `nervix_ingestor_suspends_total` | `cause="quiesce\|read_failure\|rejection"` | Every suspension of a ready connector: by a quiesce that suspends intake, by a read that failed and left the connector needing a resume, or because a rejection failed and the transport must be reopened before the same positions are read again. A connector asking for a resume without a failed read, such as after a Kafka domain-offset reassignment, counts only its resume. |
-| `nervix_ingestor_unconfirmed_stop_positions_total` | None | Positions the ingestor read whose acknowledgement trees had not all resolved when it stopped, including a batch that still waited for the node's extension workers. A transport that keeps positions presents them again by its own redelivery contract. |
-| `nervix_ingestor_transient_failure` | None | `1` while the current task has a published transient failure, which `DESCRIBE INGESTOR` shows as its transient error, otherwise `0`. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
+| `nervix_ingestor_unconfirmed_stop_positions_total` | None | Positions the ingestor read whose acknowledgement trees had not all resolved when it stopped, including a batch that still waited for a data-path permit. A transport that keeps positions presents them again by its own redelivery contract. |
+| `nervix_ingestor_transient_failure` | None | `1` while the current task has a published failure, otherwise `0`. `DESCRIBE INGESTOR` shows its cause on the corresponding status line. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
 
 Broker ingestors record every family. Paced ingestors acknowledge nothing on a transport, so they
 record resumes, suspensions and the transient failure. An endpoint answers its sender and a client
@@ -917,6 +957,22 @@ no connection because it has asked a shared client's pool for one and has not be
 see [Database Client Connection Pools](database-client-pools.md). A full pool is a waiting state,
 not a failure, so an acquisition timeout or a lost connection is reported as `ERROR` instead.
 
+Below it, `transient error:` shows the failure the emitter is retrying, and `reconnect backoff:` and
+`reconnect wait:` show the retry's delay and what remains of it. `server back-off:` shows the delay
+the destination asked for with that failure and the field it stated it in, such as
+`Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
+`reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
+the operation. The emitter retries that failure at its policy's maximum. The status line that
+does not apply reads `-`. `give up in:` shows how long remains before the
+emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
+milliseconds, or `-` when no unit's clock runs.
+
+`DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
+`transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
+before the next attempt, which the ingestor's [retry cadence](ingestors.md#retry-cadence) gives, and
+`reconnect wait:` what remains of it. Both keep their last values while the next attempt runs, the
+remaining wait at `0s`, and read `-` once the failure clears.
+
 `DESCRIBE INGESTOR` also reports the declared `quiesce:` policy, current `quiesce state:`, all
 four quiesce values and the node's `nervix_ingestor_transport_redeliveries_total`,
 `nervix_ingestor_decode_rejections_total` and `nervix_ingestor_oversized_payloads_total`, using
@@ -944,7 +1000,7 @@ Graph-edge histogram `DESCRIBE` lines do not include raw `count` / `sum` values 
 
 Relay buffer summaries use `relay_buffer_len`. The percentile values are queued batch slots
 observed in the single buffer on the relay owner, and `capacity=<n>` shows that buffer's declared
-bound. A branched relay can hold interleaved concrete branches in the same owner buffer, so
+bound. A parametrized relay can hold interleaved branches in the same owner buffer, so
 `DESCRIBE RELAY` reports observed lengths as percentiles instead of rendering a separate current
 depth per branch. The fixed one-batch producer and consumer-node dispatch slots are not additional
 relay-buffer metric series.
@@ -956,7 +1012,7 @@ A `-` value means the derived value is not available. This is common for domain-
 Every inferencer execution unit registers its four state families at zero when it starts, including
 a stateless unit. They use the processor label set with `target_kind="INFERENCER"`,
 `direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The unit supplies `partition`
-and `instance`; concrete branch keys are never labels. State replicas do not register another
+and `instance`; branch keys are never labels. State replicas do not register another
 execution owner's series. The series are withdrawn when their unit and retained reporting handles
 end.
 
@@ -981,14 +1037,14 @@ is read to produce the summary.
 
 ## Branch Lifecycle Signals
 
-Prometheus exposes branch lifecycle state without a concrete branch-key label:
+Prometheus exposes branch lifecycle state without a branch-key label:
 
-- `nervix_branch_instances{domain,parametrizer,physical_node_id}` is a gauge of live concrete branch
+- `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys on that physical node. A key is counted once even when multiple local graph nodes hold
   runtime state for it.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX INSTANCES ... EVICT LRU` capacity eviction; `reason="ttl"` is
+  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
 - `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
   parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
@@ -1011,10 +1067,10 @@ state only for runtime nodes whose assignment changed; a drain, failover, or col
 consolidation leaves unaffected owners continuous. Lifecycle metrics are live process-local
 Prometheus state and are not persisted or replicated.
 
-Concrete branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
+Branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
 `DESCRIBE` does not provide a common branch inventory or eviction history. Prometheus deliberately
 has no branch-key label. See
-[Capacity Planning For Branched Graphs](capacity-planning.md) for the cost model.
+[Capacity Planning For Parametrized Graphs](capacity-planning.md) for the cost model.
 
 ## Wall Clock And Domain Clock
 
@@ -1044,7 +1100,7 @@ state. When a state-replica slot exists, a live former primary becomes the first
 after the move.
 
 Only moved runtime nodes cross that boundary. Internal `DESCRIBE` and edge metrics for unaffected
-nodes and concrete branches remain continuous during drain, graceful-shutdown drain, and placement
+nodes and branches remain continuous during drain, graceful-shutdown drain, and placement
 consolidation. There is no shutdown-specific metric family: a draining node is identified by its
 phase log records and by `terminating: true` in its status, as described in
 [Shutdown And Recovery](shutdown.md#observability). A timed-out precommit handoff leaves the schedule and metric authority unchanged.

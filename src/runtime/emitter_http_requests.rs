@@ -21,7 +21,7 @@ use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, HttpRequestEmitt
 
 use super::{
     emitter_encoding::{PendingRowPayload, encode_pending_broker_payloads},
-    emitter_record_writes::PreparedContent as _,
+    internal_batch_payloads::PreparedContent as _,
     *,
 };
 
@@ -152,8 +152,13 @@ impl EmitterConnector for PreparedRequestEmitter {
     }
 
     /// Prepares a request for every row no retained request carries yet, and sends every retained
-    /// request in one write: the ones earlier attempts prepared and the emitter left unanswered,
-    /// exactly as they were first sent, followed by the ones prepared now.
+    /// request: the ones earlier attempts prepared and the emitter left unanswered, exactly as they
+    /// were first sent, followed by the ones prepared now.
+    ///
+    /// Each request is a write of its own, whose response resolves its row before the next request
+    /// is sent: a delivered row is no longer held by a publish that is cut later, and a rejected one
+    /// has followed the emitter's error arms. The first request whose outcome is unknown ends the
+    /// publication, with every request behind it.
     async fn publish_batches(
         &mut self,
         context: &EmitterConnectorContext,
@@ -169,17 +174,18 @@ impl EmitterConnector for PreparedRequestEmitter {
             requests.retain(request, batches)?;
             context.interactions.record_payload(messages, bytes, bytes);
         }
-        if requests.is_empty() {
-            return Ok(());
+        while let Some(PreparedWrite { records, payloads }) = requests.next_payload_write() {
+            nervix_primitives::task::consume_budget().await;
+            let request_count = records.len();
+            let outcome = self.connector.publish(records).await;
+            let outcome =
+                context.received_outcome(self.connector.kind().connector(), request_count, outcome);
+            requests
+                .answers(batches, payloads, outcome)?
+                .apply(context, batches, DeliveredAcknowledgements::Host)
+                .await?;
         }
-        let PreparedWrite { records, payloads } = requests.next_write();
-        let request_count = records.len();
-        let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(request_count, outcome);
-        requests
-            .answers(batches, payloads, outcome)?
-            .apply(context, batches, DeliveredAcknowledgements::Host)
-            .await
+        Ok(())
     }
 }
 
@@ -189,6 +195,11 @@ impl EmitterConnector for PreparedRequestEmitter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use futures_util::FutureExt as _;
+    use nervix_connector::{
+        EmitterFinish, EmitterFinishResult, EmitterHttpRequest, EmitterRecordId, PerRecordOutcome,
+        RejectedEmitterMember,
+    };
     use nervix_connector_fake::{
         FakeEmitter, HttpContent as SentRequest, HttpRequests, PublishAnswer as Answer,
     };
@@ -200,7 +211,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::test_fixtures::{emitter_context, input_schema, named},
+        runtime::{
+            emitter_retry::EmitterGiveUp,
+            test_fixtures::{emitter_context, input_schema, named},
+        },
         runtime_schema::compile_codec,
     };
 
@@ -311,7 +325,12 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_retry_resends_the_prepared_requests_unchanged_before_preparing_new_rows() {
         let context = emitter_context();
-        let publisher = FakeEmitter::<HttpRequests>::new([Answer::Fail, Answer::ConfirmAll]);
+        let publisher = FakeEmitter::<HttpRequests>::new([
+            Answer::Fail,
+            Answer::ConfirmAll,
+            Answer::ConfirmAll,
+            Answer::ConfirmAll,
+        ]);
         let writes = publisher.observations();
         let mut connector = PreparedRequestEmitter::new(
             Box::new(publisher),
@@ -363,7 +382,8 @@ mod tests {
         };
         assert_eq!(
             writes.lock().contents(),
-            vec![vec![sent(1), sent(2)], vec![sent(1), sent(2), sent(3)]]
+            vec![vec![sent(1)], vec![sent(1)], vec![sent(2)], vec![sent(3)]],
+            "each request is sent alone, and the one that failed before everything behind it"
         );
         assert!(requests.is_empty());
         assert!(
@@ -378,7 +398,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_bodyless_request_carries_no_content_and_a_rejection_resolves_only_its_row() {
         let context = emitter_context();
-        let publisher = FakeEmitter::<HttpRequests>::new([Answer::RejectFirst]);
+        let publisher = FakeEmitter::<HttpRequests>::new([Answer::RejectFirst, Answer::ConfirmAll]);
         let writes = publisher.observations();
         let mut connector =
             PreparedRequestEmitter::new(Box::new(publisher), HttpRequestBody::Absent);
@@ -402,16 +422,249 @@ mod tests {
             .expect("a rejection resolves its row and the other row is delivered");
 
         let written = writes.lock().contents();
-        let [write] = written.as_slice() else {
-            panic!("one write carries both requests");
+        let [refused, accepted] = written.as_slice() else {
+            panic!("each request is sent alone");
         };
-        assert!(write.iter().all(|request| request.body.is_none()));
+        for write in [refused, accepted] {
+            let [request] = write.as_slice() else {
+                panic!("each request is sent alone");
+            };
+            assert!(request.body.is_none());
+        }
         assert_eq!(batches[0].resolved_rows(), vec![true, true]);
         assert!(requests.is_empty());
         let [rejected, delivered] = completions.try_into().expect("the batch has two rows");
         assert_eq!(delivered.wait().await, AckOutcome::Ack);
         // The rejected row's message error is logged, which does not acknowledge its source.
         assert!(matches!(rejected.wait().await, AckOutcome::NoAck(_)));
+    }
+
+    /// Publishes `batches` through `connector`, with the requests earlier attempts retained.
+    async fn publish(
+        connector: &mut PreparedRequestEmitter,
+        context: &EmitterConnectorContext,
+        batches: &mut [EmitterPublishBatch],
+        requests: &mut PreparedPayloads<PreparedHttpRequest>,
+    ) -> EmitterRuntimeResult<()> {
+        connector
+            .publish_batches(
+                context,
+                publication(
+                    batches,
+                    requests,
+                    &mut PreparedPayloads::default(),
+                    &mut PreparedPayloads::default(),
+                    &mut PreparedPayloads::default(),
+                ),
+            )
+            .await
+    }
+
+    /// A connector that answers its requests as `answer` says, which is told how many it was sent
+    /// before each one. It never answers a request `answer` has no answer for.
+    struct AnsweringConnector<F> {
+        sent: usize,
+        answer: F,
+    }
+
+    #[async_trait]
+    impl<F> EmitterLifecycle for AnsweringConnector<F>
+    where
+        F: FnMut(usize, EmitterRecordId) -> Option<PerRecordOutcome<EmitterRecordId>> + Send,
+    {
+        fn kind(&self) -> nervix_models::EmitterEntityKind {
+            nervix_models::EmitterEntityKind::Http(nervix_models::HttpEmitterEntity::Request)
+        }
+
+        async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
+            Ok(EmitterFinish::NothingHeld)
+        }
+    }
+
+    #[async_trait]
+    impl<F> HttpRequestEmitter for AnsweringConnector<F>
+    where
+        F: FnMut(usize, EmitterRecordId) -> Option<PerRecordOutcome<EmitterRecordId>> + Send,
+    {
+        async fn publish(
+            &mut self,
+            requests: Vec<EmitterHttpRequest>,
+        ) -> PerRecordOutcome<EmitterRecordId> {
+            let [request] = requests.as_slice() else {
+                panic!("the host hands over one request at a time");
+            };
+            let answer = (self.answer)(self.sent, request.id);
+            self.sent += 1;
+            match answer {
+                Some(outcome) => outcome,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn answering<F>(answer: F) -> PreparedRequestEmitter
+    where
+        F: FnMut(usize, EmitterRecordId) -> Option<PerRecordOutcome<EmitterRecordId>>
+            + Send
+            + 'static,
+    {
+        PreparedRequestEmitter::new(
+            Box::new(AnsweringConnector { sent: 0, answer }),
+            HttpRequestBody::Absent,
+        )
+    }
+
+    fn delivered(id: EmitterRecordId) -> PerRecordOutcome<EmitterRecordId> {
+        let mut outcome = PerRecordOutcome::with_capacity(1);
+        outcome.deliver(id);
+        outcome
+    }
+
+    /// The response that confirms a request delivers its row while the next request waits for its
+    /// own: the source hears it at once, and a publish cut later holds that row no longer.
+    #[nervix_primitives::test]
+    async fn a_response_delivers_its_row_before_the_next_request_is_answered() {
+        let context = emitter_context();
+        let mut connector = answering(|sent, id| match sent {
+            0 => Some(delivered(id)),
+            _ => None,
+        });
+        let held_messages = Arc::new(EmitterHeldMessages::default());
+        let mut buffer = EmitterBatchBuffer::new(
+            &context,
+            &FlushPolicy::Immediate,
+            Arc::new(EmitterBufferedMessages::new(held_messages.clone())),
+        );
+        let (held, completions) = batch(&[1, 2, 3]);
+        buffer
+            .retain_without_cadence(held)
+            .expect("the fixture buffer has an initialized immediate flush policy");
+        let [first, mut second, third] =
+            <[AckCompletion; 3]>::try_from(completions).expect("the batch has three rows");
+
+        {
+            let mut publication =
+                Box::pin(connector.publish_batches(&context, buffer.publication_mut()));
+            let outcome = nervix_primitives::select! {
+                biased;
+                _ = &mut publication => panic!("the second request is never answered"),
+                outcome = first.wait() => outcome,
+            };
+            assert_eq!(outcome, AckOutcome::Ack);
+            assert_eq!(held_messages.undelivered(), 2, "what a stop now reports");
+            assert_eq!(held_messages.held(), 3, "the batch is not finished");
+            assert!(
+                second.wait_for_progress().now_or_never().is_none(),
+                "the second request is not answered"
+            );
+        }
+
+        assert_eq!(
+            buffer.pending()[0].resolved_rows(),
+            vec![true, false, false],
+            "the cut publish left the requests without an answer"
+        );
+        assert_eq!(held_messages.undelivered(), 2);
+        assert_eq!(buffer.release_as_done(), 2, "a drop counts the same rows");
+        assert_eq!(held_messages.undelivered(), 0);
+        assert_eq!(second.wait().await, AckOutcome::Ack);
+        assert_eq!(third.wait().await, AckOutcome::Ack);
+    }
+
+    /// A request whose outcome is unknown ends the publication with every request behind it, and
+    /// the rows answered before it stay resolved: the delivered one is never sent again, and the
+    /// message error of the rejected one is handled.
+    #[nervix_primitives::test]
+    async fn an_unknown_outcome_ends_the_publication_and_keeps_what_was_answered_before_it() {
+        let context = emitter_context();
+        let publisher = FakeEmitter::<HttpRequests>::new([
+            Answer::ConfirmAll,
+            Answer::RejectFirst,
+            Answer::Fail,
+            Answer::ConfirmAll,
+            Answer::ConfirmAll,
+        ]);
+        let writes = publisher.observations();
+        let mut connector =
+            PreparedRequestEmitter::new(Box::new(publisher), HttpRequestBody::Absent);
+        let (only, completions) = batch(&[1, 2, 3, 4]);
+        let mut batches = vec![only];
+        let mut requests = PreparedPayloads::default();
+
+        let lost = publish(&mut connector, &context, &mut batches, &mut requests)
+            .await
+            .expect_err("the third request's outcome is unknown");
+        assert!(emitter_publish_error_is_retryable(&lost));
+        assert_eq!(
+            batches[0].resolved_rows(),
+            vec![true, true, false, false],
+            "the rows answered before it are resolved"
+        );
+
+        publish(&mut connector, &context, &mut batches, &mut requests)
+            .await
+            .expect("the retry is delivered");
+        assert!(requests.is_empty());
+        let mut sent = Vec::new();
+        for write in writes.lock().contents() {
+            for request in write {
+                sent.push(request.target);
+            }
+        }
+        assert_eq!(
+            sent,
+            [
+                "/events/1",
+                "/events/2",
+                "/events/3",
+                "/events/3",
+                "/events/4"
+            ]
+        );
+        let [first, second, third, fourth] =
+            <[AckCompletion; 4]>::try_from(completions).expect("the batch has four rows");
+        assert_eq!(first.wait().await, AckOutcome::Ack);
+        assert!(matches!(second.wait().await, AckOutcome::NoAck(_)));
+        assert_eq!(third.wait().await, AckOutcome::Ack);
+        assert_eq!(fourth.wait().await, AckOutcome::Ack);
+    }
+
+    /// An answer that breaks the contract fails the attempt without a retry, and leaves the rows
+    /// answered before it as they were answered.
+    #[nervix_primitives::test]
+    async fn an_answer_for_another_request_fails_the_attempt_and_undoes_no_earlier_answer() {
+        let context = emitter_context();
+        let mut connector = answering(|sent, id| match sent {
+            0 => {
+                let mut outcome = PerRecordOutcome::empty();
+                outcome.reject(RejectedEmitterMember::external(
+                    id,
+                    Timestamp::from_unix_nanos(100),
+                    "refused".to_string(),
+                    None,
+                ));
+                Some(outcome)
+            }
+            1 => Some(delivered(id)),
+            _ => Some(delivered(EmitterRecordId::new(7))),
+        });
+        let (only, _completions) = batch(&[1, 2, 3]);
+        let mut batches = vec![only];
+        let mut requests = PreparedPayloads::default();
+
+        let violation = publish(&mut connector, &context, &mut batches, &mut requests)
+            .await
+            .expect_err("the third answer names a request the write did not carry");
+
+        assert_eq!(
+            *violation.current_context(),
+            EmitterRuntimeError::UnknownEmitterRecord {
+                record: 7,
+                records: 1,
+            }
+        );
+        assert!(!emitter_publish_error_is_retryable(&violation));
+        assert_eq!(batches[0].resolved_rows(), vec![true, true, false]);
     }
 
     /// What a flush of `batch`, whose first request the endpoint refuses and whose second it
@@ -425,14 +678,19 @@ mod tests {
         let mut backoff = RuntimeReconnectBackoff::default();
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (_stop_tx, mut stop_rx) = watch::channel(None);
+        let mut give_up = EmitterGiveUp::new(None);
         let mut control = EmitterPublishControl {
             fault_injection: &fault_injection,
             shutdown_rx: &mut shutdown_rx,
             stop_rx: &mut stop_rx,
             backoff: &mut backoff,
+            give_up: &mut give_up,
         };
         let mut connector = EmitterConnectorState::opened(Box::new(PreparedRequestEmitter::new(
-            Box::new(FakeEmitter::<HttpRequests>::new([Answer::RejectFirst])),
+            Box::new(FakeEmitter::<HttpRequests>::new([
+                Answer::RejectFirst,
+                Answer::ConfirmAll,
+            ])),
             body,
         )));
         let mut buffer = EmitterBatchBuffer::default();
@@ -463,8 +721,8 @@ mod tests {
         assert_eq!(sent.messages, 1, "the refused request is not sent");
         assert_eq!(sent.bytes, 0, "a request without a body carries no payload");
 
-        let (encoded, _completions) = batch_admitted(&[7, 8], |requests, published| {
-            AdmittedHttpRequests::encoded(requests, published, vec![0, 1])
+        let (encoded, _completions) = batch_admitted(&[7, 8], |requests, _| {
+            AdmittedHttpRequests::encoded(requests)
         });
         let sent =
             sent_by_a_flush_refusing_the_first(HttpRequestBody::Encoded(json_codec()), encoded)

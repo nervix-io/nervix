@@ -5,36 +5,37 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
-    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
-    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
-    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
-    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterTransportIngestorOperation,
-    AlterWireSchema, AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope,
-    BinaryOperator, BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain,
-    CreateResource, CreateStatement, CreateUser, DescribeClient, DescribeCluster,
-    DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
-    DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer,
-    DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
-    DescribeTransaction, DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig,
-    DomainPace, DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality,
-    EmitterBodyForm, EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind,
-    ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity,
-    IngestorAlteration, IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind,
-    InspectionFormat, KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName,
-    MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
-    NodeSelectorField, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
+    AlterClient, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
+    AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
+    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
+    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
+    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
+    AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
+    AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
+    BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain, CreateResource,
+    CreateStatement, CreateUser, DescribeClient, DescribeCluster, DescribeCorrelator,
+    DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
+    DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement,
+    DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction,
+    DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig, DomainPace,
+    DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality, EmitterBodyForm,
+    EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind, ExistingUserPolicy,
+    Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity, IngestorAlteration,
+    IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind, InspectionFormat,
+    KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName, MqttIngestorEntity,
+    NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef, NodeSelectorField,
+    OperationResolution, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
     RabbitMqIngestorEntity, RebindResource, RebindResourceMembers, RebindResourceSelection,
-    RedisIngestorEntity, RelayBranching, RelayName, Relocation, RelocationMember,
+    RedisIngestorEntity, RelayName, RelayParametrization, Relocation, RelocationMember,
     RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
-    ResetWasmState, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
-    ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements,
-    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
-    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
-    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WebsocketsIngestorEntity,
-    ZeroMqIngestorEntity,
+    ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
+    ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
+    ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
+    StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
+    SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
+    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
+    WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -183,6 +184,9 @@ pub enum StatementVariant {
     MutateEntityLabels,
     ShowLabels,
     ShowNodes,
+    ResolveOperation,
+    ShowOperations,
+    AlterClient,
 }
 
 impl StatementVariant {
@@ -203,6 +207,8 @@ impl StatementVariant {
             Statement::Restore(_) => Self::Restore,
             Statement::StartDomain(_) => Self::StartDomain,
             Statement::StopDomain(_) => Self::StopDomain,
+            Statement::ResolveOperation(_) => Self::ResolveOperation,
+            Statement::ShowOperations(_) => Self::ShowOperations,
             Statement::Create(_) => Self::Create,
             Statement::AlterSchema(_) => Self::AlterSchema,
             Statement::AlterWireJsonSchema(_) => Self::AlterWireJsonSchema,
@@ -216,6 +222,7 @@ impl StatementVariant {
             Statement::AlterIngestor(_) => Self::AlterIngestor,
             Statement::AlterReingestor(_) => Self::AlterReingestor,
             Statement::AlterGenerator(_) => Self::AlterGenerator,
+            Statement::AlterClient(_) => Self::AlterClient,
             Statement::AlterPlacement(_) => Self::AlterPlacement,
             Statement::AlterParametrizer(_) => Self::AlterParametrizer,
             Statement::DescribeParametrizer(_) => Self::DescribeParametrizer,
@@ -290,6 +297,7 @@ enum EmitterOperationForm {
     SetBatch,
     DropBatch,
     SetFlush,
+    ErrorArms,
     SetGeneralError,
     Envelope,
     SetInstances,
@@ -314,11 +322,8 @@ impl Arbitrary<'_> {
                 self.entropy.boundary_biased(1..=u64::from(u32::MAX)),
             ),
             nervix_models::ClusterParameterChange::RemoteAckAliveInterval(ack_unit),
-            nervix_models::ClusterParameterChange::RemoteAckDispatchTimeout(ack_unit),
-            nervix_models::ClusterParameterChange::RemoteAckSilenceTimeout(ack_unit * 10),
             nervix_models::ClusterParameterChange::RemoteAckSweepInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteRelayTotalTimeout(ack_unit * 50),
-            nervix_models::ClusterParameterChange::RemoteRelayInstantiationWait(ack_unit * 5),
             nervix_models::ClusterParameterChange::PasswordIterations(
                 self.entropy
                     .boundary_biased(1..=nervix_models::PasswordIterations::MAXIMUM),
@@ -558,6 +563,13 @@ impl Arbitrary<'_> {
             StatementVariant::StopDomain => Statement::StopDomain(StopDomain {
                 wait_limit: self.wait_limit(),
             }),
+            StatementVariant::ResolveOperation => Statement::ResolveOperation(ResolveOperation {
+                resolution: self
+                    .entropy
+                    .pick([OperationResolution::Cancel, OperationResolution::Enforce]),
+                operation: self.execution_reference(),
+            }),
+            StatementVariant::ShowOperations => Statement::ShowOperations(ShowOperations),
             StatementVariant::Create => {
                 let if_not_exists = self.entropy.flag();
                 Statement::Create(CreateStatement::new(Box::new(self.model()), if_not_exists))
@@ -678,6 +690,17 @@ impl Arbitrary<'_> {
                     reingestor: self.name(),
                     operations,
                 })
+            }
+            StatementVariant::AlterClient => {
+                let client = self.name();
+                let mut config = self.config_entries();
+                if config.is_empty() {
+                    config.push(nervix_models::ClientConfigEntry {
+                        key: self.string(),
+                        value: self.string(),
+                    });
+                }
+                Statement::AlterClient(AlterClient { client, config })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
@@ -851,7 +874,10 @@ impl Arbitrary<'_> {
                     processor,
                     selection: clauses.selection,
                     page: clauses.page,
-                    format: clauses.format,
+                    format: match clauses.format {
+                        InspectionFormat::Text => WasmStateInspectionFormat::Text,
+                        InspectionFormat::Json => WasmStateInspectionFormat::Jsonl,
+                    },
                 })
             }
             StatementVariant::ShowClusterStatus => Statement::ShowClusterStatus(ShowClusterStatus),
@@ -995,7 +1021,7 @@ impl Arbitrary<'_> {
 
     fn state_branch_selection(&mut self) -> StateBranchSelection {
         match self.entropy.byte() % 3 {
-            0 => StateBranchSelection::Unbranched,
+            0 => StateBranchSelection::Unparametrized,
             1 => StateBranchSelection::AllBranches,
             _ => {
                 let names = self.distinct_names::<FieldName>(1, ITEMS);
@@ -1281,13 +1307,13 @@ impl Arbitrary<'_> {
             1 => AlterRelayOperation::SetSchema {
                 schema: relay.schema,
             },
-            2 => AlterRelayOperation::SetBranching {
-                branching: if self.entropy.flag() {
-                    RelayBranching::BranchedBy {
+            2 => AlterRelayOperation::SetParametrization {
+                parametrization: if self.entropy.flag() {
+                    RelayParametrization::ParametrizedBy {
                         parametrizer: self.name(),
                     }
                 } else {
-                    RelayBranching::Unbranched
+                    RelayParametrization::Unparametrized
                 },
             },
             3 => AlterRelayOperation::SetMaterializedState,
@@ -1295,19 +1321,19 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// An operation every processor `ALTER` shares. `branching` says whether the processor
-    /// declares its branch node-wide, which a reingestor, branching per route, does not.
+    /// An operation every processor `ALTER` shares. `parametrization` says whether the processor
+    /// declares its branch node-wide, which a reingestor, parametrization per route, does not.
     fn alter_processor_operation(
         &mut self,
         shape: RouteShape,
-        branching: bool,
+        parametrization: bool,
     ) -> AlterProcessorOperation {
-        let route_branch = if branching {
+        let route_branch = if parametrization {
             RouteBranch::NodeWide
         } else {
             RouteBranch::PerRoute
         };
-        let choices = if branching { 16 } else { 15 };
+        let choices = if parametrization { 17 } else { 16 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1352,8 +1378,12 @@ impl Arbitrary<'_> {
             14 => AlterProcessorOperation::ReplaceRoute {
                 route: self.single_route(shape, RouteFlush::Required, route_branch),
             },
-            _ => AlterProcessorOperation::SetBranching {
-                branching: self.branch_selection(),
+            15 => AlterProcessorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
+            _ => AlterProcessorOperation::SetParametrization {
+                parametrization: self.branch_selection(),
             },
         }
     }
@@ -1386,6 +1416,7 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropCollect,
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
+            EmitterOperationForm::ErrorArms,
             EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
@@ -1475,6 +1506,9 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropBatch => AlterEmitterOperation::DropBatch,
             EmitterOperationForm::SetFlush => AlterEmitterOperation::SetFlush {
                 flush_policy: self.flush_policy(),
+            },
+            EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
             EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
                 policy: self.general_error_policy(),
@@ -1650,7 +1684,7 @@ impl Arbitrary<'_> {
             IngestorReferenceKind::Client(_)
         );
         let holds_its_source_back = Source::KIND.capabilities().rate_limit.holds_in_some_mode();
-        match self.entropy.byte() % 15 {
+        match self.entropy.byte() % 16 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
             },
@@ -1704,6 +1738,10 @@ impl Arbitrary<'_> {
             13 if holds_its_source_back || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::DropRateLimit
             }
+            14 => AlterIngestorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterIngestorOperation::SetGeneralError {
                 policy: self.general_error_policy(),
             },
@@ -1711,13 +1749,13 @@ impl Arbitrary<'_> {
     }
 
     fn alter_generator_operation(&mut self) -> AlterGeneratorOperation {
-        match self.entropy.byte() % 6 {
+        match self.entropy.byte() % 7 {
             0 => AlterGeneratorOperation::SetMaterializedState { relay: self.name() },
             1 => AlterGeneratorOperation::SetEach {
                 each: self.clock_period(),
             },
-            2 => AlterGeneratorOperation::SetBranching {
-                branching: self.branch_selection(),
+            2 => AlterGeneratorOperation::SetParametrization {
+                parametrization: self.branch_selection(),
             },
             3 => AlterGeneratorOperation::AddRoute {
                 route: self.single_route(
@@ -1727,6 +1765,10 @@ impl Arbitrary<'_> {
                 ),
             },
             4 => AlterGeneratorOperation::DropRoute { relay: self.name() },
+            5 => AlterGeneratorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterGeneratorOperation::ReplaceRoute {
                 route: self.single_route(
                     RouteShape::SetOnly,

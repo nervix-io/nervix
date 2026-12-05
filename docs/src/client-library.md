@@ -83,6 +83,12 @@ the request and the reply's kind. The client adopts no subscription, clock attac
 redirect from such a reply. A late reply, whose call stopped waiting, completes nothing and is
 followed as before.
 
+`ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
+that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
+operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
+client waits for, so the same client can end the wait of its own command. Cancelling the call's
+token ends only the wait; `CANCEL` ends the operation.
+
 `execute_prepared_with_cancellation` takes a `CancellationToken` its caller may cancel. While a
 command, `BACKUP` included, waits for its reply, cancelling the token sends `CancelRequest` for it,
 and the call keeps waiting for the reply that ends the command. A command the server cancelled
@@ -158,10 +164,53 @@ values take the deadline bounds above. `stream_window_bytes` (2 MiB by default) 
 `connection_window_bytes` (5 MiB) are the HTTP/2 receive windows: how many bytes of one call, and of
 all calls on the connection together, the node may send before the client has read them. A stream
 window takes 1 through 2,147,483,647 bytes, the HTTP/2 maximum; a connection window takes 65,535
-bytes, the window every HTTP/2 connection starts with, through the same maximum. Two transport
-choices are fixed rather than options: the client does not ping a connection that has no call open,
-because the next call's connect and request deadlines find a dead connection, and it never sizes its
-windows adaptively, because adaptive sizing would grow them past the declared windows.
+bytes, the window every HTTP/2 connection starts with, through the same maximum.
+
+The rest of every connection's limits are options too, each defaulting to the value the libraries
+beneath the client used before it declared them:
+
+- `call_queue_capacity` (1,024): how many calls queue for a connection while it is opened. The next
+  caller waits until one of them is sent; no call fails for want of room.
+- `header_list_bytes` (16 KiB): the largest header list, headers or trailers, the client accepts
+  from the node on one call, each field counted as HTTP/2 counts it, its name and value plus 32
+  bytes. A list that reaches the bound refuses that call; the node's own answers are far smaller.
+- `send_buffer_bytes` (1 MiB): how many request bytes one call queues for the connection before it
+  waits for the node to read.
+- `max_error_reset_streams` (1,024): how many calls the client resets for the node's protocol errors
+  before it ends the connection with `ENHANCE_YOUR_CALM`, the same protection the node's listener
+  keeps against its clients.
+- `remembered_reset_streams` (50) and `reset_stream_duration` (1 second): how many calls the client
+  cancelled it remembers at once, and for how long, so that frames the node sent before it learned of
+  a cancellation are ignored rather than counted as protocol errors.
+- `connection_attempt_delay` (300 milliseconds): when a node's host name has both IPv4 and IPv6
+  addresses, how long the attempt to the family the resolver answered first runs before the other
+  family is tried too, RFC 8305's Connection Attempt Delay. It takes 10 milliseconds, the shortest
+  RFC 8305 permits, through 2 seconds, its maximum.
+
+The header list, send buffer and both reset counts each take every positive 32-bit value, and the
+reset duration the deadline bounds above; a host binding refuses zero, or a value beyond 32 bits,
+before it connects.
+
+The other transport choices are fixed rather than options, each for the reason given:
+
+- The client does not ping a connection that has no call open, because the next call's connect and
+  request deadlines find a dead connection, and it never sizes its windows adaptively, because
+  adaptive sizing would grow them past the declared windows.
+- The largest frame it accepts is 16 KiB, the `SETTINGS_MAX_FRAME_SIZE` RFC 9113 starts every
+  connection with and every peer must accept; the node's listener fixes the same, and the windows,
+  not the frame size, bound what a connection buffers.
+- The header compression table the node may use is 4,096 bytes, the `SETTINGS_HEADER_TABLE_SIZE`
+  RFC 7541 and RFC 9113 start every connection with.
+- Before the node's first SETTINGS frame says how many calls it allows, the client opens at most 100,
+  the number RFC 9113 recommends every peer allows.
+- The node may open no call towards the client: the client sends `SETTINGS_ENABLE_PUSH` as 0 and a
+  `SETTINGS_MAX_CONCURRENT_STREAMS` of 0, so no call the node opens can wait to be accepted either.
+- Every connection sends small writes at once, without Nagle's delay, since pings, window updates and
+  the session's request frames are small writes the node waits for, and asks the kernel for no TCP
+  keepalive, since HTTP/2 pings already watch every connection with a call open.
+- The channel applies none of tonic's optional request timeout, concurrency limit or rate limit: every
+  call carries the client's own deadlines above, and each session's request frames are bounded by
+  `request_frame_capacity`.
 
 `ConnectOptions::seed_servers` lists the further servers the client opens its first session on,
 after the server it connects to, and reconnects through later. It holds at most
@@ -216,20 +265,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A subscription delivers typed rows against the schema its subscribe reply announced.
+A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
+`wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
+`DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
 `SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
-`"<masked>"`. The other subscription events report rows a dropping subscription could not deliver,
-rows it skipped, and the end of the subscription with its reason: `RelayChanged` when the relay was
-redefined, so the announced schema no longer describes its rows, or `RelayRemoved` when the relay
-or its domain no longer exists. The end is the last event of that subscription, and the client never
-opens it again on its own, because a new session would not change why it ended.
-`Client::subscription_lifecycle(&name)` reads it as `Ended` from the moment the end arrives until
-you subscribe again under the same name, which opens a new generation that announces the relay's
-current schema, or unsubscribe, which completes without a request and releases the name. An end
-whose session ended before you read it is still reported, once, after the events that session left
-unread are dropped; a subscription whose events overflowed reports the overflow as its last event
-instead. See [Sessions](sessions.md#subscription-lifecycle).
+concrete branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
+reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
+events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
+subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
+no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
+last event of that subscription, and the client never opens it again on its own, because a new
+session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
+from the moment the end arrives until you subscribe again under the same name, which opens a new
+generation that announces the relay's current schema, or unsubscribe, which completes without a
+request and releases the name. An end whose session ended before you read it is still reported,
+once, after the events that session left unread are dropped; a subscription whose events overflowed
+reports the overflow as its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
 
 A subscription the server acknowledged, and did not end, outlives its session. When the session
 ends, `next_subscription()` reports `Interrupted`, the gap before the subscription opens again, and
@@ -543,6 +594,9 @@ producer.close().await?;
 `Producer::batch` and `ProducerBatch::from_record_batch`, behind the `arrow` feature, write a record
 batch as the canonical stream the server accepts after checking it against the producer's schema and
 row limit; `ProducerBatch::from_arrow_ipc` takes a stream the application already wrote.
+`Producer::arrow_schema` names the Arrow type of each field; a `DURATION` is `Duration(Nanosecond)`,
+built as a `DurationNanosecondArray` of signed counts, and a delivery's `record_batch` holds the
+same.
 
 `send` waits for credit, submits the batch, and returns its terminal outcome. `submit` returns once
 the producer holds the batch, and `rejoin` waits for that submission's outcome. A submission keeps
@@ -606,8 +660,8 @@ Both methods return the same decoder report directly; the caller decides whether
 received data or local application input.
 
 `delivery.retry().await` keeps the same bytes and asks the server to reassign after physical
-backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason through the
-emitter's message error policy for all members. Each reassignment carries a new reference; a
+backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason to the emitter's
+error arms for all members. Each reassignment carries a new reference; a
 stale reference reports `StaleReference`. Reading, receiving, or decoding the batch is never an
 ACK. A server attachment ends with its session or endpoint. Applications using the sample loop
 should handle `ClientError::ConsumerInterrupted` explicitly: the first read after a session loss
@@ -637,11 +691,32 @@ C and C++ endpoint accessors, credit and ownership are described in the
 ## Inspect Cluster Nodes
 
 Read `CommandOutcome::node_inspection` after `SHOW NODES` to get the typed result in either
-presentation format. Each row includes a `ClusterNodeName`, the four membership flags and an
-optional committed record. The record preserves exact tags and the typed detections, including
+presentation format. Each row includes a `ClusterNodeName`, the four membership flags, an optional
+`NodeLoss` and an optional committed record. A `NodeLoss` says that the node's recorded run is lost:
+its incarnation, when the leader recorded that and the leader's term. The record preserves exact tags and the typed detections, including
 reasons when a value is undetected. A selector that matches no nodes returns an empty report. A
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
+
+## Read Drop And Stop Reports
+
+`CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of
+a transaction that dropped some. Its `entities` map holds every dropped entity that runs on nodes,
+with a count per `DiscardedWorkKind`; an entity with an empty map discarded nothing. `unreported`
+names the nodes whose discards are not known. The field is `None` when the command dropped no entity
+that runs on nodes.
+
+`CommandOutcome::stop_report` says how the stop a `STOP` requested ended. Its `StopEnding` is
+`Completed`, or `Enforced` by a `StopRequestId`: an operator's execution reference or the licensing
+stop. Its `teardown` maps every node that ran the domain to the `StopCuts` its teardown made, or to
+`NodeStopReport::Unreported`. `StopCuts` holds one count for each entity and `StopCutKind`, in their
+order, and `StopCuts::list` gives each as a `StopCut`. `StopCutKind::reason` says why a kind is cut.
+The kinds that name a state of motion, such as a publish on the wire, count their own state and
+overlap, so counts of different kinds do not add up to a number of records. The field is `None` for
+every other command, and for a `STOP` that was refused or cancelled.
+
+The outcome's message renders the same values, so a program reads the fields and shows the message.
+An outcome recovered under its execution reference keeps both.
 
 ## Transaction Handles And Attach
 
@@ -775,18 +850,30 @@ Read `outcome.state`, match `StateInspectionResult::Page` or `Rejected`, then vi
 and `frame.batch()` using each section's schema. `counts` describe the complete selected cut;
 `continuation` resumes bounded pages. Typed cells preserve sensitivity, integer widths, float bits,
 datetime and duration nanoseconds and bytes. `state.to_json()` and `state.display_text()` render the same value.
+`SHOW DEDUPLICATOR ... STATE`, `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and
+`SHOW WINDOW PROCESSOR ... STATE` fill the same page with their own sections, described in
+[Runtime Nodes](processors.md#inspect-remembered-keys); [State Inspection](state-inspection.md)
+describes how every read is answered.
 
 `SHOW WASM PROCESSOR guest STATE FOR ALL BRANCHES LIMIT 10;` fills the same envelope with typed WASM
 guest-state facts instead of row sections: the page's `wasm_binding` holds the pinned module, and
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
 selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unbranched execution, and
+order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
 carries its current-lifetime checkpoint, its recorded recovery, or both.
+
+Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
+assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
+ends the call and leaves the records the callback received available. Each branch record has a
+continuation for the next read. `FORMAT JSONL` renders one complete JSON object per record.
 
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is
-selected.
+selected. Each fact is a typed column of its section, under the names
+[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` returns it with
+`StateInspectionEntity::ClusterOperations` and the `operations` and `waits` sections
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 Match `StateInspectionEntity::DomainNode` to access the domain and graph-node reference of a
 materialized-state observation.
 

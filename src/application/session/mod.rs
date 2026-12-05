@@ -20,7 +20,8 @@
 //! run beside the ordered lane, so a command waiting on graph drain cannot delay an application
 //! ACK. A submitted batch and a producer close are
 //! handed to their producer without waiting on either lane: the receive loop never waits for a
-//! batch's outcome.
+//! batch's outcome. A command that is one `CANCEL '<id>'` or `ENFORCE '<id>'` alone also runs beside
+//! the ordered lane, so a session can end the wait of its own command.
 //!
 //! Every request has exactly one terminal reply. Whoever takes the request's in-flight entry owes
 //! it: the lane that served it, or a cancellation. A cancellation decides against admission
@@ -78,9 +79,13 @@ use nervix_client_wire::{
 };
 use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
 use nervix_models::{
-    CreateSubscription, DeleteSubscription, DomainName, TransactionInspectionRequest, UserName,
+    CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
+    TransactionInspectionRequest, UserName,
 };
-use nervix_plexus::client_statement::{ClientStatement, ParsedClientStatement};
+use nervix_plexus::{
+    client_statement::{ClientStatement, ParsedClientStatement},
+    operation::single_operation_command,
+};
 use nervix_primitives::{
     sync::{
         Arc, Notify,
@@ -161,12 +166,38 @@ enum ConcurrentRequest {
     ReadEmitterBatch(ReadEmitterBatchRequest),
     SettleEmitterBatch(SettleEmitterBatchRequest),
     CloseEmitter(CloseEmitterRequest),
+    /// A command that is one `CANCEL '<id>'` or `ENFORCE '<id>'` alone. It ends the wait of another
+    /// command and changes nothing of the session, so the command it ends never holds it up.
+    ResolveOperation(CommandRequest),
 }
 
 /// The lane a request is served on.
 enum RoutedRequest {
     Ordered(OrderedRequest),
     Concurrent(ConcurrentRequest),
+}
+
+impl RoutedRequest {
+    /// A command that is one `CANCEL '<id>'` or `ENFORCE '<id>'` alone runs beside the ordered lane,
+    /// and every other command on it.
+    fn for_command(command: CommandRequest) -> Self {
+        let resolves_operation = command.expected_transaction_position.is_none()
+            && single_operation_command(&command.query).is_some();
+        if resolves_operation {
+            return Self::Concurrent(ConcurrentRequest::ResolveOperation(command));
+        }
+        Self::Ordered(OrderedRequest::Command(command))
+    }
+
+    /// The execution reference of the command whose wait this request's progress reports name.
+    fn waiting_command(&self) -> Option<CommandExecutionReference> {
+        match self {
+            Self::Ordered(OrderedRequest::Command(command)) => {
+                Some(command.execution_reference.clone())
+            }
+            Self::Ordered(_) | Self::Concurrent(_) => None,
+        }
+    }
 }
 
 /// An ordered request and the admission decision it is served under.
@@ -184,6 +215,10 @@ struct InFlight {
     kind: InFlightKind,
     /// When the request is next reported in progress, for a request that asked for reports.
     progress: Option<ProgressSchedule>,
+    /// The execution reference of the request's command, whose wait its reports name.
+    command: Option<CommandExecutionReference>,
+    /// Whether a report has already said that the command waits.
+    wait_reported: bool,
 }
 
 /// How often one in-flight request is reported in progress, and when it is reported next.
@@ -195,8 +230,14 @@ struct ProgressSchedule {
 
 /// The requests whose progress report is due now, and when the next one falls due.
 struct DueProgress {
-    requests: Vec<RequestId>,
+    requests: Vec<ReportedRequest>,
     next: Option<Instant>,
+}
+
+/// A request a progress report is for, and the command whose wait the report names.
+struct ReportedRequest {
+    request_id: RequestId,
+    command: Option<CommandExecutionReference>,
 }
 
 /// What an in-flight entry answers for.
@@ -312,6 +353,59 @@ impl SessionShared {
         self.delivery.outbound.send(frame).await
     }
 
+    async fn send_wasm_state_record(
+        &self,
+        request_id: RequestId,
+        record: nervix_client_wire::WasmStateRecord,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
+
+        let reply = Reply {
+            request_id,
+            body: ReplyBody::WasmStateRecord(Box::new(record)),
+        };
+        let delivery = match self.encode_reply(reply, None).await {
+            Ok(delivery) => delivery,
+            Err(ReplyEncodingFailure::Encoding(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not encode a WASM state record");
+                return Err(StateInspectionRejection::ReplyTooLarge);
+            }
+            Err(ReplyEncodingFailure::Workers(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not prepare a WASM state record");
+                return Err(StateInspectionRejection::NotReady);
+            }
+        };
+        match delivery {
+            ReplyDelivery::Frame(frame) => self.send_wasm_state_frame(frame, deadline).await,
+            ReplyDelivery::Transfer(parts) => {
+                for part in parts {
+                    self.send_wasm_state_frame(part, deadline).await?;
+                    self.traffic().transfer_part(self.transport);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn send_wasm_state_frame(
+        &self,
+        frame: EncodedFrame<ServerFrame>,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
+        use nervix_primitives::time::{Instant, sleep_until};
+
+        if Instant::now() >= deadline {
+            return Err(StateInspectionRejection::Deadline);
+        }
+        nervix_primitives::select! {
+            biased;
+            _ = sleep_until(deadline) => Err(StateInspectionRejection::Deadline),
+            sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
+        }
+    }
+
     /// Resolves once the session has ended, whatever ended it.
     async fn ended(&self) {
         self.delivery.outbound.ended().await;
@@ -402,6 +496,12 @@ impl SessionShared {
         state_format: Option<nervix_models::InspectionFormat>,
     ) -> Result<ReplyDelivery, ReplyEncodingFailure> {
         let carries_report = match &reply.body {
+            ReplyBody::WasmStateRecord(record) => {
+                matches!(
+                    record.as_ref(),
+                    nervix_client_wire::WasmStateRecord::Branch { .. }
+                )
+            }
             ReplyBody::Inspection(InspectionOutcome::Inspected(_)) => true,
             ReplyBody::Command(outcome) => {
                 outcome.inspection.is_some()
@@ -468,6 +568,7 @@ impl SessionShared {
         request_id: RequestId,
         kind: InFlightKind,
         progress: Option<ProgressInterval>,
+        command: Option<CommandExecutionReference>,
     ) -> Result<Arc<RequestAdmission>, RequestRejected> {
         let mut in_flight = self.in_flight.lock();
         if in_flight.entries.contains_key(&request_id) {
@@ -514,6 +615,8 @@ impl SessionShared {
                 task: None,
                 kind,
                 progress,
+                command,
+                wait_reported: false,
             },
         );
         drop(in_flight);
@@ -523,19 +626,22 @@ impl SessionShared {
         Ok(admission)
     }
 
-    /// The reports due now, unless a testing fault silences this node's progress reports: a
-    /// client waiting on the node then hears silence, as it would from a node that stopped
-    /// answering.
+    /// Whether a testing fault silences this node's progress reports: a client waiting on the node
+    /// then hears silence, as it would from a node that stopped answering.
     #[cfg(feature = "testing")]
-    fn withhold_faulted_progress(&self, due: DueProgress) -> DueProgress {
+    fn progress_is_withheld(&self) -> bool {
         let node = self.service.inner.consensus.local_node_id();
-        if self
-            .service
+        self.service
             .inner
             .runtime
             .fault_injection()
             .request_progress_withheld_on(node)
-        {
+    }
+
+    /// The reports due now, unless a testing fault silences this node's progress reports.
+    #[cfg(feature = "testing")]
+    fn withhold_faulted_progress(&self, due: DueProgress) -> DueProgress {
+        if self.progress_is_withheld() {
             return DueProgress {
                 requests: Vec::new(),
                 next: due.next,
@@ -555,7 +661,10 @@ impl SessionShared {
                 continue;
             };
             let due = if schedule.due <= now {
-                requests.push(*request_id);
+                requests.push(ReportedRequest {
+                    request_id: *request_id,
+                    command: entry.command.clone(),
+                });
                 // A report whose successor no instant can hold is the request's last.
                 let Some(due) = now.checked_add(schedule.every) else {
                     entry.progress = None;
@@ -575,6 +684,29 @@ impl SessionShared {
             });
         }
         DueProgress { requests, next }
+    }
+
+    /// The commands that asked for progress and whose wait no report has named yet.
+    fn unreported_commands(&self) -> Vec<ReportedRequest> {
+        let in_flight = self.in_flight.lock();
+        let mut requests = Vec::new();
+        for (request_id, entry) in &in_flight.entries {
+            if entry.progress.is_none() || entry.wait_reported || entry.command.is_none() {
+                continue;
+            }
+            requests.push(ReportedRequest {
+                request_id: *request_id,
+                command: entry.command.clone(),
+            });
+        }
+        requests
+    }
+
+    /// Records that a report named the wait of the command `request_id` sent.
+    fn mark_wait_reported(&self, request_id: RequestId) {
+        if let Some(entry) = self.in_flight.lock().entries.get_mut(&request_id) {
+            entry.wait_reported = true;
+        }
     }
 
     /// Records the task serving a request that runs beside the ordered lane, so a cancellation
@@ -921,7 +1053,7 @@ async fn accept_frame(
         ClientRequest::CloseEmitter(close) => {
             RoutedRequest::Concurrent(ConcurrentRequest::CloseEmitter(close))
         }
-        ClientRequest::Command(command) => RoutedRequest::Ordered(OrderedRequest::Command(command)),
+        ClientRequest::Command(command) => RoutedRequest::for_command(command),
         ClientRequest::AttachTransaction(attach) => {
             RoutedRequest::Ordered(OrderedRequest::Attach(attach))
         }
@@ -951,7 +1083,8 @@ async fn accept_frame(
             RoutedRequest::Concurrent(ConcurrentRequest::Inspect(inspect))
         }
     };
-    let admission = match shared.register(request_id, InFlightKind::Request, progress) {
+    let command = routed.waiting_command();
+    let admission = match shared.register(request_id, InFlightKind::Request, progress, command) {
         Ok(admission) => admission,
         Err(rejection) => {
             shared.reject(request_id, rejection).await;
@@ -1029,6 +1162,14 @@ async fn serve_concurrent(
                 return;
             }
             ReplyBody::CloseEmitter(shared.consumers.close(close))
+        }
+        ConcurrentRequest::ResolveOperation(command) => {
+            // The command reads nothing of the session but whose it is, so it runs against
+            // subscriptions of its own, which hold no transaction.
+            let user = shared.view.read().user.clone();
+            let mut subscriptions = SessionSubscriptions::for_user(user);
+            serve_command(&shared, request_id, &admission, command, &mut subscriptions).await;
+            return;
         }
     };
     shared.finish_with(request_id, body).await;
@@ -1273,9 +1414,12 @@ async fn serve_command(
     let execution_reference = command.execution_reference.clone();
     #[cfg(feature = "testing")]
     let reply_script_request = command.clone();
+    let mut output = |record, deadline| -> futures_util::future::BoxFuture<'_, _> {
+        Box::pin(shared.send_wasm_state_record(request_id, record, deadline))
+    };
     let processing = shared
         .service
-        .process_command(command, subscriptions, admission);
+        .process_command(command, subscriptions, admission, &mut output);
     let processed = nervix_primitives::select! {
         biased;
         processed = processing => processed,

@@ -182,7 +182,7 @@ async fn the_padded_guest_saves_exactly_its_size_and_emits_nothing() {
     let mut alpha = compiled
         .instantiate_branch(limits(), init("alpha"), context(), None)
         .await
-        .assured("a new branch instance starts without saved state");
+        .assured("a new branch starts without saved state");
     let emitted = alpha
         .process_envelope_in_context(&input_envelope("alpha", 0, 11), context())
         .await
@@ -207,7 +207,7 @@ async fn a_restored_padded_guest_saves_the_bytes_it_was_handed() {
     let mut alpha = compiled
         .instantiate_branch(limits(), init("alpha"), context(), None)
         .await
-        .assured("a new branch instance starts without saved state");
+        .assured("a new branch starts without saved state");
     alpha
         .process_envelope_in_context(&input_envelope("alpha", 0, 11), context())
         .await
@@ -220,7 +220,7 @@ async fn a_restored_padded_guest_saves_the_bytes_it_was_handed() {
     let mut restored = compiled
         .instantiate_branch(limits(), init("alpha"), context(), Some(&saved))
         .await
-        .assured("a branch instance restores a save of its size");
+        .assured("a branch restores a save of its size");
     let saved_again = restored
         .save_state_in_context(context())
         .await

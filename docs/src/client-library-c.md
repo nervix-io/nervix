@@ -48,11 +48,23 @@ server progress report, which restarts them, so a long-running statement such as
 still answered. `NX_TIMEOUT_KEEPALIVE_INTERVAL` and `NX_TIMEOUT_KEEPALIVE_TIMEOUT` (30 and 20
 seconds by default) make the session ping its node after that long without hearing from it while a
 call is open, and treat the connection as lost when the ping goes unanswered within the timeout; the
-session then reconnects and restores its subscriptions as after any other dropped connection. Every
-timeout value is milliseconds, validated from 1 ms through 24 hours. `nx_connect_options_window`
-sets how many bytes of one call (`NX_WINDOW_STREAM`, 2 MiB by default, 1 byte through 2,147,483,647)
-and of all calls on a connection together (`NX_WINDOW_CONNECTION`, 5 MiB by default, 65,535 through
-2,147,483,647) the node may send before the session reads them. Add further session URLs with
+session then reconnects and restores its subscriptions as after any other dropped connection.
+`NX_TIMEOUT_RESET_STREAM_DURATION` (1 second by default) is how long the session remembers a call it
+cancelled, so that frames the node had already sent for it are ignored, and
+`NX_TIMEOUT_CONNECTION_ATTEMPT_DELAY` (300 milliseconds) how long an attempt to one address family of
+a node's host name runs before the other family is tried too. Every timeout value is milliseconds,
+validated from 1 ms through 24 hours, except the connection attempt delay, which RFC 8305 bounds to
+10 ms through 2 seconds. `nx_connect_options_window` sets how many bytes of one call
+(`NX_WINDOW_STREAM`, 2 MiB by default, 1 byte through 2,147,483,647) and of all calls on a
+connection together (`NX_WINDOW_CONNECTION`, 5 MiB by default, 65,535 through 2,147,483,647) the
+node may send before the session reads them. `nx_connect_options_limit` sets the connection's other
+limits: the calls that queue while a connection is opened (`NX_LIMIT_CALL_QUEUE_CAPACITY`, 1,024),
+the largest header list the session accepts from the node on one call
+(`NX_LIMIT_HEADER_LIST_BYTES`, 16 KiB), the request bytes one call queues before it waits for the
+node to read (`NX_LIMIT_SEND_BUFFER_BYTES`, 1 MiB), the calls reset for the node's protocol errors
+before the session ends the connection (`NX_LIMIT_MAX_ERROR_RESET_STREAMS`, 1,024), and the
+cancelled calls remembered at once (`NX_LIMIT_REMEMBERED_RESET_STREAMS`, 50). Zero, and a byte bound
+or stream count above `UINT32_MAX`, are refused at once. Add further session URLs with
 `nx_connect_options_add_seed`. The suite supplies its fixture credentials, certificate path and
 server URLs through environment variables.
 
@@ -111,12 +123,39 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags and the committed records. The accessors borrow UTF-8 bytes for the lifetime
+the membership flags, the verdict about a lost node and the committed records. The accessors borrow UTF-8 bytes for the lifetime
 of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
 handle with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
+```
+
+### Read Drop And Stop Reports
+
+`nx_outcome_drop_report` retains an `nx_drop_report` after a `DROP`, or the `COMMIT` of a transaction,
+that dropped entities that run on nodes; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The indexed accessors read each dropped entity's kind as Plexus names it,
+its name and each `nx_discarded_work_kind` it discarded with a count, none when nothing was
+discarded, and the nodes whose discards are not known. An index outside its list returns false. The
+names borrow the report, which outlives the outcome and is released with `nx_drop_report_free`.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:drop_report}}
+```
+
+`nx_outcome_stop_report` retains an `nx_stop_report` after a `STOP` whose stop ended.
+`nx_stop_report_ending` says how it ended, and `nx_stop_report_enforcing_request` returns true with
+the execution reference of the operator's request that enforced it. `nx_stop_report_node` says
+whether a node reported and how many cuts it has; `nx_stop_report_cut` reads the entity, an
+`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. A node has at most one cut of an entity for
+each kind. The kinds that name a state of motion, such as a publish on the wire, count their own
+state and overlap, so their counts do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)). Release it with `nx_stop_report_free`.
+C++ can own both handles with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}
 ```
 
 ### Read Materialized State
@@ -125,7 +164,10 @@ handle with a typed deleter.
 `DESCRIBE LICENSE;` uses the same result for cluster scope. Its JSON has
 `"scope": "cluster_license"`, and its `summary`, `capabilities` and `transitions` sections hold one
 summary row, one row per catalog capability, and one row per condition under a committed licensing
-transition.
+transition. Each fact is a typed column of its section, under the names
+[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` uses it too, with
+`"scope": "cluster_operations"` and the `operations` and `waits` sections
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 `nx_outcome_inspection` retains that result as an `nx_inspection` you own: it outlives the outcome
 and is released with `nx_inspection_free`. `nx_inspection_counts` reads the branches, rows and bytes
 of the complete selected cut, and returns false for a refused read, whose outcome is a failed
@@ -175,6 +217,9 @@ generation and schema. Read `nx_event` objects until a rows event for the subscr
 Each event is owned; any borrowed frame, string or value requires a live event reference (B-2,
 B-3). Read strings as byte spans, including embedded NULs, and prefer whole-column accessors (B-4,
 B-6). A null data buffer asks the variable-length accessor for its required size.
+`nx_event_column_fixed` copies a `DATETIME` (`NX_TYPE_DATETIME`) and a `DURATION`
+(`NX_TYPE_DURATION`) as one `int64_t` of nanoseconds per cell, since the Unix epoch in UTC and as a
+signed length of time, over their whole ranges.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
@@ -302,7 +347,7 @@ injected `IN_TRANSACTION` refusal:
 A server notice tells your application about something that belongs to no request and deserves an
 operator's attention: a node joined or left the cluster, leadership changed, a cluster parameter
 revision was installed, a licensing event happened, or the runtime or control plane recovered from a
-failure, such as a row that a graph node's `ON MESSAGE ERROR LOG` route reported.
+failure, such as a row that no error arm of a graph node's route handled.
 `nx_session_next_notice` blocks until the next notice arrives, bounded by the same `nx_cancel`
 tokens and deadlines as every blocking call, so an application usually reads notices on a thread of
 its own. It hands out an `nx_notice` reference. A notice never changes and stays valid after the
@@ -403,7 +448,10 @@ exactly as described; the binding keeps no acknowledgement or reconnect state of
 
 Describe every field and list level exactly, including sensitivity and nullability. An open in a
 transaction is refused. Read `nx_error_open_refusal` for its typed reason (B-12). Builders copy
-each column buffer before returning, so the application can reuse it immediately (B-13).
+each column buffer before returning, so the application can reuse it immediately (B-13). A
+`DURATION` field is `NX_TYPE_DURATION`, and `nx_batch_builder_fixed` takes its values as `int64_t`
+nanoseconds, negative lengths included; in an IPC stream it is an Arrow `Duration(Nanosecond)`
+column.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}
@@ -472,8 +520,9 @@ error into an application exception after copying its message and releasing its 
 ## Threads, Cancellation And Deadlines
 
 Calls that wait block the calling thread and take an optional `nx_cancel`. Trigger it from another
-host thread, or create it with a millisecond deadline. Keep the token alive until every call using
-it has returned. Cancellation does not consume a pending producer outcome or an unread delivery.
+host thread, or create it with a deadline in milliseconds, from 1 through 86,400,000 (one day), the
+deadlines the Rust client accepts; any other is `NX_ERROR_INVALID_ARGUMENT`. Keep the token alive
+until every call using it has returned. Cancellation does not consume a pending producer outcome or an unread delivery.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:cancel_connect}}

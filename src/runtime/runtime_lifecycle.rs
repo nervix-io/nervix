@@ -18,6 +18,28 @@ struct StoppingTask {
     task: JoinHandle<()>,
 }
 
+/// How a stop of every domain execution on this node ends their parametrized routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ExecutionsStop {
+    /// The save of what the node holds: each domain's routes end as that domain's stop asks, so a
+    /// planned stop finishes the delivery of every branch.
+    Save,
+    /// Terminal teardown of the executions no save stopped: every parametrized route ends at once, as
+    /// an enforced stop ends it. The save already let the work in motion finish, and what a peer
+    /// still holds back here is what terminal teardown cuts, so the node never waits for a peer
+    /// that is itself stopping.
+    TerminalTeardown,
+}
+
+impl ExecutionsStop {
+    fn route_stop(self, runtime: &Runtime, domain: &DomainName) -> RouteStop {
+        match self {
+            Self::Save => runtime.domain_route_stop(domain),
+            Self::TerminalTeardown => RouteStop::Now,
+        }
+    }
+}
+
 impl Runtime {
     pub(crate) fn data_plane_settings(&self) -> nervix_models::DataPlaneSettings {
         self.inner.data_plane
@@ -69,7 +91,6 @@ impl Runtime {
         settings: RuntimeSettings,
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let RuntimeEnvironment {
-            interconnect_request_timeout,
             executor,
             outward_tls,
             dns,
@@ -124,7 +145,7 @@ impl Runtime {
                 );
             }
         }
-        let branch_instance_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
+        let branch_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
         let domain_drain_timeout = nervix_models::DomainDrainTimeout::DEFAULT;
         let entity_gate_deadline =
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
@@ -133,7 +154,6 @@ impl Runtime {
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 data_plane: settings.data_plane,
-                interconnect_request_timeout,
                 connector_host: settings.connector_host,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
@@ -142,7 +162,7 @@ impl Runtime {
                 dns,
                 ingestors: Arc::new(DashMap::default()),
                 ingestor_quiescence: Arc::new(DashMap::default()),
-                mqtt_session_retirements: DashMap::default(),
+                mqtt_session_retirements: Default::default(),
                 memory_pressure: MemoryPressurePause::default(),
                 ingestor_statuses: DashMap::default(),
                 ingestor_readiness: DashMap::default(),
@@ -168,6 +188,12 @@ impl Runtime {
                 in_flight_by_ingestor: DashMap::default(),
                 generator_activity_by_domain: DashMap::default(),
                 stop_ledgers: DashMap::default(),
+                drop_ledgers: DashMap::default(),
+                reingestor_discards: DashMap::default(),
+                applied_runtime_revisions: watch::channel(
+                    entity_drop::AppliedRuntimeRevisions::default(),
+                )
+                .0,
                 emitter_buffers: DashMap::default(),
                 force_flush_by_domain: DashMap::default(),
                 node_quiesce_counters: DashMap::default(),
@@ -188,7 +214,9 @@ impl Runtime {
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
                     executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
+                    settings.data_plane.relay_memory_recheck,
                 )),
+                stop_step: watch::channel(RuntimeStopStep::NotStopping).0,
                 remote_ack_watcher_shutdown: CancellationToken::new(),
                 remote_ack_watcher_tasks: TaskTracker::new(),
                 state_replication_tasks: Default::default(),
@@ -226,7 +254,7 @@ impl Runtime {
                 })
                 .change_context(RuntimePersistenceError::ConfigureWasmEngine)?,
                 guest_wasm_state_resets: PendingGuestWasmStateResets::default(),
-                branch_instance_expiration_scan_interval,
+                branch_expiration_scan_interval,
                 state_store,
                 snapshot_staging: SnapshotStaging::new(
                     temp_dir.join("snapshot-staging"),
@@ -250,6 +278,8 @@ impl Runtime {
                     .assured("runtime bootstrap inputs have positive durations"),
                 ),
                 state_replication_poll_interval: settings.data_plane.replication_poll(),
+                checkpoint_announcement_retry: settings.data_plane.checkpoint_announcement_retry,
+                replica_confirmation_recheck: settings.data_plane.replica_confirmation_recheck,
                 temp_dir,
                 executor,
                 metrics: RuntimeMetrics::default(),
@@ -328,6 +358,22 @@ impl Runtime {
 
     pub(super) fn task_stop_grace(&self) -> Duration {
         super::entity_gate::task_stop_grace(self.domain_drain_timeout())
+    }
+
+    /// How a planned operation waits for a task it stops: until the task ends, reporting a stop
+    /// still under way after the task stop grace.
+    pub(super) fn planned_task_stop(&self) -> super::entity_gate::TaskStopWait {
+        super::entity_gate::TaskStopWait::UntilStopped {
+            report_after: self.task_stop_grace(),
+        }
+    }
+
+    /// How terminal teardown of a domain's execution, or the cleanup of a task that already stopped
+    /// taking its input, waits for a task: the task stop grace, and an abort afterwards.
+    pub(super) fn teardown_task_stop(&self) -> super::entity_gate::TaskStopWait {
+        super::entity_gate::TaskStopWait::Teardown {
+            grace: self.task_stop_grace(),
+        }
     }
 
     /// How long a branch task is given to stop: the configured drain timeout plus the grace it
@@ -825,6 +871,25 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) async fn pause_ownership_handoff_commit_if_armed(&self, domain: &DomainName) {
+        self.inner
+            .fault_injection
+            .pause_ownership_handoff_commit_if_armed(domain)
+            .await;
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn record_ownership_handoff_reconciliation(
+        &self,
+        node_id: &ClusterNodeName,
+        discarded: u64,
+    ) {
+        self.inner
+            .fault_injection
+            .record_ownership_handoff_reconciliation(node_id, discarded);
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) async fn pause_ownership_handoff_activation_if_armed(&self, domain: &DomainName) {
         self.inner
             .fault_injection
@@ -861,12 +926,32 @@ impl Runtime {
     }
 
     /// Stops `execution` and waits for its tasks. Every emitter task the stop ends finishes its
-    /// emitter by `emitter_finish_deadline`, which it learns before the shutdown is signalled.
+    /// emitter by `emitter_finish_deadline`, which it learns before the shutdown is signalled, and
+    /// every parametrized route of a reingestor ends as the domain's stop asks.
     pub(in crate::runtime) async fn stop_domain_execution(
         &self,
         domain: &DomainName,
         execution: DomainExecution,
         emitter_finish_deadline: Instant,
+    ) {
+        let route_stop = self.domain_route_stop(domain);
+        self.stop_domain_execution_ending_routes(
+            domain,
+            execution,
+            emitter_finish_deadline,
+            route_stop,
+        )
+        .await;
+    }
+
+    /// Stops `execution` as [`Self::stop_domain_execution`] does, with every parametrized route of a
+    /// reingestor ending as `route_stop` asks.
+    async fn stop_domain_execution_ending_routes(
+        &self,
+        domain: &DomainName,
+        execution: DomainExecution,
+        emitter_finish_deadline: Instant,
+        route_stop: RouteStop,
     ) {
         // An enforced stop ends the domain's tasks at once and leaves the last snapshot of every
         // branch state as it was.
@@ -888,7 +973,12 @@ impl Runtime {
         execution.shutdown.send_replace(true);
         for (owned, task) in execution.relay_owner_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(reason) = task.stop(self.branch_task_stop_timeout()).await {
+            if let Err(reason) = task
+                .stop(TaskStopWait::Teardown {
+                    grace: self.branch_task_stop_timeout(),
+                })
+                .await
+            {
                 warn!(
                     domain = domain.as_str(),
                     relay = owned.relay.as_str(),
@@ -900,7 +990,7 @@ impl Runtime {
         }
         for (owned, task) in execution.relay_state_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(reason) = task.stop(self.task_stop_grace()).await {
+            if let Err(reason) = task.stop(self.teardown_task_stop()).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = owned.relay.as_str(),
@@ -940,7 +1030,7 @@ impl Runtime {
         for (entity, task) in execution.generator_tasks {
             generators.push(StoppingTask {
                 owner: IngestorName::from(&entity.node.identifier),
-                task,
+                task: task.into_task(),
             });
         }
         self.await_shutdown_tasks_together(generators, domain, "generator")
@@ -950,7 +1040,7 @@ impl Runtime {
             for task in tasks {
                 reingestors.push(StoppingTask {
                     owner: IngestorName::from(&entity.identifier),
-                    task,
+                    task: task.into_task(),
                 });
             }
         }
@@ -1002,13 +1092,15 @@ impl Runtime {
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
         }
-        for (identifier, runtimes) in execution.branched_entrypoints {
+        // A reingestor's routes have no grace of their own: each finishes the delivery of every
+        // branch, or ends them at once when the stop is enforced.
+        for (identifier, runtimes) in execution.parametrized_entrypoints {
             for runtime in runtimes {
-                runtime.shutdown(self.task_stop_grace()).await;
+                runtime.stop(route_stop).await;
                 info!(
                     domain = domain.as_str(),
                     entrypoint = identifier.as_str(),
-                    "stopped branched entrypoint runtime"
+                    "stopped parametrized entrypoint runtime"
                 );
             }
         }
@@ -1028,7 +1120,8 @@ impl Runtime {
     }
 
     pub(super) async fn abort_domain_execution_start(&self, domain: &DomainName) {
-        self.stop_domain_ingestors(domain).await;
+        let route_stop = self.domain_route_stop(domain);
+        self.stop_domain_ingestors(domain, route_stop).await;
         if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
             execution.routing.deactivate();
             self.stop_domain_execution(domain, execution, self.emitter_finish_deadline())
@@ -1036,7 +1129,13 @@ impl Runtime {
         }
     }
 
-    pub(in crate::runtime) async fn stop_domain_ingestors(&self, domain: &DomainName) {
+    /// Stops every unit of `domain`'s ingestors on this node, each unit's parametrized routes as
+    /// `route_stop` asks.
+    pub(in crate::runtime) async fn stop_domain_ingestors(
+        &self,
+        domain: &DomainName,
+        route_stop: RouteStop,
+    ) {
         let ingestors = self
             .inner
             .ingestors
@@ -1051,6 +1150,7 @@ impl Runtime {
                     domain,
                     &IngestorName::from(key.entity.identifier()),
                     key.unit,
+                    route_stop,
                 )
                 .await
             {
@@ -1066,11 +1166,14 @@ impl Runtime {
 
     /// Stops every domain execution this node still runs: it ends the client ingestor endpoints,
     /// stops each domain's ingestors and then each execution, whose emitters finish by
-    /// `emitter_finish_deadline` and whose placements write their final checkpoints.
+    /// `emitter_finish_deadline` and whose placements write their final checkpoints. Their
+    /// parametrized routes end as `stop` says.
     pub(in crate::runtime) async fn stop_domain_executions(
         &self,
         emitter_finish_deadline: Instant,
+        stop: ExecutionsStop,
     ) {
+        self.publish_stop_step(RuntimeStopStep::ClientIngestorEndpoints);
         self.end_client_ingestor_endpoints(ClientProducerEndReason::ShuttingDown)
             .await;
         let domains = self
@@ -1080,13 +1183,25 @@ impl Runtime {
             .map(|entry| entry.key().clone())
             .collect::<Vec<_>>();
         for domain in &domains {
-            self.stop_domain_ingestors(domain).await;
+            self.publish_stop_step(RuntimeStopStep::Ingestors {
+                domain: domain.clone(),
+            });
+            self.stop_domain_ingestors(domain, stop.route_stop(self, domain))
+                .await;
         }
         for domain in &domains {
+            self.publish_stop_step(RuntimeStopStep::Execution {
+                domain: domain.clone(),
+            });
             if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
                 execution.routing.deactivate();
-                self.stop_domain_execution(domain, execution, emitter_finish_deadline)
-                    .await;
+                self.stop_domain_execution_ending_routes(
+                    domain,
+                    execution,
+                    emitter_finish_deadline,
+                    stop.route_stop(self, domain),
+                )
+                .await;
             }
             self.clear_domain_ingestor_quiescence(domain);
         }
@@ -1096,7 +1211,12 @@ impl Runtime {
     /// it holds already stopped its executions; any other execution stops here as a completed
     /// stop's teardown stops it, with its emitters finishing within the domain drain timeout.
     pub(crate) async fn shutdown(&self) {
-        Box::pin(self.stop_domain_executions(self.emitter_finish_deadline())).await;
+        Box::pin(self.stop_domain_executions(
+            self.emitter_finish_deadline(),
+            ExecutionsStop::TerminalTeardown,
+        ))
+        .await;
+        self.publish_stop_step(RuntimeStopStep::SnapshotWrites);
         // Every branch task has ended, in time or at a stop grace, and the snapshot task of each
         // deduplicator and window branch is writing what its branch published last. Those tasks
         // hold this runtime and its storage, so the runtime waits for each of them here, while
@@ -1108,6 +1228,7 @@ impl Runtime {
         // lease that a handoff left held until a deadline past this node's stop would otherwise
         // keep its hold, and the ingestor controls and metrics that hold retains, after the node
         // stopped.
+        self.publish_stop_step(RuntimeStopStep::EntityGates);
         self.inner.entity_gate_tasks.close();
         self.inner.entity_gate_tasks.wait().await;
         self.inner.domain_routings.clear();
@@ -1118,10 +1239,12 @@ impl Runtime {
             readiness.retire();
         }
         self.inner.ingestor_readiness.clear();
+        self.publish_stop_step(RuntimeStopStep::RemoteAcknowledgementWatchers);
         self.inner.remote_ack_watcher_shutdown.cancel();
         self.inner.remote_ack_watcher_tasks.close();
         self.inner.remote_ack_watcher_tasks.wait().await;
         self.inner.remote_dispatch.shutdown();
+        self.publish_stop_step(RuntimeStopStep::CheckpointAnnouncements);
         self.inner.state_replication_tasks.close();
         self.inner.state_replication_tasks.wait().await;
         self.inner.relay_branch_presences.clear();
@@ -1132,6 +1255,18 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.publish_stop_step(RuntimeStopStep::BlockingCleanups);
+        self.inner.executor.wait_for_blocking_cleanups().await;
+        self.publish_stop_step(RuntimeStopStep::Stopped);
+    }
+
+    /// Where the stop of what this runtime runs stands, as each step begins.
+    pub(crate) fn stop_steps(&self) -> watch::Receiver<RuntimeStopStep> {
+        self.inner.stop_step.subscribe()
+    }
+
+    fn publish_stop_step(&self, step: RuntimeStopStep) {
+        self.inner.stop_step.send_replace(step);
     }
 
     pub(in crate::runtime) async fn await_shutdown_task(

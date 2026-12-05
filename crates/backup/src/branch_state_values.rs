@@ -1,4 +1,4 @@
-//! Bounded deduplicator and window archive inputs, including empty, unbranched and multi-group
+//! Bounded deduplicator and window archive inputs, including empty, unparametrized and multi-group
 //! states.
 //!
 //! Layer: test harness.
@@ -133,23 +133,23 @@ fn arrow_stream(schema: Schema, columns: Vec<ArrayRef>) -> Vec<u8> {
 }
 
 impl Values<'_> {
-    /// A branch key with a distinguishing field, or none for an unbranched state.
+    /// A branch key with a distinguishing field, or none for an unparametrized state.
     fn branch_identity(
         &mut self,
-        branched: bool,
+        parametrized: bool,
         identity: u8,
     ) -> (
         Option<BranchKeyFingerprint>,
         nervix_models::BranchKeyFields<StateField>,
     ) {
-        if !branched {
-            return (None, nervix_models::BranchKeyFields::Unbranched);
+        if !parametrized {
+            return (None, nervix_models::BranchKeyFields::Unparametrized);
         }
         let (branch, origin) = Descriptors(self.0.clone())
             .descriptor(true)
             .branch
             .into_parts()
-            .assured("a generated branched descriptor has a key");
+            .assured("a generated parametrized descriptor has a key");
         let mut branch = branch.into_vec();
         branch.push(StateField {
             name: "zz_identity".into(),
@@ -157,7 +157,7 @@ impl Values<'_> {
         });
         (
             Some(BranchKeyFingerprint::new([identity; 32])),
-            nervix_models::BranchKeyFields::branched(branch.into(), origin),
+            nervix_models::BranchKeyFields::parametrized(branch.into(), origin),
         )
     }
 
@@ -170,18 +170,18 @@ impl Values<'_> {
         }
     }
 
-    /// An empty unbranched keyspace for shape 0, and a branched keyspace in up to three groups
+    /// An empty unparametrized keyspace for shape 0, and a parametrized keyspace in up to three groups
     /// otherwise.
     pub fn deduplicator(&mut self, domain: &DomainName, shape: u8) -> Deduplicator {
-        let branched = shape != 0;
-        let entity = ModelName::parse(if branched {
-            "branched_deduplicator"
+        let parametrized = shape != 0;
+        let entity = ModelName::parse(if parametrized {
+            "parametrized_deduplicator"
         } else {
-            "unbranched_deduplicator"
+            "unparametrized_deduplicator"
         })
         .assured("synthetic deduplicator names are valid");
-        let (branch_fingerprint, branch) = self.branch_identity(branched, 3);
-        let count = if branched {
+        let (branch_fingerprint, branch) = self.branch_identity(parametrized, 3);
+        let count = if parametrized {
             1 + self.0.entropy().count(2)
         } else {
             0
@@ -236,18 +236,18 @@ impl Values<'_> {
         }
     }
 
-    /// An unbranched window retaining no rows for shape 0, and a branched window with up to three
+    /// An unparametrized window retaining no rows for shape 0, and a parametrized window with up to three
     /// row groups and delayed histogram removals otherwise.
     pub fn window(&mut self, domain: &DomainName, shape: u8) -> Window {
-        let branched = shape != 0;
-        let entity = ModelName::parse(if branched {
-            "branched_window"
+        let parametrized = shape != 0;
+        let entity = ModelName::parse(if parametrized {
+            "parametrized_window"
         } else {
-            "unbranched_window"
+            "unparametrized_window"
         })
         .assured("synthetic window names are valid");
-        let (branch_fingerprint, branch) = self.branch_identity(branched, 5);
-        let count = if branched {
+        let (branch_fingerprint, branch) = self.branch_identity(parametrized, 5);
+        let count = if parametrized {
             1 + self.0.entropy().count(2)
         } else {
             0

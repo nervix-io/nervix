@@ -20,19 +20,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::{Report, ResultExt};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    CommandExecutionTransactionOperation, ConsensusError, ConsensusTransactionError,
-    DomainPlanningInputs, ReplicatedTransaction, TransactionActivity, TransactionCommandResult,
-    TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan, TransactionCommitAdvance,
-    TransactionDiagnostic, TransactionMutationError, TransactionOutcome, TransactionReportArchive,
-    TransactionScheduleEligibility, TransactionState, TransactionStatementRequest,
-    TransactionStepEffect, TransactionStepResult,
+    CommandExecutionTransactionOperation, ConsensusError, ConsensusTransactionError, DomainChange,
+    DomainPlanningInputs, DomainReads, LeaderTenure, ReplicatedTransaction, TransactionActivity,
+    TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan,
+    TransactionCommitAdvance, TransactionDiagnostic, TransactionMutationError, TransactionOutcome,
+    TransactionReportArchive, TransactionScheduleEligibility, TransactionState,
+    TransactionStatementRequest, TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName,
-    DomainSchedule, DomainState, DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage,
-    ImpactPlanningBasis, Model, ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName,
-    ResourceUploads, Statement, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
+    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
+    DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
+    ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
+    Statement, TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::sync::{
@@ -45,6 +45,7 @@ use tracing::{info, warn};
 use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::{current_timestamp, subtract_timestamp_duration},
+    entity_drop::dropped_entity_text,
     model_mutation::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
@@ -143,7 +144,7 @@ struct TransactionPlanningBasisInput<'a> {
     models: Vec<&'a Model>,
     resources: &'a BTreeMap<ResourceName, nervix_models::EntityLabels>,
     completed_resource_versions: Vec<&'a ResourceId>,
-    schedule: Option<&'a DomainSchedule>,
+    schedule: Option<&'a ScheduledDomain>,
     members: &'a [nervix_models::ClusterNodeName],
     voters: &'a [nervix_models::ClusterNodeName],
     cordoned: &'a [nervix_models::ClusterNodeName],
@@ -161,7 +162,7 @@ struct TransactionPlanningBasisSource<'a> {
     models: &'a ModelIndex,
     resources: &'a BTreeMap<ResourceName, nervix_models::EntityLabels>,
     resource_uploads: &'a ResourceUploads,
-    schedule: Option<&'a DomainSchedule>,
+    schedule: Option<&'a ScheduledDomain>,
     authoritative_inputs: &'a DomainPlanningInputs,
     schedule_inputs: &'a DomainSchedulePlanningSnapshot,
 }
@@ -299,7 +300,8 @@ pub(in crate::application) struct TransactionModelStepContext<'a> {
     pub(in crate::application) first_statement: usize,
     pub(in crate::application) planned_step: PlannedTransactionStep,
     pub(in crate::application) operations: Vec<nervix_models::OperationImpactReport>,
-    pub(in crate::application) inputs: DomainPlanningInputs,
+    /// The change the step's admitted plan froze.
+    pub(in crate::application) change: DomainChange,
     pub(in crate::application) eligibility: TransactionScheduleEligibility,
     pub(in crate::application) actual: &'a TransactionStepImpactRecorder,
     pub(in crate::application) outcome:
@@ -716,6 +718,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::UncordonNode(_) => "UNCORDON",
         Statement::DrainNode(_) => "DRAIN",
         Statement::Relocate(_) => "RELOCATE",
+        Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
         | Statement::ShowCreate(_)
@@ -728,6 +731,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::ShowWasmProcessorState(_)
         | Statement::ShowClusterStatus(_)
         | Statement::ShowNodes(_)
+        | Statement::ShowOperations(_)
         | Statement::ShowTransactions(_) => "SHOW",
         Statement::DescribeRelay(_)
         | Statement::DescribeDomain(_)
@@ -1201,7 +1205,7 @@ impl SessionServiceImpl {
             models: &models,
             resources,
             resource_uploads: &resource_uploads,
-            schedule: control.planning_inputs.schedule(),
+            schedule: control.planning_inputs.scheduled(),
             authoritative_inputs: &control.planning_inputs,
             schedule_inputs: &schedule_inputs,
         })?;
@@ -1215,7 +1219,7 @@ impl SessionServiceImpl {
             models,
             resources: resources.clone(),
             resource_uploads,
-            schedule: control.planning_inputs.schedule().cloned(),
+            schedule: control.planning_inputs.scheduled().cloned(),
             basis,
             operation_references: operation_references.to_vec(),
         };
@@ -1244,6 +1248,7 @@ impl SessionServiceImpl {
                 Ok(TransactionScheduleDecision {
                     schedule: prepared.schedule,
                     ownership_moves: CanonicalImpactSet::new(ownership_moves),
+                    depends_on: prepared.depends_on,
                 })
             },
             inspect,
@@ -1427,13 +1432,6 @@ impl SessionServiceImpl {
                 .change_context(TransactionCommitError::PreparePlan {
                     id: transaction.id.clone(),
                 })?;
-        captured
-            .schedule_inputs
-            .validate_eligibility(self)
-            .await
-            .change_context(TransactionCommitError::PreparePlan {
-                id: transaction.id.clone(),
-            })?;
         let ownership_transition_ids = captured
             .plan
             .steps()
@@ -1449,12 +1447,19 @@ impl SessionServiceImpl {
         let commit_plan = captured
             .plan
             .commit_plan(transaction.id.clone(), &ownership_transition_ids);
-        let eligibility = captured.schedule_inputs.transaction_eligibility();
-        let commit_plan =
-            TransactionCommitAdmissionPlan::capture(commit_plan, captured.inputs, eligibility)
-                .change_context(TransactionCommitError::PreparePlan {
-                    id: transaction.id.clone(),
-                })?;
+        let commit_plan = TransactionCommitAdmissionPlan::capture(
+            commit_plan,
+            captured.inputs,
+            captured.schedule_inputs.live_identities(),
+            captured.schedule_inputs.placement_candidate_identities(),
+        );
+        captured
+            .schedule_inputs
+            .validate_eligibility(self, commit_plan.eligibility().nodes().clone())
+            .await
+            .change_context(TransactionCommitError::PreparePlan {
+                id: transaction.id.clone(),
+            })?;
         let report =
             TransactionReportArchive::new(transaction.id.clone(), report).map_err(|error| {
                 Report::new(TransactionCommitError::ArchiveReport {
@@ -1545,7 +1550,7 @@ impl SessionServiceImpl {
                 activity,
                 expected_preview,
                 report,
-                inputs: captured.inputs,
+                reads: captured.inputs.planning_reads(),
                 operation,
                 error: transaction_commit_error_message(failure),
             })
@@ -1676,7 +1681,8 @@ impl SessionServiceImpl {
             },
             TransactionState::Committing(_) => current,
             TransactionState::Finished(_) => {
-                return transaction_commit_result(&current);
+                let result = transaction_commit_result(&current);
+                return Box::pin(self.with_published_drop_report(&current, result)).await;
             }
         };
         let finished = if matches!(started.state, TransactionState::Finished(_)) {
@@ -1717,7 +1723,10 @@ impl SessionServiceImpl {
                 .await;
         }
         match finished {
-            Ok(transaction) => transaction_commit_result(&transaction),
+            Ok(transaction) => {
+                let result = transaction_commit_result(&transaction);
+                Box::pin(self.with_published_drop_report(&transaction, result)).await
+            }
             Err(error) => {
                 let proposal_error = error.downcast_ref::<ConsensusError>();
                 let mut result =
@@ -1735,7 +1744,9 @@ impl SessionServiceImpl {
                         // Another coordinator's recorded outcome owns the reply after this
                         // attempt has released its execution lock, including a recorded failure.
                         drop(result);
-                        return transaction_commit_result(&transaction);
+                        let result = transaction_commit_result(&transaction);
+                        return Box::pin(self.with_published_drop_report(&transaction, result))
+                            .await;
                     }
                     if matches!(transaction.state, TransactionState::Committing(_))
                         && !matches!(proposal_error, Some(ConsensusError::LeadershipLost { .. }))
@@ -1748,6 +1759,45 @@ impl SessionServiceImpl {
                 result
             }
         }
+    }
+
+    /// Collects and renders the drops published by this committed transaction. Each node may
+    /// have applied a newer runtime revision containing the same changes, so the collection
+    /// includes installations up to the transaction's terminal consensus revision.
+    async fn with_published_drop_report(
+        &self,
+        transaction: &ReplicatedTransaction,
+        mut result: CommandResult,
+    ) -> CommandResult {
+        let TransactionState::Finished(finished) = &transaction.state else {
+            return result;
+        };
+        if !matches!(finished.outcome, TransactionOutcome::Committed) {
+            return result;
+        }
+        let mut publications = finished
+            .results
+            .iter()
+            .filter_map(TransactionStepResult::published_drop);
+        let Some(first) = publications.next() else {
+            return result;
+        };
+        let mut dropped = first.entities.clone();
+        for publication in publications {
+            dropped.extend(publication.entities.iter().cloned());
+        }
+        let report = Box::pin(self.collect_drop_report(
+            &transaction.domain,
+            first.revision,
+            Some(finished.outcome_revision),
+            &dropped,
+        ))
+        .await;
+        for entity in &dropped {
+            append_command_output(&mut result.message, &dropped_entity_text(&report, entity));
+        }
+        result.drop_report = Some(Box::new(report));
+        result
     }
 
     pub(in crate::application) async fn execute_replicated_commit(
@@ -1865,7 +1915,14 @@ impl SessionServiceImpl {
                 })
             })?;
             let stored_impact = stored_step.decision.impact.clone();
-            let expected_schedule = stored_step.inputs.schedule().cloned();
+            let stored_change = stored_step.change();
+            let current_inputs = Box::pin(
+                self.inner
+                    .consensus
+                    .domain_planning_inputs(&transaction.domain),
+            )
+            .await;
+            let expected_schedule = current_inputs.scheduled().cloned();
             let current_models = self
                 .inner
                 .registry
@@ -1921,7 +1978,7 @@ impl SessionServiceImpl {
                 }));
             }
 
-            if matches!(planned_step.kind, PlannedTransactionStepKind::Models { .. }) {
+            if let Some(change) = stored_change {
                 let domain = transaction.domain.clone();
                 let statements = transaction
                     .statements
@@ -1947,7 +2004,7 @@ impl SessionServiceImpl {
                         first_statement,
                         planned_step,
                         operations: operation_impacts,
-                        inputs: stored_step.inputs,
+                        change,
                         eligibility: stored_step.eligibility,
                         actual: &actual,
                         outcome: &outcome,
@@ -2005,7 +2062,7 @@ impl SessionServiceImpl {
                 &transaction,
                 first_statement,
                 planned_step,
-                stored_step.inputs,
+                stored_step.reads,
             ))
             .await?;
             if matches!(advanced.state, TransactionState::Finished(_)) {
@@ -2114,6 +2171,28 @@ impl SessionServiceImpl {
             result,
             effect,
             TransactionStepFailure::Operation,
+            None,
+        )
+        .await
+    }
+
+    /// Records a step that publishes `effect`. A step that commits a planned move is recorded only
+    /// under `tenure`, the leadership that holds the move.
+    pub(in crate::application) async fn record_published_transaction_step(
+        &self,
+        transaction: &ReplicatedTransaction,
+        impact: ExecutionStepImpactReport,
+        result: CommandResult,
+        effect: TransactionStepEffect,
+        tenure: Option<LeaderTenure>,
+    ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
+        self.record_transaction_step_with_failure(
+            transaction,
+            impact,
+            result,
+            Some(effect),
+            TransactionStepFailure::Operation,
+            tenure,
         )
         .await
     }
@@ -2125,6 +2204,7 @@ impl SessionServiceImpl {
         result: CommandResult,
         effect: Option<TransactionStepEffect>,
         failure: TransactionStepFailure,
+        tenure: Option<LeaderTenure>,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         let operations = impact.operations();
         let first_statement = operations.first_index();
@@ -2157,12 +2237,10 @@ impl SessionServiceImpl {
                 expected_next_statement: first_statement,
                 next_statement,
                 at: current_timestamp(),
-                result: TransactionStepResult {
-                    impact,
-                    result: replicated_result,
-                },
+                result: TransactionStepResult::new(impact, replicated_result),
                 effect,
                 completion,
+                tenure,
             })
             .await
             .change_context(TransactionCommitError::Proposal)
@@ -2182,6 +2260,7 @@ impl SessionServiceImpl {
                 result,
                 None,
                 TransactionStepFailure::PlanningInputsChanged,
+                None,
             )
             .await?;
         self.record_transaction_application_completion(&applying, None, None)
@@ -2193,7 +2272,7 @@ impl SessionServiceImpl {
         transaction: &ReplicatedTransaction,
         statement_index: usize,
         planned_step: PlannedTransactionStep,
-        inputs: DomainPlanningInputs,
+        reads: DomainReads,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         transaction.statements.get(statement_index).verified(
             "the caller checked this index against the same statement list before dispatching the \
@@ -2221,7 +2300,7 @@ impl SessionServiceImpl {
                     (
                         command_ok(format!("created resource '{}'", resource.as_str())),
                         Some(TransactionStepEffect::CreateResourceCatalog {
-                            inputs: Box::new(inputs),
+                            reads: Box::new(reads),
                             identifier: resource,
                             labels,
                         }),
@@ -2233,26 +2312,21 @@ impl SessionServiceImpl {
                     "updated labels on RESOURCE {resource} in domain {domain_id}"
                 )),
                 Some(TransactionStepEffect::EditResourceLabels {
-                    inputs: Box::new(inputs),
+                    reads: Box::new(reads),
                     identifier: resource,
                     labels,
                 }),
             ),
-            PlannedTransactionStepKind::ResetWasmState {
-                reset,
-                request,
-                schedule,
-            } => (
+            PlannedTransactionStepKind::ResetWasmState { reset, request, .. } => (
                 command_ok(format!(
                     "resetting WASM processor '{}' state in domain '{}'",
                     reset.processor.as_str(),
                     domain_id.as_str()
                 )),
                 Some(TransactionStepEffect::ResetWasmState {
-                    inputs: Box::new(inputs),
+                    reads: Box::new(reads),
                     reset,
                     request,
-                    schedule,
                 }),
             ),
             PlannedTransactionStepKind::Models { .. } => {

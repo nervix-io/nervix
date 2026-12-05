@@ -30,7 +30,7 @@ fn publication_problem(
     schedule
         .domains
         .get(domain)
-        .is_some_and(|domain| domain.nodes.contains_key(ingestor))
+        .is_some_and(|domain| domain.schedule.nodes.contains_key(ingestor))
         .then(|| {
             format!(
                 "over-cap ingestor '{}' was strongly published in domain '{}' while committed \
@@ -130,7 +130,7 @@ async fn then_restore_lower_header_cap_refuses_before_publication(
                     if schedule
                         .domains
                         .get(&domain)
-                        .is_some_and(|domain| !domain.nodes.is_empty())
+                        .is_some_and(|domain| !domain.schedule.nodes.is_empty())
                     {
                         return Err("the refused atomic model run left target models".to_owned());
                     }

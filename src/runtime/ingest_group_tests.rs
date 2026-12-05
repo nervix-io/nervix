@@ -19,7 +19,7 @@ use arrow_buffer::BooleanBuffer;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
 use nervix_models::{
     AckMode, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, ErrorPolicies, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
+    CreateWireSchema, GeneralErrorPolicy, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
     ResolvedCodecWireFormat, SchemaField, Timestamp, WireSchemaField,
 };
 use nervix_primitives::{
@@ -30,8 +30,8 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        branch_runtime::BranchExecutionRuntime,
-        test_fixtures::{FilledCpuClass, single_worker_executor},
+        branch_runtime::{BranchExecutionRuntime, ENFORCED_ROUTE_STOP},
+        test_fixtures::{FilledCpuPlace, single_worker_executor},
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
     runtime_schema::{
@@ -225,7 +225,7 @@ fn two_ingest_rows() -> IngestGroupRows {
     }
 }
 
-fn branched_input(tenant: &str, value: i64) -> RelayRecordBatch {
+fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::I64)]);
     RelayRecordBatch::single(
         schema,
@@ -239,7 +239,7 @@ fn branched_input(tenant: &str, value: i64) -> RelayRecordBatch {
         ]),
         AckSet::empty(),
     )
-    .expect("branched input fixture must match its compiled schema")
+    .expect("parametrized input fixture must match its compiled schema")
 }
 
 fn expect_failure<T, E>(result: Result<T, E>, reason: &str) -> E {
@@ -491,14 +491,14 @@ async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
     );
 }
 
-/// A payload's unfolding waits for a place on the extension workers instead of being refused, so
-/// a batch the node cannot unfold now is decoded once the workers have room, and its codec's
-/// refusal of one payload stays that payload's own.
+/// A payload's unfolding waits for a data-path permit instead of being refused, so a batch the
+/// node cannot unfold now is decoded once a permit frees, and its codec's refusal of one payload
+/// stays that payload's own.
 #[nervix_primitives::test]
-async fn a_batch_the_node_cannot_unfold_now_waits_for_the_extension_workers() {
+async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     let executor = single_worker_executor();
     let runtime = Runtime::with_executor(executor.clone());
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let codec = unfolding_event_codec(".");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -523,23 +523,24 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_the_extension_workers() {
             .await;
         (collector, payloads)
     });
-    // The first payload's memory is charged before its unfolding asks the full class for a place.
+    // The first payload's memory is charged before its unfolding asks the fully held semaphore for a
+    // permit.
     timeout(Duration::from_secs(10), async {
         while executor.snapshot().relay_memory.reserved_bytes == 0 {
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("the batch's first unfolding reaches the full extension class");
+    .expect("the batch's first unfolding reaches the fully held data-path semaphore");
     assert!(
         !decoding.is_finished(),
-        "the batch waits while the class is full"
+        "the batch waits while every permit is held"
     );
 
     filled.release().await;
     let (collector, payloads) = timeout(Duration::from_secs(10), decoding)
         .await
-        .expect("the batch decodes once the extension workers have room")
+        .expect("the batch decodes once a data-path permit frees")
         .expect("the decoding task does not panic");
     let payloads = payloads.expect("an unfolding that waits for a place is never refused");
     assert_eq!(payloads.decoded, [1]);
@@ -1136,9 +1137,9 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
 }
 
 #[test]
-fn branched_entrypoint_batch_reports_structural_input_errors() {
+fn parametrized_entrypoint_batch_reports_structural_input_errors() {
     let empty = expect_failure(
-        BranchedEntrypointBatch::from_inputs(Vec::new()),
+        EntrypointDispatchBatch::from_inputs(Vec::new()),
         "a branch input batch needs at least one input",
     );
     assert!(empty.preserved.is_empty());
@@ -1147,10 +1148,10 @@ fn branched_entrypoint_batch_reports_structural_input_errors() {
         IngestGroupError::EmptyBranchInputs
     ));
 
-    let mut malformed = branched_input("acme", 1);
+    let mut malformed = parametrized_input("acme", 1);
     malformed.keys.clear();
     let misaligned = expect_failure(
-        BranchedEntrypointBatch::from_inputs(vec![malformed]),
+        EntrypointDispatchBatch::from_inputs(vec![malformed]),
         "branch input sidecars must stay aligned",
     );
     assert_eq!(misaligned.preserved.len(), 1);
@@ -1173,7 +1174,7 @@ fn branched_entrypoint_batch_reports_structural_input_errors() {
     )
     .expect("the second fixture must match its own schema");
     let schema_mismatch = expect_failure(
-        BranchedEntrypointBatch::from_inputs(vec![branched_input("acme", 1), other]),
+        EntrypointDispatchBatch::from_inputs(vec![parametrized_input("acme", 1), other]),
         "branch inputs with different schemas cannot concatenate",
     );
     assert_eq!(schema_mismatch.preserved.len(), 2);
@@ -1191,11 +1192,11 @@ fn branched_entrypoint_batch_reports_structural_input_errors() {
 }
 
 #[nervix_primitives::test]
-async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
-    let batch = BranchedEntrypointBatch::from_inputs(vec![
-        branched_input("acme", 1),
-        branched_input("beta", 2),
-        branched_input("acme", 3),
+async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
+    let batch = EntrypointDispatchBatch::from_inputs(vec![
+        parametrized_input("acme", 1),
+        parametrized_input("beta", 2),
+        parametrized_input("acme", 3),
     ])
     .expect("compatible branch inputs must concatenate");
     let selections = batch
@@ -1206,7 +1207,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
     assert_eq!(selections[1].rows, [1]);
 
     let acme = batch
-        .filter_branch(selections[0].clone(), BranchInstanceAckBoundary::Preserve)
+        .filter_branch(selections[0].clone(), BranchAckBoundary::Preserve)
         .expect("a valid branch selection must filter the batch");
     assert_eq!(acme.message_count(), 2);
     assert_eq!(
@@ -1218,12 +1219,12 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
         Some(RuntimeValue::I64(3))
     );
 
-    let invalid_selection = BranchedBranchSelection {
+    let invalid_selection = RoutedBranchSelection {
         key: string_branch_key("tenant", "missing"),
         rows: vec![3],
     };
     let invalid = expect_failure(
-        batch.filter_branch(invalid_selection, BranchInstanceAckBoundary::Preserve),
+        batch.filter_branch(invalid_selection, BranchAckBoundary::Preserve),
         "a branch selection cannot address a missing row",
     );
     assert_eq!(invalid.preserved.len(), 3);
@@ -1235,7 +1236,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
         }
     ));
 
-    let mut malformed = BranchedEntrypointBatch::from_inputs(vec![branched_input("acme", 1)])
+    let mut malformed = EntrypointDispatchBatch::from_inputs(vec![parametrized_input("acme", 1)])
         .expect("the fixture input must build");
     malformed.acks.clear();
     let plan_error = expect_failure(
@@ -1253,14 +1254,16 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
     ));
 
     let executor = Executor::default();
-    let two_tenants =
-        RelayRecordBatch::concat(vec![branched_input("acme", 10), branched_input("beta", 20)])
-            .expect("the fixture inputs share one schema");
-    let prepared = prepare_branched_entrypoint_input(
+    let two_tenants = RelayRecordBatch::concat(vec![
+        parametrized_input("acme", 10),
+        parametrized_input("beta", 20),
+    ])
+    .expect("the fixture inputs share one schema");
+    let prepared = prepare_parametrized_entrypoint_input(
         &executor,
         &SharedRemoteAckTiming::default(),
         two_tenants,
-        BranchInstanceAckBoundary::Preserve,
+        BranchAckBoundary::Preserve,
     )
     .await
     .expect("an admitted input must prepare its branches");
@@ -1278,7 +1281,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
 }
 
 #[nervix_primitives::test]
-async fn branched_root_without_children_acks_success() {
+async fn parametrized_root_without_children_acks_success() {
     let runtime = Runtime::default();
     let root_domain = domain("default");
     install_unpaced_test_domain(&runtime, &root_domain);
@@ -1293,10 +1296,7 @@ async fn branched_root_without_children_acks_success() {
             RelayRetention::default(),
         )
         .expect("a whole relay schedules its single unit");
-    let root_key = Some(concrete_branch_key([(
-        named("tenant"),
-        RuntimeValue::String("acme".to_string()),
-    )]));
+    let root_key = branch_key([(named("tenant"), RuntimeValue::String("acme".to_string()))]);
     let root_ingestor: IngestorName = named("metric_ingestor");
     let root_metrics = runtime
         .inner
@@ -1324,7 +1324,7 @@ async fn branched_root_without_children_acks_success() {
             Unit::SINGLE,
         ),
         root_relay: root_relay.clone(),
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
@@ -1374,7 +1374,9 @@ async fn branched_root_without_children_acks_success() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(Duration::from_secs(1))
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
         .await
         .expect("relay owner should stop");
 }
@@ -1407,11 +1409,11 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         )
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
-    let branched_runtime = BranchExecutionRuntime::new(
+    let parametrized_runtime = BranchExecutionRuntime::new(
         runtime,
         domain,
         named("notifications_ingestor"),
-        BranchInstanceTemplate {
+        BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1423,8 +1425,8 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay,
                 RelayProcessorRelayTemplate {
@@ -1440,7 +1442,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         Duration::from_secs(30),
     );
 
-    branched_runtime
+    parametrized_runtime
         .sender()
         .send(
             RelayRecordBatch::single(
@@ -1460,13 +1462,309 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         .expect("runtime consumer should remain open");
     assert_eq!(batch.message_count(), 1);
 
-    branched_runtime
-        .shutdown(crate::runtime::entity_gate::task_stop_grace(
-            nervix_models::DomainDrainTimeout::DEFAULT,
-        ))
-        .await;
+    parametrized_runtime.stop(RouteStop::Finish).await;
     owner_task
-        .stop(Duration::from_secs(1))
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
+/// One unparametrized relay whose one runtime consumer nobody reads yet, so deliveries into it wait
+/// for room once its buffers are full, and the branch template of a route of the ingestor
+/// `notifications_ingestor` that delivers into it.
+struct UnreadRelay {
+    runtime: Runtime,
+    domain: DomainName,
+    fan_in: RelayRuntimeFanIn,
+    owner_task: RelayOwnerTask,
+    template: BranchTemplate,
+}
+
+impl UnreadRelay {
+    fn start() -> Self {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let root_relay = named("notifications");
+        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
+        let fan_in =
+            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let services = Arc::new(RelayBoundaryServices::new(
+            fanout,
+            1,
+            0,
+            Vec::new(),
+            None,
+            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
+        ));
+        let owner_task = runtime
+            .spawn_relay_owner_task(
+                &domain,
+                &root_relay,
+                Unit::SINGLE,
+                services.clone(),
+                RelayRetention::default(),
+            )
+            .expect("a whole relay schedules its single unit");
+        let template = BranchTemplate {
+            revision: ProcessorPlanRevision::new(),
+            owner: NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Ingestor,
+                    named::<ModelName>("notifications_ingestor"),
+                ),
+                Unit::SINGLE,
+            ),
+            root_relay: root_relay.clone(),
+            parametrizer: None,
+            branch_ttl: None,
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
+            relays: [(root_relay, RelayProcessorRelayTemplate { services })]
+                .into_iter()
+                .collect(),
+            processors: HashMap::default(),
+            wasm_state_reset: None,
+            partition_transition: None,
+        };
+        Self {
+            runtime,
+            domain,
+            fan_in,
+            owner_task,
+            template,
+        }
+    }
+}
+
+/// The schema of the rows the tests below hand a route.
+fn user_schema() -> Arc<CompiledSchema> {
+    test_schema(&[("user_id", ParseAsType::U32)])
+}
+
+/// Hands `route` one row per user id and returns each row's acknowledgement completion, in the
+/// same order.
+async fn send_user_rows(
+    route: &mpsc::Sender<EntrypointInput>,
+    user_ids: std::ops::RangeInclusive<u32>,
+) -> Vec<AckCompletion> {
+    let schema = user_schema();
+    let mut completions = Vec::new();
+    for user_id in user_ids {
+        let (acks, completion) = AckSet::root();
+        let batch = RelayRecordBatch::single(
+            schema.clone(),
+            None,
+            test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
+            acks.attached(),
+        )
+        .expect("ingestor output batch should build");
+        route
+            .send(batch)
+            .await
+            .expect("the route takes input while it runs");
+        acks.ack_success();
+        completions.push(completion);
+    }
+    completions
+}
+
+/// Waits for each of `completions` and asserts that an enforced stop refused it with its reason.
+async fn assert_refused_by_the_enforced_stop(completions: Vec<AckCompletion>) {
+    for completion in completions {
+        match timeout(Duration::from_secs(1), completion.wait())
+            .await
+            .expect("the row's acknowledgement resolves with the stop")
+        {
+            AckOutcome::NoAck(reason) => assert_eq!(reason, ENFORCED_ROUTE_STOP),
+            other => panic!("the row must be refused with the stop's reason, got {other:?}"),
+        }
+    }
+}
+
+/// A parametrized entrypoint of one unparametrized relay whose one runtime consumer nobody reads yet, so
+/// the entrypoint's deliveries wait for room once the relay's buffers are full.
+struct UnreadEntrypoint {
+    fan_in: RelayRuntimeFanIn,
+    owner_task: RelayOwnerTask,
+    parametrized: Arc<BranchExecutionRuntime>,
+}
+
+impl UnreadEntrypoint {
+    fn start() -> Self {
+        let UnreadRelay {
+            runtime,
+            domain,
+            fan_in,
+            owner_task,
+            template,
+        } = UnreadRelay::start();
+        let parametrized = BranchExecutionRuntime::new(
+            runtime,
+            domain,
+            named("notifications_ingestor"),
+            template,
+            Duration::from_secs(30),
+        );
+        Self {
+            fan_in,
+            owner_task,
+            parametrized,
+        }
+    }
+
+    /// Hands the entrypoint one row per user id and returns each row's acknowledgement
+    /// completion, in the same order.
+    async fn send(&self, user_ids: std::ops::RangeInclusive<u32>) -> Vec<AckCompletion> {
+        send_user_rows(&self.parametrized.sender(), user_ids).await
+    }
+
+    /// Reads rows from the relay until `count` arrived, acknowledging each batch, and returns
+    /// their user ids in the order they arrived.
+    async fn receive(&mut self, count: usize) -> Vec<RuntimeValue> {
+        let mut delivered = Vec::new();
+        while delivered.len() < count {
+            let batch = timeout(Duration::from_secs(60), self.fan_in.recv())
+                .await
+                .expect("each row reaches the consumer once it reads")
+                .expect("the consumer stays open");
+            for index in 0..batch.record_batch().num_rows() {
+                let row = batch.runtime_row(index).expect("one Arrow row");
+                delivered.push(row_value(&row, "user_id").expect("every row carries its user id"));
+            }
+            batch.ack_success();
+        }
+        delivered
+    }
+}
+
+/// More rows than the relay's buffers hold, so the last of them wait behind a delivery in hand.
+const ROWS_PAST_THE_RELAY_BUFFERS: u32 = 8;
+
+/// A planned stop of a parametrized route has no limit of its own: it waits for every delivery in
+/// hand and every batch queued behind it, however long the relay keeps them waiting, and loses
+/// none of them.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
+    let mut entrypoint = UnreadEntrypoint::start();
+    let completions = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let parametrized = entrypoint.parametrized.clone();
+    let stop =
+        nervix_primitives::task::spawn(async move { parametrized.stop(RouteStop::Finish).await });
+
+    nervix_primitives::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !stop.is_finished(),
+        "the stop waits for the deliveries the relay holds back, past any grace"
+    );
+
+    let delivered = entrypoint.receive(completions.len()).await;
+    timeout(Duration::from_secs(60), stop)
+        .await
+        .expect("the stop ends once every delivery is in")
+        .expect("the stop does not panic");
+    let expected = (1..=ROWS_PAST_THE_RELAY_BUFFERS)
+        .map(RuntimeValue::U32)
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    for completion in completions {
+        assert_eq!(
+            timeout(Duration::from_secs(60), completion.wait())
+                .await
+                .expect("each acknowledgement resolves"),
+            AckOutcome::Ack
+        );
+    }
+    entrypoint
+        .owner_task
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
+/// An enforced stop ends a parametrized route at once: the delivery in hand ends and every batch
+/// queued behind it is refused with the stop's reason, without waiting for the relay.
+#[nervix_primitives::test(start_paused = true)]
+async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_holds() {
+    let entrypoint = UnreadEntrypoint::start();
+    let completions = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let UnreadEntrypoint {
+        fan_in,
+        owner_task,
+        parametrized,
+        ..
+    } = entrypoint;
+
+    timeout(Duration::from_secs(1), parametrized.stop(RouteStop::Now))
+        .await
+        .expect("an enforced stop waits for no delivery the relay holds back");
+
+    let last = completions.into_iter().last().expect("the test sends rows");
+    assert_refused_by_the_enforced_stop(vec![last]).await;
+    // The consumer leaves, so the relay owner stops holding what reached it before the stop.
+    drop(fan_in);
+    owner_task
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
+/// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
+/// flush and what it had not taken yet, and none of it reaches the relay.
+#[nervix_primitives::test(start_paused = true)]
+async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
+    let UnreadRelay {
+        runtime,
+        domain,
+        mut fan_in,
+        owner_task,
+        template,
+    } = UnreadRelay::start();
+    let route = IngestorRouteRuntime::new(
+        runtime,
+        domain,
+        named("notifications_ingestor"),
+        IngestorRouteTemplate {
+            branch: template,
+            ack_boundary: BranchAckBoundary::Preserve,
+            // The route's flush never comes due within the test, so a row it took stays in its
+            // buffer until the stop.
+            flush_policy: RuntimeFlushPolicy::Each {
+                interval: Duration::from_secs(3600),
+                max_batch_size: u64::MAX,
+            },
+        },
+        Duration::from_secs(30),
+    );
+    let mut completions = send_user_rows(&route.sender(), 1..=1).await;
+    // The route takes the first row into its flush buffer before the test goes on.
+    nervix_primitives::time::sleep(Duration::from_millis(1)).await;
+    // Nothing yields between this send and the stop, so the route has not taken this row yet.
+    completions.extend(send_user_rows(&route.sender(), 2..=2).await);
+
+    timeout(Duration::from_secs(1), route.stop(RouteStop::Now))
+        .await
+        .expect("an enforced stop waits for nothing");
+
+    assert_refused_by_the_enforced_stop(completions).await;
+    assert!(
+        timeout(Duration::from_secs(1), fan_in.recv())
+            .await
+            .is_err(),
+        "no refused row reaches the relay"
+    );
+    drop(fan_in);
+    owner_task
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
         .await
         .expect("relay owner should stop");
 }
@@ -1476,12 +1774,12 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
     let cases = [
         (
             ModelKind::Ingestor,
-            BranchInstanceAckBoundary::Preserve,
+            BranchAckBoundary::Preserve,
             "notifications_ingestor",
         ),
         (
             ModelKind::Reingestor,
-            BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+            BranchAckBoundary::Reingestor(AckMode::Attached),
             "notifications_reingestor",
         ),
     ];
@@ -1538,7 +1836,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
             domain,
             named(source),
             IngestorRouteTemplate {
-                branch: BranchInstanceTemplate {
+                branch: BranchTemplate {
                     revision: ProcessorPlanRevision::new(),
                     owner: NodeUnitRef::new(
                         NodeRef::new(entity_kind, named::<ModelName>(source)),
@@ -1547,8 +1845,8 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     root_relay: root_relay.clone(),
                     parametrizer: None,
                     branch_ttl: None,
-                    branch_max_instances: None,
-                    error_policies: ErrorPolicies::handled_by_log(),
+                    branch_max_branches: None,
+                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         root_relay,
                         RelayProcessorRelayTemplate {
@@ -1617,29 +1915,27 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
         assert_eq!(key_label(&beta.key), r#"{"tenant":"beta"}"#);
         assert_eq!(beta.message_count(), 2);
 
-        route_runtime
-            .shutdown(crate::runtime::entity_gate::task_stop_grace(
-                nervix_models::DomainDrainTimeout::DEFAULT,
-            ))
-            .await;
+        route_runtime.stop(RouteStop::Finish).await;
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
 }
 
 #[nervix_primitives::test]
-async fn accepted_work_branched_input_waits_for_room_and_keeps_its_acknowledgements() {
+async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
 
     let ack_timing = SharedRemoteAckTiming::default();
-    let mut prepared = Box::pin(prepare_branched_entrypoint_input(
+    let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
         &executor,
         &ack_timing,
-        branched_input("acme", 10),
-        BranchInstanceAckBoundary::Preserve,
+        parametrized_input("acme", 10),
+        BranchAckBoundary::Preserve,
     ));
 
     assert!(
@@ -1666,20 +1962,20 @@ async fn accepted_work_branched_input_waits_for_room_and_keeps_its_acknowledgeme
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
     let (acks, mut completion) = AckSet::root();
-    let row = branched_input("acme", 10);
+    let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])
         .assured("the three rows share their schema and branch");
     // Empty sidecars surround the live root, so its retained renewal presence must include the
     // whole input, rather than only its first or last row.
     input.acks[1] = acks;
     let ack_timing = SharedRemoteAckTiming::default();
-    let mut prepared = Box::pin(prepare_branched_entrypoint_input(
+    let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
         &executor,
         &ack_timing,
         input,
-        BranchInstanceAckBoundary::Preserve,
+        BranchAckBoundary::Preserve,
     ));
     for _ in 0..3 {
         nervix_primitives::task::consume_budget().await;
@@ -1707,7 +2003,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
 }
 
 #[nervix_primitives::test]
-async fn an_unfolding_payload_runs_on_the_extension_workers() {
+async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let executor = Executor::default();
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
@@ -1726,12 +2022,13 @@ async fn an_unfolding_payload_runs_on_the_extension_workers() {
                 .assured("the current default fits usize"),
         )
         .await
-        .expect("the extension workers unfold the payload");
+        .expect("a job behind the data-path semaphore unfolds the payload");
 
     assert_eq!(collector.pending.undispatched_payloads(), 1);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.extension_cpu.admitted, 1);
-    assert_eq!(snapshot.extension_cpu.completed, 1);
+    let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.completed, 1);
     assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
@@ -1742,9 +2039,7 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
 
     let panicked = PayloadDecodeFailure::from_unfolding_execution(
         &codec,
-        Report::new(ExecutionError::JobPanicked {
-            class: "extension_cpu",
-        }),
+        Report::new(ExecutionError::JobPanicked { class: "data_path" }),
     );
     let PayloadDecodeFailure::Codec(panicked) = panicked else {
         panic!("a panicked unfolding must fail its payload's decode: {panicked:?}");
@@ -1760,9 +2055,7 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
 
     let refused = PayloadDecodeFailure::from_unfolding_execution(
         &codec,
-        Report::new(ExecutionError::PoolClosed {
-            class: "extension_cpu",
-        }),
+        Report::new(ExecutionError::PoolClosed { class: "data_path" }),
     );
     assert!(
         matches!(refused, PayloadDecodeFailure::NotAdmitted(_)),
@@ -1770,12 +2063,12 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
     );
 }
 
-/// A full extension class is backpressure: a payload's unfolding waits for a place, judging
-/// nothing meanwhile, and the payload unfolds once one frees.
+/// A fully held data-path semaphore is backpressure: a payload's unfolding waits for a permit,
+/// judging nothing meanwhile, and the payload unfolds once one frees.
 #[nervix_primitives::test]
-async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_place_frees() {
+async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let codec = unfolding_event_codec(".[]");
     let payload = br#"[{"user_id":1},{"user_id":2}]"#;
     let mut collector = IngestRouteCollector::new(
@@ -1800,17 +2093,17 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_place_frees() 
     .await;
     assert!(
         first_poll.is_pending(),
-        "a full extension class holds the unfolding back instead of refusing it"
+        "a fully held data-path semaphore holds the unfolding back instead of refusing it"
     );
     filled.release().await;
     unfolding
         .await
-        .expect("the payload unfolds once the class has room");
+        .expect("the payload unfolds once a permit frees");
     assert_eq!(collector.pending.undispatched_payloads(), 1);
 }
 
 /// A message whose value for a read metadata field its declared type cannot hold is refused before
-/// routing: its ACK resolves through the routes' message-error policy, which ends it unacknowledged
+/// routing: its ACK resolves through the routes' error arms, which end it unacknowledged
 /// with the error's text where the ingestor has no route, and the other messages of its group stay,
 /// in order and with their own ACKs. A group none of whose messages was refused comes back whole.
 #[nervix_primitives::test]

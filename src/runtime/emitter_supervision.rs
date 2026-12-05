@@ -1,8 +1,8 @@
 //! Emitter task commands, supervision and startup against its typed execution plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** The task's stop and reconfigure commands, lifecycle guards, and node-local plan
-//!   binding before a task starts.
+//! - **Owns.** The task's stop command, publication of its flush policy, lifecycle guards, and
+//!   node-local plan binding before a task starts.
 //! - **Depends on.** Typed emitter plans, relay fan-in, resolved resource mounts, and runtime
 //!   services.
 //! - **Must not know.** Semantic emitter or client Models, connector-specific emitter construction,
@@ -21,6 +21,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_connector::physical_time::PhysicalDeadline;
 
 use super::*;
 
@@ -28,28 +29,47 @@ pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigur
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(super) enum EmitterReconfigureError {
-    #[error("scheduled emitter task timed out accepting reconfiguration")]
-    AcceptTimeout,
     #[error("scheduled emitter task is unavailable for reconfiguration")]
     Unavailable,
-    #[error("scheduled emitter task timed out reconfiguring")]
-    ResponseTimeout,
-    #[error("scheduled emitter task dropped its reconfiguration response")]
-    ResponseDropped,
 }
 
-/// What an emitter is retrying: the publish path itself, or the commit that publishes what its
-/// emitter staged.
+/// What an emitter is retrying: the publish path itself, the commit that publishes what its
+/// emitter staged, or writes its destination refuses as it is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EmitterRetryKind {
     Infrastructure,
     Commit,
+    /// The destination refuses the writes as it is configured; an operator's repair ends it.
+    Misconfigured,
+}
+
+impl EmitterRetryKind {
+    /// The kind of retry a failed publish attempt waits on.
+    pub(super) fn publish(error: &Report<EmitterRuntimeError>) -> Self {
+        if error.current_context().is_misconfiguration() {
+            Self::Misconfigured
+        } else {
+            Self::Infrastructure
+        }
+    }
+
+    /// The kind of retry a failed commit of staged rows waits on.
+    pub(super) fn commit(error: &Report<EmitterRuntimeError>) -> Self {
+        if error.current_context().is_misconfiguration() {
+            Self::Misconfigured
+        } else {
+            Self::Commit
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EmitterRetryStatus {
     pub(super) kind: EmitterRetryKind,
     pub(super) reconnect: RuntimeReconnectStatus,
+    /// When the emitter gives up the oldest unit it is retrying, absent while no unit's
+    /// `GIVE UP AFTER` clock runs.
+    pub(super) give_up_at: Option<PhysicalDeadline>,
 }
 
 pub(super) struct EmitterConfirmationWaitGuard {
@@ -72,10 +92,6 @@ impl Drop for EmitterConfirmationWaitGuard {
 }
 
 pub(super) enum EmitterTaskCommand {
-    Reconfigure {
-        flush_policy: FlushPolicy,
-        response: oneshot::Sender<()>,
-    },
     Stop {
         deadline: Instant,
         response: oneshot::Sender<emitter_task::EmitterRuntimeResult<()>>,
@@ -84,22 +100,76 @@ pub(super) enum EmitterTaskCommand {
 
 impl RelayInteractionCommand for EmitterTaskCommand {
     fn drain_inputs_before_handling(&self) -> bool {
-        matches!(self, Self::Stop { .. })
+        true
     }
 
     fn cancels_external_waits_while_draining(&self) -> bool {
-        matches!(self, Self::Stop { .. })
+        true
     }
 }
 
 #[derive(Debug)]
 pub(super) struct ScheduledEmitterTask {
     pub(super) commands: mpsc::Sender<EmitterTaskCommand>,
+    /// The latest flush policy of this instance. The buffer's owner observes changes at its
+    /// collection boundary, including when a command arrives during a publish.
+    pub(super) flush_policy: watch::Sender<FlushPolicy>,
     /// The deadline of the stop this task is performing, which bounds its attempts and the finish
     /// of its emitter. A stop command publishes it, and so does a stopping domain execution before its
     /// teardown ends the task.
     pub(super) stop_signal: watch::Sender<Option<Instant>>,
     pub(super) task: JoinHandle<()>,
+    /// How a drop destroys the task at once.
+    pub(super) discard: EmitterDiscardHandle,
+}
+
+/// The side of a scheduled emitter task a drop holds: the signal that ends the task's loop
+/// wherever it is, and the answer of what the task released as done.
+#[derive(Debug)]
+pub(super) struct EmitterDiscardHandle {
+    signal: CancellationToken,
+    released: oneshot::Receiver<entity_drop::DiscardedWorkCounts>,
+}
+
+/// The side of a scheduled emitter task its loop holds.
+pub(super) struct EmitterDiscardSignal {
+    signal: CancellationToken,
+    released: oneshot::Sender<entity_drop::DiscardedWorkCounts>,
+}
+
+/// A discard handle and the signal its task's loop ends at.
+pub(super) fn emitter_discard_channel() -> (EmitterDiscardHandle, EmitterDiscardSignal) {
+    let signal = CancellationToken::new();
+    let (sender, receiver) = oneshot::channel();
+    (
+        EmitterDiscardHandle {
+            signal: signal.clone(),
+            released: receiver,
+        },
+        EmitterDiscardSignal {
+            signal,
+            released: sender,
+        },
+    )
+}
+
+impl EmitterDiscardSignal {
+    /// Resolves once a drop asks to destroy the emitter.
+    pub(super) async fn requested(&self) {
+        self.signal.cancelled().await;
+    }
+
+    /// The signal itself, for a task that ends the emitter's other waits at the drop.
+    pub(super) fn cancellation(&self) -> CancellationToken {
+        self.signal.clone()
+    }
+
+    /// Answers the drop with what the emitter released as done.
+    pub(super) fn answer(self, released: entity_drop::DiscardedWorkCounts) {
+        self.released
+            .send(released)
+            .means_peer_left("emitter drop requester");
+    }
 }
 
 /// Why a scheduled emitter task did not stop. A drain the task itself failed keeps the task's own
@@ -139,8 +209,8 @@ pub(crate) enum EmitterStartError {
     NoInputRelay,
     #[error("input relay '{relay}' has no schema on this node")]
     MissingInputSchema { relay: RelayName },
-    #[error("input relay '{relay}' has no resolved branching on this node")]
-    MissingInputBranching { relay: RelayName },
+    #[error("input relay '{relay}' has no resolved parametrization on this node")]
+    MissingInputParametrization { relay: RelayName },
     #[error("failed to resolve client '{client}'")]
     ResolveClient { client: ClientName },
     #[error("codec '{codec}' is not instantiated on this node")]
@@ -157,8 +227,6 @@ pub(crate) enum EmitterStartError {
     Envelope,
     #[error("the FROM WHERE of input relay '{relay}' did not compile")]
     SourceFilter { relay: RelayName },
-    #[error("the emitter's client configuration is invalid")]
-    ClientConfig,
     #[error("the input collection policy is invalid")]
     CollectPolicy,
 }
@@ -196,6 +264,38 @@ impl ScheduledEmitterStopFailure {
 }
 
 impl ScheduledEmitterTask {
+    /// Destroys the emitter at once, as the drop that removes it does: the task's loop ends
+    /// wherever it is, a publish on the wire included, every record the emitter holds is released
+    /// as done, and its transport client closes without finishing. Answers what was released. A
+    /// task that cannot answer within `grace` is aborted and answers nothing.
+    pub(super) async fn discard(self, grace: Duration) -> Option<entity_drop::DiscardedWorkCounts> {
+        let Self {
+            commands,
+            flush_policy,
+            stop_signal,
+            mut task,
+            discard,
+        } = self;
+        let EmitterDiscardHandle { signal, released } = discard;
+        signal.cancel();
+        let released = nervix_primitives::time::timeout(grace, released).await;
+        if nervix_primitives::time::timeout(grace, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            (&mut task).join_after_shutdown("dropped emitter").await;
+        }
+        // The loop has ended, so its remaining control handles can close together.
+        drop(commands);
+        drop(flush_policy);
+        drop(stop_signal);
+        match released {
+            Ok(Ok(released)) => Some(released),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
     /// Gives the task the deadline by which it finishes its emitter once terminal teardown ends it.
     /// The stopping domain execution calls this before it signals the shutdown, so the task already
     /// holds the deadline when the shutdown ends its loop.
@@ -203,26 +303,15 @@ impl ScheduledEmitterTask {
         self.stop_signal.send_replace(Some(deadline));
     }
 
-    pub(super) async fn reconfigure_via(
-        commands: &mpsc::Sender<EmitterTaskCommand>,
-        flush_policy: FlushPolicy,
-        grace: Duration,
+    /// Installs the next flush policy. Its publication is independent of the destination and of
+    /// any data work the emitter has underway.
+    pub(super) fn publish_flush_policy(
+        target: &watch::Sender<FlushPolicy>,
+        policy: FlushPolicy,
     ) -> EmitterReconfigureResult<()> {
-        let (response, receiver) = oneshot::channel();
-        nervix_primitives::time::timeout(
-            grace,
-            commands.send(EmitterTaskCommand::Reconfigure {
-                flush_policy,
-                response,
-            }),
-        )
-        .await
-        .map_err(|_| Report::new(EmitterReconfigureError::AcceptTimeout))?
-        .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))?;
-        nervix_primitives::time::timeout(grace, receiver)
-            .await
-            .map_err(|_| Report::new(EmitterReconfigureError::ResponseTimeout))?
-            .map_err(|_| Report::new(EmitterReconfigureError::ResponseDropped))
+        target
+            .send(policy)
+            .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))
     }
 
     pub(super) async fn stop(
@@ -312,14 +401,15 @@ impl Runtime {
                 relay: input_relay.clone(),
             }));
         };
-        let Some(input_branching) = deps.relay_branchings.get(input_relay).cloned() else {
-            return Err(failure(EmitterStartError::MissingInputBranching {
+        let Some(input_parametrization) = deps.relay_parametrizations.get(input_relay).cloned()
+        else {
+            return Err(failure(EmitterStartError::MissingInputParametrization {
                 relay: input_relay.clone(),
             }));
         };
         Ok(EmitterTaskDeps {
             input_schema,
-            input_branching,
+            input_parametrization,
             materialized_relay_specs: deps.materialized_relay_specs.clone(),
             lookups: deps.lookups.clone(),
         })
@@ -404,6 +494,7 @@ impl Runtime {
                     backoff,
                     retry_at: Instant::now() + backoff,
                 },
+                give_up_at: None,
             }),
         );
     }
@@ -446,25 +537,17 @@ impl Runtime {
         // A client whose templates name the instance that connects renders this unit's index:
         // the instance index of an emitter with instances, and 0 for one that runs a single unit,
         // as CREATE CLIENT validated it.
-        let renders_instance = emitter
-            .connector
-            .connector
-            .kind()
-            .connector()
-            .renders_client_instance();
+        let connector = emitter.connector.connector.kind().connector();
         let resolved = emitter.connector.clone().resolve_clients(|client| {
             let config = &client.config;
-            let rendered = if renders_instance {
-                self.resolve_client_config_with_instance(
-                    domain,
-                    config.mount.as_ref(),
-                    &config.entries,
-                    instance_index(unit),
-                )
-            } else {
-                self.resolve_client_config(domain, config.mount.as_ref(), &config.entries)
-            };
-            rendered.change_context_lazy(|| EmitterStartError::ResolveClient {
+            self.resolve_connector_client_config(
+                domain,
+                connector,
+                config.mount.as_ref(),
+                &config.entries,
+                instance_index(unit),
+            )
+            .change_context_lazy(|| EmitterStartError::ResolveClient {
                 client: client.name.clone(),
             })
         });
@@ -568,8 +651,8 @@ mod tests {
     use std::time::Duration;
 
     use nervix_models::{
-        AckMode, CreateEmitter, CreateRelay, DomainSchedule, EmitterEntity, ErrorPolicies,
-        ProcessorInputs, RelayBranching, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateEmitter, CreateRelay, EmitterEntity, GeneralErrorPolicy, ProcessorInputs,
+        RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nervix_primitives::{
         sync::{atomic::AtomicBool, mpsc, oneshot, watch},
@@ -595,9 +678,12 @@ mod tests {
             connector: Box::new(EmitterEntity::ZeroMq(ZeroMqEmitter::Push(
                 ZeroMqPushEmitter {
                     mode: nervix_models::ZeroMqPushPublishingMode::NoAck {
-                        retry_policy: RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
+                        retry_policy: nervix_models::EmitterRetryPolicy {
+                            pacing: RetryPolicy {
+                                backoff: "250ms".to_string(),
+                                max_backoff: "30s".to_string(),
+                            },
+                            give_up_after: None,
                         },
                     },
                     client: named("emitter"),
@@ -605,12 +691,13 @@ mod tests {
             ))),
             batch: None,
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
         };
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain("edge"),
             vec![
                 scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
@@ -643,7 +730,7 @@ mod tests {
                     name: named("events"),
                     schema: named("event"),
                     buffer: nonzero!(2usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 })),
                 scheduled_model(nervix_models::Model::Emitter(emitter)),
@@ -651,10 +738,14 @@ mod tests {
             Vec::new(),
         );
         let activation =
-            DomainActivationPlan::from_scheduled_nodes(&domain("edge"), &schedule.nodes)
+            DomainActivationPlan::from_scheduled_nodes(&domain("edge"), &schedule.schedule.nodes)
                 .assured("the fixture schedule declares its schema, codec and relay");
-        let plans = EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, &activation)
-            .assured("the fixture emitter has its client, codec and input relay");
+        let plans = EmitterExecutionPlans::from_scheduled_nodes(
+            &schedule.schedule.nodes,
+            &schedule.placement,
+            &activation,
+        )
+        .assured("the fixture emitter has its client, codec and input relay");
         plans
             .emitter(&named("audit"))
             .assured("the fixture schedule holds the emitter")
@@ -667,7 +758,7 @@ mod tests {
         let runtime = Runtime::default();
         let plan = zero_mq_emitter_plan();
         let relay_schemas = HashMap::default();
-        let relay_branchings = HashMap::default();
+        let relay_parametrizations = HashMap::default();
         let materialized_relay_specs = HashMap::default();
         let lookups = HashMap::default();
 
@@ -677,7 +768,7 @@ mod tests {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &domain("edge"),
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -738,8 +829,10 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
+            discard: emitter_discard_channel().0,
         };
 
         let failed = scheduled
@@ -770,8 +863,10 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
+            discard: emitter_discard_channel().0,
         };
 
         let failed = scheduled
@@ -806,8 +901,10 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
+            discard: emitter_discard_channel().0,
         };
 
         let error = scheduled
@@ -848,8 +945,10 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
+            discard: emitter_discard_channel().0,
         };
 
         let error = scheduled
@@ -893,8 +992,10 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
+            discard: emitter_discard_channel().0,
         };
 
         let error = scheduled
@@ -915,14 +1016,14 @@ mod tests {
     }
 
     #[test]
-    fn an_emitter_without_an_input_relay_or_its_branching_names_the_step_that_failed() {
+    fn an_emitter_without_an_input_relay_or_its_parametrization_names_the_step_that_failed() {
         let runtime = Runtime::default();
         let edge = domain("edge");
         let relay_schemas = HashMap::from_iter([(
             named::<RelayName>("events"),
             test_schema(&[("value", ParseAsType::I64)]),
         )]);
-        let relay_branchings = HashMap::default();
+        let relay_parametrizations = HashMap::default();
         let materialized_relay_specs = HashMap::default();
         let lookups = HashMap::default();
         let mut without_inputs = zero_mq_emitter_plan();
@@ -934,7 +1035,7 @@ mod tests {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &edge,
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -948,13 +1049,13 @@ mod tests {
             "failed to start emitter 'audit' in domain 'edge': the emitter has no input relay"
         );
 
-        let no_branching = runtime
+        let no_parametrization = runtime
             .emitter_task_deps(
                 ExecutionBuildDeps {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &edge,
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -962,11 +1063,11 @@ mod tests {
                 &zero_mq_emitter_plan(),
             )
             .err()
-            .assured("an input relay without resolved branching cannot start the emitter");
+            .assured("an input relay without resolved parametrization cannot start the emitter");
         assert_eq!(
-            format!("{no_branching:#}"),
+            format!("{no_parametrization:#}"),
             "failed to start emitter 'audit' in domain 'edge': input relay 'events' has no \
-             resolved branching on this node"
+             resolved parametrization on this node"
         );
     }
 
@@ -977,8 +1078,10 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let closed = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task: nervix_primitives::task::spawn(std::future::pending::<()>()),
+            discard: emitter_discard_channel().0,
         };
         let unavailable = closed
             .stop(Duration::from_secs(1))
@@ -1003,8 +1106,10 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let busy = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task: nervix_primitives::task::spawn(std::future::pending::<()>()),
+            discard: emitter_discard_channel().0,
         };
         let unaccepted = busy
             .stop(Duration::from_millis(5))

@@ -20,9 +20,9 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator as ModelBinaryOperator,
-    CaseBranch as ModelCaseBranch, Expression as ModelExpression, FieldName, FieldReference,
-    FieldScope, Inheritance, JsonPath, Literal as ModelLiteral, MembershipOperator, ParseAsType,
-    RangeOperator, RouteConstruction, UnaryOperator as ModelUnaryOperator,
+    CaseBranch as ModelCaseBranch, DurationValue, Expression as ModelExpression, FieldName,
+    FieldReference, FieldScope, Inheritance, JsonPath, Literal as ModelLiteral, MembershipOperator,
+    ParseAsType, RangeOperator, RouteConstruction, UnaryOperator as ModelUnaryOperator,
 };
 use strum::VariantNames as _;
 use thiserror::Error;
@@ -33,9 +33,9 @@ use crate::{
     list_statistics::ListStatisticName,
     program::{
         BinaryOp, CalendarUnit, CaseArm, CastFailure, DateBinWidth, DatePart, DatetimeFunction,
-        DatetimeFunctionName, DatetimeUnit, Disambiguation, Expr, FieldRef, FixedTimeUnit,
-        FunctionName, Invocation, Literal, Program, Span, SpannedExpr, SpannedInvocation,
-        SpannedNode, UnaryOp, Zone, spanned,
+        DatetimeFunctionName, DatetimeUnit, Disambiguation, DurationUnit, Expr, FieldRef,
+        FixedTimeUnit, FunctionName, Invocation, Literal, Program, Span, SpannedExpr,
+        SpannedInvocation, SpannedNode, UnaryOp, UnitRounding, Zone, spanned,
     },
 };
 
@@ -64,27 +64,27 @@ impl FrontendError {
 pub enum FrontendErrorKind {
     #[error("schema field '{field}' is not a valid inherited field name")]
     InvalidInheritedFieldName { field: String },
-    #[error("branch targets are valid only in branch construction")]
-    BranchTargetOutsideBranchConstruction,
+    #[error("branch targets are valid only in parametrization")]
+    BranchTargetOutsideParametrization,
     #[error("SET targets unknown output field '{field}'")]
     UnknownOutputSetTarget { field: FieldName },
-    #[error("branch SET target expected {expected}, found {found:?}")]
-    InvalidBranchSetTarget {
+    #[error("parametrization target expected {expected}, found {found:?}")]
+    InvalidParametrizationTarget {
         expected: AssignmentTargetSet,
         found: AssignmentTargetScope,
     },
-    #[error("SET targets unknown branch field '{field}'")]
-    UnknownBranchSetTarget { field: FieldName },
-    #[error("unknown branch field '{field}'")]
+    #[error("parametrization SET targets unknown branch field '{field}'")]
+    UnknownParametrizationTarget { field: FieldName },
+    #[error("parametrization reads unknown branch field '{field}'")]
     UnknownBranchField { field: FieldName },
-    #[error("branch field '{field}' is not initialized")]
+    #[error("parametrization reads branch field '{field}' before it is initialized")]
     UninitializedBranchField { field: FieldName },
     #[error("unknown finalized output field '{field}'")]
     UnknownFinalizedOutputField { field: FieldName },
     #[error("unknown input field '{field}'")]
     UnknownInputField { field: FieldName },
-    #[error("{found:?} is unavailable during branch construction")]
-    ScopeUnavailableDuringBranchConstruction { found: FieldScope },
+    #[error("{found:?} is unavailable during parametrization")]
+    ScopeUnavailableDuringParametrization { found: FieldScope },
     #[error("the node scope is available only in node selectors")]
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
@@ -131,7 +131,7 @@ pub enum FrontendErrorKind {
     BareSetTargetUnavailable,
     #[error("required output field '{field}' remains uninitialized")]
     RequiredOutputFieldUninitialized { field: String },
-    #[error("required branch field '{field}' remains uninitialized")]
+    #[error("required branch field '{field}' remains uninitialized in parametrization")]
     RequiredBranchFieldUninitialized { field: String },
     #[error("INHERIT ALL EXCEPT names unknown input field '{field}'")]
     UnknownInheritanceExclusion { field: FieldName },
@@ -237,6 +237,8 @@ pub enum FrontendErrorKind {
     UnknownDatePart { part: String },
     #[error("function 'date_bin' requires a positive width, found {width}")]
     NonPositiveDateBinWidth { width: i64 },
+    #[error("function 'date_bin' requires a positive width, found {width}")]
+    NonPositiveDateBinDuration { width: DurationValue },
     #[error(
         "function 'date_bin' width of {count} {unit}s is longer than {longest} nanoseconds",
         longest = i64::MAX
@@ -274,6 +276,8 @@ pub enum DatetimeLiteral {
     DatePart,
     #[strum(serialize = "width to be an integer literal")]
     Width,
+    #[strum(serialize = "width to be a DURATION literal")]
+    DurationWidth,
     #[strum(serialize = "time zone to be a STRING literal")]
     TimeZone,
     #[strum(serialize = "format to be a STRING literal")]
@@ -437,7 +441,7 @@ pub fn lower_transforming_route(
         if assignment.target.scope == AssignmentTargetScope::Branch {
             return Err(FrontendError::report(
                 span,
-                FrontendErrorKind::BranchTargetOutsideBranchConstruction,
+                FrontendErrorKind::BranchTargetOutsideParametrization,
             ));
         }
         let field = assignment.target.field.as_str();
@@ -530,7 +534,7 @@ pub fn lower_transforming_route(
 ///
 /// Bare and `branch` reads refer only to fields initialized by an earlier assignment. `message`
 /// and `output` both refer to the finalized route output, while `input` remains the original row.
-pub fn lower_branch_construction(
+pub fn lower_parametrization(
     assignments: &[Assignment],
     branch_schema: &Schema,
     output_schema: &Schema,
@@ -546,7 +550,7 @@ pub fn lower_branch_construction(
         ) {
             return Err(FrontendError::report(
                 span,
-                FrontendErrorKind::InvalidBranchSetTarget {
+                FrontendErrorKind::InvalidParametrizationTarget {
                     expected: AssignmentTargetSet::BareOrBranch,
                     found: assignment.target.scope,
                 },
@@ -556,7 +560,7 @@ pub fn lower_branch_construction(
         branch_schema.field_with_name(field).map_err(|_| {
             FrontendError::report(
                 span,
-                FrontendErrorKind::UnknownBranchSetTarget {
+                FrontendErrorKind::UnknownParametrizationTarget {
                     field: assignment.target.field.clone(),
                 },
             )
@@ -619,7 +623,7 @@ pub fn lower_branch_construction(
                 | FieldScope::Node
                 | FieldScope::Error => Err(FrontendError::report(
                     span,
-                    FrontendErrorKind::ScopeUnavailableDuringBranchConstruction {
+                    FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
                     },
                 )),
@@ -1688,11 +1692,22 @@ impl DatetimeFunctionName {
                 let zone = self.zone(zone.as_ref(), span)?;
                 (DatetimeFunction::DateTrunc { unit, zone }, vec![value])
             }
+            // `date_bin(unit, width, value, origin)` counts its width in a unit, and
+            // `date_bin(width, value, origin)` writes it as a DURATION; their arities differ, so a
+            // call names one form.
             Self::DateBin => {
-                let ([unit, width, value, origin], []) = self.arguments(args, span)?;
-                let unit = self.fixed_unit(&unit, span)?;
-                let width = self.bin_width(&width, unit, span)?;
-                (DatetimeFunction::DateBin(width), vec![value, origin])
+                let ([first, second, third], [fourth]) = self.arguments(args, span)?;
+                match fourth {
+                    Some(origin) => {
+                        let unit = self.fixed_unit(&first, span)?;
+                        let width = self.bin_width(&second, unit, span)?;
+                        (DatetimeFunction::DateBin(width), vec![third, origin])
+                    }
+                    None => {
+                        let width = self.bin_duration(&first, span)?;
+                        (DatetimeFunction::DateBin(width), vec![second, third])
+                    }
+                }
             }
             Self::DateAdd => {
                 let ([unit, amount, value], [zone]) = self.arguments(args, span)?;
@@ -1735,11 +1750,35 @@ impl DatetimeFunctionName {
                 let parser = self.parser(&format, zone.as_ref(), disambiguation.as_ref(), span)?;
                 (DatetimeFunction::ParseDatetime(parser), vec![text])
             }
+            Self::DurationFloor => self.duration_units(args, UnitRounding::Floor, span)?,
+            Self::DurationCeil => self.duration_units(args, UnitRounding::Ceil, span)?,
+            Self::DurationRound => self.duration_units(args, UnitRounding::Round, span)?,
+            Self::ToDuration => {
+                let ([unit, count], []) = self.arguments(args, span)?;
+                let unit = self.duration_unit(&unit, span)?;
+                (DatetimeFunction::ToDuration(unit), vec![count])
+            }
         };
         Ok(Expr::Call {
             function: FunctionName::Datetime(function),
             args: operands,
         })
+    }
+
+    /// A call of `duration_floor`, `duration_ceil` or `duration_round`, which differ only in the
+    /// way they round: its unit, and the duration it converts.
+    fn duration_units(
+        self,
+        args: Vec<SpannedExpr>,
+        rounding: UnitRounding,
+        span: Span,
+    ) -> FrontendResult<(DatetimeFunction, Vec<SpannedExpr>)> {
+        let ([unit, value], []) = self.arguments(args, span)?;
+        let unit = self.duration_unit(&unit, span)?;
+        Ok((
+            DatetimeFunction::DurationUnits { unit, rounding },
+            vec![value],
+        ))
     }
 
     /// The written arguments of a call that takes `REQUIRED` of them followed by up to `OPTIONAL`
@@ -1789,6 +1828,9 @@ impl DatetimeFunctionName {
             | Self::FromUnix
             | Self::FormatDatetime
             | Self::ParseDatetime => FixedTimeUnit::VARIANTS.join(", "),
+            Self::DurationFloor | Self::DurationCeil | Self::DurationRound | Self::ToDuration => {
+                DurationUnit::VARIANTS.join(", ")
+            }
         }
     }
 
@@ -1822,6 +1864,12 @@ impl DatetimeFunctionName {
 
     /// A unit of fixed length, which `date_bin`, `to_unix` and `from_unix` count in.
     fn fixed_unit(self, argument: &SpannedExpr, span: Span) -> FrontendResult<FixedTimeUnit> {
+        let unit = self.string_literal(argument, DatetimeLiteral::TimeUnit, span)?;
+        unit.parse().map_err(|_| self.unknown_unit(unit, span))
+    }
+
+    /// A unit from a nanosecond to a day, which the duration conversions count in.
+    fn duration_unit(self, argument: &SpannedExpr, span: Span) -> FrontendResult<DurationUnit> {
         let unit = self.string_literal(argument, DatetimeLiteral::TimeUnit, span)?;
         unit.parse().map_err(|_| self.unknown_unit(unit, span))
     }
@@ -1985,6 +2033,44 @@ impl DatetimeFunctionName {
                 FrontendErrorKind::DateBinWidthOutOfRange { count, unit },
             )
         })
+    }
+
+    /// The width of `date_bin`'s bins written as a positive DURATION literal, such as `15m`.
+    fn bin_duration(self, argument: &SpannedExpr, span: Span) -> FrontendResult<DateBinWidth> {
+        let nanoseconds = match &argument.inner {
+            Expr::Literal(Literal::Duration(nanoseconds)) => *nanoseconds,
+            // A written `-5s` is a negated literal. Reading it as the negative width it names
+            // reports the width itself instead of calling a duration that is not a literal.
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } if let Expr::Literal(Literal::Duration(magnitude)) = &expr.inner => magnitude
+                .checked_neg()
+                .assured("a duration literal is at most i64::MAX, whose negation fits i64"),
+            _ => {
+                return Err(FrontendError::report(
+                    span,
+                    FrontendErrorKind::NonLiteralDatetimeArgument {
+                        function: self,
+                        argument: DatetimeLiteral::DurationWidth,
+                    },
+                ));
+            }
+        };
+        let positive = match u64::try_from(nanoseconds) {
+            Ok(nanoseconds) => NonZeroU64::new(nanoseconds),
+            Err(_) => None,
+        };
+        let Some(count) = positive else {
+            return Err(FrontendError::report(
+                span,
+                FrontendErrorKind::NonPositiveDateBinDuration {
+                    width: DurationValue::from_nanoseconds(nanoseconds),
+                },
+            ));
+        };
+        Ok(DateBinWidth::new(count, FixedTimeUnit::Nanosecond)
+            .assured("a positive DURATION is at most i64::MAX nanoseconds, the longest width"))
     }
 }
 
@@ -2150,7 +2236,7 @@ mod tests {
         };
         assert_frontend_error(
             lower_transforming_route(&branch_target, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::BranchTargetOutsideBranchConstruction,
+            FrontendErrorKind::BranchTargetOutsideParametrization,
         );
 
         let inherited = construction("INHERIT ALL");
@@ -2228,30 +2314,30 @@ mod tests {
         let input = nullable_schema(&[("value", DataType::Int64)]);
 
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(AssignmentTargetScope::Output, "target", "1")],
                 &branch,
                 &output,
                 &input,
             ),
-            FrontendErrorKind::InvalidBranchSetTarget {
+            FrontendErrorKind::InvalidParametrizationTarget {
                 expected: AssignmentTargetSet::BareOrBranch,
                 found: AssignmentTargetScope::Output,
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(AssignmentTargetScope::Bare, "missing", "1")],
                 &branch,
                 &output,
                 &input,
             ),
-            FrontendErrorKind::UnknownBranchSetTarget {
+            FrontendErrorKind::UnknownParametrizationTarget {
                 field: field("missing"),
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2266,7 +2352,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2281,7 +2367,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2296,7 +2382,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2306,7 +2392,7 @@ mod tests {
                 &output,
                 &input,
             ),
-            FrontendErrorKind::ScopeUnavailableDuringBranchConstruction {
+            FrontendErrorKind::ScopeUnavailableDuringParametrization {
                 found: FieldScope::Left,
             },
         );

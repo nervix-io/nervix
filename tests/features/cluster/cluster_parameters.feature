@@ -453,10 +453,7 @@ Feature: Committed cluster parameters
       PASSWORD_ITERATIONS
       PAYLOAD_UNFOLD_LIMIT
       REMOTE_ACK_ALIVE_INTERVAL
-      REMOTE_ACK_DISPATCH_TIMEOUT
-      REMOTE_ACK_SILENCE_TIMEOUT
       REMOTE_ACK_SWEEP_INTERVAL
-      REMOTE_RELAY_INSTANTIATION_WAIT
       REMOTE_RELAY_TOTAL_TIMEOUT
       RESOURCE_MAX_ARCHIVE_BYTES
       RESOURCE_MAX_EXTRACTED_BYTES
@@ -510,13 +507,13 @@ Feature: Committed cluster parameters
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA input_schema (id I64);
-      CREATE RELAY input_relay SCHEMA input_schema UNBRANCHED;
+      CREATE RELAY input_relay SCHEMA input_schema UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR input_in
         FROM SCHEMA input_schema
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
@@ -546,7 +543,7 @@ Feature: Committed cluster parameters
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event_schema (id STRING);
-      CREATE RELAY outgoing SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
@@ -555,7 +552,7 @@ Feature: Committed cluster parameters
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         INVOKE write_header('x-first', input.id), write_header('x-second', input.id)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -582,15 +579,15 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -611,8 +608,8 @@ Feature: Committed cluster parameters
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -647,15 +644,15 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT api CONFIG {
         'endpoint' = 'ws://127.0.0.1:9', 'connect_timeout_ms' = 60000
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -676,8 +673,8 @@ Feature: Committed cluster parameters
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -697,15 +694,15 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "parameter-capture.nvxb" reporting JSON

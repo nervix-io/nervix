@@ -32,7 +32,7 @@ Feature: RabbitMQ name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{<address>}}'<tls_config>
       };
@@ -41,9 +41,8 @@ Feature: RabbitMQ name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -51,7 +50,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -97,7 +95,7 @@ Feature: RabbitMQ name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{rabbitmq_tls_dns_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
@@ -109,15 +107,14 @@ Feature: RabbitMQ name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_in" on the leader node contains
       """
-      the TLS handshake with RabbitMQ host 'rabbitmq.unlisted.test' failed
+      the TLS handshake with RABBITMQ host 'rabbitmq.unlisted.test' failed
       """
     And the DNS fixture eventually receives a question for "rabbitmq.unlisted.test"
 
@@ -143,7 +140,7 @@ Feature: RabbitMQ name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_forwarded_addr}}'
       };
@@ -152,9 +149,8 @@ Feature: RabbitMQ name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -162,7 +158,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -213,7 +208,7 @@ Feature: RabbitMQ name resolution
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -225,9 +220,8 @@ Feature: RabbitMQ name resolution
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_forwarded_addr}}'
@@ -240,7 +234,6 @@ Feature: RabbitMQ name resolution
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -254,7 +247,7 @@ Feature: RabbitMQ name resolution
       """
     Then within "30s" DESCRIBE EMITTER "rabbitmq_boundary" on the leader node contains
       """
-      resolving RabbitMQ host 'rabbitmq.nervix.test' failed: the name does not exist
+      resolving RABBITMQ host 'rabbitmq.nervix.test' failed: the name does not exist
       """
     And within "2s" Kafka consumer group "rabbitmq_dns_boundary_group_{{test_id}}" next offset for topic "rabbitmq_dns_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the DNS fixture answers "rabbitmq.nervix.test" with addresses "127.0.5.2"
@@ -286,7 +279,7 @@ Feature: RabbitMQ name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_forwarded_addr}}'
       };
@@ -295,9 +288,8 @@ Feature: RabbitMQ name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -305,7 +297,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

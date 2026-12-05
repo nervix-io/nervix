@@ -63,19 +63,38 @@ pub enum Quota {
 pub enum CapabilityName {
     /// Changes nothing. A license enables it so that a cluster shows a verified decision reached it.
     Dummy,
+    /// Permits Nervix to protect the state it stores and to read protected state back.
+    StorageEncryption,
 }
 
 impl CapabilityName {
-    pub const ALL: [Self; 1] = [Self::Dummy];
+    pub const ALL: [Self; 2] = [Self::Dummy, Self::StorageEncryption];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dummy => "licensing.dummy",
+            Self::StorageEncryption => "storage.encryption",
         }
     }
 }
 
 impl Quota {
+    /// The quota's kind under its declared name, the one its serialized `kind` tag carries.
+    pub const fn kind_name(self) -> &'static str {
+        match self {
+            Self::Bounded { .. } => "bounded",
+            Self::Unlimited => "unlimited",
+        }
+    }
+
+    /// The most usage a bounded quota admits; an unlimited quota has no bound.
+    pub const fn bound(self) -> Option<u64> {
+        match self {
+            Self::Bounded { value } => Some(value),
+            Self::Unlimited => None,
+        }
+    }
+
     pub const fn admits(self, usage: u64) -> bool {
         match self {
             Self::Unlimited => true,
@@ -97,11 +116,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_quota_names_its_kind_and_its_bound() {
+        let bounded = Quota::Bounded { value: 5 };
+        assert_eq!((bounded.kind_name(), bounded.bound()), ("bounded", Some(5)));
+        assert_eq!(
+            (Quota::Unlimited.kind_name(), Quota::Unlimited.bound()),
+            ("unlimited", None)
+        );
+    }
+
+    #[test]
     fn every_capability_name_is_its_catalog_spelling() {
         let spellings: Vec<&str> = CapabilityName::ALL
             .into_iter()
             .map(CapabilityName::as_str)
             .collect();
-        assert_eq!(spellings, ["licensing.dummy"]);
+        assert_eq!(spellings, ["licensing.dummy", "storage.encryption"]);
     }
 }

@@ -73,7 +73,62 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_command_reports.py::test_a_drop_report_says_what_the_dropped_entity_discarded"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_a_drop_report_says_what_the_dropped_entity_discarded"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#aDropReportSaysWhatTheDroppedEntityDiscarded"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_drop_report_says_what_the_dropped_entity_discarded"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_drop_report_says_what_the_dropped_entity_discarded"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_command_reports.py::test_a_stop_report_says_how_the_stop_ended_and_what_it_cut"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_a_stop_report_says_how_the_stop_ended_and_what_it_cut"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#aStopReportSaysHowTheStopEndedAndWhatItCut"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_stop_report_says_how_the_stop_ended_and_what_it_cut"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_stop_report_says_how_the_stop_ended_and_what_it_cut"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "boundary/test_cancellation.py::test_a_token_refuses_a_deadline_that_is_not_a_finite_number_of_seconds"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_cancellation.py::test_a_token_refuses_a_deadline_shorter_than_a_millisecond_or_longer_than_a_day"
 tier = "boundary"
 
 [[test]]
@@ -439,6 +494,11 @@ tier = "cluster"
 [[test]]
 host = "java"
 identity = "io.nervix.client.ArgumentTests#aSilentListenerEndsAtTheConnectDeadline"
+tier = "boundary"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.ArgumentTests#connectionLimitsOutsideTheirBoundsAreTypedArguments"
 tier = "boundary"
 
 [[test]]

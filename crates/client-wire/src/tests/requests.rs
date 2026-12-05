@@ -765,14 +765,29 @@ fn a_client_derives_four_reports_per_wait_and_never_less_than_the_shortest_inter
 
 #[test]
 fn a_progress_report_decodes_as_progress_and_never_as_a_reply() {
-    let progress = crate::RequestProgress {
-        request_id: request(42),
+    let named = crate::WaitingOperation {
+        id: Some(
+            nervix_models::CommandExecutionReference::parse("stop-1")
+                .assured("the literal is a valid reference"),
+        ),
+        kind: nervix_models::WaitingOperationKind::Stop,
+        since: nervix_models::Timestamp::from_unix_nanos(7),
     };
-    let frame = progress
-        .encode(&limits())
-        .assured("a progress report fits every session frame");
-    let crate::ServerMessage::Progress(decoded) = super::fixtures::decode_server(frame) else {
-        panic!("a progress report must decode as progress");
+    let unnamed = crate::WaitingOperation {
+        id: None,
+        ..named.clone()
     };
-    assert_eq!(decoded, progress);
+    for waiting in [None, Some(named), Some(unnamed)] {
+        let progress = crate::RequestProgress {
+            request_id: request(42),
+            waiting,
+        };
+        let frame = progress
+            .encode(&limits())
+            .assured("a progress report fits every session frame");
+        let crate::ServerMessage::Progress(decoded) = super::fixtures::decode_server(frame) else {
+            panic!("a progress report must decode as progress");
+        };
+        assert_eq!(decoded, progress);
+    }
 }

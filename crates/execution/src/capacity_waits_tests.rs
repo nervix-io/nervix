@@ -1,109 +1,69 @@
-//! An owner is told exactly while its work waits for a place in a full worker class or for room in
-//! a full memory class, and never for work that is admitted at once.
+//! An owner is told exactly while its work waits for a worker of a busy class or for room in a full
+//! memory class, and never for work that is admitted at once.
 
 use std::{future::Future, num::NonZeroUsize, pin::pin, task::Poll, time::Duration};
 
-use error_stack::Report;
 use nervix_primitives::{task::JoinHandle, time::timeout};
 
 use super::*;
-use crate::{
-    ConnectorStorageWorkers, CpuClass, ExecutionConfig, Executor, MemoryClass, PendingJobCounts,
-    StorageClass, WorkerCounts,
-    workers::{HeldWorker, WorkerPool},
-};
+use crate::{CpuClass, ExecutionConfig, Executor, MemoryClass, WorkerCounts, workers::HeldWorker};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-/// An executor with one worker and one waiting place in every class.
-fn single_place_executor() -> Executor {
+/// An executor with one worker in every class.
+fn single_worker_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one,
-            credentials_cpu: one,
             data_cpu: one,
-            extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
-            pending_jobs: PendingJobCounts::uniform(one),
         },
+        connector_blocking_permits: Some(one),
         ..ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
 }
 
-/// Which class a test fills.
-#[derive(Clone, Copy)]
-enum Class {
-    Cpu(CpuClass),
-    Storage(StorageClass),
-}
-
-impl Class {
-    async fn run(
-        self,
-        executor: &Executor,
-        job: impl FnOnce() + Send + 'static,
-    ) -> Result<(), Report<crate::ExecutionError>> {
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        match self {
-            Self::Cpu(class) => executor.run_cpu(class, charge, move |_, _| job()).await,
-            Self::Storage(class) => executor.run_storage(class, charge, move |_, _| job()).await,
-        }
-    }
-
-    /// The workers this class runs its jobs on.
-    fn pool(self, executor: &Executor) -> &WorkerPool {
-        match self {
-            Self::Cpu(class) => executor.cpu_pool(class),
-            Self::Storage(class) => executor.storage_pool(class),
-        }
-    }
-
-    fn pending(self, executor: &Executor) -> usize {
-        self.pool(executor).snapshot().pending
-    }
-}
-
-/// The only worker and the only waiting place of one class, held until the test releases them:
-/// the worker by the pool's owner hold, the place by a job queued behind it.
+/// The only worker of one class, held by the pool's owner hold until the test releases it, with a
+/// job already waiting behind it, so the job a test submits next waits behind that one too.
 ///
 /// The hold parks no thread. In the Turmoil build a CPU job runs as one step of the simulated
 /// scheduler, so a job that blocked until the test released it would stop the only thread the
 /// release can run on.
-struct FullClass {
+struct BusyClass {
     worker: HeldWorker,
-    queued: JoinHandle<()>,
+    waiting: JoinHandle<()>,
 }
 
-impl FullClass {
-    async fn fill(executor: &Executor, class: Class) -> Self {
-        let worker = HeldWorker::new(class.pool(executor));
-        let queueing = executor.clone();
-        let queued = nervix_primitives::task::spawn(async move {
-            class
-                .run(&queueing, || ())
+impl BusyClass {
+    async fn fill(executor: &Executor, class: CpuClass) -> Self {
+        let worker = HeldWorker::new(executor.cpu_pool(class));
+        let submitting = executor.clone();
+        let waiting = nervix_primitives::task::spawn(async move {
+            submitting
+                .run_cpu(
+                    class,
+                    submitting.charge_nothing(MemoryClass::Bulk),
+                    |_, _| (),
+                )
                 .await
-                .expect("the queued job runs once the held worker is released");
+                .expect("the waiting job runs once the held worker is released");
         });
-        while class.pending(executor) < 1 {
+        while executor.snapshot().cpu_class(class).waiting < 1 {
             nervix_primitives::task::yield_now().await;
         }
-        Self { worker, queued }
+        Self { worker, waiting }
     }
 
-    /// Release the held worker, which then runs the queued job, and wait for that job to end, which
-    /// frees the class's place.
+    /// Release the held worker, which then runs the waiting jobs in the order they asked, and wait
+    /// for the first of them to end.
     async fn release(self) {
         drop(self.worker);
-        timeout(WAIT, self.queued)
+        timeout(WAIT, self.waiting)
             .await
-            .expect("the queued job ends once the held worker is released")
-            .expect("the queued job is joined");
+            .expect("the waiting job ends once the held worker is released")
+            .expect("the waiting job is joined");
     }
 }
 
@@ -116,80 +76,111 @@ async fn first_poll<F: Future + Unpin>(mut future: F) -> (F, bool) {
     (future, pending)
 }
 
-async fn waits_for_a_place_in(class: Class) {
-    let executor = single_place_executor();
-    let full = FullClass::fill(&executor, class).await;
+async fn waits_for_a_worker_in(class: CpuClass) {
+    let executor = single_worker_executor();
+    let busy = BusyClass::fill(&executor, class).await;
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
-    let waiting = nervix_primitives::task::spawn(async move { class.run(&reporting, || ()).await });
+    let waiting = nervix_primitives::task::spawn(async move {
+        reporting
+            .run_cpu(
+                class,
+                reporting.charge_nothing(MemoryClass::Bulk),
+                |_, _| (),
+            )
+            .await
+    });
 
     timeout(WAIT, waits.began())
         .await
-        .expect("the owner is told its job waits for a place in the full class");
-    assert!(waits.is_waiting(), "the wait lasts while the class is full");
-    full.release().await;
+        .expect("the owner is told its job waits for a worker of the busy class");
+    assert!(
+        waits.is_waiting(),
+        "the wait lasts while every worker is busy"
+    );
+    busy.release().await;
     timeout(WAIT, waits.ended())
         .await
-        .expect("the owner is told the wait ended once its job took the freed place");
+        .expect("the owner is told the wait ended once a worker took its job");
     timeout(WAIT, waiting)
         .await
-        .expect("the job runs once it has its place")
+        .expect("the job runs once a worker takes it")
         .expect("the waiting job is joined")
-        .expect("a job that waits for a place runs once it takes one");
+        .expect("a job that waits for a worker runs once one takes it");
     assert!(!waits.is_waiting());
 }
 
 #[nervix_primitives::test]
-async fn a_cpu_job_waiting_for_a_place_tells_its_owner_until_it_takes_one() {
-    waits_for_a_place_in(Class::Cpu(CpuClass::Bulk)).await;
+async fn a_cpu_job_waiting_for_a_worker_tells_its_owner_until_one_takes_it() {
+    waits_for_a_worker_in(CpuClass::Bulk).await;
 }
 
 #[nervix_primitives::test]
-async fn a_storage_job_waiting_for_a_place_tells_its_owner_until_it_takes_one() {
-    waits_for_a_place_in(Class::Storage(StorageClass::Filesystem)).await;
+async fn waiting_for_a_connector_permit_reports_capacity_and_clears_on_cancel() {
+    let executor = single_worker_executor();
+    let held = executor.connector_blocking_permit().await;
+    let waits = CapacityWaits::new();
+    let reporting = executor.reporting_waits_to(&waits);
+    let (waiting, pending) = first_poll(Box::pin(reporting.connector_blocking_permit())).await;
+    assert!(pending);
+    assert!(waits.is_waiting());
+    drop(waiting);
+    assert!(!waits.is_waiting());
+    drop(held);
+    let (ready, pending) = first_poll(Box::pin(reporting.connector_blocking_permit())).await;
+    assert!(!pending);
+    assert!(!waits.is_waiting());
+    drop(ready);
 }
 
-/// Work that prepares its place before it hands its state over reports the same wait.
+/// A job that carries state for its caller reports the same wait.
 #[nervix_primitives::test]
-async fn a_cpu_job_preparing_its_place_tells_its_owner_while_it_waits() {
-    let executor = single_place_executor();
-    let full = FullClass::fill(&executor, Class::Cpu(CpuClass::Data)).await;
+async fn a_carrying_cpu_job_tells_its_owner_while_it_waits() {
+    let executor = single_worker_executor();
+    let busy = BusyClass::fill(&executor, CpuClass::Data).await;
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let charge = executor
         .try_reserve(MemoryClass::Relay, 1)
         .expect("the relay class has room");
-    let preparing = nervix_primitives::task::spawn(async move {
-        let place = reporting
-            .prepare_cpu(CpuClass::Data, charge)
+    let carrying = nervix_primitives::task::spawn(async move {
+        let mut home = None;
+        reporting
+            .run_cpu_carrying(CpuClass::Data, charge, 5_u8, &mut home, |state, _, _| {
+                (state, ())
+            })
             .await
-            .expect("a preparing job waits for its place");
-        place.run(|_, _| ()).await
+            .map(|()| home)
     });
 
     timeout(WAIT, waits.began())
         .await
-        .expect("the owner is told its preparation waits for a place");
-    full.release().await;
-    timeout(WAIT, preparing)
+        .expect("the owner is told its carrying job waits for a worker");
+    busy.release().await;
+    let home = timeout(WAIT, carrying)
         .await
-        .expect("the prepared job runs")
-        .expect("the preparing task is joined")
-        .expect("the prepared job runs once it has its place");
+        .expect("the carrying job runs")
+        .expect("the carrying task is joined")
+        .expect("the carrying job runs once a worker takes it");
+    assert_eq!(home, Some(5));
     assert!(!waits.is_waiting());
 }
 
-/// A job admitted at once never waited, so it tells the owner nothing, and a waiting job dropped
-/// before it takes its place ends its wait.
+/// A job a free worker takes at once never waited, so it tells the owner nothing, and a waiting job
+/// dropped before a worker takes it ends its wait.
 #[nervix_primitives::test]
 async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the_wait() {
-    let executor = single_place_executor();
+    let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let changes = waits.waiting.subscribe();
     let reporting = executor.reporting_waits_to(&waits);
 
-    Class::Cpu(CpuClass::Bulk)
-        .run(&reporting, || ())
+    reporting
+        .run_cpu(
+            CpuClass::Bulk,
+            reporting.charge_nothing(MemoryClass::Bulk),
+            |_, _| (),
+        )
         .await
         .expect("an idle class admits the job at once");
     assert!(
@@ -198,22 +189,24 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
             .expect("the count's sender lives in the waits"),
         "a job admitted at once did not tell the owner it waited"
     );
-    let full = FullClass::fill(&executor, Class::Cpu(CpuClass::Bulk)).await;
+    let busy = BusyClass::fill(&executor, CpuClass::Bulk).await;
 
-    let waiting = Box::pin(Class::Cpu(CpuClass::Bulk).run(&reporting, || {
-        panic!("a job dropped while it waits never runs")
-    }));
+    let waiting = Box::pin(reporting.run_cpu(
+        CpuClass::Bulk,
+        reporting.charge_nothing(MemoryClass::Bulk),
+        |_, _| panic!("a job dropped while it waits never runs"),
+    ));
     let (waiting, pending) = first_poll(waiting).await;
-    assert!(pending, "the job waits for a place in the full class");
+    assert!(pending, "the job waits for a worker of the busy class");
     assert!(waits.is_waiting(), "the owner is told while the job waits");
     drop(waiting);
     assert!(
         !waits.is_waiting(),
         "dropping the waiting job ends its wait at once"
     );
-    full.release().await;
+    busy.release().await;
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.bulk_cpu.pending, 0);
+    assert_eq!(snapshot.bulk_cpu.waiting, 0);
     assert_eq!(snapshot.bulk_cpu.running, 0);
 }
 
@@ -221,7 +214,7 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
 /// returned.
 #[nervix_primitives::test]
 async fn a_charge_waiting_for_memory_room_tells_its_owner_until_it_is_granted() {
-    let executor = single_place_executor();
+    let executor = single_worker_executor();
     let capacity = executor.memory(MemoryClass::Management).capacity_bytes;
     let held = executor
         .try_reserve(MemoryClass::Management, capacity)

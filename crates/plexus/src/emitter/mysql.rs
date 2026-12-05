@@ -46,7 +46,7 @@ pub(super) fn table_body<'src>()
             .then_ignore(kw(Identifier::Mode))
             .then(mode())
             .then_ignore(kw(Identifier::Values))
-            .then(clickhouse_values())
+            .then(value_mappings())
             .then(mysql_conflict_action())
             .try_map(
                 |((((client, table), mode), values), conflict_action), span| {
@@ -100,8 +100,7 @@ mod tests {
             let source = format!(
                 "CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
                  RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ 'seq' = input.seq }} ON CONFLICT DO \
-                 UPDATE BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG \
-                 ON GENERAL ERROR LOG;"
+                 UPDATE BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             );
             let model = parse_create_emitter(&source).expect("a current table path parses");
             let canonical = model.to_canonical_plexus().expect("the emitter formats");
@@ -119,8 +118,7 @@ mod tests {
             let source = format!(
                 "CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
                  RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ 'seq' = input.seq }} BATCH MAX \
-                 MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR \
-                 LOG;"
+                 MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             );
             assert!(parse_create_emitter(&source).is_err(), "{table}");
         }

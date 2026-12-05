@@ -15,6 +15,7 @@ use std::task::Poll;
 use meticulous::ResultExt as _;
 use nervix_execution::Executor;
 use nervix_models::ClientName;
+#[cfg(not(feature = "shuttle"))]
 use nervix_primitives::{
     sync::{blocking::mpsc, oneshot},
     task::AbortOnDropHandle,
@@ -73,13 +74,14 @@ impl InspectionFixture {
     }
 }
 
-struct FullFilesystem {
+#[cfg(not(feature = "shuttle"))]
+struct HeldBlockingThread {
     release: mpsc::Sender<()>,
     running: AbortOnDropHandle<()>,
-    waiting: AbortOnDropHandle<()>,
 }
 
-impl FullFilesystem {
+#[cfg(not(feature = "shuttle"))]
+impl HeldBlockingThread {
     async fn fill(executor: &Executor) -> Self {
         let (release, held) = mpsc::channel();
         let (started, running) = oneshot::channel();
@@ -89,46 +91,23 @@ impl FullFilesystem {
                 .try_reserve(MemoryClass::Commands, 0)
                 .assured("zero bytes fit the live command-memory budget");
             holder
-                .run_storage(
-                    StorageClass::Filesystem,
-                    charge,
-                    move |_charge, _cancellation| {
-                        started.send(()).assured(
-                            "fill retains the worker-start receiver until this signal arrives",
-                        );
-                        match held.recv() {
-                            Ok(()) | Err(mpsc::RecvError) => {}
-                        }
-                    },
-                )
+                .run_blocking(charge, move |_charge, _cancellation| {
+                    started.send(()).assured(
+                        "fill retains the worker-start receiver until this signal arrives",
+                    );
+                    match held.recv() {
+                        Ok(()) | Err(mpsc::RecvError) => {}
+                    }
+                })
                 .await
                 .assured("the live executor runs a closure that handles both channel outcomes");
         }));
         running
             .await
             .assured("the retained holding task signals before waiting for its release");
-        let waiter = executor.clone();
-        let waiting_job = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
-            let charge = waiter
-                .try_reserve(MemoryClass::Commands, 0)
-                .assured("zero bytes fit the live command-memory budget");
-            waiter
-                .run_storage(
-                    StorageClass::Filesystem,
-                    charge,
-                    |_charge, _cancellation| (),
-                )
-                .await
-                .assured("the live executor runs the queued infallible closure after release");
-        }));
-        while executor.snapshot().filesystem_storage.pending != 1 {
-            nervix_primitives::task::consume_budget().await;
-            nervix_primitives::task::yield_now().await;
-        }
         Self {
             release,
             running: running_job,
-            waiting: waiting_job,
         }
     }
 
@@ -137,9 +116,6 @@ impl FullFilesystem {
         self.running
             .await
             .assured("dropping the release sender ends the held closure without panic");
-        self.waiting
-            .await
-            .assured("the queued closure returns unit and has no failure operation");
     }
 }
 
@@ -175,33 +151,40 @@ async fn inspection_waits_for_memory_and_cancellation_returns_its_place() -> any
     Ok(())
 }
 
-/// A full filesystem queue is backpressure too: the inspection holds its charge while it waits for
-/// a place, and one abandoned while it waits gives the charge back.
-#[nervix_primitives::test]
-async fn inspection_waits_for_a_full_filesystem_queue_and_cancellation_returns_its_charge()
--> anyhow::Result<()> {
-    let executor = crate::runtime::single_worker_executor();
-    let fixture = InspectionFixture::new(executor.clone()).await;
-    let full = FullFilesystem::fill(&executor).await;
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    let mut cancelled = Box::pin(fixture.inspect());
-    assert!(matches!(
-        futures_util::poll!(cancelled.as_mut()),
-        Poll::Pending
-    ));
-    assert!(executor.memory(MemoryClass::Commands).reserved_bytes > 0);
-    drop(cancelled);
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    let mut accepted = Box::pin(fixture.inspect());
-    assert!(matches!(
-        futures_util::poll!(accepted.as_mut()),
-        Poll::Pending
-    ));
-    full.release().await;
-    accepted
-        .await
-        .assured("the fixture config has no external inputs and both held jobs finished");
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
-    fixture.close()?;
-    Ok(())
+/// A job waiting for the shared runtime to dispatch its inspection returns its charge when
+/// cancelled. Once a blocking thread becomes available, a later inspection can run.
+#[test]
+#[cfg(not(feature = "shuttle"))]
+fn inspection_waits_for_a_blocking_thread_and_cancellation_returns_its_charge() -> anyhow::Result<()>
+{
+    let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let executor = crate::runtime::single_worker_executor();
+        let fixture = InspectionFixture::new(executor.clone()).await;
+        let full = HeldBlockingThread::fill(&executor).await;
+        assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+        let mut cancelled = Box::pin(fixture.inspect());
+        assert!(matches!(
+            futures_util::poll!(cancelled.as_mut()),
+            Poll::Pending
+        ));
+        assert!(executor.memory(MemoryClass::Commands).reserved_bytes > 0);
+        drop(cancelled);
+        assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+        let mut accepted = Box::pin(fixture.inspect());
+        assert!(matches!(
+            futures_util::poll!(accepted.as_mut()),
+            Poll::Pending
+        ));
+        full.release().await;
+        accepted
+            .await
+            .assured("the fixture config has no external inputs and both held jobs finished");
+        assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+        fixture.close()?;
+        Ok(())
+    })
 }

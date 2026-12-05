@@ -114,8 +114,7 @@ impl RemoteGenerationFixture {
             .assured("the owner installs the shared fixture authority");
         dispatcher
             .interconnect
-            .register_outbound_target(owner_name.clone(), transport.local_addr().into())
-            .assured("the authenticated owner endpoint is valid");
+            .register_outbound_target(owner_name.clone(), transport.local_addr().into());
 
         let domain = domain("materialized_reads");
         let relay = named::<RelayName>("profiles");
@@ -160,7 +159,7 @@ impl RemoteGenerationFixture {
                 RuntimeMaterializedRelaySpec::new(
                     schema.arrow_schema(),
                     VmSchemaSensitivity::default(),
-                    test_branching(&[("tenant", ParseAsType::String)]),
+                    test_parametrization(&[("tenant", ParseAsType::String)]),
                 ),
             )]
             .into_iter()
@@ -313,14 +312,16 @@ impl RemoteGenerationFixture {
     }
 
     async fn shutdown(self) {
-        self.transport.shutdown().await;
+        self.transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
         self.reader
             .inner
             .remote_dispatcher
             .load_full()
             .assured("the fixture retains its dispatcher")
             .interconnect
-            .shutdown()
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
             .await;
     }
 }
@@ -433,13 +434,15 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
             sensitive: false,
         }],
     });
-    let mut branching = test_branching(&[("tenant", ParseAsType::String)]);
-    let nervix_models::ResolvedBranching::Branched { partitions, .. } = &mut branching else {
+    let mut parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
+    let nervix_models::ResolvedParametrization::Parametrized { partitions, .. } =
+        &mut parametrization
+    else {
         unreachable!("the fixture declares a named branch");
     };
     *partitions =
         nervix_models::ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(2u16));
-    let partitioning = RelayPartitioning::of(Some(&branching));
+    let partitioning = RelayPartitioning::of(Some(&parametrization));
     let services = Arc::new(RelayBoundaryServices::new(
         RelayBoundaryFanout::branch_collapse_with_capacity(nonzero_ext::nonzero!(1usize)),
         0,
@@ -525,14 +528,14 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
         RuntimeMaterializedRelaySpec::new(
             schema.arrow_schema(),
             VmSchemaSensitivity::default(),
-            branching.clone(),
+            parametrization.clone(),
         ),
     )]
     .into_iter()
     .collect();
     let routing = DomainRoutingSnapshot {
         relay_services: [(relay.clone(), services.clone())].into_iter().collect(),
-        relay_branchings: [(relay.clone(), branching)].into_iter().collect(),
+        relay_parametrizations: [(relay.clone(), parametrization)].into_iter().collect(),
         materialized_stream_reads: runtime.materialized_relay_publications(
             &domain,
             &specs,
@@ -603,7 +606,7 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
         .load_full()
         .assured("the fixture retains its dispatcher")
         .interconnect
-        .shutdown()
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
         .await;
 }
 

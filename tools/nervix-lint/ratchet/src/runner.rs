@@ -14,13 +14,16 @@ use nervix_lint_report::{CompilerReport, origin::SourceOrigins};
 
 use crate::{
     admission::{Compiled, Policy, target_kind},
-    configuration::{Configuration, Declaration, TOOLCHAIN},
+    configuration::{Configuration, Declaration, TOOLCHAIN, TOOLCHAIN_RUSTFLAGS},
     error::{Error, Issue, Result},
     evidence::{CargoArtifact, CargoMessage, ExpectedTarget, Measurement, Metadata},
     identity,
     identity::Identity,
     io, process,
 };
+
+/// Cargo separates the flags of `CARGO_ENCODED_RUSTFLAGS` with the ASCII unit separator.
+const ENCODED_FLAG_SEPARATOR: char = '\u{1f}';
 
 pub struct Runner {
     pub root: PathBuf,
@@ -31,7 +34,14 @@ pub struct Runner {
     pub compiler: String,
     pub identity: String,
     pub inputs: BTreeMap<String, String>,
+    /// The environment of the Cargo commands the runner starts on [`TOOLCHAIN`], whose compiler
+    /// flags end with [`TOOLCHAIN_RUSTFLAGS`].
     pub environment: BTreeMap<String, String>,
+    /// The environment of a command that selects its own compiler: `environment` with the compiler
+    /// flags the runner's caller set, and no [`TOOLCHAIN_RUSTFLAGS`]. A recipe adds those to its
+    /// nightly compilations and leaves its stable ones the caller's flags, and a nested runner
+    /// selects them itself.
+    pub caller_environment: BTreeMap<String, String>,
     pub work: PathBuf,
 }
 
@@ -119,6 +129,9 @@ impl Runner {
             _ => library.display().to_string(),
         };
         environment.insert("LD_LIBRARY_PATH".into(), library_path);
+        // The caller's environment is complete: only the toolchain's Cargo commands take more.
+        let caller_environment = environment.clone();
+        Self::select_toolchain_flags(&mut environment);
         let payload = Identity {
             mode: environment["NERVIX_LINT_MODE"].clone(),
             root: root.clone(),
@@ -142,8 +155,40 @@ impl Runner {
             identity,
             inputs,
             environment,
+            caller_environment,
             work,
         })
+    }
+
+    /// Ends the compiler flags Cargo reads from `environment` with [`TOOLCHAIN_RUSTFLAGS`], after
+    /// the caller's own. The workspace wrapper hands only workspace crates to the driver, so these
+    /// flags are what the dependencies of every Cargo command the runner starts compile with.
+    fn select_toolchain_flags(environment: &mut BTreeMap<String, String>) {
+        // Cargo reads the encoded flags alone when they are set.
+        if let Some(encoded) = environment.get_mut("CARGO_ENCODED_RUSTFLAGS") {
+            if !encoded.is_empty() {
+                encoded.push(ENCODED_FLAG_SEPARATOR);
+            }
+            encoded.push_str(TOOLCHAIN_RUSTFLAGS);
+            return;
+        }
+        let flags = environment.entry("RUSTFLAGS".into()).or_default();
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str(TOOLCHAIN_RUSTFLAGS);
+    }
+
+    /// Runs a recipe of this worktree's justfile, which selects the compiler and the flags of each
+    /// build it starts.
+    pub fn just(&self, recipe: &str) -> Result<()> {
+        process::output(
+            "just",
+            &[recipe.into()],
+            &self.root,
+            &self.caller_environment,
+        )?;
+        Ok(())
     }
 
     pub fn failure(

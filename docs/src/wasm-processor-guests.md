@@ -1,6 +1,6 @@
 # WASM Processor Guests
 
-WASM processors are native WebAssembly modules loaded by Wasmtime. They do not use WASI. A guest module exports a small C ABI, owns one reusable linear-memory buffer, and exchanges Arrow IPC record batches with Nervix through that buffer. A module defines at most one linear memory, the one it exports as `memory`, and at most one table.
+WASM processors are native WebAssembly modules loaded by Wasmtime. They do not use WASI. A guest module exports a small C ABI, owns one reusable linear-memory buffer, and exchanges Arrow IPC record batches with Nervix through that buffer. A module defines at most one linear memory, the one it exports as `memory`, and at most one table, and uses only the [WebAssembly features](#webassembly-features) this chapter lists.
 
 Rust guests use the [Rust WASM Guest SDK](./wasm-guest-sdk.md) rather than implementing this ABI by hand. This chapter is the authoritative wire contract that the SDK implements and that guests in other languages implement directly.
 
@@ -10,7 +10,7 @@ state durable, fences its lifetimes, replaces them, and recovers them after a fa
 See [Choosing An Extension Tier](filter-map-functions.md#choosing-an-extension-tier) when deciding
 between builtins, operator-trusted Roto UDFs, and a WASM processor.
 
-The runtime creates one guest instance per concrete branch. Guest state must therefore be branch-local. Do not aggregate across branch keys inside the guest.
+The runtime creates one guest instance per branch. Guest state must therefore be branch-local. Do not aggregate across branch keys inside the guest.
 
 ## Module Sharing And Branch Memory
 
@@ -18,13 +18,13 @@ A node compiles the module file a WASM processor pins once, and keeps the compil
 long as the schedule assigns the processor to that node, as its owner or as a replica. The owner
 instantiates every branch from it, and a replica that
 [forced recovery](shutdown.md#when-the-former-owner-is-gone) promotes restores the branches' guests
-from it, so taking over a processor never waits for its module to compile. Each branch instance
+from it, so taking over a processor never waits for its module to compile. Each branch
 still has its own Wasmtime store, linear memory, guest state, and timeout handles. Compiled code is
 shared. Mutable guest memory is not.
 
 Capacity therefore grows with the linear-memory pages dirtied by each live branch, not with a full
 copy of compiled machine code per branch; each node the processor is assigned to holds one copy.
-See [Capacity Planning For Branched Graphs](capacity-planning.md#per-branch-cost-structure).
+See [Capacity Planning For Parametrized Graphs](capacity-planning.md#per-branch-cost-structure).
 
 WASM processor output flush is guest-controlled. `CREATE WASM PROCESSOR` does not accept `FLUSH EACH` or `FLUSH IMMEDIATE`; Nervix routes batches returned from `nervix_process_batch`, batches returned later from `nervix_on_timeout` callbacks requested by the guest, and batches released by `nervix_flush` when the host quiesces the branch, through the processor's declared `TO` clauses.
 
@@ -47,10 +47,19 @@ error inspection, and every subsequent `nervix_read_emit` call are one batch-pro
 Module instantiation also receives one budget. Fuel measures guest WebAssembly execution, not
 wall-clock time or host-side work.
 
+A unit of fuel means the same on every node, whatever its Wasmtime version would count by default.
+Entering a function costs one unit, and so does every instruction, except `nop`, `drop`, `block`,
+`loop`, `else`, `end`, `return` and `unreachable`, which cost nothing. A bulk instruction costs one
+more unit for each byte that `memory.copy`, `memory.fill` or `memory.init` works on, each page that
+`memory.grow` asks for, and each slot that `table.copy`, `table.fill`, `table.init` or `table.grow`
+works on.
+
 `MAX MEMORY` is the Wasmtime linear-memory ceiling for each branch store. It applies to the
 initial size of the module's memory and every later `memory.grow`; choose a value large enough for
-the module's initial pages and reusable ABI buffer. It does not include shared compiled code,
-host-side Arrow or FlatBuffer data, or Wasmtime store bookkeeping.
+the module's initial pages and reusable ABI buffer. Each growth is checked against the size the
+guest's one memory would reach, so a growth that fails, whether Nervix or Wasmtime refuses it,
+takes none of the ceiling. It does not include shared compiled code, host-side Arrow or FlatBuffer
+data, or Wasmtime store bookkeeping.
 
 `MAX TABLE ELEMENTS` is the ceiling on the slots of the module's table in each branch store. It
 applies to the table's initial size and every later `table.grow`; each slot costs the node one
@@ -65,8 +74,8 @@ A module that defines more than one linear memory or more than one table is refu
 compiles it, before any branch instantiates.
 
 Fuel, memory or table exhaustion is handled by the processor's node-wide `ON GLOBAL ERROR` policy.
-Nervix discards that concrete branch's trapped guest instance; later work instantiates a replacement
-from the branch's committed [checkpoint](#checkpoints-and-acknowledgements). Other branch instances
+Nervix discards that branch's trapped guest instance; later work instantiates a replacement
+from the branch's committed [checkpoint](#checkpoints-and-acknowledgements). Other branches
 are independent and continue running. There is no separate WASM wall-clock timeout clause.
 
 Every guest call runs on a stack of its own: the node's `--wasm-stack-bytes` for the guest's frames,
@@ -82,6 +91,63 @@ context-free guest invocation and the module cannot choose or read host wall tim
 yielding and fuel enforcement remain physical execution safeguards and do not change guest-visible
 domain time.
 
+## WebAssembly Features
+
+A guest module may use exactly the WebAssembly features below. Every node enables this set and
+nothing else, whatever its Wasmtime version would enable by default, so what a guest may use
+changes only together with this chapter. A module that needs anything else is refused when the node
+compiles it, before any branch instantiates, and the error names what it needs:
+
+```text
+wasm module uses the threads proposal, which a guest may not use
+```
+
+| Feature | What a guest may use |
+| --- | --- |
+| WebAssembly 2.0 | Bulk memory operations, reference types with `funcref`, sign-extension operators, non-trapping float-to-integer conversions, multiple results, fixed-width 128-bit SIMD and mutable globals |
+| Tail calls | `return_call`, `return_call_indirect` and `return_call_ref` |
+| Extended constant expressions | `add`, `sub` and `mul` of `i32` and `i64` in constant expressions |
+| Typed function references | Typed references to functions and `call_ref` |
+| The type system of the GC proposal | Recursive type groups and declared subtypes of function types |
+| Relaxed SIMD | The relaxed SIMD instructions, with the node's native results |
+| 64-bit memories | A linear memory indexed by `i64` |
+| Wide arithmetic | `i64.add128`, `i64.sub128`, `i64.mul_wide_s` and `i64.mul_wide_u` |
+
+The engine also enables the multiple memories proposal, but a guest still defines at most one
+memory, as [Execution Limits](#execution-limits) states.
+
+A relaxed SIMD instruction returns what the node's processor computes natively, and the proposal
+lets x86-64 and AArch64 processors compute different results for the same input. A guest whose
+output or saved state must not depend on the node that runs it, for example across a failover
+between nodes of different architectures, uses the fixed-width SIMD instructions instead and follows
+[Floating-Point NaN Bits](#floating-point-nan-bits).
+
+A guest may not use threads (shared memories and atomic instructions), shared-everything threads,
+exception handling in its current or its legacy form, garbage-collected references (`externref`,
+`anyref`, `eqref`, `i31ref`, structs and arrays), custom page sizes, stack switching, memory
+control, custom descriptors, compact imports or the component model. A node runs Wasmtime without
+its garbage collector and without threads, which exception handling, garbage-collected references
+and shared memories need; the others are not part of the contract.
+
+A Rust guest built for `wasm32-unknown-unknown` with the target's default features, as the
+[Rust WASM Guest SDK](./wasm-guest-sdk.md) builds it, stays within this set.
+
+## Floating-Point NaN Bits
+
+A floating-point operation without a real result, such as `0 / 0`, returns a NaN, and WebAssembly
+lets the processor choose which of the many NaN bit patterns that is. A guest gets the bits of the
+node's processor, and x86-64 and AArch64 processors choose differently: `0 / 0` as an `f64` is
+`0xfff8000000000000` on x86-64 and `0x7ff8000000000000` on AArch64. Nervix does not replace them
+with one canonical pattern, because that adds a check after every floating-point operation.
+
+Only the bits of a NaN that an operation computes differ. Any other result of an operation is the
+same on every node, apart from relaxed SIMD, and loading, storing, copying, saving or restoring a
+value keeps its bits. A NaN from another architecture is still a NaN, so saved state moves between
+nodes of different architectures, through a failover or a backup and restore, and stays valid.
+
+A guest that hashes or compares the raw bits of a float, uses them as a key, or must emit identical
+bytes on every node replaces a computed NaN with one pattern of its own first.
+
 ## Contract Summary
 
 The guest imports host functions from the `env` module:
@@ -92,12 +158,10 @@ nervix_timeout_after_nanos(delay_nanos: i64) -> i64
 nervix_request_state_reset() -> i32
 ```
 
-The guest must export:
+The guest must export its linear memory as `memory` and provide these functions:
 
 ```text
 nervix_buffer_ptr() -> i32
-nervix_buffer_len() -> i32
-nervix_buffer_capacity() -> i32
 nervix_alloc(size: i32) -> i32
 nervix_init(ptr: i32, size: i32) -> i32
 nervix_current_domain_time_nanos() -> i64
@@ -110,6 +174,8 @@ nervix_load_state(ptr: i32, size: i32) -> i32
 nervix_reset_state() -> i32
 nervix_describe_state() -> i32
 ```
+
+A guest can also expose the three functions of the [optional global-error channel](#batch-envelope).
 
 Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors and applies the processor error policy. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_describe_state` returns the size of the [state description](#state-description) it wrote, `0` when it describes no state, or a negative code when it cannot describe its state; Nervix calls it only to answer a state inspection, on a scratch instance it discards afterwards.
 
@@ -146,7 +212,9 @@ The guest owns one reusable byte buffer in linear memory.
 4. Because FlatBuffers builds backwards, the completed message may occupy a suffix of the
    allocation. Host calls `nervix_process_batch(ptr, size)` with that exact range.
 5. Guest writes pending output or state back into the same buffer.
-6. Host calls `nervix_read_emit()`, `nervix_dump_state()` or `nervix_describe_state()` and reads the returned byte length from `nervix_buffer_ptr()`.
+6. On success, `nervix_read_emit()`, `nervix_dump_state()` and `nervix_describe_state()` return the
+   number of bytes written. The host reads that many bytes at the offset returned by
+   `nervix_buffer_ptr()`.
 
 If the capacity estimate is too small, the host finishes the message in temporary spill storage,
 releases its linear-memory borrow, calls `nervix_alloc` again with a larger capacity, and copies the
@@ -190,16 +258,16 @@ immutable base independently visible to every route. The authoritative cross-lan
 it unless they own a strict compatibility rule for the exact Nervix version they
 are targeting.
 
-`branch_key` is the concrete branch key of this instance as its canonical JSON
+`branch_key` is the branch key of this instance as its canonical JSON
 text, for example `{"tenant":"alpha"}`. It is absent for the explicit
-unbranched instance of an unbranched processor; an unbranched execution is
+unparametrized instance of an unparametrized processor; an unparametrized execution is
 never represented by an empty key.
 
 `ProcessorTypeKind` is a FlatBuffers enum with these scalar variants:
 
 ```text
 "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64"
-| "Bool" | "String" | "Bytes" | "Datetime" | "F32" | "F64"
+| "Bool" | "String" | "Bytes" | "Datetime" | "F32" | "F64" | "Duration"
 ```
 
 Container variants use the nested `ProcessorType.element` table; arrays also
@@ -210,21 +278,25 @@ ProcessorType { kind: Array, element: ProcessorType, array_len: u32 }
 ProcessorType { kind: Vec, element: ProcessorType }
 ```
 
-The guest protocol has no `DURATION` type yet. `CREATE WASM PROCESSOR` refuses a processor whose
-input or output relay schema holds a `DURATION` field, alone or as a list element, with an error
-naming the field: `WASM processor 'p' in domain 'd' cannot pass DURATION field 'wait' to its guest`.
-
 `Datetime` values are Arrow `Timestamp(Nanosecond)` values at the wire boundary.
+`Duration` values, a `DURATION` field's, are Arrow `Duration(Nanosecond)` arrays: each is a signed
+64-bit count of nanoseconds, the whole range a `DURATION` holds, negative lengths included.
 `Bytes` values are Arrow `Binary` arrays and retain arbitrary octets without UTF-8 conversion.
 Treat nanosecond integers as a boundary format and convert them to your guest's
-typed timestamp representation immediately after decoding.
+typed timestamp or duration representation immediately after decoding. A guest returns a
+`DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
+[state description](#state-description).
 
-Treat this as configuration for the branch instance. Store what you need in guest state; reject it only when the processor cannot run correctly.
+Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
 
 ## Batch Envelope
 
 Every input, output, init, or bundled guest-state payload is one size-prefixed
-FlatBuffer. Its root is the `Message` union and its file identifier is `NVWY`.
+FlatBuffer. Its root is the `Message` union and its file identifier is `NVWZ`.
+The identifier names the protocol's version: a change to the guest ABI, such as a new
+`ProcessorTypeKind`, moves it. A guest built against an earlier identifier rejects the host's first
+message, and the host rejects every message such a guest sends, each with the identifier error;
+neither side reads the earlier form. Rebuild the guest against the current SDK or schema.
 The ABI size and internal size prefix must agree exactly. Arrow IPC payloads
 are FlatBuffers byte vectors. Generated Rust and Go accessors return slices
 into the FlatBuffer, avoiding a deserialization copy. Crossing WebAssembly
@@ -351,10 +423,10 @@ output row. It also selects the original record exposed through route
 expressions such as `input.field`. A source token does not add an ACK use.
 
 If the guest drops an input row, put that row's token set in `acked`. To fail it
-directly without invoking the processor message error policy, put it in
-`nacked` with a reason.
+directly without offering it to the route's error arms, put it in `nacked` with a reason.
 
-Use `message_errors` for per-message guest errors that must be handled through `ON MESSAGE ERROR` (`IGNORE`, `LOG`, or `SEND TO`). Global errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
+Use `message_errors` for per-message guest errors that the route's error arms must handle. Global
+errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
 
 Guests may expose this optional global-error channel:
 
@@ -416,7 +488,7 @@ has already accepted.
 
 Nervix saves guest state through `nervix_dump_state` at the end of every guest callback, as the
 checkpoint described below, and when it checkpoints a branch for an ownership handoff. It restores
-the committed checkpoint through `nervix_load_state`, after `nervix_init`, when the branch instance
+the committed checkpoint through `nervix_load_state`, after `nervix_init`, when the branch
 is recreated.
 
 A save that fails — a negative `nervix_dump_state` code, a trap, or an exhausted limit — is reported
@@ -444,7 +516,7 @@ the instance it is handed to. The Rust SDK's snapshot envelope permits a restore
 change if the domain type, branch key, and input and output schemas match. Guests with their own
 snapshot format decide whether a domain name change is valid for their application state.
 
-A concrete branch evicted for its `TTL` or instance limit stops without a quiesce flush, but its
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
 checkpoint stays: when the same branch key appears again, its new instance restores the last
 checkpoint that branch committed.
 
@@ -477,9 +549,11 @@ recovery starts a new generation for every branch of the processor in the same s
 publication that names the new owner. The checkpoint the recovery selects for a branch continues in
 that generation; a branch with no surviving checkpoint of the generation being replaced starts
 fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A recovery whose
-preparation fails, including one whose new owner cannot restore a staged checkpoint and one that
-runs past its five-second budget, starts every branch fresh the same way, whatever
-`ON REJECTED STATE` declares; see [Forced Recovery](./wasm-state.md#forced-recovery). Applying the
+preparation fails, including one whose new owner cannot restore a staged checkpoint, starts every
+branch fresh the same way, whatever `ON REJECTED STATE` declares. One that runs past its budget,
+`FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays
+where it was, and the next scheduling pass prepares it again; see
+[Forced Recovery](./wasm-state.md#forced-recovery). Applying the
 same committed schedule again, after a restart or a rebuild, publishes nothing new.
 
 A generation also belongs to the module binding it was published for. A model change that binds
@@ -493,8 +567,8 @@ See [Resource Versions And Bindings](./resource-versions.md#classification-and-s
 
 #### Coordinated reset
 
-The control plane can replace the state lifetime of the explicit unbranched instance, one concrete
-branch, or every branch of a WASM processor, and a guest can ask for the lifetime of its own branch
+The control plane can replace the state lifetime of the explicit unparametrized instance, one branch,
+or every branch of a WASM processor, and a guest can ask for the lifetime of its own branch
 to be replaced through the same operation. One-branch reset leaves every sibling generation and
 task intact. All-branches reset advances the processor's shared generation and also covers branches
 that currently exist only as stored checkpoints, so a later appearance cannot restore their old
@@ -618,7 +692,7 @@ callback at a time, in this order:
 2. It validates the callback's output as a whole. Output that fails validation dispatches nothing,
    and every input the branch holds goes through `ON GLOBAL ERROR` instead.
 3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
-   routes `message_errors` through the route's `ON MESSAGE ERROR` policy. It holds back the success
+   offers `message_errors` to the route's error arms. It holds back the success
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
    handled message errors, and inputs that `ON GLOBAL ERROR IGNORE` accepts after a failed
    callback. Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
@@ -747,9 +821,9 @@ without acknowledgements delivers nothing again, and the input is lost in the fi
 [Failure At Each Boundary](./wasm-state.md#failure-at-each-boundary) extends this account to the
 control plane's authority boundaries.
 
-A branch holds back the acknowledgements of one callback at a time, for no longer than the
-checkpoint deadline. Stopping a node ends a branch still waiting for its checkpoint after the
-branch's stop grace, and whatever it held is negatively acknowledged when the node's drain ends.
+A branch holds back the acknowledgements of one callback at a time, until that callback's
+checkpoint commits, however long its replicas take to confirm it. A node's save at shutdown waits
+for that checkpoint as work in motion; see [Shutdown And Restart](./wasm-state.md#shutdown-and-restart).
 
 ## State Description
 
@@ -767,11 +841,12 @@ instance that processes input. For each branch entry the read returns, the owner
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
 restores the branch's committed checkpoint with `nervix_load_state`, calls `nervix_describe_state`,
 and discards the instance. The scratch instance runs under the processor's `MAX FUEL`,
-`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, on the
-node's extension workers.
+`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, behind
+the node's data-path semaphore.
 It requests no timeouts that are ever delivered, and `nervix_request_state_reset` is refused there.
 The description reflects the committed checkpoint, which lags the live instance by at most the
-callback in progress.
+callback in progress. [State Inspection](./state-inspection.md#the-guests-description) describes
+the read that carries it.
 
 Guest state is always sensitive: Nervix cannot tell which part of a guest's state derives from
 sensitive data, and a guest may hold anything, such as private keys it derived itself. An inspection
@@ -782,7 +857,7 @@ A render that fails reports the `state description` stage, or the stage of the o
 before it, in the branch's entry of the inspection, in the [diagnostic shape](#failure-diagnostics).
 It never latches the live instance, fails a checkpoint, applies `ON GLOBAL ERROR` or reaches a
 session as a runtime error. A failure before the guest's initialization, such as the node's
-extension workers or state-read memory refusing the render, is the `instantiation` stage. These
+data-path semaphore or state-read memory refusing the render, is the `instantiation` stage. These
 are `state description` failures:
 
 - a payload that is not a valid `StateDescription`;
@@ -799,7 +874,7 @@ are `state description` failures:
 
 A guest can call `nervix_timeout_after_nanos(delay)` while processing. The request is anchored at
 that operation's supplied domain snapshot, and `delay` is a logical duration. The host returns a
-monotonically increasing handle for that branch instance, counting from one, and answers a negative
+monotonically increasing handle for that branch, counting from one, and answers a negative
 `delay` with `-1`, which no granted handle can be. When the same bound domain and `START`
 generation reach the requested instant, the host calls:
 
@@ -812,7 +887,7 @@ After any successful timeout callback, the host repeatedly calls
 columns work identically in timeout output. Input-column references remain
 valid while their source token is live.
 
-Timeout handles belong to the branch instance that requested them. A recreated
+Timeout handles belong to the branch that requested them. A recreated
 instance starts without pending timeouts and never receives a handle issued to
 an earlier instance. A [guest-requested reset](#guest-requested-reset) drops the instance that
 asked together with every timeout it had requested, so no old handle survives into the new
@@ -983,15 +1058,15 @@ GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)" tinygo build \
 
 ## Failure Diagnostics
 
-Nervix reports a module that fails to compile, and every failure of a branch instance's guest
+Nervix reports a module that fails to compile, and every failure of a branch's guest
 operations and saved state, in one shape:
 
 ```text
 wasm processor '<processor>' <stage> failed (<branch>, resource '<resource>' version <version> file '<file>'[, export '<export>'][, saved state revision <revision>]): <cause>
 ```
 
-`<branch>` is `branch` followed by the lowercase hexadecimal fingerprint of the concrete branch's
-key, or `unbranched`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
+`<branch>` is `branch` followed by the lowercase hexadecimal fingerprint of the branch's
+key, or `unparametrized`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
 the branch's entry by, and a diagnostic never contains the key's field values, which the branch
 schema may declare `SENSITIVE`. `<export>` names the
 guest export whose call failed, or the export that runs the failed operation. `<revision>` appears
@@ -1004,7 +1079,7 @@ another node reaches the session unchanged.
 | Stage | What failed |
 | --- | --- |
 | `module compilation` | Resolving, reading, or compiling the pinned module file. |
-| `instantiation` | Creating the branch store, instantiating the module, or resolving its exports; for a state inspection's scratch instance, also preparing it, such as the extension workers or state-read memory refusing the render. |
+| `instantiation` | Creating the branch store, instantiating the module, or resolving its exports; for a state inspection's scratch instance, also preparing it, such as the data-path semaphore or state-read memory refusing the render. |
 | `initialization` | `nervix_init`. The saved state revision appears when the instance was about to restore state. |
 | `snapshot envelope decoding` | `nervix_load_state` rejected the saved bytes with `-7`. |
 | `application state restoration` | `nervix_load_state` rejected the saved application state with `-8`. |
@@ -1032,6 +1107,13 @@ wasm processor 'sessionizer' application state restoration failed (branch 402383
 
 : The module is not valid `wasm32-unknown-unknown`, imports something outside
   the `env` functions listed above, or is not actually a WASM module.
+
+`wasm module uses ..., which a guest may not use`
+
+: The module needs a WebAssembly feature outside the guest contract, such as a
+  shared memory or atomic instructions from the threads proposal. Build it
+  without that feature; [WebAssembly Features](#webassembly-features) lists what
+  a guest may use.
 
 `missing required export`
 

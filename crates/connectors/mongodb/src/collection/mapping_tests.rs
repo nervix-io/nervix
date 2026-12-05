@@ -1,8 +1,10 @@
 //! Evidence for the current Arrow-to-BSON boundary.
 //!
 //! Layer: test harness.
-//! - **Owns.** Exact scalar representation and complete mapped document checks.
-//! - **Depends on.** The production BSON column owner, Arrow arrays and BSON values.
+//! - **Owns.** Exact scalar representation, and the registered `mongodb-bson-mapping` property's
+//!   complete mapped documents and their stored size.
+//! - **Depends on.** The production BSON column owner and document measure, Arrow arrays, BSON
+//!   values and Bolero.
 //! - **Must not know.** Graph execution, client pools or live servers.
 
 #![cfg_attr(

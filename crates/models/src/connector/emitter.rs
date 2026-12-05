@@ -24,18 +24,19 @@ use serde::{Deserialize, Serialize};
 use super::{
     ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity,
     ClientEmitter, ClientEmitterChange, ClientEmitterEntity, DeclaredBounds, EnvelopeClauseKind,
-    HeaderModel, HttpEmitter, HttpEmitterChange, HttpEmitterEntity, IcebergEmitter,
-    IcebergEmitterChange, IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange,
-    KafkaEmitterEntity, LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange,
-    MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange, MqttEmitterEntity, MySqlEmitter,
-    MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter, NatsEmitterChange, NatsEmitterEntity,
-    OptionDeclaration, OtelEmitter, OtelEmitterChange, OtelEmitterEntity, PostgresEmitter,
-    PostgresEmitterChange, PostgresEmitterEntity, PropertyDeclaration, PulsarEmitter,
-    PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter, RabbitMqEmitterChange,
-    RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RuntimeCapability,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SqsEmitter, SqsEmitterChange,
-    SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, WrittenChoice,
-    ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity, entity_union::emitter_destinations,
+    ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
+    HttpEmitterChange, HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange,
+    IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration,
+    MongoDbEmitter, MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange,
+    MqttEmitterEntity, MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter,
+    NatsEmitterChange, NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange,
+    OtelEmitterEntity, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
+    PropertyDeclaration, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
+    RabbitMqEmitterChange, RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange,
+    RedisEmitterEntity, RuntimeCapability, SentryEmitter, SentryEmitterChange, SentryEmitterEntity,
+    SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange,
+    SyslogEmitterEntity, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
+    entity_union::emitter_destinations,
 };
 use crate::{
     AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
@@ -303,6 +304,10 @@ pub struct EmitterEntityCapabilities {
     pub envelope: &'static [EnvelopeClauseKind],
     /// The closed set of keys its emitters' `PROPERTIES { … }` may set.
     pub properties: &'static [PropertyDeclaration],
+    /// The codes its outside system answers a refused record or a failed write with, which an
+    /// emitter's error route reads as `error.external_code`, or `None` where that system answers
+    /// with no code of its own.
+    pub external_code: Option<ExternalCodeDeclaration>,
     /// What its connector holds and how long it waits.
     pub bounds: DeclaredBounds,
 }
@@ -384,13 +389,16 @@ impl EmitterEntityCapabilities {
     }
 
     /// What a statement can make every emitter of the entity do at run time: publish in each
-    /// declared mode, write each option or choice, batch where batching is available, and set
-    /// each envelope clause and property.
+    /// declared mode, write each option or choice, batch where batching is available, set each
+    /// envelope clause and property, and give its error route the outside system's code where that
+    /// system answers with one.
     pub fn runtime_capabilities(&self) -> Vec<RuntimeCapability> {
         let mut capabilities = Vec::new();
         for mode in self.publishing_modes {
             capabilities.push(RuntimeCapability::Publishing(mode.kind));
         }
+        // Every publishing mode's retry policy takes GIVE UP AFTER, and the host applies it.
+        capabilities.push(RuntimeCapability::GiveUp);
         capabilities.extend(RuntimeCapability::of_options(self.options));
         if self.batch.is_available() {
             capabilities.push(RuntimeCapability::Batch);
@@ -402,6 +410,9 @@ impl EmitterEntityCapabilities {
             capabilities.push(RuntimeCapability::Property {
                 name: property.name,
             });
+        }
+        if self.external_code.is_some() {
+            capabilities.push(RuntimeCapability::ExternalCode);
         }
         capabilities.extend(RuntimeCapability::of_bounds(self.bounds));
         capabilities.extend(
@@ -446,6 +457,18 @@ pub struct UnmetPublishingRequirement {
 /// The declaration one emitter entity's Model makes for every statement of that entity.
 pub trait EmitterDeclaration {
     const CAPABILITIES: EmitterEntityCapabilities;
+
+    /// Whether this entity's outside system answers its connector at all. An entity whose
+    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
+    /// classify, no external code.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
+    /// The outcomes this entity declares for specific answers of an outside system that answers
+    /// with no code an error route could read, such as a refused login or a notice naming the
+    /// subject it refused. An entity whose outside system answers with a code declares its
+    /// outcomes beside that code, in its [`external_code`](EmitterEntityCapabilities::external_code),
+    /// and leaves this empty, so its outcomes are declared in one place.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
 
     /// The requirement of this destination's publishing mode its statement leaves unmet, as its
     /// entity declares the mode.
@@ -513,7 +536,12 @@ pub trait EmitterEntityMetadata {
     /// The name of the pair: the connector's keyword, then the entity's.
     fn phrase(&self) -> &'static str;
 
-    fn capabilities(&self) -> EmitterEntityCapabilities;
+    /// Whether the entity's outside system answers its connector at all.
+    fn external_answers(&self) -> ExternalAnswers;
+
+    /// The outcomes the entity declares for specific answers of its outside system, wherever its
+    /// declaration states them.
+    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
 }
 
 emitter_destinations! {
@@ -572,9 +600,15 @@ impl EmitterEntityKind {
         self.entity().phrase()
     }
 
-    /// What every emitter of this pair declares.
-    pub fn capabilities(self) -> EmitterEntityCapabilities {
-        self.entity().capabilities()
+    /// Whether this pair's outside system answers its connector at all.
+    pub fn external_answers(self) -> ExternalAnswers {
+        self.entity().external_answers()
+    }
+
+    /// The outcomes this pair declares for specific answers of its outside system: those beside
+    /// the code its outside system answers with, or, where that system answers with none, its own.
+    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
+        self.entity().external_outcomes()
     }
 }
 

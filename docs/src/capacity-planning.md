@@ -1,8 +1,8 @@
-# Capacity Planning For Branched Graphs
+# Capacity Planning For Parametrized Graphs
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
 processing through bounded [relay capacity](relay.md#capacity), and it bounds branch population
-through branch `TTL` and optional `MAX INSTANCES <n> EVICT LRU`. The capacity-planning contract
+through branch `TTL` and optional `MAX BRANCHES <n> EVICT LRU`. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -14,12 +14,12 @@ change the answer.
 
 ## Per-Branch Cost Structure
 
-One live branch instance can hold the following at each graph node that belongs to the branch:
+One live branch can hold the following at each graph node that belongs to the branch:
 
 - branch-local task and runtime-node state;
 - route buffers until the route's flush boundary;
-- the relay owner's shared buffer, bounded by `CAPACITY` across all concrete branches of the
-  relay, or across the concrete branches of one partition on each partition owner of a partitioned
+- the relay owner's shared buffer, bounded by `CAPACITY` across all branches of the
+  relay, or across the branches of one partition on each partition owner of a partitioned
   relay;
 - pending flush timers;
 - deduplication entries retained within `MAX TIME`;
@@ -40,34 +40,52 @@ depth depends on arrivals during the system-owned 100 µs window. See the
 WASM code compilation is shared while mutable guest state is not. See
 [Module Sharing And Branch Memory](wasm-processor-guests.md#module-sharing-and-branch-memory).
 
-UDF-bearing expressions, JAQ transformations and inferencer model runs use the node's extension
-workers, which nothing else uses. Heavy UDF, JAQ or model use and the number of concurrent paths
-that run them are extension sizing inputs. A native UDF that never returns permanently occupies one extension worker,
-and never a worker another class needs. See the
+UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's
+state run behind the node's data-path semaphore, which has one permit for each CPU by default, so a
+graph of such work can keep every CPU of the node busy. Heavy UDF, JAQ or model use then shares the
+CPUs with everything else the node runs, the control plane included, so size the node's CPUs for it.
+A native UDF that never returns permanently holds the one data-path permit it took, and never a
+worker or a permit other work needs. See the
 [UDF watchdog consequences](udfs.md#nulls-errors-and-volatility).
 
 ## Bounded Execution And Transient Memory
 
 Every variable-size encode, decode, validation, hash, compilation and program execution a node
-runs off its asynchronous runtime is admitted into one of eight bounded classes, and is charged
-against a reserved byte budget before it allocates. Each class has its own admission, so work
-saturating one cannot take the slots another is entitled to.
+runs off its asynchronous runtime is admitted into one of three CPU classes or behind one of two
+CPU semaphores, and is charged against a reserved byte budget before it allocates. Each class and
+each semaphore has its own admission, so work saturating one cannot take the places another is
+entitled to.
 
 | Class | Concurrent jobs | Work |
 | --- | --- | --- |
 | Control | 1 | Control-plane and consensus work: heartbeats, votes, acknowledgements, administrative replies |
-| Credentials | 1 | Password hashing and verification for users being created or authenticated |
 | Data | Share of remaining CPUs | Per-message relay body encoding, decoding and validation, expressions over batches above 1,024 messages, and ingest branch preparation |
-| Extension | Share of remaining CPUs | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations and inferencer model runs |
 | Bulk | Share of remaining CPUs | Whole-transfer work: resource archives, large read results, and compiling UDFs, WASM modules, protobuf descriptors and ONNX models |
-| Consensus storage | 1, ordered | Consensus storage batches, applied in the order they were admitted |
-| Filesystem storage | 2 | Every other synchronous filesystem and database operation, including Iceberg's staged files |
-| Connector storage | 2 | Blocking external driver work, independent of filesystem and consensus |
 
-Control and credentials reserve their own admission first. Data, extension and bulk divide the
-remaining CPU claim, with one place each on small nodes; the total is at most the larger of CPU
-count and five. [Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class
-worker and queue overrides and their validation.
+| Semaphore | Concurrent jobs | Work |
+| --- | --- | --- |
+| Data path | One for each CPU | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
+| Password | 1 | Password hashing and verification for users being created or authenticated |
+
+Control reserves its own admission first. Data and bulk divide the remaining CPU claim, with one
+place each on small nodes; the classes' total is at most the larger of CPU count and three. A job
+behind a semaphore waits for a permit holding no thread and runs on a protected blocking thread once
+granted one. The data-path permits come on top of the classes, so under full load operator code
+shares the node's CPUs with the classes' work, the control plane included.
+[Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class CPU worker
+settings, the permit settings and their validation.
+
+Ordinary file and database jobs use the shared blocking threads directly. The number of
+outstanding calls follows the number of submitting owners. Each branch state writer awaits
+its database job before issuing another. Snapshot writers await each staged write and keep
+their existing byte reservations. An Iceberg emitter awaits a staging or read-back job before
+issuing its next one. These call sites keep their own deadlines or cancellation lifetimes.
+
+The consensus store keeps a single ordered lane. The node's blocking ceiling includes
+protected capacity for it, for every admitted CPU job and for every semaphore permit. Blocking driver calls first take a
+permit on one node-wide semaphore. The connector limit and the thread ceiling are resolved
+together so there is room for two ordinary file or database calls with all connector permits
+occupied. See [Execution Capabilities](node-settings.md#execution-capabilities) for the sizing rule.
 
 The staged snapshot encoder uses a buffer of one resolved bulk chunk. When sizing bulk memory
 for concurrent backup and restore work, allow that buffer for each encoding job alongside its
@@ -89,27 +107,23 @@ What an inferencer's charges cover: loading a branch's session is charged only a
 on the bulk workers, and each model run is charged its working set from the relay pool, the mapped
 input, the native copy the model reads, its public outputs and any carried state. The model each
 session holds stays outside every executor budget for as long as its branch lives, once for each
-concrete branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
+branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
 those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's for the branch's
 next run. Size node memory for the models and retained working memory of the branches a node runs,
 beyond the executor ceilings below.
 
-These counts bound admission, not threads. Jobs run on the process-wide blocking pool, so a
-class's count is the number of its jobs that may be on that pool at once. A class is guaranteed its
-share of admission; it is not guaranteed an idle thread. Apart from the classes, only work that
-waits rather than computes uses the pool: a Kafka producer's final drain and partition
-inspection, which wait on the broker, and the one read of the resolver configuration at startup.
-Each class defaults to 64 pending jobs per worker, capped at 1,024; an explicit per-class queue
-can override this bound. A full queue or memory class is backpressure on the machine's resources,
-never a reason to refuse work: every job waits for a place and every charge waits for room,
-requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
+Each CPU class and each semaphore has its own admission count. A job that finds every worker busy,
+or every permit held, waits for one, in the order it asked, and nothing bounds how many jobs wait.
+Busy workers, held permits and a full memory class are backpressure on the machine's resources,
+never a reason to refuse work: every job waits for a worker or a permit and every charge waits for
+room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
 (the request's lifetime or the statement's deadline) exactly as the unfolding of a payload an
 ingestor handed over, relay and subscription deliveries, the answer of an interconnect request
 whose handler already ran, checkpoints, consensus storage and lifecycle steps do. Only an operation
 larger than its whole class fails, since no wait could hold it. Holding an ingestor loop pushes
-back into its transport, so a node whose extension workers stay full delays polls and reads, and
+back into its transport, so a node whose data-path permits stay held delays polls and reads, and
 lets each transport keep what it holds within its own bounds; see
-[When The Extension Workers Are Full](./ingestors.md#when-the-extension-workers-are-full).
+[When Every Data-Path Permit Is Held](./ingestors.md#when-every-data-path-permit-is-held).
 
 Transient memory ceilings derive from the node's known memory. Management gets 1/128, commands
 and bulk each 1/32, relay 1/16, bulk receive windows 1/64, credentials 1/256, and restore metadata
@@ -121,8 +135,9 @@ The 1 GiB example totals 427 MiB of executor ceilings. The pools cannot borrow f
 A relay operation defaults to one sixth of the relay pool each for encoded body and decoded data,
 and one twelfth for scratch, capped at 32, 32 and 16 MiB respectively. The validated pools hold two
 complete operations so a blocked channel leaves room for another. Bulk streams retain their own
-1 MiB default receive window, drawn from the dedicated bulk-window pool; the stream waits within
-its request deadline when that pool is full.
+1 MiB default receive window, drawn from the dedicated bulk-window pool; when that pool is full the
+stream waits until a stream holding a window returns it, or until a deadline its caller named
+passes.
 An Iceberg commit charges the bulk budget for the staged batches it reads back, one group at a
 time, so a commit whose staged batches exceed the budget reads them in groups, a single staged batch
 larger than the budget waits until the whole budget is free and is charged all of it, and a commit
@@ -142,7 +157,8 @@ that room for half its delivery's dispatch timeout and is then answered with a c
 sender so refused, and a sender whose own budget has no room to store the acknowledgements of the
 rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
-Decoded materialized snapshots use the independent `state_read` pool; optional source retention
+Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
+which [holds at least the largest of them](sizing.md#what-memory-sizes); optional source retention
 uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained
@@ -159,8 +175,8 @@ while they wait; see
 [Storage Working Sets](./consensus-storage-and-replication.md#storage-working-sets).
 The Credentials memory class retains at least 19 MiB by default for password work and mounted NATS credentials files.
 A password operation charges only the verifier's 64-byte output buffer; native PBKDF2 scratch is
-fixed stack state. The isolated Credentials CPU worker computes one password at a time, and a
-burst waits there without taking another class's budget. Files keep their exact-byte charge until
+fixed stack state. The password semaphore's one permit computes one password at a time by default,
+and a burst waits for it without taking another class's budget or a data-path permit. Files keep their exact-byte charge until
 the temporary contents have been cleared.
 Every presented name performs the same bounded iteration work. Credential construction and decoding
 refuse iteration counts above the declared 1,000,000 bound before CPU admission.
@@ -242,7 +258,7 @@ The claim does not itself resize executor pools or memory budgets.
   remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's
   last accepted input, and a physical maintenance scan releases expired branches, so peak branch
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
-- `MAX INSTANCES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
+- `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
   branches per partition.
@@ -265,7 +281,7 @@ The claim does not itself resize executor pools or memory budgets.
   emitters those are. `FLUSH IMMEDIATE` minimizes configured wait but still micro-batches.
 - Cluster interconnect carries each relay batch as one Arrow IPC body with a fixed 32 MiB limit.
   It reserves one unadmitted batch and one terminal outcome per active logical channel. Channels
-  are concrete-branch local, so waiting work in one branch does not consume another branch's
+  are branch local, so waiting work in one branch does not consume another branch's
   ordering slot. A receiving node also keeps, for every peer, a watermark for each channel that
   peer used within the channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its
   deliveries captured, ten minutes at the defaults. Each watermark is charged to the relay memory
@@ -298,7 +314,7 @@ The claim does not itself resize executor pools or memory budgets.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
-  reduce the cost of any branch instance that becomes live.
+  reduce the cost of any branch that becomes live.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
@@ -310,13 +326,12 @@ defaults.
   except ONNX Runtime, which allocates its sessions' models and working memory through the C
   library's allocator, outside jemalloc. On a node that runs inferencers, also watch the process's
   resident memory as the operating system reports it.
-- `nervix_branch_instances` shows the current concrete branch-key population per domain, branch
-  declaration, and physical node.
+- `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
 - Sustained high `nervix_relay_buffer_len` percentiles show downstream backpressure at the relay
   owner buffer; its `partition` label names the partition of a partitioned relay.
 - High `nervix_delivery_latency_seconds` percentiles show downstream lag between graph nodes.
-- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one concrete branch-local relay exists and
+- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and
   reports its buffer metrics when available.
 - `DESCRIBE INGESTOR <name>` reports `memory-backpressure: active|inactive`.
 
@@ -328,7 +343,7 @@ For runtime ownership and snapshot boundaries, see [Data Plane](data-plane.md). 
 metric families and cardinality policy, see
 [Metrics And Observability](metrics-and-observability.md).
 
-An inferencer with `STATE` retains one immutable native F32 generation per concrete branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary on a charged bulk CPU worker. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
+An inferencer with `STATE` retains one immutable native F32 generation per branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary on a charged bulk CPU worker. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
 
 Transport, DNS and consensus local capacities are described in
 [Node Settings](node-settings.md#transport-resolver-and-database-capacities). The startup memory

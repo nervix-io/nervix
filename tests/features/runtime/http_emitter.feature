@@ -18,7 +18,7 @@ Feature: HTTP REQUEST emitter
         event_id string, request_method string, request_path string
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:19080',
         'timeout_ms' = 5000
@@ -27,12 +27,12 @@ Feature: HTTP REQUEST emitter
         METHOD input.request_method PATH input.request_path
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER empty FROM outgoing TO api
         METHOD 'DELETE' PATH input.request_path
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         WITHOUT BODY INVOKE write_header('X-Event', input.event_id)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
       | emitter | clause                      |
@@ -54,7 +54,8 @@ Feature: HTTP REQUEST emitter
       batch: none
       batch container: JSON record
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: event_codec
       body: codec
@@ -73,7 +74,8 @@ Feature: HTTP REQUEST emitter
       batch: none
       batch container: no body
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: none
       body: without body
@@ -83,7 +85,7 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER invalid_method FROM outgoing TO api
         METHOD 42 PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -109,7 +111,8 @@ Feature: HTTP REQUEST emitter
       batch: none
       batch container: JSON record
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: event_codec
       body: codec
@@ -152,7 +155,8 @@ Feature: HTTP REQUEST emitter
       batch: none
       batch container: no body
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: none
       body: without body
@@ -171,7 +175,7 @@ Feature: HTTP REQUEST emitter
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id STRING);
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       """
     When these Plexus commands fail with "missing required client config key 'timeout_ms'"
       """
@@ -193,7 +197,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA event (
         id STRING, secret STRING SENSITIVE, optional_path STRING OPTIONAL, attempts I64
       );
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA body (id STRING);
       CREATE WIRE JSON SCHEMA body_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC body_codec FROM WIRE SCHEMA body_wire TO SCHEMA body;
@@ -202,7 +206,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC sensitive_body_codec
         FROM WIRE SCHEMA sensitive_body_wire TO SCHEMA sensitive_body;
       CREATE SCHEMA state_snapshot (path STRING);
-      CREATE RELAY latest_path SCHEMA state_snapshot UNBRANCHED
+      CREATE RELAY latest_path SCHEMA state_snapshot UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000
@@ -216,14 +220,14 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO other
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "no matching USING MATERIALIZED STATE declaration"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH relay_state.latest_path.path
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "header"
       """
@@ -231,7 +235,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         INVOKE write_header('Authorization', input.secret)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "sensitive"
       """
@@ -239,21 +243,21 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING sensitive_body_codec
         INHERIT id, secret
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "publish method"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'TRACE' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "publish path"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH '//other.example/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "header name"
       """
@@ -261,7 +265,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         INVOKE write_header('Host', 'other.example')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "header value"
       """
@@ -269,28 +273,28 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         INVOKE write_header('X-Reason', ' bad')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "STRING"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD input.attempts PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "null"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH input.optional_path
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "output"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH output.id
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "WITHOUT BODY"
       """
@@ -298,7 +302,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'GET' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "WITHOUT BODY"
       """
@@ -306,21 +310,21 @@ Feature: HTTP REQUEST emitter
         METHOD 'HEAD' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH concat('/events/', input.secret)
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD input.secret PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "write_header name requires leak_sensitive(...)"
       """
@@ -328,7 +332,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         INVOKE write_header(input.secret, 'value')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -336,7 +340,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         INVOKE write_header('Authorization', leak_sensitive(input.secret))
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT unsafe_endpoint CONFIG {
         'endpoint' = 'http://key@api.example.com', 'timeout_ms' = 5000
       };
@@ -344,17 +348,17 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH output.id
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER leaked_body FROM outgoing TO api
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING sensitive_body_codec
         INHERIT id SET secret = leak_sensitive(input.secret)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER with_state FROM outgoing
         USING MATERIALIZED STATE latest_path REQUIRED SKIP
         TO api METHOD 'POST' PATH relay_state.latest_path.path
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "origin"
       """
@@ -432,7 +436,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC event_body_codec
         FROM WIRE SCHEMA event_body_wire
         TO SCHEMA event_body;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -440,9 +444,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api
         CONFIG {
@@ -462,7 +465,6 @@ Feature: HTTP REQUEST emitter
                write_header('X-Tenant', input.tenant),
                write_header('Idempotency-Key', input.event_id)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -537,7 +539,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC outbound_event_codec
         FROM WIRE SCHEMA outbound_event_wire
         TO SCHEMA outbound_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -545,9 +547,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api
         CONFIG {
@@ -565,7 +566,6 @@ Feature: HTTP REQUEST emitter
                write_header('X-Tenant', message.tenant),
                write_header('X-Payload', payload)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -614,14 +614,13 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA outbound_event (event_id STRING, request_method STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -631,7 +630,7 @@ Feature: HTTP REQUEST emitter
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -692,8 +691,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -701,9 +700,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT posted_api CONFIG {
         'endpoint' = '{{http_receiver.posted}}', 'timeout_ms' = 5000
@@ -722,7 +720,6 @@ Feature: HTTP REQUEST emitter
           ENCODE USING event_body_codec
         INHERIT event_id, payload
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER probe_event FROM outgoing
         TO probed_api
@@ -731,7 +728,6 @@ Feature: HTTP REQUEST emitter
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER put_event FROM outgoing
         TO computed_api
@@ -741,7 +737,7 @@ Feature: HTTP REQUEST emitter
           ENCODE USING event_body_codec
         INHERIT event_id, payload
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -828,8 +824,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -837,9 +833,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -852,7 +847,7 @@ Feature: HTTP REQUEST emitter
           ENCODE USING event_body_codec
         INHERIT event_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -931,8 +926,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, operation_index U32 OPTIONAL
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -940,9 +935,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -960,7 +954,7 @@ Feature: HTTP REQUEST emitter
                write_header('X-Message-Payload', message.payload),
                write_header('X-Ratio', coalesce(TRY_CAST(100 / input.divisor AS STRING), 'none'))
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -1041,9 +1035,9 @@ Feature: HTTP REQUEST emitter
         state_prefix STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -1052,18 +1046,16 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
         TO routes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1079,7 +1071,7 @@ Feature: HTTP REQUEST emitter
         SET payload = upper(input.payload)
         INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               tenant = input.tenant,
               error_code = error.class,
@@ -1162,8 +1154,8 @@ Feature: HTTP REQUEST emitter
         operation_index U32 OPTIONAL,
         affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1171,9 +1163,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1195,7 +1186,7 @@ Feature: HTTP REQUEST emitter
                write_header('X-First', repeat('a', input.first_bytes)),
                write_header('X-Second', repeat('b', input.second_bytes))
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -1338,7 +1329,7 @@ Feature: HTTP REQUEST emitter
                write_header(CASE WHEN input.crowd THEN 'X-128' ELSE 'X-Same' END, ''),
                write_header(CASE WHEN input.crowd THEN 'X-129' ELSE 'X-Same' END, '')
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -1434,8 +1425,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1443,9 +1434,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1458,7 +1448,7 @@ Feature: HTTP REQUEST emitter
           WITHOUT BODY
         INVOKE write_header('X-Event', input.event_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               operation = error.operation,
@@ -1544,8 +1534,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, operation STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1553,10 +1543,9 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1571,7 +1560,7 @@ Feature: HTTP REQUEST emitter
         INVOKE write_header('X-Tenant', input.tenant),
                write_header('X-Event', event_id)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               operation = error.operation
         ON GENERAL ERROR LOG;
@@ -1643,9 +1632,9 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, source STRING, error_message STRING);
-      CREATE RELAY source_a SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY source_b SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY source_a SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY source_b SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress_a ON edge PATH '/a';
       CREATE HTTP ENDPOINT ingress_b ON edge PATH '/b';
@@ -1654,20 +1643,18 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO source_a
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR from_b
         FROM ingress_b MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO source_b
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1684,7 +1671,7 @@ Feature: HTTP REQUEST emitter
         INVOKE write_header('X-Tenant', input.tenant),
                write_header('X-Source', input.source)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               source = input.source,
               error_message = error.message
@@ -1786,7 +1773,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA stamped_body (event_id STRING, payload STRING, nonce STRING);
       CREATE JAQ JSON CODEC stamped_body_codec TO SCHEMA stamped_body
         WITH JAQ TRANSFORMATIONS ON EMITTING '. + {encoded_at: now}';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1794,9 +1781,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1811,7 +1797,6 @@ Feature: HTTP REQUEST emitter
         SET nonce = uuid_v4()
         INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1862,9 +1847,9 @@ Feature: HTTP REQUEST emitter
         state_method STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -1873,18 +1858,16 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
         TO routes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1902,7 +1885,7 @@ Feature: HTTP REQUEST emitter
           'Authorization', concat('Bearer ', leak_sensitive(relay_state.routes.token))
         )
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_code = error.class,
               error_message = error.message,
@@ -1973,7 +1956,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA account_body (account_id STRING SENSITIVE, note STRING);
       CREATE WIRE JSON SCHEMA account_body_wire MODE STRICT (account_id string, note string);
       CREATE WIRE JSON CODEC account_body_codec FROM WIRE SCHEMA account_body_wire TO SCHEMA account_body;
-      CREATE RELAY accounts SCHEMA account_event UNBRANCHED;
+      CREATE RELAY accounts SCHEMA account_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT accounts_ingress ON edge PATH '/accounts';
       CREATE HTTP ENDPOINT INGESTOR accounts_ingestor
@@ -1981,9 +1964,8 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING account_events_codec
         TO accounts
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -1998,7 +1980,6 @@ Feature: HTTP REQUEST emitter
             note = input.note
         INVOKE write_header('Authorization', concat('Bearer ', leak_sensitive(input.token)))
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

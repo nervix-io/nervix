@@ -29,6 +29,46 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
     Staged = 2 as "STAGED",
 } }
 
+host_enum! { DiscardedWorkKind from DiscardedWorkKind {
+    UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
+    HeldRows = 2 as "HELD_ROWS",
+    WindowRows = 3 as "WINDOW_ROWS",
+    WaitingRecords = 4 as "WAITING_RECORDS",
+    WaitingMessages = 5 as "WAITING_MESSAGES",
+    RetainedPayloads = 6 as "RETAINED_PAYLOADS",
+    RelayMessages = 7 as "RELAY_MESSAGES",
+    UnprocessedMessages = 8 as "UNPROCESSED_MESSAGES",
+} }
+
+host_enum! { StopEnding from StopEnding {
+    Completed = 1 as "COMPLETED",
+    EnforcedByOperator = 2 as "ENFORCED_BY_OPERATOR",
+    EnforcedByLicensing = 3 as "ENFORCED_BY_LICENSING",
+} }
+
+host_enum! { StopCutKind from StopCutKind {
+    NodeWorkInMotion = 1 as "NODE_WORK_IN_MOTION",
+    RelayBatchesInMotion = 2 as "RELAY_BATCHES_IN_MOTION",
+    RelayAdmitting = 3 as "RELAY_ADMITTING",
+    EmitterRecordsInMotion = 4 as "EMITTER_RECORDS_IN_MOTION",
+    PublishOnTheWire = 5 as "PUBLISH_ON_THE_WIRE",
+    WindowAcknowledgements = 6 as "WINDOW_ACKNOWLEDGEMENTS",
+    ReordererRows = 7 as "REORDERER_ROWS",
+    CorrelatorRecords = 8 as "CORRELATOR_RECORDS",
+    RequiredWaitMessages = 9 as "REQUIRED_WAIT_MESSAGES",
+    EmitterUndelivered = 10 as "EMITTER_UNDELIVERED",
+    BranchLimitEntry = 11 as "BRANCH_LIMIT_ENTRY",
+    RelayBatches = 12 as "RELAY_BATCHES",
+    NodeBatches = 13 as "NODE_BATCHES",
+    IngestorPauseBuffer = 14 as "INGESTOR_PAUSE_BUFFER",
+} }
+
+host_enum! { StopCutReason from StopCutReason {
+    Enforcement = 1 as "ENFORCEMENT",
+    NotSavedYet = 2 as "NOT_SAVED_YET",
+    SessionEnded = 3 as "SESSION_ENDED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -279,6 +319,7 @@ Text = 1 as "TEXT",
 
 pub(crate) fn register(module: RModule) -> Result<(), Error> {
     register_inspection(module)?;
+    register_reports(module)?;
     FailureKind::register(module)?;
     Disposition::register(module)?;
     UploadFailure::register(module)?;
@@ -321,6 +362,14 @@ fn register_clocks(module: RModule) -> Result<(), Error> {
 fn register_notices(module: RModule) -> Result<(), Error> {
     NoticeLevel::register(module)?;
     NoticeKind::register(module)?;
+    Ok(())
+}
+
+fn register_reports(module: RModule) -> Result<(), Error> {
+    DiscardedWorkKind::register(module)?;
+    StopEnding::register(module)?;
+    StopCutKind::register(module)?;
+    StopCutReason::register(module)?;
     Ok(())
 }
 

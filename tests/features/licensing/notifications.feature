@@ -11,13 +11,18 @@ Feature: Licensing change notifications
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
       """
     Then the licensing service holds exactly one authenticated notification stream
-    Given the next licensing rotation response is delayed
+    And the current leader node is saved as placeholder "rotation_leader"
+    Given a background command request is repeated while its leader cannot confirm its lease
+    And the next licensing response is held at the service
+    And on three nodes, node "{{rotation_leader}}" has a lease lapse before its armed "key rotation completion" refusal
     When this Plexus command request begins executing in the background on the leader node
       """
       ROTATE LICENSE CLUSTER KEY;
       """
-    Then the licensing rotation request has reached the service
+    Then the licensing rotation response is held after its decision is issued
     When the licensing service changes the plan to enable licensing.dummy
+    Then the service sends its plan hint while the rotation response is held
+    When the held licensing response is released
     Then the background command request succeeds
     And node "node-1" eventually describes this license without a selected domain
       """
@@ -179,12 +184,26 @@ Feature: Licensing change notifications
     When these Plexus commands are executed on the leader node
       """
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 5s;
       """
     Then the committed license decision is saved as placeholder "before_stale_sync"
+    And the current leader node is saved as placeholder "stale_sync_leader"
     And the licensing service holds exactly one authenticated notification stream
     And the committed license decision matches placeholder "before_stale_sync"
+    Given on three nodes, node "{{stale_sync_leader}}" has a lease lapse before its armed "refreshed license decision" refusal
     When the licensing service changes the plan to enable licensing.dummy
-    Then the notification commits one verified refresh before the polling deadline
+    Then the notification applies a verified decision before the polling deadline
+    And on three nodes, node "{{stale_sync_leader}}" refused its "refreshed license decision" proposal because it could not confirm its lease
+    And cluster observability metric "nervix_licensing_requests_total" with labels eventually totals 1
+      """
+      operation="activation.refresh"
+      outcome="committed"
+      """
+    And cluster observability metric "nervix_licensing_requests_total" with labels eventually totals 0
+      """
+      operation="activation.refresh"
+      outcome="rejected_by_cluster"
+      """
 
     Examples:
       | cluster_size |

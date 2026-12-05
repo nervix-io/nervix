@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The Bolero properties over the vocabulary's text, serde and archived forms: names,
 //!   external names, timestamps, domain-clock values, JSON paths, batch limits, SQS receive
-//!   windows, identities, node prerequisite records, emitter envelopes, and whole Models and
-//!   statements as they are archived.
+//!   windows, what a stop's teardown cut, identities, node prerequisite records, emitter envelopes,
+//!   error arms, and whole Models and statements as they are archived.
 //!   Each form has a round-trip property over its valid domain and, where its input can be
 //!   malformed, a separate property over arbitrary input.
 //! - **Depends on.** The vocabulary and the generators of `nervix-arbitrary`.
@@ -19,6 +19,7 @@
 mod batch_limits;
 mod domain_clock;
 mod envelopes;
+mod error_arms;
 mod external_names;
 mod identities;
 mod json_paths;
@@ -26,6 +27,7 @@ mod models;
 mod names;
 mod prerequisites;
 mod sqs_receive_windows;
+mod stop_cuts;
 mod timestamps;
 
 /// Archives `value` and reads it back, as every archived form in the vocabulary is read.

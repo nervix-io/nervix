@@ -6,7 +6,7 @@ or a deadline passes. There is no ambiguous default input — a correlator has e
 `RIGHT` sides, and every expression reads through the `left.` and `right.` scopes.
 
 Branch identity is node-wide here too: the left relays, right relays, output relays, and timeout
-targets must all share the correlator's exact branch. This one is fully unbranched, joining the
+targets must all share the correlator's exact branch. This one is fully unparametrized, joining the
 Kafka-fed `orders` relay with a new payments feed.
 
 ## The Payments Feed
@@ -30,7 +30,7 @@ CREATE WIRE JSON CODEC payment_codec
   FROM WIRE SCHEMA payment_wire
   TO SCHEMA payment_record;
 
-CREATE RELAY payments SCHEMA payment_record UNBRANCHED;
+CREATE RELAY payments SCHEMA payment_record UNPARAMETRIZED;
 
 CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
 
@@ -39,9 +39,8 @@ CREATE HTTP ENDPOINT INGESTOR payment_source
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
   TO payments
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -59,9 +58,9 @@ CREATE SCHEMA paid_order (
   payment_id STRING
 );
 
-CREATE RELAY paid_orders SCHEMA paid_order UNBRANCHED;
+CREATE RELAY paid_orders SCHEMA paid_order UNPARAMETRIZED;
 
-CREATE RELAY unpaid_orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY unpaid_orders SCHEMA order_record UNPARAMETRIZED;
 
 CREATE CORRELATOR correlate_payments
   LEFT FROM orders
@@ -70,14 +69,13 @@ CREATE CORRELATOR correlate_payments
   MATCH EARLIEST
   MAX TIME 30s
   ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP
-  UNBRANCHED
+  UNPARAMETRIZED
   TO paid_orders
     SET order_id = left.order_id,
         customer = left.customer,
         amount = left.amount,
         payment_id = right.payment_id
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
@@ -90,15 +88,15 @@ Reading the clauses:
   side (`LATEST` takes the newest). Matching is one-to-one and consuming: the chosen pair leaves
   the buffers, and each record correlates at most once.
 - `MAX TIME` bounds how long an unmatched record waits — and therefore the correlator's memory
-  ([Capacity Planning For Branched Graphs](capacity-planning.md)).
+  ([Capacity Planning For Parametrized Graphs](capacity-planning.md)).
 - `ON CORRELATION TIMEOUT <left-action>, <right-action>` takes exactly two actions — `DROP` or
   `SEND TO <relay>`. A timeout forwards the **original record unchanged**, so the target relay's
   schema must be compatible with that side's schema — `unpaid_orders` reuses `order_record`.
 - Routes are set-only: `INHERIT` is rejected, and every required field of `paid_order` must be
   assigned from `left.`, `right.`, or `output.` values
-  ([Filters And Construction](processors.md#filters-and-construction)). In an
-  `ON MESSAGE ERROR SEND TO` handler, a correlator exposes `left` and `right` instead of `input`
-  ([Message Errors](processors.md#message-errors)).
+  ([Filters And Construction](processors.md#filters-and-construction)). In its error arms, a
+  correlator exposes `left` and `right` instead of `input` ([Message
+  Errors](processors.md#message-errors)).
 
 ## Pay An Order
 

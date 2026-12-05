@@ -39,9 +39,10 @@ use crate::{
     CanonicalPlexusError, ClientName, CreateIngestor, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, IngestDeliveryKind,
-    IngestQuiesceMode, IngestorAlteration, IngestorDeclaration, IngestorEntityCapabilities,
-    IngestorEntityModel, IngestorInput, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReferenceKind, PositionClass, RetryPolicy, SchemaName,
+    IngestQuiesceMode, IngestorAlteration, IngestorDeclaration, IngestorDrive,
+    IngestorEntityCapabilities, IngestorEntityModel, IngestorExecution, IngestorHostPolicy,
+    IngestorInput, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReferenceKind, NodeResolverUse, PositionClass, RetryPolicy, SchemaName,
 };
 
 /// Application producers submitting native Arrow batches of one internal schema.
@@ -143,7 +144,11 @@ impl IngestorDeclaration for ClientProducerIngestor {
             IngestorMetadataType::String,
         )]),
         payload: crate::IngestorPayloadDeclaration::BATCH,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Sessions,
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Schema,
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -303,6 +308,7 @@ impl EmitterDeclaration for ClientConsumerEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: None,
         bounds: CONSUMER_BOUNDS,
     };
 }
@@ -363,6 +369,6 @@ connector_emitters! {
 
 super::publishing::emitter_modes! {
     pub enum ClientConsumerPublishingMode {
-        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::RetryPolicy } => ClientAck,
+        Ack { window: crate::AckWindow, ack_timeout: String, retry_policy: crate::EmitterRetryPolicy } => ClientAck,
     }
 }

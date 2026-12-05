@@ -22,8 +22,8 @@ Feature: Runtime node input collection
       TO SCHEMA notification;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_tenant;
-      CREATE RELAY collected SCHEMA notification BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
+      CREATE RELAY collected SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT input_collection_ingress
       ON edge
@@ -33,19 +33,17 @@ Feature: Runtime node input collection
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO incoming
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE JUNCTION input_collector
       FROM incoming
       COLLECT FOR 3s MAX BATCH SIZE 10MiB
-      BRANCHED BY by_tenant
+      PARAMETRIZED BY by_tenant
       TO collected
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION collected_subscription TO collected;
       START;
       SHOW CLUSTER STATUS;
@@ -110,8 +108,8 @@ Feature: Runtime node input collection
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY incoming SCHEMA notification UNBRANCHED;
-      CREATE RELAY collected SCHEMA notification UNBRANCHED;
+      CREATE RELAY incoming SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY collected SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT input_collection_ingress
       ON edge
@@ -121,18 +119,16 @@ Feature: Runtime node input collection
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO incoming
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE JUNCTION input_collector
       FROM incoming
       COLLECT FOR 1h MAX BATCH SIZE 1B
-      UNBRANCHED
+      UNPARAMETRIZED
       TO collected
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION collected_subscription TO collected;
       START;
       """

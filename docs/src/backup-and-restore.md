@@ -367,7 +367,7 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   command diagnostics and CLI output; that entity starts without the skipped checkpoint. A dry run
   reports no such warnings, because they are derived from the schedule an applied restore
   publishes.
-- Every other archived branch key must be a key of the branching its restored entity declares:
+- Every other archived branch key must be a key of the parametrization its restored entity declares:
   each branch lifecycle entry, the branch each WASM, deduplicator, window and inferencer descriptor names, and
   the branch of each materialized record identity. See
   [Archived Branch Keys](#archived-branch-keys).
@@ -467,15 +467,14 @@ instead, leave the domain stopped and use `START AT '<frontier>' TIME RATE <rate
 
 ### Archived Branch Keys
 
-A restore installs an archived branch key only when it is a key of the branching its restored
+A restore installs an archived branch key only when it is a key of the parametrization its restored
 entity declares in the schedule the restore publishes. A processor runs every branch under its one
 parametrizer, and a relay's materialized records carry its parametrizer. An ingestor or a
 reingestor keeps one branch lifecycle for all of its routes, and each route writes the branch of
-the relay it targets, so a key it archived may belong to the branching of any of those relays,
-unbranched included. A key belongs to a branching when it is absent exactly where the branching is
-unbranched, and otherwise holds exactly the fields of the parametrizer's key schema, each with a value of
-exactly the field's declared type: the same integer width, a float that is finite, a datetime that
-reads as RFC 3339 text, and an `ARRAY` of its declared length. A key lists its fields in field-name
+the relay it targets, so an archived key may belong to any of those relays. An unparametrized
+relay expects an absent key. A parametrized relay expects exactly the fields of its parametrizer's
+key schema, each with its declared type. Integer width, finite floats, RFC 3339 datetime text,
+and declared `ARRAY` lengths are all checked. A key lists its fields in field-name
 order, the order the archive reader requires. No value is converted to fit, and a key that does not
 belong is never staged, so no installed checkpoint names a branch the restored entity's branch
 routing could not reach.
@@ -492,7 +491,7 @@ shape, the field that is missing, undeclared or of another type. It never includ
 which a branch schema may declare `SENSITIVE`:
 
 ```text
-restore refused: the branch key of lifecycle entry 1 in archive section 'domains/payments/state/branch_lifecycle/deduplicator/unique_payment_filter/single/branches.rkyv' does not belong to the branching of deduplicator 'unique_payment_filter' in domain 'payments': it is not a key of parametrizer 'by_tenant': field 'tenant' does not hold a value of its declared type: expected STRING, found I64
+restore refused: the branch key of lifecycle entry 1 in archive section 'domains/payments/state/branch_lifecycle/deduplicator/unique_payment_filter/single/branches.rkyv' does not belong to the parametrization of deduplicator 'unique_payment_filter' in domain 'payments': it is not a key of parametrizer 'by_tenant': field 'tenant' does not hold a value of its declared type: expected STRING, found I64
 ```
 
 Installation checks the same keys against the schedule it installs under before it stages any
@@ -855,6 +854,13 @@ arrives.
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/input.arrow` | The retained input rows as Arrow IPC of the window's input relay schema | Every nonempty window group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/arguments.arrow` | Each retained row's aggregate argument values, one nullable column per argument in demand order, row-aligned with the input rows | With each window input group |
 
+A running domain's state of the same kinds can be read without an archive: the `SHOW ... STATE`
+statements return a materialized relay's rows with their watermarks, a deduplicator's keys with
+`seen_at`, a window's retained inputs with their argument columns, an inferencer's tensors and a
+WASM processor's checkpoint facts, each from the owner of its unit, while an archive holds the
+durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
+lifecycle are archived but not inspected.
+
 Inferencer `state.bin` concatenates tensors in `STATE` declaration order and each tensor's values
 in row-major order. Each value is its four little-endian IEEE-754 F32 bits. Shapes remain in the
 descriptor; scalar shape `[]` holds one value. Positive axes and checked products must agree with
@@ -881,7 +887,7 @@ Within a descriptor, groups may appear in any order, and so may the two sections
 archive reader verifies both sections of every group, and rejects missing, duplicate or
 inconsistent current groups.
 Deduplicator and window groups use the same coordinates. `<branch>` is the branch key's
-fingerprint in hexadecimal, or `unbranched`. A deduplicator or window descriptor names at most as
+fingerprint in hexadecimal, or `unparametrized`. A deduplicator or window descriptor names at most as
 many groups as it has keys or rows, and none when it has none; every named group must be present,
 and a window group must hold both its input rows and its argument columns.
 
@@ -916,14 +922,16 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
-| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unbranched identity or typed branch fields, and low/high ingestion watermarks |
+| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
 | Window state descriptor | 11 | 5 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, and each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
 | Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited branch's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
 
-The archive format major version is `9`. An archive with another major version fails before any
-state section can be skipped or installed; capture a new archive in the current instance-unit format. A reader refuses invalid record magic, an unsupported
+The archive format major version is `10`. Archives in this format use the current Plexus
+parametrization clauses in `models.plexus` and use `unparametrized` for state section paths without
+a branch key. An archive with another major version fails before any state section can be skipped
+or installed. Capture a new archive in the current format. A reader refuses invalid record magic, an unsupported
 manifest or required configuration record, an unknown record kind in the manifest, a first entry
 other than the manifest, and any section whose place, length or digest differs from what the
 manifest declares. A state record whose header names another state kind than the manifest declares,
@@ -955,7 +963,7 @@ that compare restored and re-exported state.
 | Restore chunk | The smaller of 256 KiB and half the session frame limit the leader announced, from the Rust client and the console alike: 256 KiB at the default 4 MiB frame. The leader accepts any nonempty chunk within one frame |
 | Restore frames the Rust client queues ahead of the transport | 8 |
 | Restore archive retention | Until the restore's outcome is recorded, or the retry validity of the execution reference ends |
-| State section staging on an owner | Charged to the same node staging quota until fetched, or for at most 600 seconds; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
+| State section staging on an owner | Charged to the same node staging quota until fetched or released when the coordinator's fetch of the domain's sections ends, and otherwise until the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
 | WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
@@ -969,10 +977,10 @@ that compare restored and re-exported state.
 | Deduplicator key group / window input group / window argument group | 8 MiB each; capture fills a group to at most half that bound, and a single larger row takes a group of its own |
 | Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, `restore_metadata` admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
 | Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
-| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's key parts and values are charged to `restore_metadata` while it converts, beside the fixed per-key share admitted with the description; a window conversion holds one archived section at a time |
+| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
 | Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or worker queue holds a conversion back without limit and never ends it |
-| Restored window rows a branch reopens | No row ceiling of their own; their row views are charged to the independent state-read memory class while the branch reopens the window |
+| Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
 | Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the 60-second domain drain timeout when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |
@@ -1046,8 +1054,8 @@ contents. The reasons are:
   domain, the entity and the node
 - the schedule places an entity whose state the cut archives on no node, naming the domain and the
   entity; uncordon a node or bring one back so the entity can be placed
-- an owner has not applied the cut revision within five seconds, or cannot capture or stage its
-  share, naming the domain
+- an owner could not apply the cut revision before its applied state closed, or cannot capture or
+  stage its share, naming the domain
 - a quiesced domain cannot take its lease, have its pause applied across the cluster or capture
   its owners within its timeout, reported as `timed out waiting to capture domain '<domain>'` with
   the active phase, its age, total elapsed time and completed phase durations; a drain timeout also
@@ -1058,8 +1066,11 @@ contents. The reasons are:
 - the backup coordinator lost its leader tenure while capturing a domain
 
 A capture that fails or is interrupted assembles no archive. The leader drops the sections it
-fetched and the failing owner drops its partial files; sections other owners staged for the capture
-expire 600 seconds after they were staged, holding their staging quota until then. The backup can be
+fetched and the failing owner drops its partial files. Once the leader holds the capture's
+inventories, it asks their owners to release what they staged for it when its fetch ends, whether
+or not the fetch completed; a section that request does not reach, such as one another owner staged
+before a capture failed, holds its staging quota until its owner finds the leader's run ended or
+`COMMAND_RETRY_VALIDITY` passed. The backup can be
 sent again, and takes a new cut. The same refusal applies to a selected stored keyspace or window
 whose immutable view, native validation, typed metadata or bounded projection cannot be admitted.
 Cancellation is checked between stored chunks, identities and keys; refused or interrupted staging
@@ -1095,16 +1106,17 @@ reason, and changed nothing. The reasons are:
 - `RESUME` was given for a paced domain the archive holds no clock mapping for
 - a domain's models do not form a valid configuration, as the transaction planner finds, or do not
   give its deduplicator and window state an archive shape
-- an archived branch key the restore would install is not a key of the branching its restored
+- an archived branch key the restore would install is not a key of the parametrization its restored
   entity declares, naming the section, the lifecycle entry, descriptor or record identity, the
   entity, the branch and the field; see [Archived Branch Keys](#archived-branch-keys), or the
-  restored entity declares no branching its archived branch keys could belong to
+  restored entity declares no parametrization its archived branch keys could belong to
 - an archived materialized relay, deduplicator keyspace or window does not convert under the shape
   its restored model gives it, or its conversion cannot be admitted, naming the entity; a dry run
   runs the same conversion. A deduplicator or window conversion the node refuses only for room is
   converted again first, and is refused only once that refusal has lasted its 30-second wait
-- the archive's metadata, including the fixed share of every archived deduplicator key, exceeds the
-  node's available restore preparation budget
+- the archive's metadata exceeds the node's whole restore preparation budget, or the keys of one of
+  its deduplicator keyspaces need more than the metadata leaves of it, naming the deduplicator, the
+  bytes its keys need and the bytes the node has
 
 A restore that failed at a step reports `restore failed at step '<step>':`, the reason, and that the
 steps before it stay applied, together with the report of every step. The reasons are a consensus
@@ -1112,11 +1124,13 @@ refusal of the step, a created domain whose stopped state did not become usable 
 a resource version that could not be installed or completed on every live node, a domain that holds
 models the restore did not apply, a model batch the leader refused, such as a committed parameter
 cap that its Models exceed, lookup data that does not load at its path or TLS material that does
-not load, a node that did not apply the installation
-revision within five seconds, and state that does not convert or install. Installation converts
+not load, and state that does not convert or install. A node that applies the installation
+revision slowly costs the step latency, never a failure. Installation converts
 each keyspace and window as planning did, with the same wait for room, so a momentarily busy node
-does not fail the step; a refusal for room that outlasts the wait does. An admitted restore that
-cannot reach its first step not recorded, because the leader no longer holds its archive or the
+does not fail the step; a refusal for room that outlasts the wait does. A node whose restore
+preparation budget has no room for a keyspace's keys now delays the step: the restore gives back all
+the memory it holds of that budget while it waits, and goes on from the step. An admitted restore
+that cannot reach its first step not recorded, because the leader no longer holds its archive or the
 restore no longer plans against the cluster, reports `restore failed:`, the reason, and that the
 steps it recorded stay applied. A restore whose archive no client sent to a new leader before the
 retry validity of its execution reference ended reports `restore stopped after the steps it

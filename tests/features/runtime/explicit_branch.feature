@@ -24,21 +24,20 @@ Feature: Explicit branches
 
       CREATE RELAY input_notifications
         SCHEMA notification
-        BRANCHED BY by_input_tenant;
+        PARAMETRIZED BY by_input_tenant;
 
       CREATE RELAY output_notifications
         SCHEMA notification
-        BRANCHED BY by_output_tenant;
+        PARAMETRIZED BY by_output_tenant;
 
       CREATE DEDUPLICATOR cross_named_branches
         FROM input_notifications
         DEDUPLICATE ON input.message
         MAX TIME 5m
-        BRANCHED BY by_output_tenant
+        PARAMETRIZED BY by_output_tenant
         TO output_notifications
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -46,8 +45,8 @@ Feature: Explicit branches
       | 1            |
       | 3            |
 
-  Scenario Outline: Explicit branch LRU eviction removes the least recently used concrete branch
-    Given branched relay expiration scan interval is configured as "100ms"
+  Scenario Outline: Explicit branch LRU eviction removes the least recently used branch
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -74,11 +73,11 @@ Feature: Explicit branches
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -92,10 +91,9 @@ Feature: Explicit branches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

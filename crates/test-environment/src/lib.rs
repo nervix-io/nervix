@@ -59,12 +59,16 @@ mod http_readiness;
 mod postgres_clients;
 mod pulsar_auth;
 mod reaper;
+mod redis;
+pub mod restartable_kafka;
+pub mod restartable_pulsar;
 pub mod restartable_rabbitmq;
 
 use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
 pub use postgres_clients::PostgresClients;
 use reaper::ResourceReaper;
+use restartable_kafka::KafkaRun;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,6 +80,7 @@ const TESTCONTAINERS_ROLE_LABEL: &str = "com.nervix.testcontainers.role";
 const TESTCONTAINERS_REUSABLE_LABEL: &str = "com.nervix.testcontainers.reusable";
 const KAFKA_PLAINTEXT_PORT: ContainerPort = ContainerPort::Tcp(9092);
 const KAFKA_TLS_PORT: ContainerPort = ContainerPort::Tcp(9094);
+const KAFKA_SASL_PORT: ContainerPort = ContainerPort::Tcp(9096);
 const KAFKA_START_SCRIPT: &str = "/opt/kafka/nervix_testcontainers_start.sh";
 const KAFKA_KEYSTORE_PASSWORD: &str = "nervix-test-kafka";
 const OTEL_COLLECTOR_CONFIG: &[u8] =
@@ -83,6 +88,7 @@ const OTEL_COLLECTOR_CONFIG: &[u8] =
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("http_readiness.rs"),
+    include_bytes!("redis.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
     include_bytes!("../../../docker/mock-server/app.py"),
@@ -90,6 +96,7 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/nats/nats-token.conf"),
     include_bytes!("../../../docker/nats/nats-nkey.conf"),
     include_bytes!("../../../docker/nats/nats-jwt.conf"),
+    include_bytes!("../../../docker/nats/nats-permissions.conf"),
     OTEL_COLLECTOR_CONFIG,
     include_bytes!("../../../docker/prometheus/prometheus.yml"),
     include_bytes!("../../../docker/prometheus/web.yml"),
@@ -160,6 +167,7 @@ pub fn workspace_root() -> PathBuf {
 
 pub const KAFKA_ADDR: &str = "kafka_addr";
 pub const KAFKA_TLS_ADDR: &str = "kafka_tls_addr";
+pub const KAFKA_SASL_ADDR: &str = "kafka_sasl_addr";
 pub const KAFKA_DOCKER_ADDR: &str = "kafka_docker_addr";
 pub const KAFKA_DOCKER_NETWORK: &str = "kafka_docker_network";
 pub const PULSAR_ADDR: &str = "pulsar_addr";
@@ -183,6 +191,9 @@ pub const RABBITMQ_MANAGEMENT_ADDR: &str = "rabbitmq_management_addr";
 pub const RABBITMQ_TLS_ADDR: &str = "rabbitmq_tls_addr";
 pub const REDIS_ADDR: &str = "redis_addr";
 pub const REDIS_TLS_ADDR: &str = "redis_tls_addr";
+/// The plain port of the separate Redis instance that refuses a bulk string longer than one MiB.
+pub const REDIS_SMALL_BULK_LIMIT_ADDR: &str = "redis_small_bulk_limit_addr";
+pub const REDIS_REQUIRED_PASSWORD_ADDR: &str = "redis_required_password_addr";
 pub const MQTT_ADDR: &str = "mqtt_addr";
 pub const MQTT_TLS_ADDR: &str = "mqtt_tls_addr";
 /// Listeners that cap subscription grants below the ordinary broker's QoS 2 maximum.
@@ -220,6 +231,8 @@ pub const NATS_TLS_ADDR: &str = "nats_tls_addr";
 pub const NATS_TOKEN_ADDR: &str = "nats_token_addr";
 pub const NATS_NKEY_ADDR: &str = "nats_nkey_addr";
 pub const NATS_CREDENTIALS_ADDR: &str = "nats_credentials_addr";
+/// The JetStream server that refuses its public test users some subjects and lookups.
+pub const NATS_PERMISSIONS_ADDR: &str = "nats_permissions_addr";
 pub const SQS_ENDPOINT: &str = "sqs_endpoint";
 pub const SQS_TLS_ENDPOINT: &str = "sqs_tls_endpoint";
 pub const CLICKHOUSE_ADDR: &str = "clickhouse_addr";
@@ -495,6 +508,10 @@ impl DependencyEnvironment {
     }
 
     pub async fn start_kafka(&mut self) -> io::Result<()> {
+        self.start_kafka_running(KafkaRun::Once).await
+    }
+
+    async fn start_kafka_running(&mut self, run: KafkaRun) -> io::Result<()> {
         if !self.mark_starting("kafka").await? {
             return Ok(());
         }
@@ -503,9 +520,8 @@ impl DependencyEnvironment {
         let container_name = self.container_name("kafka");
         let container = self
             .start_container("kafka", KAFKA_PLAINTEXT_PORT, "Kafka", || {
-                KafkaImage::new(container_name.clone())
+                let request = KafkaImage::new(container_name.clone(), run)
                     .with_container_name(&container_name)
-                    .with_network(&network)
                     .with_copy_to(
                         "/etc/kafka/secrets/kafka.keystore.p12",
                         tls.kafka_keystore.clone(),
@@ -518,7 +534,8 @@ impl DependencyEnvironment {
                         "/etc/kafka/secrets/kafka_key_creds",
                         KAFKA_KEYSTORE_PASSWORD.as_bytes().to_vec(),
                     )
-                    .with_startup_timeout(STARTUP_TIMEOUT)
+                    .with_startup_timeout(STARTUP_TIMEOUT);
+                run.resolve_itself(request, &container_name, &network)
             })
             .await?;
         let plaintext_port = container
@@ -529,10 +546,16 @@ impl DependencyEnvironment {
             .get_host_port_ipv4(KAFKA_TLS_PORT)
             .await
             .map_err(testcontainers_error("Kafka TLS port"))?;
+        let sasl_port = container
+            .get_host_port_ipv4(KAFKA_SASL_PORT)
+            .await
+            .map_err(testcontainers_error("Kafka SASL port"))?;
         self.endpoints
             .insert(KAFKA_ADDR, format!("127.0.0.1:{plaintext_port}"));
         self.endpoints
             .insert(KAFKA_TLS_ADDR, format!("localhost:{tls_port}"));
+        self.endpoints
+            .insert(KAFKA_SASL_ADDR, format!("127.0.0.1:{sasl_port}"));
         self.endpoints
             .insert(KAFKA_DOCKER_ADDR, format!("{container_name}:9093"));
         self.endpoints.insert(KAFKA_DOCKER_NETWORK, network);
@@ -663,43 +686,6 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
             RABBITMQ_MANAGEMENT_ADDR,
             format!("http://127.0.0.1:{management_port}"),
         );
-        self.containers.push(RunningContainer::Generic(container));
-        Ok(())
-    }
-
-    pub async fn start_redis(&mut self) -> io::Result<()> {
-        if !self.mark_starting("redis").await? {
-            return Ok(());
-        }
-        let tls = self.ensure_tls()?.clone();
-        let container = self
-            .start_container("redis", 6379.tcp(), "Redis", || {
-                GenericImage::new("redis", "7")
-                    .with_exposed_port(6379.tcp())
-                    .with_exposed_port(6380.tcp())
-                    .with_wait_for(WaitFor::message_on_either_std(
-                        "Ready to accept connections",
-                    ))
-                    .with_copy_to(
-                        "/usr/local/etc/redis/redis.conf",
-                        include_bytes!("../../../docker/redis/redis.conf").to_vec(),
-                    )
-                    .with_copy_to("/etc/redis/certs/ca.pem", tls.ca_pem.clone())
-                    .with_copy_to("/etc/redis/certs/node.pem", tls.node_pem.clone())
-                    .with_copy_to(
-                        CopyTargetOptions::new("/etc/redis/certs/node-key.pem").with_mode(0o644),
-                        tls.node_key_pem.clone(),
-                    )
-                    .with_cmd(["redis-server", "/usr/local/etc/redis/redis.conf"])
-                    .with_startup_timeout(STARTUP_TIMEOUT)
-            })
-            .await?;
-        let port = mapped_port(&container, 6379, "Redis").await?;
-        let tls_port = mapped_port(&container, 6380, "Redis TLS").await?;
-        self.endpoints
-            .insert(REDIS_ADDR, format!("redis://127.0.0.1:{port}/"));
-        self.endpoints
-            .insert(REDIS_TLS_ADDR, format!("rediss://127.0.0.1:{tls_port}/"));
         self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }
@@ -910,7 +896,8 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
              /tmp/server.key; cp /certs/ca.pem /tmp/ca.pem; chown postgres:postgres \
              /tmp/server.crt /tmp/server.key /tmp/ca.pem; chmod 600 /tmp/server.key; exec \
              docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c \
-             ssl_key_file=/tmp/server.key -c ssl_ca_file=/tmp/ca.pem",
+             ssl_key_file=/tmp/server.key -c ssl_ca_file=/tmp/ca.pem -c \
+             shared_preload_libraries=pg_stat_statements",
         ];
         let container = self
             .start_container("postgres", 5432.tcp(), "Postgres", || {
@@ -1160,7 +1147,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
-    /// Independent servers enforce each public NATS authentication method.
+    /// Independent servers enforce each public NATS authentication method, and one of them the
+    /// permissions its users have: it refuses them some subjects and lookups with a notice of its
+    /// own, as `docker/nats/nats-permissions.conf` declares.
     pub async fn start_nats_auth(&mut self) -> io::Result<()> {
         if !self.mark_starting("nats-auth").await? {
             return Ok(());
@@ -1189,6 +1178,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                 role: "nats-credentials",
                 endpoint: NATS_CREDENTIALS_ADDR,
                 config: include_bytes!("../../../docker/nats/nats-jwt.conf"),
+            },
+            AuthenticationServer {
+                role: "nats-permissions",
+                endpoint: NATS_PERMISSIONS_ADDR,
+                config: include_bytes!("../../../docker/nats/nats-permissions.conf"),
             },
         ] {
             nervix_primitives::task::consume_budget().await;
@@ -1372,15 +1366,18 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         }
         let tls = self.ensure_tls()?.clone();
         let workspace_root = workspace_root();
-        let image = GenericBuildableImage::new("nervix-cucumber-mock-server", "prometheus-answers")
-            .with_dockerfile(workspace_root.join("docker/mock-server/Dockerfile"))
-            .with_file(
-                workspace_root.join("docker/mock-server/app.py"),
-                "docker/mock-server/app.py",
-            )
-            .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
-            .await
-            .map_err(testcontainers_error("mock server image build"))?;
+        let image = GenericBuildableImage::new(
+            "nervix-cucumber-mock-server",
+            "prometheus-undecodable-samples",
+        )
+        .with_dockerfile(workspace_root.join("docker/mock-server/Dockerfile"))
+        .with_file(
+            workspace_root.join("docker/mock-server/app.py"),
+            "docker/mock-server/app.py",
+        )
+        .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
+        .await
+        .map_err(testcontainers_error("mock server image build"))?;
         let container = self
             .start_container("mock-server", 8080.tcp(), "mock server", || {
                 image
@@ -2742,21 +2739,28 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 struct KafkaImage {
     env: BTreeMap<String, String>,
     docker_host: String,
+    run: KafkaRun,
 }
 
 impl KafkaImage {
-    fn new(docker_host: String) -> Self {
+    fn new(docker_host: String, run: KafkaRun) -> Self {
         let env = [
             ("KAFKA_NODE_ID", "1"),
             ("KAFKA_PROCESS_ROLES", "broker,controller"),
             (
                 "KAFKA_LISTENERS",
-                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,SSL://0.0.0.0:9094,CONTROLLER://0.\
-                 0.0.0:9095",
+                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,SSL://0.0.0.0:9094,\
+                 CONTROLLER://0.0.0.0:9095,AUTH://0.0.0.0:9096",
             ),
             (
                 "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,SSL:SSL,CONTROLLER:PLAINTEXT",
+                "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,SSL:SSL,CONTROLLER:PLAINTEXT,\
+                 AUTH:SASL_PLAINTEXT",
+            ),
+            ("KAFKA_SASL_ENABLED_MECHANISMS", "PLAIN"),
+            (
+                "KAFKA_LISTENER_NAME_AUTH_PLAIN_SASL_JAAS_CONFIG",
+                r#"org.apache.kafka.common.security.plain.PlainLoginModule required user_scenario="kafka-fixture-password";"#,
             ),
             ("KAFKA_INTER_BROKER_LISTENER_NAME", "BROKER"),
             ("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER"),
@@ -2771,14 +2775,20 @@ impl KafkaImage {
             ("KAFKA_SSL_KEYSTORE_TYPE", "PKCS12"),
         ]
         .into_iter()
+        .chain(run.heap())
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-        Self { env, docker_host }
+        Self {
+            env,
+            docker_host,
+            run,
+        }
     }
 
-    fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16) -> String {
+    fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16, sasl_port: u16) -> String {
         format!(
-            "PLAINTEXT://127.0.0.1:{plaintext_port},BROKER://{}:9093,SSL://localhost:{tls_port}",
+            "PLAINTEXT://127.0.0.1:{plaintext_port},BROKER://{}:9093,SSL://localhost:{tls_port},\
+             AUTH://127.0.0.1:{sasl_port}",
             self.docker_host
         )
     }
@@ -2818,7 +2828,7 @@ impl Image for KafkaImage {
     }
 
     fn expose_ports(&self) -> &[ContainerPort] {
-        &[KAFKA_PLAINTEXT_PORT, KAFKA_TLS_PORT]
+        &[KAFKA_PLAINTEXT_PORT, KAFKA_TLS_PORT, KAFKA_SASL_PORT]
     }
 
     fn exec_after_start(
@@ -2827,10 +2837,12 @@ impl Image for KafkaImage {
     ) -> Result<Vec<ExecCommand>, TestcontainersError> {
         let plaintext_port = state.host_port_ipv4(KAFKA_PLAINTEXT_PORT)?;
         let tls_port = state.host_port_ipv4(KAFKA_TLS_PORT)?;
-        let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port);
+        let sasl_port = state.host_port_ipv4(KAFKA_SASL_PORT)?;
+        let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port, sasl_port);
         let script = format!(
             "#!/usr/bin/env bash\nset -eu\nexport \
-             KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\nexec /etc/kafka/docker/run\n"
+             KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\n{}",
+            self.run.launch()
         );
         Ok(vec![
             ExecCommand::new(vec![
@@ -2857,9 +2869,9 @@ mod tests {
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, KafkaImage, TEST_CONCURRENCY_FACTOR_ENV,
-        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
-        host_port_bind_conflict,
+        ClientError, ContainerTeardownError, DockerError, KafkaImage, KafkaRun,
+        TEST_CONCURRENCY_FACTOR_ENV, TeardownFailures, TestParallelism, TestParallelismArgs,
+        TestcontainersError, host_port_bind_conflict,
     };
 
     #[derive(clap::Parser)]
@@ -2949,11 +2961,12 @@ mod tests {
 
     #[test]
     fn kafka_advertises_separate_host_and_docker_listeners() {
-        let image = KafkaImage::new("nervix-kafka-run".to_string());
+        let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once);
 
         assert_eq!(
-            image.advertised_listeners(32_001, 32_002),
-            "PLAINTEXT://127.0.0.1:32001,BROKER://nervix-kafka-run:9093,SSL://localhost:32002"
+            image.advertised_listeners(32_001, 32_002, 32_003),
+            "PLAINTEXT://127.0.0.1:32001,BROKER://nervix-kafka-run:9093,SSL://localhost:32002,\
+             AUTH://127.0.0.1:32003"
         );
     }
 

@@ -3,33 +3,36 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The worker classes a job is admitted into, the byte budgets that back the
-//!   allocations that job performs, the cancellation boundary it checks between bounded units, and
-//!   the incremental writer that fails at its budget boundary instead of growing past it. It is
-//!   the only entry point for variable-size encoding, decoding, validation, hashing, compilation,
-//!   program execution, snapshot construction, synchronous filesystem or database work and admitted
-//!   connector control I/O. It also declares the caller-driven native runtime profile, validating
-//!   its threads and stacks against the same worker configuration before constructing a runtime.
-//!   Operator-supplied code, password hashing and connector driver calls
-//!   have isolated admission classes: those operations can retain a worker beyond other work's
-//!   latency or cancellation budget.
+//! - **Owns.** CPU admission, the data-path and password semaphores, native blocking dispatch, the
+//!   connector semaphore, the mechanism for the consensus store's ordered lane, the byte budgets
+//!   that back the allocations that job performs, the cancellation boundary it checks between
+//!   bounded units, and the incremental writer that fails at its budget boundary instead of
+//!   growing past it. It is the only entry point for variable-size encoding, decoding, validation,
+//!   hashing, compilation, program execution, snapshot construction, synchronous filesystem or
+//!   database work and admitted connector control I/O. It also declares the caller-driven native
+//!   runtime profile, validating its threads and stacks against the same CPU, semaphore and
+//!   connector capacities before constructing a runtime. Operator code, password hashing and
+//!   connector driver calls run behind semaphores of their own because they can retain a thread
+//!   beyond other work's latency or cancellation budget.
 //! - **Depends on.** The primitive boundary for its atomics, semaphores and clock and for the
-//!   mechanisms that run a job: the runtime's blocking pool for storage work, and the boundary's
-//!   CPU-job mechanism, which is the same pool except in the Turmoil build. Also the byte
+//!   mechanisms that run a job on the runtime's blocking threads or on the selected modeled
+//!   scheduler. Also the byte
 //!   vocabulary its budgets are configured in and the vocabulary's typed setting declarations.
 //! - **Must not know.** What a job computes. It admits, charges, runs and cancels; it decides
 //!   nothing about relays, branches, domains, peers, graphs or the cluster.
 //!
-//! Admission is always in one order: reserve the memory an operation will allocate, then take a
-//! job slot, then submit. A submission that is dropped before it reaches a worker releases its
+//! Reserve the memory an operation will allocate before submitting its blocking job. A submission
+//! that is dropped before a worker takes it releases its
 //! reservation with it; a submission already running keeps its reservation until the work actually
 //! exits, because the memory is still allocated until then.
 //!
 //! A full class is backpressure, never a refusal. A memory charge waits for room in its class, and
-//! a job whose class's wait queue is full waits for a place, ahead of any job asking afterwards.
-//! The caller bounds either wait by dropping the future, which gives up its place in line and
-//! returns what it holds. Admission fails only for an operation larger than its whole class, which
-//! could never fit, and once the executor admits no more work.
+//! a job that finds every worker of its class busy, or every permit of its semaphore held, waits
+//! for one, ahead of any job asking afterwards. A worker class is a semaphore over its workers, not
+//! a queue with places of its own: nothing bounds how many jobs wait. The caller bounds either wait
+//! by dropping the future, which gives up its place in line and returns what it holds. Admission
+//! fails only for an operation larger than its whole class, which could never fit, and once the
+//! executor admits no more work.
 //!
 //! Nothing waits for room while it holds part of the same class: a queued charge takes every byte
 //! its class frees until it is satisfied, so it could stall behind the very bytes it holds. An
@@ -39,21 +42,24 @@
 //! ([`Executor::run_cpu_growing`]).
 //!
 //! An owner that must keep serving others while its own work waits submits through a handle that
-//! tells it, with [`CapacityWaits`], while that work waits for a place or for memory room.
+//! tells it, with [`CapacityWaits`], while that work waits for a worker or for memory room.
 //!
-//! A class bounds admission, not threads. Jobs run on the process-wide Tokio blocking pool, and a
-//! class's worker count is the number of its jobs that may be on that pool at once — taken before
-//! the job is submitted, so a class can never hand the pool more than it is allowed. What a class
-//! guarantees is therefore that no other class can consume its share of admission. It does not
-//! guarantee a free thread: the pool is shared with the few owners the primitive boundary lets run
-//! there without admission, each declared in `crates/primitives/blocking-permissions.toml` with
-//! what bounds it, and a class holding a free permit still queues behind whatever is already
-//! running there. Reserving threads per class would isolate them physically, at the cost of a pool
-//! per class; the node deliberately does not do that.
+//! Operator code the node cannot bound, such as user-defined functions, JAQ transformations and
+//! inferencer model runs, runs behind the data-path semaphore, one permit for each CPU by default,
+//! and password hashing behind the password semaphore, one permit by default. A job waits for a
+//! permit holding no thread and runs on a blocking thread once granted one.
 //!
-//! A class worker drains its admitted FIFO directly, retaining one blocking-pool dispatch until
-//! it becomes idle. Submission and the last worker's idle transition share a bounded queue fence;
-//! callbacks and charge release run outside it. Queued cancellation removes the exact entry.
+//! The admitted CPU jobs, the jobs the CPU semaphores admit and one consensus job use a protected
+//! native blocking pool sized to their combined capacity. Ordinary file and database jobs and admitted connector calls use
+//! the shared blocking pool. An embedded node supplies this pool itself. This pool is also available to the limited owners in
+//! `crates/primitives/blocking-permissions.toml`. At node startup the derived total sizes both
+//! pools, leaving room for a file read and a state write even when every connector permit is held.
+//!
+//! A worker that finishes a job takes the next waiting job itself, in the order the jobs asked,
+//! retaining one blocking-pool dispatch until no job waits, so a freed worker never waits for an
+//! async wake-up to hand on its place. Submission and the last worker's idle transition share one
+//! bounded fence over the waiting jobs; callbacks and charge release run outside it. A withdrawn
+//! waiting job is removed exactly.
 //!
 //! In the Turmoil test build, the boundary runs a CPU worker on the simulated scheduler and yields
 //! between callbacks, so each bounded synchronous job body is one scheduling step. Storage jobs still use
@@ -69,48 +75,54 @@
     )
 )]
 
+mod blocking;
+mod blocking_capacity;
 mod cancellation;
 mod capacity_waits;
+mod cpu_semaphore;
 mod executor;
 mod growing;
 mod limits;
 mod memory;
-mod prepared_cpu;
 mod runtime_capacity;
 mod settings;
 mod workers;
 
 pub use runtime_capacity::{
-    RuntimeMaxBlockingThreads, RuntimeThreadError, RuntimeThreadOverrides, RuntimeThreadSettings,
-    RuntimeThreadStackSize, RuntimeWorkerThreads,
+    RuntimeThreadError, RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize,
+    RuntimeWorkerThreads,
 };
 pub use settings::{
-    BulkChunkBytes, BulkCpuPendingJobs, BulkCpuWorkers, BulkMemory, BulkWindowMemory,
-    CommandsMemory, ConnectorStoragePendingJobs, ConsensusStoragePendingJobs,
-    ConsensusStorageWorkers, ControlCpuPendingJobs, ControlCpuWorkers, CredentialsCpuPendingJobs,
-    CredentialsCpuWorkers, CredentialsMemory, DataCpuPendingJobs, DataCpuWorkers,
-    ExecutionOverrides, ExecutionSettings, ExtensionCpuPendingJobs, ExtensionCpuWorkers,
-    FilesystemStoragePendingJobs, FilesystemStorageWorkers, IntakeMemory, ManagementMemory,
-    PendingJobCounts, RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
+    BulkChunkBytes, BulkCpuWorkers, BulkMemory, BulkWindowMemory, CommandsMemory,
+    ControlCpuWorkers, CredentialsMemory, DataCpuWorkers, DataPathPermits, ExecutionOverrides,
+    ExecutionSettings, IntakeMemory, ManagementMemory, PasswordPermits, PermitSettings,
+    RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
     ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
     WorkerSettings,
 };
 
 pub use crate::{
+    blocking::{
+        BlockingIoSnapshot, BlockingRuntime, ConnectorBlockingPermit, ConnectorBlockingSnapshot,
+    },
+    blocking_capacity::{BlockingCapacity, ConnectorBlockingPermits},
     cancellation::{Cancellation, Cancelled},
     capacity_waits::CapacityWaits,
-    executor::{ExecutionFailure, Executor, ExecutorSnapshot},
+    cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
+    executor::{
+        ADMISSION_TOKEN_BYTES, DeferredBlockingCleanup, ExecutionFailure, Executor,
+        ExecutorSnapshot,
+    },
     growing::Attempt,
     limits::{
-        ConnectorStorageWorkers, CpuClass, ExecutionConfig, ExecutionConfigError, MemoryBudgets,
-        MemoryClass, OperationLimits, StorageClass, WorkerClassName, WorkerCounts,
+        CpuClass, CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets,
+        MemoryClass, OperationLimits, WorkerCounts,
     },
     memory::{
         AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargedBytes,
         GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
     },
-    prepared_cpu::PreparedCpu,
-    workers::{ExecutionError, WorkerClassSnapshot},
+    workers::{ExecutionError, OrderedConsensusIo, WorkerClassSnapshot},
 };
 
 // The ordinary tests build executors whose atomics would be Loom's in a Loom build, outside any

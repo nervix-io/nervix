@@ -169,6 +169,13 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "ClickHouse exception name",
+            form: "upper-case words joined by underscores, the exception ClickHouse refused a row \
+                   with",
+            example: "VIOLATED_CONSTRAINT",
+            outcomes: &[],
+        }),
         bounds: CLICKHOUSE_BOUNDS,
     };
 }
@@ -244,7 +251,7 @@ connector_emitters! {
 
 super::publishing::emitter_modes! {
     pub enum ClickHouseTablePublishingMode {
-        Ack { retry_policy: crate::RetryPolicy } => RequestAck,
+        Ack { retry_policy: crate::EmitterRetryPolicy } => RequestAck,
     }
 }
 

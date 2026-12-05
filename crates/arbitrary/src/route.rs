@@ -1,15 +1,15 @@
 //! What processors share: their inputs, routes, route construction, materialized state, branch
-//! declarations, flush cadences and error policies.
+//! declarations, flush cadences and general error policies.
 
 use std::num::NonZeroUsize;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, BranchSelection, ErrorPolicies,
-    Expression, FieldName, FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField,
-    InputCollectPolicy, Invocation, MaterializedStateDependency, MaterializedStatePolicy,
-    MessageErrorPolicy, OutputBranch, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayName, RouteConstruction,
+    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, Expression, FieldName,
+    FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField, InputCollectPolicy, Invocation,
+    MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ProcessorInputWhere,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction,
+    RouteParametrization,
 };
 
 use crate::Arbitrary;
@@ -44,7 +44,7 @@ pub enum RouteFlush {
 /// Where a route's branch identity comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteBranch {
-    /// Each route constructs its own outgoing branch, or declares itself unbranched.
+    /// Each route constructs its own outgoing branch, or declares itself unparametrized.
     PerRoute,
     /// The node declares one branch for every route, so no route names one.
     NodeWide,
@@ -88,8 +88,8 @@ impl Arbitrary<'_> {
             relay,
             construction,
             flush_policy,
-            message_error_policy: self.message_error_policy(),
-            branch,
+            error_arms: self.error_arms(),
+            parametrization: branch,
         }
     }
 
@@ -221,14 +221,14 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn output_branch(&mut self) -> OutputBranch {
+    fn output_branch(&mut self) -> RouteParametrization {
         if self.entropy.flag() {
-            OutputBranch::BranchedBy {
+            RouteParametrization::ParametrizedBy {
                 parametrizer: self.name(),
                 assignments: self.assignments(1, false),
             }
         } else {
-            OutputBranch::Unbranched
+            RouteParametrization::Unparametrized
         }
     }
 
@@ -244,38 +244,18 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// What a route does with a message whose processing failed.
-    pub fn message_error_policy(&mut self) -> MessageErrorPolicy {
-        match self.entropy.byte() % 3 {
-            0 => MessageErrorPolicy::Ignore,
-            1 => MessageErrorPolicy::Log,
-            _ => MessageErrorPolicy::Dlq {
-                relay: self.name(),
-                assignments: self.assignments(1, false),
-            },
-        }
-    }
-
     /// What a node does with a failure outside any one message.
     pub fn general_error_policy(&mut self) -> GeneralErrorPolicy {
         self.entropy
             .pick([GeneralErrorPolicy::Ignore, GeneralErrorPolicy::Log])
     }
 
-    /// The message and general error policies of an emitter.
-    pub fn error_policies(&mut self) -> ErrorPolicies {
-        ErrorPolicies {
-            message: self.message_error_policy(),
-            general: self.general_error_policy(),
-        }
-    }
-
-    /// A node-wide branch declaration: a named branch, or none.
-    pub fn branch_selection(&mut self) -> BranchSelection {
+    /// A node-wide parametrization: a named parametrizer, or none.
+    pub fn branch_selection(&mut self) -> NodeParametrization {
         if self.entropy.flag() {
-            BranchSelection::branched_by(self.name())
+            NodeParametrization::parametrized_by(self.name())
         } else {
-            BranchSelection::unbranched()
+            NodeParametrization::unparametrized()
         }
     }
 

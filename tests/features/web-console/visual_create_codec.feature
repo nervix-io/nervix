@@ -44,10 +44,10 @@ Feature: Web console visual codec and signaling protocol creation
     And selector ".terminal" contains "FROM WIRE SCHEMA visual_payload_wire"
     When these Plexus commands are executed on the leader node
       """
-      CREATE RELAY visual_inbox SCHEMA visual_payload UNBRANCHED;
+      CREATE RELAY visual_inbox SCHEMA visual_payload UNPARAMETRIZED;
       CREATE VHOST visual_edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_ingest ON visual_edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -97,6 +97,53 @@ Feature: Web console visual codec and signaling protocol creation
       | 3            | JSON   | wire-json |
       | 1            | AVRO   | wire-avro |
       | 3            | AVRO   | wire-avro |
+
+  @visual_codec_duration
+  Scenario Outline: A visual codec writes a DURATION as a rounded number of seconds in a <format> <wire_type>
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE SCHEMA visual_timed (wait DURATION);
+      CREATE WIRE <format> SCHEMA visual_timed_wire MODE STRICT (wait <wire_type>);
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    And selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='codec']" is clicked
+    And selector ".create-name" is filled with "visual_timed_codec"
+    And selector ".create-codec-format [data-format='<kind>']" is clicked
+    And selector ".create-codec-schema .create-choice-search" is filled with "visual_timed"
+    Then selector ".create-codec-schema [data-value='visual_timed']" exists
+    When selector ".create-codec-schema [data-value='visual_timed']" is clicked
+    And selector ".create-codec-wire-schema .create-choice-search" is filled with "visual_timed_wire"
+    Then selector ".create-codec-wire-schema [data-value='visual_timed_wire']" exists
+    When selector ".create-codec-wire-schema [data-value='visual_timed_wire']" is clicked
+    And selector ".create-codec-encoding-add" is clicked
+    And selector ".create-codec-encoding-field" is filled with "wait"
+    And selector ".create-codec-encoding-format [data-value='SECONDS']" is clicked
+    Then selector ".create-codec-encoding-format [data-value='SECONDS'].active" exists
+    And selector ".create-codec-encoding-rounding [data-value='none'].active" exists
+    And selector ".create-preview" contains "ENCODE wait AS SECONDS;"
+    When selector ".create-codec-encoding-rounding [data-value='ROUND']" is clicked
+    Then selector ".create-codec-encoding-rounding [data-value='ROUND'].active" exists
+    And selector ".create-codec-encoding-format [data-value='SECONDS'].active" exists
+    And selector ".create-preview" contains "ENCODE wait AS SECONDS ROUND"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE CODEC visual_timed_codec;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "ENCODE wait AS SECONDS ROUND"
+
+    Examples:
+      | cluster_size | format | kind      | wire_type |
+      | 1            | JSON   | wire-json | integer   |
+      | 3            | JSON   | wire-json | integer   |
+      | 1            | AVRO   | wire-avro | long      |
+      | 3            | CBOR   | wire-cbor | float     |
 
   @visual_signaling_create
   Scenario: A multi-step signaling protocol retains its order and program text

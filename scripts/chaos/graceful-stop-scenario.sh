@@ -160,29 +160,6 @@ graceful_stop_place() {
         || graceful_stop_fail product 'the graceful-stop graph did not report its planned owners; see graceful-stop/placement.json'
 }
 
-# Sums the series of FAMILY in every metrics-*.txt of DIR whose labels hold every LABEL pair
-# exactly, or prints absent when no series matches.
-graceful_stop_series_total() {
-    local dir="$1"
-    local family="$2"
-    shift 2
-    awk -v family="${family}" -v required="$*" '
-        BEGIN { count = split(required, labels, " ") }
-        /^#/ || NF < 2 { next }
-        {
-            brace = index($1, "{")
-            if (brace == 0 || substr($1, 1, brace - 1) != family) { next }
-            series = substr($1, brace)
-            for (i = 1; i <= count; i++) {
-                if (series !~ ("[{,]" labels[i] "[,}]")) { next }
-            }
-            total += $2
-            found += 1
-        }
-        END { if (found == 0) { print "absent" } else { printf "%d\n", total } }
-    ' "${dir}"/metrics-*.txt
-}
-
 # Records where the records of the graph are, from every node's public metrics, into DIR and
 # DIR/stages.json: what each ingestor read and sent to each relay, what each junction received and
 # sent, what the holding emitter buffers, and what the publishing emitter delivered and holds on
@@ -219,7 +196,7 @@ graceful_stop_record_stages() {
         read -r key family labels <<<"${reading}"
         # The label pairs hold no spaces, so they split back into their words.
         # shellcheck disable=SC2086
-        value="$(graceful_stop_series_total "${dir}" "${family}" "${domain}" ${labels})" || return 1
+        value="$(metric_series_total "${dir}" "${family}" "${domain}" ${labels})" || return 1
         stages="$(jq -c --arg key "${key}" --arg value "${value}" \
             '.[$key] = (if $value == "absent" then null else ($value | tonumber) end)' <<<"${stages}")"
     done

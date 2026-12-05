@@ -1,9 +1,13 @@
 //! Recovery and publication checks through the Raft storage traits.
 
+#[cfg(not(any(feature = "shuttle", feature = "loom")))]
+mod blocking_admission_tests;
 mod cluster_identity_tests;
+mod keyspace_name_tests;
 mod licensing_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod schedule_record_tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,12 +17,12 @@ use std::{
 
 use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
-    AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeIdentity, ClusterNodeIncarnation,
-    ClusterNodeName, CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule,
-    DomainStartPoint, DomainState, DomainStatus, GeneralErrorPolicy, Model, ProcessorInputs,
-    ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
-    ResourceReplicaKey, ScheduledNode, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
-    WasmStateGeneration,
+    AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
+    DomainStatus, DomainWrites, GeneralErrorPolicy, Model, NodeParametrization, NodeSchedule,
+    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
     entry::RaftEntry as _, storage::RaftLogStorageExt as _, type_config::TypeConfigExt as _,
@@ -288,6 +292,16 @@ struct Harness {
 }
 
 impl Harness {
+    /// The change that leaves `domain` scheduled as `after`, planned from the applied state.
+    fn schedule_change(
+        &self,
+        domain: &DomainName,
+        after: Option<&ScheduledDomain>,
+    ) -> Box<crate::DomainChange> {
+        let inputs = self.store.inner.state().domain_planning_inputs(domain);
+        Box::new(inputs.placement_change(after))
+    }
+
     fn command_reference(index: u64) -> nervix_models::CommandExecutionReference {
         nervix_models::CommandExecutionReference::parse(format!(
             "018bcfe5-6800-7000-8000-{index:012x}"
@@ -510,7 +524,7 @@ async fn node_admission_fence_recovers_after_reopen() -> TestResult {
 }
 
 /// A WASM processor's guest-state generations are committed control-plane state. The transitions a
-/// domain mutation publishes, for one concrete branch and then for every branch, are exactly what the
+/// domain mutation publishes, for one branch and then for every branch, are exactly what the
 /// store recovers after a restart, and a publication that does not hold the domain mutation lease
 /// changes neither the stored generations nor anything else.
 #[nervix_primitives::test]
@@ -518,13 +532,13 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
 -> TestResult {
     let mut harness = Harness::with_committed_parameters().await?;
     let domain = Harness::domain("tenant");
-    let processor = ScheduledNode::new(
+    let processor = NodeSchedule::new(
         Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
             name: WasmProcessorName::parse("guest")?,
             from: ProcessorInputs::single(RelayName::parse("input")?),
             output_routes: ProcessorOutputs::single(RelayName::parse("output")?),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: ResourceName::parse("guest_bundle")?,
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),
@@ -541,7 +555,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         }),
         SchemaFingerprint::from_digest([1; 32]),
     );
-    let created = DomainSchedule::new(domain.id.clone(), [processor.clone()], vec![]);
+    let created = ScheduledDomain::new(domain.id.clone(), [processor.clone()], vec![]);
     harness
         .apply(
             2,
@@ -551,17 +565,13 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             },
         )
         .await?;
-    let create_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let creation = harness.schedule_change(&domain.id, Some(&created));
     harness
         .apply(
             3,
-            ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(create_inputs),
-                schedule: Some(Box::new(created)),
+            ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: creation,
                 mutation: None,
             },
         )
@@ -606,57 +616,47 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
 
     let branch = BranchKeyFingerprint::new([3; 32]);
     let mut transitioned = processor;
-    transitioned.begin_wasm_branch_state_generation(branch);
-    let branch_schedule = DomainSchedule::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    transitioned.begin_wasm_state_generation();
+    transitioned
+        .placement
+        .begin_wasm_branch_state_generation(branch, None);
+    let branch_schedule = ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
+    transitioned.placement.begin_wasm_state_generation();
     let every_branch_schedule =
-        DomainSchedule::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    let branch_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+        ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
+    let branch_transition = harness.schedule_change(&domain.id, Some(&branch_schedule));
     harness
         .apply(
             5,
-            ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(branch_transition_inputs),
-                schedule: Some(Box::new(branch_schedule.clone())),
+            ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: branch_transition,
                 mutation: Some(Box::new(lease.clone())),
             },
         )
         .await?;
-    let rejected_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let rejected_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
     harness
         .apply(
             6,
-            ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(rejected_transition_inputs),
-                schedule: Some(Box::new(every_branch_schedule.clone())),
+            ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: rejected_transition,
                 mutation: None,
             },
         )
         .await?;
     assert_eq!(
-        harness.store.inner.state().schedule.domain(&domain.id),
-        Some(&branch_schedule),
+        harness.store.inner.state().schedule.scheduled(&domain.id),
+        Some(branch_schedule),
         "a generation transition published without the domain mutation lease must not apply"
     );
-    let every_branch_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let every_branch_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
     harness
         .apply(
             7,
-            ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(every_branch_transition_inputs),
-                schedule: Some(Box::new(every_branch_schedule.clone())),
+            ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: every_branch_transition,
                 mutation: Some(Box::new(lease)),
             },
         )
@@ -666,13 +666,13 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
     let recovered = harness.store.inner.state();
     let recovered_schedule = recovered
         .schedule
-        .domain(&domain.id)
+        .scheduled(&domain.id)
         .ok_or("the committed schedule must recover")?;
-    assert_eq!(recovered_schedule, &every_branch_schedule);
-    let Some(recovered_processor) = recovered_schedule.nodes.values().next() else {
+    assert_eq!(recovered_schedule, every_branch_schedule);
+    let Some(recovered_processor) = recovered_schedule.nodes().next() else {
         return Err("the recovered schedule must carry the WASM processor".into());
     };
-    let Some(generations) = recovered_processor.wasm_state_generations() else {
+    let Some(generations) = recovered_processor.placement.wasm_state_generations() else {
         return Err("the recovered WASM processor must carry its generations".into());
     };
     let third = WasmStateGeneration::try_from(3)?;
@@ -687,7 +687,7 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
         nervix_primitives::task::consume_budget().await;
         let mut harness = Harness::with_committed_parameters().await?;
         let domain = Harness::domain("tenant");
-        let schedule = DomainSchedule::new(domain.id.clone(), [], vec![]);
+        let schedule = ScheduledDomain::new(domain.id.clone(), [], vec![]);
         harness
             .apply(
                 2,
@@ -697,17 +697,13 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
                 },
             )
             .await?;
-        let inputs = harness
-            .store
-            .inner
-            .state()
-            .domain_planning_inputs(&domain.id);
+        let change = harness.schedule_change(&domain.id, Some(&schedule));
         harness
             .apply(
                 3,
-                ConsensusCommand::ReplaceDomainSchedule {
-                    inputs: Box::new(inputs),
-                    schedule: Some(Box::new(schedule.clone())),
+                ConsensusCommand::ChangeDomainSchedule {
+                    tenure: None,
+                    change,
                     mutation: None,
                 },
             )
@@ -749,8 +745,8 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
                     Some(&changed_domain)
                 );
                 assert_eq!(
-                    recovered.schedule.domain(&changed_domain.id),
-                    Some(&schedule)
+                    recovered.schedule.scheduled(&changed_domain.id),
+                    Some(schedule)
                 );
                 assert_eq!(recovered.runtime_revision, 4);
                 assert_eq!(
@@ -1052,7 +1048,7 @@ async fn a_queued_vote_runs_after_a_ready_append_batch() -> TestResult {
         log.save_vote(&VoteOf::new(4, Harness::node())).await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while harness.executor.snapshot().consensus_storage.pending == 0 {
+        while harness.store.inner.io.snapshot().waiting == 0 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1194,25 +1190,26 @@ fn the_store_has_as_many_commands_turns_as_leave_room_beside_its_working_sets()
     Ok(())
 }
 
-/// The consensus storage worker and every place in its wait queue held by jobs that have not run
-/// yet. Releasing the fill lets the holding job end, so the queue drains in order.
+/// The consensus storage worker held by a job, with another job waiting behind it. Releasing the
+/// fill lets the holding job end, so the waiting jobs run in the order they asked.
 struct FilledConsensusStorage {
     release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
 }
 
 impl FilledConsensusStorage {
-    /// Fills an executor whose consensus class has one worker and one waiting place: one job holds
-    /// the worker until the fill is released, and a second waits behind it.
-    async fn fill(executor: &Executor) -> Self {
+    /// Fills an executor whose consensus class has one worker: one job holds the worker until the
+    /// fill is released, and a second waits behind it.
+    async fn fill(executor: &Executor, lane: &OrderedConsensusIo) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
         let (started, is_started) = nervix_primitives::sync::oneshot::channel();
         let holder = executor.clone();
+        let blocking = lane.clone();
         nervix_primitives::task::spawn(async move {
             let reservation = holder
                 .try_reserve(MemoryClass::Commands, 0)
                 .assured("an empty charge always fits");
-            holder
-                .run_storage(StorageClass::Consensus, reservation, move |_, _| {
+            blocking
+                .run(reservation, move |_, _| {
                     started
                         .send(())
                         .assured("the fixture waits for its occupied worker");
@@ -1229,22 +1226,22 @@ impl FilledConsensusStorage {
             .assured("the fixture's only worker is occupied");
         let (queued, is_queued) = nervix_primitives::sync::oneshot::channel();
         let waiter = executor.clone();
+        let blocking = lane.clone();
         nervix_primitives::task::spawn(async move {
             let reservation = waiter
                 .try_reserve(MemoryClass::Commands, 0)
                 .assured("an empty charge always fits");
-            let mut run =
-                std::pin::pin!(waiter.run_storage(StorageClass::Consensus, reservation, |_, _| ()));
+            let mut run = std::pin::pin!(blocking.run(reservation, |_, _| ()));
             assert!(run.as_mut().now_or_never().is_none());
             queued
                 .send(())
-                .assured("the fixture waits for its occupied queue place");
+                .assured("the fixture waits for its job behind the occupied worker");
             run.await
                 .assured("the waiting job runs once the holder leaves");
         });
         is_queued
             .await
-            .assured("the fixture's only waiting place is occupied");
+            .assured("a fixture job waits behind the occupied worker");
         Self { release }
     }
 
@@ -1253,26 +1250,21 @@ impl FilledConsensusStorage {
     }
 }
 
-/// A full consensus storage queue is a temporary condition: a log append waits for a place rather
-/// than being refused, so it never marks the store failed, and the store appends again once the
-/// worker frees.
+/// A busy consensus storage worker is a temporary condition: a log append waits for it rather than
+/// being refused, so it never marks the store failed, and the store appends again once the worker
+/// frees.
 #[nervix_primitives::test]
-async fn a_full_consensus_storage_queue_holds_an_append_back_instead_of_failing_the_store()
+async fn a_busy_consensus_storage_worker_holds_an_append_back_instead_of_failing_the_store()
 -> TestResult {
-    let mut workers = ExecutionConfig::default().workers;
-    workers.pending_jobs.consensus_storage = std::num::NonZeroUsize::MIN;
-    let executor = Executor::new(ExecutionConfig {
-        workers,
-        ..ExecutionConfig::default()
-    })?;
+    let executor = Executor::new(ExecutionConfig::default())?;
     let mut harness = Harness::with_executor(executor.clone()).await?;
-    let filled = FilledConsensusStorage::fill(&executor).await;
+    let filled = FilledConsensusStorage::fill(&executor, &harness.store.inner.io).await;
 
     {
         let mut append = std::pin::pin!(harness.append(1));
         assert!(
             append.as_mut().now_or_never().is_none(),
-            "the append waits for a place in the full consensus queue"
+            "the append waits for the busy consensus worker"
         );
         filled.release();
         nervix_primitives::time::timeout(Duration::from_secs(10), append)
@@ -1542,7 +1534,7 @@ async fn idle_wait_joins_a_blocking_job_abandoned_by_its_async_caller() -> TestR
     let store = harness.store.clone();
     let idle = nervix_primitives::task::spawn(async move { store.wait_for_idle().await });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while harness.executor.snapshot().consensus_storage.pending == 0 {
+        while harness.store.inner.io.snapshot().waiting == 0 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1925,7 +1917,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while executor.snapshot().consensus_storage.pending < 1 {
+        while source.store.inner.io.snapshot().waiting < 1 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1953,7 +1945,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while executor.snapshot().consensus_storage.pending < 1 {
+        while source.store.inner.io.snapshot().waiting < 1 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -2133,9 +2125,9 @@ async fn power_loss_discards_unsynced_records_and_keeps_whole_synced_revisions()
         let mut preceding = StateMachineData::default();
         let domain = Harness::domain("tenant");
         preceding.domains.insert(domain.id.clone(), domain.clone());
-        preceding.schedule.domains.insert(
-            domain.id.clone(),
-            DomainSchedule::new(domain.id.clone(), [], vec![]),
+        preceding.schedule_domain(
+            &domain.id,
+            Some(&ScheduledDomain::new(domain.id.clone(), [], vec![])),
         );
         preceding.last_applied_log_id = Some(Harness::log_id(1));
         let mut batch = DurableBatch::new(&working_set.reservation)?;
@@ -2147,7 +2139,7 @@ async fn power_loss_discards_unsynced_records_and_keeps_whole_synced_revisions()
         batch.commit(&disk)?;
         let preceding_image = disk.state.lock().durable.clone();
         let mut succeeding = preceding.clone();
-        succeeding.schedule.domains.remove(&domain.id);
+        succeeding.schedule_domain(&domain.id, None);
         succeeding
             .domains
             .get_mut(&domain.id)
@@ -2186,14 +2178,14 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
     for index in 0..10_000 {
         let domain = Harness::domain(&format!("tenant_{index}"));
         preceding.domains.insert(domain.id.clone(), domain.clone());
-        preceding.schedule.domains.insert(
-            domain.id.clone(),
-            DomainSchedule::new(domain.id, [], vec![]),
+        preceding.schedule_domain(
+            &domain.id,
+            Some(&ScheduledDomain::new(domain.id.clone(), [], vec![])),
         );
     }
     let mut graph_nodes = Vec::new();
     for index in 0..10_000 {
-        graph_nodes.push(nervix_models::ScheduledNode::new(
+        graph_nodes.push(NodeSchedule::new(
             nervix_models::Model::Schema(nervix_models::CreateSchema {
                 labels: Default::default(),
                 name: nervix_models::SchemaName::parse(&format!("schema_{index}"))?,
@@ -2208,9 +2200,13 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
         ));
     }
     let graph_domain = DomainName::try_from("tenant_9999")?;
-    preceding.schedule.domains.insert(
-        graph_domain.clone(),
-        DomainSchedule::new(graph_domain, graph_nodes, vec![]),
+    preceding.schedule_domain(
+        &graph_domain,
+        Some(&ScheduledDomain::new(
+            graph_domain.clone(),
+            graph_nodes,
+            vec![],
+        )),
     );
     let mut succeeding = preceding.clone();
     let replica = ResourceNodeStatus {
@@ -2503,6 +2499,8 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         )
@@ -2556,9 +2554,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
 
 #[nervix_primitives::test]
 async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_position() -> TestResult {
-    use nervix_models::{
-        DomainSchedule, DropModel, ModelKind, ModelName, Statement, Timestamp, UserName,
-    };
+    use nervix_models::{DropModel, ModelKind, ModelName, Statement, Timestamp, UserName};
 
     use crate::{
         ReplicatedTransaction, TransactionActivity, TransactionCommandResult, TransactionOutcome,
@@ -2570,7 +2566,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
         let mut harness = Harness::with_committed_parameters().await?;
         let domain = Harness::domain("tenant");
         // The transaction's one model step drops a VHOST and publishes this schedule.
-        let schedule = DomainSchedule::new(domain.id.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(domain.id.clone(), Vec::new(), Vec::new());
         let owner = UserName::parse("operator")?;
         let at = Timestamp::from_unix_nanos(1);
         let activity = TransactionActivity::from_timeout(at, Duration::from_secs(60));
@@ -2631,7 +2627,8 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
             )
             .await?;
         let mut commit_plan = crate::transaction::test_commit_plan("transaction", 1);
-        commit_plan.steps[0].kind = crate::transaction::test_schedule_step(&schedule);
+        let writes = DomainWrites::between(None, Some(&schedule));
+        commit_plan.steps[0].kind = crate::transaction::test_schedule_step(&writes);
         let preview = commit_plan.preview.clone();
         let planned_step = commit_plan.steps[0].clone();
         let commit_plan = crate::transaction_plan::test_admission_plan(
@@ -2674,21 +2671,19 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
             .ok_or("committing transaction mutation lease missing")?;
         assert_eq!(mutation.recovery_fence().revision(), 5);
         assert_eq!(preceding.domain_mutations.get(&domain.id), Some(&mutation));
-        let inputs = Box::new(
-            harness
-                .store
-                .inner
-                .state()
-                .domain_planning_inputs(&domain.id),
-        );
+        let change = preceding
+            .domain_planning_inputs(&domain.id)
+            .model_change(Some(&schedule));
         let mut applying_impact = planned_step.impact.clone();
         *applying_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
         let command = ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: "transaction".into(),
             expected_next_statement: 0,
             next_statement: 1,
             at,
             result: Box::new(TransactionStepResult {
+                published_drop: None,
                 impact: applying_impact,
                 result: TransactionCommandResult {
                     success: true,
@@ -2698,9 +2693,8 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                     admission: None,
                 },
             }),
-            effect: Some(Box::new(TransactionStepEffect::ReplaceDomainSchedule {
-                inputs,
-                schedule: Some(Box::new(schedule.clone())),
+            effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
+                change: Box::new(change),
             })),
             completion: Some(TransactionOutcome::Committed),
         };
@@ -2766,7 +2760,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                         .effect_revision,
                     6
                 );
-                assert_eq!(state.schedule.domain(&domain.id), Some(&schedule));
+                assert_eq!(state.schedule.scheduled(&domain.id), Some(schedule));
                 assert_eq!(state.runtime_revision, 6);
                 assert_eq!(state.last_applied_log_id, Some(Harness::log_id(6)));
                 harness

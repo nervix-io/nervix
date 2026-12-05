@@ -18,11 +18,11 @@ use super::{
 use crate::{
     CellView, CellWriter, CellsView, ClientFrame, ClientMessage, ClientRequest, CommandDisposition,
     CommandRequest, FrameError, FrameViolation, InspectionOutcome, NoticeKind, NoticeLevel, Reply,
-    ReplyBody, ReplyDelivery, RowBranch, RowSchema, ServerEvent, ServerFrame, ServerMessage,
-    ServerNotice, SessionLimitSettings, SessionLimits, SubscribeDisposition, SubscribeOutcome,
-    SubscriptionOpened, SubscriptionRowsEncoder, SubscriptionType, UploadChunk, UploadDisposition,
-    UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame, UploadStart,
-    VerifiedFrame, WireEncodeError, wire,
+    ReplyBody, ReplyDelivery, RowParametrization, RowSchema, ServerEvent, ServerFrame,
+    ServerMessage, ServerNotice, SessionLimitSettings, SessionLimits, SubscribeDisposition,
+    SubscribeOutcome, SubscriptionOpened, SubscriptionRowsEncoder, SubscriptionType, UploadChunk,
+    UploadDisposition, UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame,
+    UploadStart, VerifiedFrame, WireEncodeError, wire,
 };
 
 const MARKER: &str = "UTF8MARKER";
@@ -433,7 +433,7 @@ fn nest(cells: &mut CellWriter<'_, 'static>, depth: usize) -> Result<(), Report<
 
 /// Rows holding one list value nested `levels` deep, encoded under `limits`.
 fn nested_rows(levels: usize, limits: &SessionLimits) -> Result<Bytes, Report<WireEncodeError>> {
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), limits)?;
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), limits)?;
     batch.push_row(|cells| nest(cells, levels))?;
     Ok(batch.finish()?.into_bytes())
 }
@@ -463,8 +463,8 @@ fn nested_schema_reply(
         sensitive: false,
     };
     let schema = if in_branch {
-        let branch =
-            RowBranch::new(name("tenants"), vec![field]).assured("the branch key has a field");
+        let branch = RowParametrization::new(name("tenants"), vec![field])
+            .assured("the branch key has a field");
         RowSchema {
             fields: Vec::new(),
             branch: Some(branch),

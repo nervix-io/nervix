@@ -63,8 +63,10 @@ done
 "${generator}" 49283072 >"${tmp_dir}/padded.wat" \
     || fail 'the padded guest generator refused the largest save that fits'
 "${generator}" 2097152 >"${tmp_dir}/padded.wat"
-[[ "$(grep -c 'i32.const 2097152' "${tmp_dir}/padded.wat")" -eq 3 ]] \
-    || fail 'the padded guest does not save, report and load exactly 2097152 bytes'
+grep -Fxq '    i32.const 2097152)' "${tmp_dir}/padded.wat" \
+    || fail 'the padded guest does not return the length of its 2097152-byte save'
+grep -Fxq '    local.get $len i32.const 2097152 i32.ne' "${tmp_dir}/padded.wat" \
+    || fail 'the padded guest does not check for a 2097152-byte save on load'
 grep -Fq 'i32.const 2162688 i32.ge_u' "${tmp_dir}/padded.wat" \
     || fail 'the padded guest does not fill its save up to the end of the region at 64 KiB'
 grep -Fq 'i32.const 2162688)' "${tmp_dir}/padded.wat" \
@@ -223,7 +225,10 @@ jq -n '{outcome: "page", continuation: null, units: [{wasm: {
         checkpoint: {stage: "replica_confirmed", committed_revision: 4, latest_revision: 4, required_replicas: 1, confirmed_replicas: 1}}]}}]}' \
     >"${tmp_dir}/padded-confirmed.json"
 cp "${tmp_dir}/padded-confirmed.json" "${tmp_dir}/padded-current.json"
-domain_cli_command() { cat "${tmp_dir}/padded-current.json"; }
+domain_cli_command() {
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' ]] || return 1
+    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/padded-current.json"
+}
 restore_guest_checkpoints_committed "${tmp_dir}/padded-evidence.json" \
     || fail 'the padded checkpoint wait refused three confirmed branches'
 jq '.units[0].wasm.branches[1].checkpoint.latest_revision = 5' "${tmp_dir}/padded-confirmed.json" \

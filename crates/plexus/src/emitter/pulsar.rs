@@ -73,8 +73,8 @@ mod tests {
     fn statement(topic: &str, mode: &str) -> String {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC '{topic}' \
-             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-             LOG ON GENERAL ERROR LOG;"
+             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
+             LOG;"
         )
     }
 
@@ -96,7 +96,7 @@ mod tests {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC 'orders' \
              MODE {NO_ACK} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 
@@ -221,7 +221,7 @@ mod tests {
         let PulsarTopicPublishingMode::NoAck { retry_policy } = unconfirmed.mode else {
             panic!("NO ACK parses into the unconfirmed Pulsar mode");
         };
-        assert_eq!(retry_policy.backoff, "250ms");
+        assert_eq!(retry_policy.pacing.backoff, "250ms");
 
         let sequential = created_emitter(&statement(
             "orders",

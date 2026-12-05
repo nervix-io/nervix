@@ -80,19 +80,19 @@ wire_enum!(ALL_STATE_PURGES: StatePurge => wire::StatePurge {
 wire_enum!(ALL_MODEL_CHANGE_ASPECTS: ModelChangeAspect => wire::ModelChangeAspect {
     RelayCapacity,
     RelaySchema,
-    RelayBranching,
+    RelayParametrization,
     RelayMaterializedState,
     ProcessorFilter,
     ProcessorInputWhere,
     ProcessorRouteConstruction,
     ProcessorRouteFlushPolicy,
     ProcessorCollectPolicy,
-    ProcessorMessageErrorPolicy,
+    ProcessorErrorArms,
     ProcessorErrorRouteTargets,
     ProcessorInputs,
     ProcessorRoutes,
     ProcessorMode,
-    ProcessorBranching,
+    ProcessorParametrization,
     ProcessorMaterializedState,
     DeduplicatorKeyspace,
     DeduplicatorMaxTime,
@@ -109,7 +109,8 @@ wire_enum!(ALL_MODEL_CHANGE_ASPECTS: ModelChangeAspect => wire::ModelChangeAspec
     EmitterFlushPolicy,
     EmitterBatchPolicy,
     EmitterConstruction,
-    EmitterErrorPolicies,
+    EmitterErrorArms,
+    EmitterGeneralError,
     EmitterMaterializedState,
     EmitterInstances,
     IngestorSource,
@@ -125,7 +126,7 @@ wire_enum!(ALL_MODEL_CHANGE_ASPECTS: ModelChangeAspect => wire::ModelChangeAspec
     ReingestorMaterializedState,
     GeneratorMaterializedState,
     GeneratorCadence,
-    GeneratorBranching,
+    GeneratorParametrization,
     GeneratorRoutes,
     CorrelatorCorrelation,
     CorrelatorMatchPolicy,
@@ -1620,7 +1621,7 @@ fn decode_attributed_gate(
     let relay: RelayName = decoder.name("GateBoundary.relay", boundary.relay())?;
     let branches = match boundary.branches_type() {
         wire::BranchCoverage::AllBranchCoverage => BranchCoverageMember::All,
-        wire::BranchCoverage::UnbranchedCoverage => BranchCoverageMember::Unbranched,
+        wire::BranchCoverage::UnparametrizedCoverage => BranchCoverageMember::Unparametrized,
         wire::BranchCoverage::AllOfParametrizerCoverage => BranchCoverageMember::Declared(
             union_member(boundary.branches_as_all_of_parametrizer_coverage()),
         ),
@@ -1675,7 +1676,7 @@ fn decode_node_coverage(
             return Ok(ImpactNodeCoverage::configuration(node));
         }
         wire::NodeBranchCoverage::AllBranchCoverage => BranchCoverageMember::All,
-        wire::NodeBranchCoverage::UnbranchedCoverage => BranchCoverageMember::Unbranched,
+        wire::NodeBranchCoverage::UnparametrizedCoverage => BranchCoverageMember::Unparametrized,
         wire::NodeBranchCoverage::AllOfParametrizerCoverage => BranchCoverageMember::Declared(
             union_member(coverage.branches_as_all_of_parametrizer_coverage()),
         ),
@@ -1693,7 +1694,7 @@ fn decode_node_coverage(
 /// The branch coverage a union holds, read through the accessors of the table that holds it.
 enum BranchCoverageMember<'a> {
     All,
-    Unbranched,
+    Unparametrized,
     Declared(wire::AllOfParametrizerCoverage<'a>),
     Selected(wire::SelectedBranchCoverage<'a>),
 }
@@ -1702,21 +1703,21 @@ enum BranchCoverageMember<'a> {
 /// hold one.
 trait BranchCoverageUnion {
     const ALL: Self;
-    const UNBRANCHED: Self;
+    const UNPARAMETRIZED: Self;
     const DECLARED: Self;
     const SELECTED: Self;
 }
 
 impl BranchCoverageUnion for wire::BranchCoverage {
     const ALL: Self = Self::AllBranchCoverage;
-    const UNBRANCHED: Self = Self::UnbranchedCoverage;
+    const UNPARAMETRIZED: Self = Self::UnparametrizedCoverage;
     const DECLARED: Self = Self::AllOfParametrizerCoverage;
     const SELECTED: Self = Self::SelectedBranchCoverage;
 }
 
 impl BranchCoverageUnion for wire::NodeBranchCoverage {
     const ALL: Self = Self::AllBranchCoverage;
-    const UNBRANCHED: Self = Self::UnbranchedCoverage;
+    const UNPARAMETRIZED: Self = Self::UnparametrizedCoverage;
     const DECLARED: Self = Self::AllOfParametrizerCoverage;
     const SELECTED: Self = Self::SelectedBranchCoverage;
 }
@@ -1735,9 +1736,12 @@ fn encode_branch_coverage<D: BranchCoverageUnion>(
             D::ALL,
             wire::AllBranchCoverage::create(encoder.fbb(), &wire::AllBranchCoverageArgs {}),
         ),
-        ConcreteBranchCoverage::Unbranched => EncodedUnion::new(
-            D::UNBRANCHED,
-            wire::UnbranchedCoverage::create(encoder.fbb(), &wire::UnbranchedCoverageArgs {}),
+        ConcreteBranchCoverage::Unparametrized => EncodedUnion::new(
+            D::UNPARAMETRIZED,
+            wire::UnparametrizedCoverage::create(
+                encoder.fbb(),
+                &wire::UnparametrizedCoverageArgs {},
+            ),
         ),
         ConcreteBranchCoverage::AllOfParametrizer { parametrizer } => {
             let branch = encoder.text(
@@ -1782,7 +1786,7 @@ impl BranchCoverageMember<'_> {
     ) -> Result<ConcreteBranchCoverage, Report<WireDecodeError>> {
         match self {
             Self::All => Ok(ConcreteBranchCoverage::All),
-            Self::Unbranched => Ok(ConcreteBranchCoverage::Unbranched),
+            Self::Unparametrized => Ok(ConcreteBranchCoverage::Unparametrized),
             Self::Declared(declared) => {
                 let parametrizer: ParametrizerName = decoder.name(
                     "AllOfParametrizerCoverage.parametrizer",

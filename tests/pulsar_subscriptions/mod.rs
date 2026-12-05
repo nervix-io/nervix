@@ -45,7 +45,7 @@ async fn given_pulsar_domain_graph(world: &mut ScenarioWorld, addr: String) {
             CREATE SCHEMA item (user_id I64);
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-            CREATE RELAY output SCHEMA item UNBRANCHED;
+            CREATE RELAY output SCHEMA item UNPARAMETRIZED;
             CREATE PULSAR CLIENT broker CONFIG {{ 'addr' = '{addr}' }};
             START;
             "#
@@ -80,8 +80,7 @@ async fn pulsar_ingestor_reads_subscription(
               FROM broker TOPIC '{topic}' SUBSCRIPTION '{subscription}' {ownership}
               {SCENARIO_MODE}
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-              ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
             "#
         ),
     );
@@ -89,6 +88,19 @@ async fn pulsar_ingestor_reads_subscription(
     execute_plexus_commands_on_node(world, &leader, &commands)
         .await
         .assured("the public Pulsar ingestor is valid");
+}
+
+/// The node the scenario pins the domain to: one that does not lead the cluster, so that the leader
+/// waits for it as it waits for every other node, or the only node there is.
+#[given(expr = "the node that runs the Pulsar ingestors is saved as placeholder {string}")]
+async fn given_the_node_that_runs_the_ingestors(world: &mut ScenarioWorld, placeholder: String) {
+    let leader = current_leader_node(world).await;
+    let node_ids = world.cluster().node_ids();
+    let runner = match node_ids.iter().find(|node| **node != leader) {
+        Some(follower) => follower.clone(),
+        None => leader,
+    };
+    world.placeholders.insert(placeholder, runner);
 }
 
 #[given(expr = "Pulsar subscription {string} of topic {string} is provisioned")]
@@ -301,4 +313,48 @@ async fn observe_subscription(
         .unwrap_or_else(|error| {
             panic!("failed to observe Pulsar subscription '{subscription}' of '{topic}': {error}")
         })
+}
+
+/// The active session observes, in any order, one server error for each line of the step's
+/// docstring, whose message contains it. Removals that run at once end in no particular order.
+#[then(expr = "within {string} the active session observes a server error containing each line")]
+async fn then_the_active_session_observes_a_server_error_for_each_line(
+    world: &mut ScenarioWorld,
+    duration: String,
+    #[step] step: &Step,
+) {
+    let within = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let mut expected = Vec::new();
+    for line in expand_placeholders(world, docstring(step).trim()).lines() {
+        expected.push(line.trim().to_string());
+    }
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session must exist");
+    let deadline = Instant::now() + within;
+    let mut passed_over = Vec::new();
+    while !expected.is_empty() {
+        nervix_primitives::task::consume_budget().await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = session
+            .try_next_server_error(remaining)
+            .await
+            .expect("failed while waiting for server errors");
+        let Some(event) = event else {
+            panic!(
+                "timed out waiting for server errors containing {expected:?} within {within:?}; \
+                 passed over: {passed_over:?}"
+            );
+        };
+        append_cucumber_log_line(&format!(
+            "observed runtime server error level={:?} message={}",
+            event.level, event.message
+        ));
+        let before = expected.len();
+        expected.retain(|line| !event.message.contains(line.as_str()));
+        if expected.len() == before {
+            passed_over.push(event.message);
+        }
+    }
 }

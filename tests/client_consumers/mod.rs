@@ -101,9 +101,7 @@ async fn then_consumer_receives_interleaved_rows(
                 .expect("id holds its identity");
             assert_eq!(ids.value(row), format!("{prefix}{}", "x".repeat(padding)));
             assert_eq!(tenants.value(row), tenant);
-            let fingerprint = delivery
-                .branch_fingerprint
-                .expect("concrete branch identity");
+            let fingerprint = delivery.branch_fingerprint.expect("branch identity");
             if let Some(prior) = branches.insert(tenant, fingerprint) {
                 assert_eq!(prior, fingerprint);
             }
@@ -631,7 +629,7 @@ async fn then_output_batch_carries_long_id(
     assert_eq!(amounts.value(0), 1);
 }
 
-#[then(expr = "output batches {string} cover both sources and concrete branches")]
+#[then(expr = "output batches {string} cover both sources and branches")]
 async fn then_output_batches_cover_sources_and_branches(world: &mut ScenarioWorld, names: String) {
     let mut observed = BTreeMap::new();
     for name in names.split(',').map(str::trim) {
@@ -658,9 +656,7 @@ async fn then_output_batches_cover_sources_and_branches(world: &mut ScenarioWorl
             .downcast_ref::<Int64Array>()
             .expect("cents is I64")
             .value(0);
-        let branch = delivery
-            .branch_fingerprint
-            .expect("a concrete branch fingerprint");
+        let branch = delivery.branch_fingerprint.expect("a branch fingerprint");
         assert!(
             observed
                 .insert(

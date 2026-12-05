@@ -5,21 +5,22 @@
 //! - **Owns.** Registration of the focused node-liveness, readiness-history, node-startup,
 //!   node-stop, phase-deadline, status-request, port-pool, node-bound address, process-cluster
 //!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
-//!   Iceberg-catalog-gate, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
+//!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
 //!   process-observation, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
 //!   with Rust's test runner, and the stand-in nodes, clients, images and processes those regressions
 //!   talk to.
 //!   It also owns registration of generator cadence, paced-interconnect cadence, bounded
-//!   subscription payload observations, declared scenario weights, admission fairness and the
-//!   per-node execution readings of timed probes.
+//!   subscription payload observations, declared scenario weights, admission fairness, the
+//!   per-node execution readings of timed probes and the unit owner and replica readings of status
+//!   and `DESCRIBE` outputs.
 //!   It also registers causal reply/pause ordering checks for command recovery probes and
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
 //!   It also registers focused feature-file, directory and glob selection regressions.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
-//!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, backup phase, snapshot receive memory, gRPC-receiver,
+//!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
 //!   unaccepted-address, process-observation, process-program, process-report, WebSocket close-reply,
 //!   console-connection, WebSocket peer and materialized-state diagnostic harness modules, the product's shutdown
@@ -27,7 +28,7 @@
 //!   node is read through, and the client wire session protocol the stand-in nodes answer status
 //!   requests with.
 //!   It also depends on the focused generator cadence, paced-interconnect cadence, subscription
-//!   payload observation and node execution reading owners.
+//!   payload observation, node execution reading and unit placement reading owners.
 //! - **Must not know.** Scenario state or production node lifecycle policy.
 
 #![cfg_attr(
@@ -120,10 +121,6 @@ mod node_liveness;
 mod node_startup;
 #[path = "common/node_stop.rs"]
 mod node_stop;
-#[path = "common/paced_publication.rs"]
-mod paced_publication;
-#[path = "common/paced_publication_tests.rs"]
-mod paced_publication_tests;
 #[path = "common/phase_deadline.rs"]
 mod phase_deadline;
 #[path = "common/port_pool.rs"]
@@ -184,6 +181,10 @@ mod scenario_weight_tests;
 mod server_executable;
 #[path = "common/server_executable_tests.rs"]
 mod server_executable_tests;
+#[path = "common/sqs_answer_script.rs"]
+mod sqs_answer_script;
+#[path = "common/sqs_answer_script_tests.rs"]
+mod sqs_answer_script_tests;
 #[path = "common/stallable_tcp_proxy.rs"]
 mod stallable_tcp_proxy;
 #[path = "common/stallable_tcp_proxy_tests.rs"]
@@ -204,6 +205,10 @@ mod syslog_tls_tests;
 mod unaccepted_address;
 #[path = "common/unaccepted_address_tests.rs"]
 mod unaccepted_address_tests;
+#[path = "common/unit_placement.rs"]
+mod unit_placement;
+#[path = "common/unit_placement_tests.rs"]
+mod unit_placement_tests;
 #[path = "common/websocket_close.rs"]
 mod websocket_close;
 #[path = "common/websocket_close_tests.rs"]
@@ -252,7 +257,7 @@ mod tests {
     use nervix_recovery::NoReceiver as _;
     use nervix_server::application::{
         AppError, ShutdownCoordinator, ShutdownMoveOutcome, ShutdownOutcome, ShutdownPhase,
-        ShutdownPhaseOutcome,
+        ShutdownPhaseOutcome, TerminalTeardownStep,
     };
     use nervix_test_environment::{ContainerTeardownError, TeardownFailures};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
@@ -1475,6 +1480,7 @@ mod tests {
             "raft.current_term: 3".to_string(),
             format!("raft.state: {role}"),
             "raft.cordoned_nodes: (none)".to_string(),
+            "raft.lost_nodes: (none)".to_string(),
             "raft.last_log_index: 40".to_string(),
             "raft.last_applied: 40".to_string(),
             "raft.membership_joint: false".to_string(),
@@ -1915,6 +1921,8 @@ mod tests {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
     }
 
@@ -4079,11 +4087,13 @@ mod tests {
                 StandInTeardownNode::new("node-1", StandInEnding::StopsWhenAsked, &log)
                     .stopping_in(NodeStopProgress {
                         phase: ShutdownPhase::Moving,
+                        teardown_step: None,
                         deadline: ProductShutdownDeadline::Ahead(Duration::from_secs(200)),
                     }),
                 StandInTeardownNode::new("node-2", StandInEnding::OutlastsCleanup, &log)
                     .stopping_in(NodeStopProgress {
                         phase: ShutdownPhase::TerminalTeardown,
+                        teardown_step: Some(TerminalTeardownStep::Runtime),
                         deadline: ProductShutdownDeadline::Passed,
                     }),
                 StandInTeardownNode::new("node-3", StandInEnding::OutlastsCleanup, &log),
@@ -4101,8 +4111,8 @@ mod tests {
         assert_eq!(
             read.to_string(),
             "node \"node-2\" was still stopping at the cleanup deadline, in shutdown phase \
-             TerminalTeardown, past its own shutdown timeout, and keeps its storage and ports \
-             until it ends"
+             TerminalTeardown (stopping the runtime), past its own shutdown timeout, and keeps \
+             its storage and ports until it ends"
         );
         // A node whose shutdown cannot be read is still named as stopping.
         assert_eq!(
@@ -4131,6 +4141,7 @@ mod tests {
             serving,
             NodeStopProgress {
                 phase: ShutdownPhase::Serving,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }
         );
@@ -4147,6 +4158,7 @@ mod tests {
             stopping,
             NodeStopProgress {
                 phase: ShutdownPhase::StopRequested,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }
         );
@@ -4200,13 +4212,15 @@ mod tests {
             watchdog: Duration::from_secs(300),
             ending: NodeStopEnding::StillStopping(NodeStopProgress {
                 phase: ShutdownPhase::TerminalTeardown,
+                teardown_step: Some(TerminalTeardownStep::Runtime),
                 deadline: ProductShutdownDeadline::Passed,
             }),
         };
         assert_eq!(
             still_stopping.to_string(),
             "node 'restored-1' stop: still stopping 300s after its stop request, at the end of \
-             its 300s watchdog, in shutdown phase TerminalTeardown, past its own shutdown timeout"
+             its 300s watchdog, in shutdown phase TerminalTeardown (stopping the runtime), past \
+             its own shutdown timeout"
         );
 
         let kept = NodeStopRecord {
@@ -4244,6 +4258,7 @@ mod tests {
             watchdog: Duration::from_secs(300),
             ending: NodeStopEnding::StillStopping(NodeStopProgress {
                 phase: ShutdownPhase::Serving,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }),
         };
@@ -6968,9 +6983,10 @@ mod grpc_receiver_tests {
     };
 
     use bytes::Bytes;
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_primitives::net::TcpStream;
     use nervix_recovery::Discarded as _;
+    use otel_tonic_types::StatusExt as _;
 
     use crate::{
         grpc_receiver::{GrpcAnswer, GrpcReceiver, MAX_REQUEST_MESSAGE_BYTES},
@@ -7021,8 +7037,11 @@ mod grpc_receiver_tests {
         NoAnswer,
     }
 
-    /// Makes one call whose whole request is `body` and reads how the receiver ended it.
-    async fn call(send_request: &mut h2::client::SendRequest<Bytes>, body: Bytes) -> CallEnd {
+    /// Makes one call whose whole request is `body` and waits for the head of its answer.
+    async fn answer_head(
+        send_request: &mut h2::client::SendRequest<Bytes>,
+        body: Bytes,
+    ) -> Result<http::Response<h2::RecvStream>, h2::Error> {
         let request = http::Request::builder()
             .method("POST")
             .uri(format!("http://127.0.0.1{METHOD}"))
@@ -7041,10 +7060,25 @@ mod grpc_receiver_tests {
         stream
             .send_data(body, true)
             .assured("an open call accepts its request");
-        let response = nervix_primitives::time::timeout(WITHIN, response)
+        nervix_primitives::time::timeout(WITHIN, response)
             .await
-            .assured("the receiver ends every call it does not hold");
-        let Ok(response) = response else {
+            .assured("the receiver ends every call it does not hold")
+    }
+
+    /// The header fields the receiver answers one call with, whose whole request is `body`.
+    async fn answered_headers(
+        send_request: &mut h2::client::SendRequest<Bytes>,
+        body: Bytes,
+    ) -> http::HeaderMap {
+        let response = answer_head(send_request, body)
+            .await
+            .assured("the receiver answers the call");
+        response.headers().clone()
+    }
+
+    /// Makes one call whose whole request is `body` and reads how the receiver ended it.
+    async fn call(send_request: &mut h2::client::SendRequest<Bytes>, body: Bytes) -> CallEnd {
+        let Ok(response) = answer_head(send_request, body).await else {
             return CallEnd::NoAnswer;
         };
         if let Some(status) = response.headers().get("grpc-status") {
@@ -7116,6 +7150,33 @@ mod grpc_receiver_tests {
         let stop = receiver.stop().await;
         assert!(!stop.was_forced(), "{stop}");
         assert_eq!((stop.captured, stop.faults), (3, 0));
+    }
+
+    #[nervix_primitives::test]
+    async fn a_grpc_status_with_retry_info_carries_the_wait_it_was_scripted_with() {
+        let receiver = start().await;
+        let wait = Duration::from_secs(3_600);
+        receiver.script([GrpcAnswer::StatusWithRetryInfo {
+            code: tonic::Code::Unavailable,
+            wait,
+        }]);
+        let mut connection = connect(&receiver).await;
+
+        let headers = answered_headers(&mut connection, message(0, b"slow down")).await;
+
+        let status = otel_tonic::Status::from_header_map(&headers)
+            .assured("a trailers-only answer carries its status in its headers");
+        assert_eq!(status.code(), otel_tonic::Code::Unavailable);
+        assert_eq!(
+            status
+                .get_details_retry_info()
+                .and_then(|retry| retry.retry_delay),
+            Some(wait),
+            "the maintained reader finds the wait in the status details"
+        );
+        let stop = receiver.stop().await;
+        assert!(!stop.was_forced(), "{stop}");
+        assert_eq!((stop.captured, stop.faults), (1, 0));
     }
 
     #[nervix_primitives::test]

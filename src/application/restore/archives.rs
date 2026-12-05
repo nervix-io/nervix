@@ -6,7 +6,8 @@
 //! - **Owns.** Staging the archive one restore stream carries under the staging quota, checking it
 //!   is exactly the archive its start declared, and retaining a verified archive under the
 //!   restore's execution reference, for its owner, until the restore finishes or the reference's
-//!   retry validity ends.
+//!   retry validity ends: its staged file for all that time, and what its verification read of it
+//!   while no run of the restore has taken that.
 //! - **Depends on.** A staging area that reserves quota before it writes a byte, and the archive
 //!   identity the vocabulary names.
 //! - **Must not know.** What an archive holds, how a restore applies it, or which transport carried
@@ -207,19 +208,29 @@ pub(in crate::application) enum RetentionRefusal {
     },
 }
 
-/// The verified archives this node's restores read, by the execution reference of each restore.
-pub(in crate::application) struct RestoreArchives<A> {
-    inner: Arc<Mutex<BTreeMap<CommandExecutionReference, RetainedRestore<A>>>>,
+/// The verified archives this node's restores read, by the execution reference of each restore:
+/// `F` is the staged file of one, and `C` what its verification read of it.
+pub(in crate::application) struct RestoreArchives<F, C> {
+    inner: Arc<Mutex<BTreeMap<CommandExecutionReference, RetainedRestore<F, C>>>>,
 }
 
-struct RetainedRestore<A> {
+struct RetainedRestore<F, C> {
     owner: UserName,
     identity: RestoreArchive,
     retained_until: Timestamp,
-    archive: Arc<A>,
+    archive: RetainedArchive<F, C>,
 }
 
-impl<A> Clone for RestoreArchives<A> {
+/// One restore's archive as the registry retains it, and as a run of the restore takes it.
+pub(in crate::application) struct RetainedArchive<F, C> {
+    /// The staged file, kept for as long as a retry of the restore can read it.
+    pub(in crate::application) file: Arc<F>,
+    /// What verifying the file read of it, with the memory that holds, which a run of the restore
+    /// takes so that it alone decides how long to hold it.
+    pub(in crate::application) contents: Option<C>,
+}
+
+impl<F, C> Clone for RestoreArchives<F, C> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -227,7 +238,7 @@ impl<A> Clone for RestoreArchives<A> {
     }
 }
 
-impl<A> Default for RestoreArchives<A> {
+impl<F, C> Default for RestoreArchives<F, C> {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(BTreeMap::new())),
@@ -235,7 +246,7 @@ impl<A> Default for RestoreArchives<A> {
     }
 }
 
-impl<A> RestoreArchives<A> {
+impl<F, C> RestoreArchives<F, C> {
     /// Retains `archive`, whose identity is `identity`, for `owner`'s restore under `reference`
     /// until `retained_until`. An archive an earlier attempt of the same restore retained is
     /// replaced; a restore still reading it keeps it until it ends.
@@ -245,7 +256,7 @@ impl<A> RestoreArchives<A> {
         owner: UserName,
         identity: RestoreArchive,
         retained_until: Timestamp,
-        archive: A,
+        archive: RetainedArchive<F, C>,
     ) -> Result<(), RetentionRefusal> {
         let mut archives = self.inner.lock();
         if let Some(existing) = archives.get(&reference)
@@ -257,7 +268,7 @@ impl<A> RestoreArchives<A> {
             owner,
             identity,
             retained_until,
-            archive: Arc::new(archive),
+            archive,
         };
         let replaced = archives.insert(reference, entry);
         drop(archives);
@@ -266,19 +277,44 @@ impl<A> RestoreArchives<A> {
         Ok(())
     }
 
-    /// The archive `owner`'s restore under `reference` retains, when it is `identity`.
-    pub(in crate::application) fn get(
+    /// The archive `owner`'s restore under `reference` retains, when it is `identity`, for a run of
+    /// the restore: its file stays retained, and its contents are the run's.
+    pub(in crate::application) fn take(
         &self,
         reference: &CommandExecutionReference,
         owner: &UserName,
         identity: &RestoreArchive,
-    ) -> Option<Arc<A>> {
-        let archives = self.inner.lock();
-        let entry = archives.get(reference)?;
+    ) -> Option<RetainedArchive<F, C>> {
+        let mut archives = self.inner.lock();
+        let entry = archives.get_mut(reference)?;
         if entry.owner != *owner || entry.identity != *identity {
             return None;
         }
-        Some(entry.archive.clone())
+        Some(RetainedArchive {
+            file: entry.archive.file.clone(),
+            contents: entry.archive.contents.take(),
+        })
+    }
+
+    /// Returns the `contents` a run of the restore under `reference` took of `file`, for the run
+    /// that resumes it. They are released instead when the archive is no longer retained, or another
+    /// attempt replaced it.
+    pub(in crate::application) fn put_back(
+        &self,
+        reference: &CommandExecutionReference,
+        file: &Arc<F>,
+        contents: C,
+    ) {
+        let mut archives = self.inner.lock();
+        let released = match archives.get_mut(reference) {
+            Some(entry) if Arc::ptr_eq(&entry.archive.file, file) => {
+                entry.archive.contents.replace(contents)
+            }
+            _ => Some(contents),
+        };
+        drop(archives);
+        // Releasing contents returns the memory they hold, outside the lock.
+        drop(released);
     }
 
     /// Whether an archive is retained under `reference`, for any owner.
@@ -594,12 +630,19 @@ mod tests {
         assert_eq!(quota.reserved.load(Ordering::SeqCst), 0);
     }
 
-    async fn staged(quota: &StdArc<Quota>) -> StagedMemory {
+    /// What the tests' verification of a staged archive reads.
+    const CONTENTS: &str = "the archive's contents";
+
+    async fn staged(quota: &StdArc<Quota>) -> RetainedArchive<StagedMemory, &'static str> {
         let staging = MemoryStaging::new(quota.clone());
-        match stage(&staging, declared(ARCHIVE), chunks(ARCHIVE)).await {
+        let file = match stage(&staging, declared(ARCHIVE), chunks(ARCHIVE)).await {
             StagingOutcome::Staged(staged) => staged,
             StagingOutcome::Refused(refusal) => panic!("the archive was refused: {refusal}"),
             StagingOutcome::Transport(error) => panic!("the transport failed: {error}"),
+        };
+        RetainedArchive {
+            file: Arc::new(file),
+            contents: Some(CONTENTS),
         }
     }
 
@@ -620,24 +663,23 @@ mod tests {
         assert!(archives.retains(&reference("restore-1")));
         assert!(
             archives
-                .get(&reference("restore-1"), &user("alice"), &identity)
-                .is_some()
-        );
-        assert!(
-            archives
-                .get(&reference("restore-1"), &user("bob"), &identity)
+                .take(&reference("restore-1"), &user("bob"), &identity)
                 .is_none()
         );
         assert!(
             archives
-                .get(&reference("restore-1"), &user("alice"), &declared(b"other"))
+                .take(&reference("restore-1"), &user("alice"), &declared(b"other"))
                 .is_none()
         );
         assert!(
             archives
-                .get(&reference("restore-2"), &user("alice"), &identity)
+                .take(&reference("restore-2"), &user("alice"), &identity)
                 .is_none()
         );
+        let taken = archives
+            .take(&reference("restore-1"), &user("alice"), &identity)
+            .verified("the archive was retained above");
+        assert_eq!(taken.contents, Some(CONTENTS));
         let refused = archives.retain(
             reference("restore-1"),
             user("bob"),
@@ -670,13 +712,65 @@ mod tests {
             )
             .assured("nothing else is retained under the reference");
         let reading = archives
-            .get(&reference("restore-1"), &user("alice"), &identity)
+            .take(&reference("restore-1"), &user("alice"), &identity)
             .verified("the archive was retained above");
         archives.release(&reference("restore-1"));
         assert!(!archives.retains(&reference("restore-1")));
-        assert!(!quota.released(reading.hold.id));
+        assert!(!quota.released(reading.file.hold.id));
         drop(reading);
         assert_eq!(quota.releases(), BTreeMap::from([(0, 1)]));
+    }
+
+    #[nervix_primitives::test]
+    async fn one_run_takes_the_contents_and_returns_them_to_the_run_that_resumes() {
+        let quota = StdArc::new(Quota::default());
+        let archives = RestoreArchives::default();
+        let identity = declared(ARCHIVE);
+        archives
+            .retain(
+                reference("restore-1"),
+                user("alice"),
+                identity,
+                Timestamp::from_unix_nanos(10),
+                staged(&quota).await,
+            )
+            .assured("nothing else is retained under the reference");
+        let take = || {
+            archives
+                .take(&reference("restore-1"), &user("alice"), &identity)
+                .verified("the archive was retained above")
+        };
+        let run = take();
+        assert_eq!(run.contents, Some(CONTENTS));
+        assert_eq!(run.file.bytes, ARCHIVE);
+        assert_eq!(
+            take().contents,
+            None,
+            "the contents are the first run's alone"
+        );
+
+        archives.put_back(&reference("restore-1"), &run.file, "returned");
+        let resumed = take();
+        assert_eq!(resumed.contents, Some("returned"));
+
+        // A retry retained its own archive since, whose contents are not this run's.
+        archives
+            .retain(
+                reference("restore-1"),
+                user("alice"),
+                identity,
+                Timestamp::from_unix_nanos(10),
+                staged(&quota).await,
+            )
+            .assured("the same owner retains under its own reference");
+        archives.put_back(&reference("restore-1"), &run.file, "returned late");
+        assert_eq!(take().contents, Some(CONTENTS));
+
+        archives.release(&reference("restore-1"));
+        archives.put_back(&reference("restore-1"), &run.file, "returned last");
+        assert!(!archives.retains(&reference("restore-1")));
+        drop((run, resumed));
+        assert_eq!(quota.releases(), BTreeMap::from([(0, 1), (1, 1)]));
     }
 
     #[nervix_primitives::test]

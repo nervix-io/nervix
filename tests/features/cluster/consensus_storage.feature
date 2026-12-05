@@ -1,11 +1,16 @@
 Feature: Durable consensus storage
 
-  Scenario: A restarted node reopens its dedicated consensus database
-    Given a 1 node nervix cluster is started
+  Scenario Outline: Every node of a restarted <cluster_size>-node cluster reopens its dedicated consensus database
+    Given a <cluster_size> node nervix cluster is started
     When 1 domains named "dedicated_restart" are created on the leader node
-    Then within "10s" node "node-1" has applied 1 domains named "dedicated_restart"
+    Then within "60s" every node has applied 1 domains named "dedicated_restart"
     When the cluster is restarted
-    Then within "10s" node "node-1" has applied 1 domains named "dedicated_restart"
+    Then within "60s" every node has applied 1 domains named "dedicated_restart"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: Committed administrative changes recover atomically after storage failure
     Given a <cluster_size> node nervix cluster is started
@@ -48,7 +53,7 @@ Feature: Durable consensus storage
       CREATE SCHEMA slow_commit_event ( seq I64 );
       CREATE WIRE JSON SCHEMA slow_commit_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC slow_commit_codec FROM WIRE SCHEMA slow_commit_wire TO SCHEMA slow_commit_event;
-      CREATE RELAY slow_commit_events SCHEMA slow_commit_event UNBRANCHED;
+      CREATE RELAY slow_commit_events SCHEMA slow_commit_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT slow_commit_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -56,8 +61,8 @@ Feature: Durable consensus storage
         FROM slow_commit_kafka TOPIC 'slow_commits_{{test_id}}'
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING slow_commit_codec
-        TO slow_commit_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO slow_commit_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus commands are executed on the leader node
       """

@@ -211,6 +211,8 @@ fn raw_description(raw: RawDescription<'_>) -> Bytes {
             resource: Some(description),
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         },
     );
     finish_reply(

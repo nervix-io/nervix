@@ -1,8 +1,8 @@
-//! A local DNS authority and the node resolver that asks it, for the MQTT connector's checks.
+//! DNS and client identity fixtures for the MQTT connector's checks.
 //!
 //! Outside the layer order: a test harness.
 //!
-//! - **Owns.** Temporary resolver files and one loopback DNS authority.
+//! - **Owns.** Temporary resolver files, one loopback DNS authority, and ingestor fixture identities.
 //! - **Depends on.** The DNS engine and the test environment's DNS authority.
 //! - **Must not know.** The server's graph, the MQTT broker, or the runtime host.
 
@@ -10,8 +10,17 @@ use std::{net::IpAddr, time::Duration};
 
 use meticulous::ResultExt as _;
 use nervix_dns::{DnsConfiguration, DnsResolver, NameServers};
+use nervix_models::{DomainName, IngestorName};
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
 use tempfile::TempDir;
+
+use super::MqttDefaultClientId;
+
+pub(super) fn ingestor_client_id(domain: &str, ingestor: &str) -> MqttDefaultClientId {
+    let domain = DomainName::parse(domain).assured("the fixture domain name is valid");
+    let ingestor = IngestorName::parse(ingestor).assured("the fixture ingestor name is valid");
+    MqttDefaultClientId::for_ingestor(&domain, &ingestor)
+}
 
 /// A resolver asking one local authority, with the files it was loaded from. Its configuration has
 /// no search list, so a silent authority ends a lookup as a timeout.

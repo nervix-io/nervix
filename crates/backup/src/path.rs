@@ -355,7 +355,7 @@ fn branch_segment(branch: Option<&BranchKeyFingerprint>) -> String {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect(),
-        None => "unbranched".to_string(),
+        None => "unparametrized".to_string(),
     }
 }
 
@@ -410,6 +410,12 @@ mod tests {
         assert_eq!(
             SectionPath::resource_archive(&domain("prod"), &resource("model.v2"), version).as_str(),
             "domains/prod/resources/model.v2/3/archive.tar"
+        );
+        let entity = ModelName::parse("orders").assured("the test entity is valid");
+        assert_eq!(
+            SectionPath::deduplicator_descriptor(&domain("prod"), &entity, Unit::SINGLE, None)
+                .as_str(),
+            "domains/prod/state/deduplicator/orders/single/unparametrized/descriptor.rkyv"
         );
     }
 

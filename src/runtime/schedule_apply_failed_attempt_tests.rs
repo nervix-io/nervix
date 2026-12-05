@@ -17,16 +17,17 @@
 use std::collections::BTreeMap;
 
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay,
-    CreateSchema, DeduplicatorName, DomainSchedule, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    ParseAsType, ProcessorInputs, ProcessorOutputs, RelayBranching, SchemaField, SchemaName, Unit,
+    AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay, CreateSchema,
+    DeduplicatorName, ModelKind, ModelName, NodeParametrization, NodeRef, NodeUnitRef, ParseAsType,
+    ProcessorInputs, ProcessorOutputs, RelayParametrization, ScheduledDomain, SchemaField,
+    SchemaName, Unit,
 };
 use nonzero_ext::nonzero;
 
 use super::*;
 
 /// A deduplicator keyed on `key` between two relays of one schema, all on node-1.
-fn deduplicating_schedule(domain: &DomainName, key: &str) -> DomainSchedule {
+fn deduplicating_schedule(domain: &DomainName, key: &str) -> ScheduledDomain {
     let event_schema = named::<SchemaName>("event");
     let field = |name: &str| SchemaField {
         name: named(name),
@@ -40,11 +41,11 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> DomainSchedule {
             name: named(name),
             schema: event_schema.clone(),
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }))
     };
-    DomainSchedule::new(
+    ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -63,7 +64,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> DomainSchedule {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     }),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 deduplicate_on: vec![expression(key)],
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
@@ -82,8 +83,8 @@ fn deduplicator() -> NodeRef {
     }
 }
 
-fn revision_digest(schedule: &DomainSchedule) -> [u8; 32] {
-    ExecutionRevision::from_schedule(schedule)
+fn revision_digest(schedule: &ScheduledDomain) -> [u8; 32] {
+    ExecutionRevision::from_scheduled(schedule)
         .assured("the deduplicating fixture schedules a complete revision")
         .source_digest
 }

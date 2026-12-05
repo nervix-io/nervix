@@ -22,8 +22,8 @@ Feature: Junction metrics
       TO SCHEMA notification;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_junction_metrics SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_junction_metrics;
-      CREATE RELAY routed SCHEMA notification BRANCHED BY by_junction_metrics;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_junction_metrics;
+      CREATE RELAY routed SCHEMA notification PARAMETRIZED BY by_junction_metrics;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT junction_metrics_ingress
       ON edge
@@ -33,18 +33,16 @@ Feature: Junction metrics
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO incoming
         INHERIT ALL
-        BRANCHED BY by_junction_metrics
+        PARAMETRIZED BY by_junction_metrics
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE JUNCTION junction_metrics_node
       FROM incoming
-      BRANCHED BY by_junction_metrics
+      PARAMETRIZED BY by_junction_metrics
       TO routed
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION routed_subscription TO routed;
       START;
       """
@@ -73,11 +71,11 @@ Feature: Junction metrics
       """
     And the last command output contains
       """
-      branch: by_junction_metrics
+      parametrized by: by_junction_metrics
       """
     And the last command output contains
       """
-      output 0: into=routed construction=present branch=NODE-WIDE flush=100ms max-batch-size=1MiB
+      output 0: into=routed construction=present parametrized_by=NODE-WIDE flush=100ms max-batch-size=1MiB
       """
     And the last command output contains
       """

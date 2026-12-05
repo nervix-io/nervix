@@ -1,4 +1,4 @@
-//! The one native ONNX session of a concrete branch's inferencer, and the model run every
+//! The one native ONNX session of a branch's inferencer, and the model run every
 //! inferencer makes for each admitted batch.
 //!
 //! Layer: data plane.
@@ -35,7 +35,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuClass, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorMapping,
     InferencerWorkingMemory,
@@ -48,14 +48,14 @@ use ort::{
 };
 
 use super::{
-    InferencerError, OnnxSessionOptions, RuntimeTensorSchema, SESSION_LOAD_RESERVATION_BYTES,
+    InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
     onnx_environment,
     stateful::{CarriedState, NativeGeneration},
 };
 use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
 
-/// The definition every concrete branch of one inferencer shares: its tensor ports, its execution
+/// The definition every branch of one inferencer shares: its tensor ports, its execution
 /// mode, the working memory its sessions keep, the Arrow schema of its public outputs, and the
 /// initial generation of its `STATE`.
 #[derive(Clone)]
@@ -208,7 +208,7 @@ struct BoundSession {
     state_outputs: Vec<usize>,
 }
 
-/// One concrete branch's model: its native session, loaded on the first admitted batch, and the
+/// One branch's model: its native session, loaded on the first admitted batch, and the
 /// tensors it carries when the inferencer declares `STATE`.
 ///
 /// The branch task owns both. A run moves the session into its admitted job and the job hands it
@@ -234,9 +234,9 @@ impl std::fmt::Debug for InferenceSession {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a message the model run refuses alone is a row outcome its routes' \
-                  message-error policies receive; the refusal is a fixed value-free projection, \
-                  because native diagnostics and the failures beneath them can carry tensor values"
+        reason = "a message the model run refuses alone is a row outcome its routes' error arms \
+                  receive; the refusal is a fixed value-free projection, because native \
+                  diagnostics and the failures beneath them can carry tensor values"
     )
 )]
 pub(in crate::runtime) enum MessageRefusal {
@@ -333,8 +333,11 @@ impl InferenceSession {
     ) -> error_stack::Result<(), InferencerError> {
         let path = path.to_path_buf();
         let definition = prepared.clone();
+        // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
+        // inferencer holds the session, which no transient budget can stand for, so the load takes
+        // only the admission token onto the bulk workers.
         let reservation = executor
-            .reserve(MemoryClass::Bulk, SESSION_LOAD_RESERVATION_BYTES)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(InferencerError::LoadExecution)?;
         let bound = executor
@@ -348,9 +351,9 @@ impl InferenceSession {
     }
 
     /// Run the model over every row of `mapped`, the admitted batch's `INPUTS` in arrival order,
-    /// on the node's extension workers. Rows run one at a time unless the tensors declare `BATCH`,
-    /// and a batch too large for one charge runs as several admitted jobs, each starting from the
-    /// state the previous jobs' accepted messages left. The carried state takes that state only
+    /// behind the node's data-path semaphore. Rows run one at a time unless the tensors declare
+    /// `BATCH`, and a batch too large for one charge runs as several admitted jobs, each starting
+    /// from the state the previous jobs' accepted messages left. The carried state takes that state only
     /// once every job's outputs are joined, so a message that fails, alone or because the outputs
     /// cannot be joined, leaves it where the preceding accepted message left it.
     pub(in crate::runtime) async fn run(
@@ -527,10 +530,10 @@ impl InferenceSession {
         chunks
     }
 
-    /// One admitted job over `chunk`, starting from the carried state `carried`. The branch keeps
-    /// its session while the job waits for a place; once admitted, the session moves into the job
-    /// and returns with its outcome. A job that panicked loses the session, and the next batch
-    /// loads it again.
+    /// One admitted job over `chunk`, starting from the carried state `carried`. The session moves
+    /// into the job and returns with its outcome; a job withdrawn before it runs hands the session
+    /// straight back, so the branch keeps it however long the job waits for a data-path permit. A
+    /// job that panicked loses the session, and the next batch loads it again.
     async fn run_chunk(
         &mut self,
         executor: &Executor,
@@ -544,38 +547,38 @@ impl InferenceSession {
             .reserve(MemoryClass::Relay, chunk.charge.max(1))
             .await
             .change_context(InferencerError::RunExecution)?;
-        let admitted = executor
-            .prepare_cpu(CpuClass::Extension, charge)
-            .await
-            .change_context(InferencerError::RunExecution)?;
-        let mut bound = self
+        let bound = self
             .bound
             .take()
             .ok_or_else(|| Report::new(InferencerError::SessionUnavailable))?;
         let definition = prepared.clone();
         let mapped = mapped.clone();
         let rows = chunk.rows.clone();
-        let (bound, outcome) = admitted
-            .run(move |_charge, cancellation| {
-                let outcome = match definition.mode {
-                    InferencerExecutionMode::PerMessage => bound.run_messages(
-                        &definition,
-                        carried.as_deref(),
-                        &mapped,
-                        &rows,
-                        limit,
-                        cancellation,
-                    ),
-                    InferencerExecutionMode::Batched => {
-                        bound.run_groups(&definition, &mapped, &rows, cancellation)
-                    }
-                };
-                (bound, outcome)
-            })
+        executor
+            .run_behind_carrying(
+                CpuSemaphore::DataPath,
+                charge,
+                bound,
+                &mut self.bound,
+                move |mut bound, _charge, cancellation| {
+                    let outcome = match definition.mode {
+                        InferencerExecutionMode::PerMessage => bound.run_messages(
+                            &definition,
+                            carried.as_deref(),
+                            &mapped,
+                            &rows,
+                            limit,
+                            cancellation,
+                        ),
+                        InferencerExecutionMode::Batched => {
+                            bound.run_groups(&definition, &mapped, &rows, cancellation)
+                        }
+                    };
+                    (bound, outcome)
+                },
+            )
             .await
-            .change_context(InferencerError::RunExecution)?;
-        self.bound = Some(bound);
-        Ok(outcome)
+            .change_context(InferencerError::RunExecution)
     }
 
     /// The public outputs of every accepted message, in arrival order, as one batch.

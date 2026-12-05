@@ -19,7 +19,7 @@ Feature: Runtime persistence
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -29,10 +29,9 @@ Feature: Runtime persistence
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -84,8 +83,8 @@ Feature: Runtime persistence
       CREATE IF NOT EXISTS PARAMETRIZER by_restart_tenant SCHEMA tenant_branch TTL 5m;
       CREATE IF NOT EXISTS SCHEMA sensor_branch ( sensor STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_restart_sensor SCHEMA sensor_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_restart_tenant;
-      CREATE RELAY sensor_readings SCHEMA reading BRANCHED BY by_restart_sensor;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_restart_tenant;
+      CREATE RELAY sensor_readings SCHEMA reading PARAMETRIZED BY by_restart_sensor;
       CREATE VHOST edge http-{{test_id}}-restart-readings.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -93,20 +92,18 @@ Feature: Runtime persistence
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        BRANCHED BY by_restart_tenant
+        PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR sensor_partition
         FROM readings
         FILTER WHERE input.value > 10
         TO sensor_readings
         INHERIT ALL
-        BRANCHED BY by_restart_sensor
+        PARAMETRIZED BY by_restart_sensor
         SET sensor = message.sensor
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the cluster is restarted
@@ -156,8 +153,8 @@ Feature: Runtime persistence
       CREATE IF NOT EXISTS PARAMETRIZER by_flushed_tenant SCHEMA tenant_branch TTL 5m;
       CREATE IF NOT EXISTS SCHEMA sensor_branch ( sensor STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_flushed_sensor SCHEMA sensor_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_flushed_tenant;
-      CREATE RELAY sensor_readings SCHEMA reading BRANCHED BY by_flushed_sensor;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_flushed_tenant;
+      CREATE RELAY sensor_readings SCHEMA reading PARAMETRIZED BY by_flushed_sensor;
       CREATE VHOST edge http-{{test_id}}-flushed-readings.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -165,20 +162,18 @@ Feature: Runtime persistence
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        BRANCHED BY by_flushed_tenant
+        PARAMETRIZED BY by_flushed_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR sensor_partition
         FROM readings
         FILTER WHERE input.value > 10
         TO sensor_readings
         INHERIT ALL
-        BRANCHED BY by_flushed_sensor
+        PARAMETRIZED BY by_flushed_sensor
         SET sensor = message.sensor
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the cluster is restarted from state its nodes moved into on-disk tables

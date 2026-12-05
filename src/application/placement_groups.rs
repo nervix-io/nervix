@@ -1,8 +1,8 @@
 //! Lookup of committed hard groups by their exact execution units.
 //!
 //! Layer: control plane.
-//! - **Owns.** Borrowed indices and assignment views of the disjoint groups in one schedule.
-//! - **Depends on.** Scheduled groups, node assignments and shared unit identities.
+//! - **Owns.** Borrowed indices of the disjoint groups in one schedule.
+//! - **Depends on.** Scheduled groups and shared unit identities.
 //! - **Must not know.** Placement policy, runtime tasks, transport or locks.
 
 #![cfg_attr(
@@ -11,57 +11,50 @@
 )]
 
 use ahash::{HashMap, HashSet};
-use meticulous::OptionExt as _;
-use nervix_models::{
-    ClusterNodeName, DomainSchedule, NodeUnitRef, PlacementGroupSchedule, ScheduledNodes,
-};
+use nervix_models::{NodeUnitRef, PlacementGroup, ScheduledDomain};
 
-/// Assignment mutation can update node units and only the already matched group's primary.
-pub(in crate::application) struct PlacementGroupAssignments<'a> {
-    nodes: &'a mut ScheduledNodes,
-    group: Option<&'a mut PlacementGroupSchedule>,
+/// The cluster nodes a domain's hard groups run on.
+pub(in crate::application) struct PlacementGroupHosts<'a> {
+    scheduled: Option<&'a ScheduledDomain>,
+    groups: PlacementGroupIndex<'a>,
 }
 
-impl<'a> PlacementGroupAssignments<'a> {
-    pub fn new(schedule: &'a mut DomainSchedule, index: Option<usize>) -> Self {
-        let group = match index {
-            Some(index) => Some(
-                schedule
-                    .placement_groups
-                    .get_mut(index)
-                    .verified("the group index was resolved in this schedule"),
-            ),
-            None => None,
+impl<'a> PlacementGroupHosts<'a> {
+    pub fn of(scheduled: Option<&'a ScheduledDomain>) -> Self {
+        let groups = match scheduled {
+            Some(scheduled) => scheduled.schedule.placement_groups.as_slice(),
+            None => &[],
         };
         Self {
-            nodes: &mut schedule.nodes,
-            group,
+            scheduled,
+            groups: PlacementGroupIndex::new(groups),
         }
     }
 
-    pub fn nodes(&self) -> &ScheduledNodes {
-        self.nodes
-    }
-
-    pub fn nodes_mut(&mut self) -> &mut ScheduledNodes {
-        self.nodes
-    }
-
-    pub fn place_primary(&mut self, primary: ClusterNodeName) {
-        if let Some(group) = self.group.as_mut() {
-            group.primary_node = Some(primary);
+    /// How a description names the node the group of exactly `members` runs on.
+    pub fn host_of(&self, members: &[NodeUnitRef]) -> &'a str {
+        let Some(scheduled) = self.scheduled else {
+            return "(unassigned)";
+        };
+        let host = self
+            .groups
+            .find(members)
+            .and_then(|group| scheduled.placement.group_primary(group));
+        match host {
+            Some(host) => host.as_str(),
+            None => "(unassigned)",
         }
     }
 }
 
 pub(in crate::application) struct PlacementGroupIndex<'a> {
-    groups: &'a [PlacementGroupSchedule],
+    groups: &'a [PlacementGroup],
     by_member: HashMap<&'a NodeUnitRef, usize>,
     empty: Option<usize>,
 }
 
 impl<'a> PlacementGroupIndex<'a> {
-    pub fn new(groups: &'a [PlacementGroupSchedule]) -> Self {
+    pub fn new(groups: &'a [PlacementGroup]) -> Self {
         Self {
             groups,
             by_member: groups
@@ -85,7 +78,7 @@ impl<'a> PlacementGroupIndex<'a> {
         .then_some(index)
     }
 
-    pub fn find(&self, members: &[NodeUnitRef]) -> Option<&'a PlacementGroupSchedule> {
+    pub fn find(&self, members: &[NodeUnitRef]) -> Option<&'a PlacementGroup> {
         self.index_of(members).map(|index| &self.groups[index])
     }
 }
@@ -109,9 +102,8 @@ mod tests {
 
     #[test]
     fn finds_the_exact_group_in_any_member_order_without_selecting_siblings() {
-        let groups = [0, 1].map(|partition| PlacementGroupSchedule {
+        let groups = [0, 1].map(|partition| PlacementGroup {
             members: vec![member("incoming", partition), member("outgoing", partition)],
-            primary_node: None,
         });
         let index = PlacementGroupIndex::new(&groups);
         assert_eq!(index.index_of(&groups[0].members), Some(0));

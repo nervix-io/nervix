@@ -1,10 +1,10 @@
-//! A bounded RabbitMQ publisher confirmation window and its returned-message attribution.
+//! Attribution of RabbitMQ returns across a group of broker replies.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The driver futures of one window, their individual deadlines, and attribution of
-//!   every return before any positive mandatory answer is reported delivered.
-//! - **Depends on.** The publisher's messages/outcomes, the connector's confirmation settings,
-//!   primitive timers, and the opaque Lapin confirmation contract.
+//! - **Owns.** Attribution of every return before any positive mandatory answer is reported
+//!   delivered.
+//! - **Depends on.** The shared confirmation window, the publisher's messages, outcomes and write
+//!   failures, and the Lapin confirmation contract.
 //! - **Must not know.** Graph state, retry scheduling, another window, or the driver's locks.
 
 #![cfg_attr(
@@ -17,22 +17,13 @@ use std::{
     future::Future,
 };
 
-use error_stack::Report;
-use futures_util::FutureExt as _;
-use lapin::{Confirmation, message::BasicReturnMessage, types::ShortString};
+use lapin::{Confirmation, message::BasicReturnMessage};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    AckConfirmation, EmitterRecordId, EmitterWriteError, EmitterWriteResult, PerRecordOutcome,
+    ConfirmationGroupEnd, ConfirmationWindow, EmitterRecordId, EmitterWriteResult, PerRecordOutcome,
 };
-use nervix_models::ConnectorKind;
-use nervix_primitives::{
-    task::unconstrained,
-    time::{Instant, timeout_at},
-};
-use nervix_recovery::Discarded as _;
-use thiserror::Error;
 
-use super::{AnsweredMessage, ConfirmedStop, RABBITMQ, RabbitMqChannel, RabbitMqMessage};
+use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqMessage, RabbitMqWriteError};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 #[cfg_attr(
@@ -48,27 +39,6 @@ mod tests;
 )]
 mod shuttle_tests;
 
-struct PendingConfirmation<A> {
-    message: RabbitMqMessage,
-    deadline: Instant,
-    confirmation: A,
-}
-
-pub(super) struct RabbitMqConfirmationWindow<A> {
-    settings: AckConfirmation,
-    pending: VecDeque<PendingConfirmation<A>>,
-    answered: Vec<AnsweredMessage>,
-}
-
-enum WindowEnd {
-    Answered(Vec<AnsweredMessage>),
-    TimedOut(Vec<AnsweredMessage>),
-    ChannelLost {
-        source: lapin::Error,
-        answered: Vec<AnsweredMessage>,
-    },
-}
-
 /// Whether every positive mandatory answer has a decidable per-record outcome.
 pub(super) enum PositiveAnswerAttribution {
     Decided,
@@ -79,162 +49,42 @@ impl PositiveAnswerAttribution {
     pub(super) fn require_decided(self) -> EmitterWriteResult<()> {
         match self {
             Self::Decided => Ok(()),
-            Self::Incomplete => Err(RabbitMqConfirmationError::IncompleteAttribution.report()),
+            Self::Incomplete => Err(RabbitMqWriteError::IncompleteAttribution.report()),
         }
     }
 }
 
-impl<A> RabbitMqConfirmationWindow<A>
-where
-    A: Future<Output = lapin::Result<Confirmation>> + Unpin,
-{
-    pub(super) fn new(settings: AckConfirmation) -> Self {
-        Self {
-            settings,
-            pending: VecDeque::new(),
-            answered: Vec::new(),
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    pub(super) fn is_full(&self) -> bool {
-        self.pending.len() == self.settings.max_in_flight.get()
-    }
-
-    pub(super) fn push(&mut self, message: RabbitMqMessage, deadline: Instant, confirmation: A) {
-        assert!(
-            !self.is_full(),
-            "the publisher settles a full window before handing over another message"
-        );
-        self.pending.push_back(PendingConfirmation {
-            message,
-            deadline,
-            confirmation,
-        });
-    }
-
-    pub(super) fn channel_lost(self, source: lapin::Error) -> ConfirmedStop {
-        ConfirmedStop::ChannelLost {
-            observed: source,
-            answered: self.into_answered(),
-        }
-    }
-
-    /// Polls every remaining future once without waiting. The driver's budget must not hide an
-    /// answer already available when a failure ends this window.
-    pub(super) fn into_answered(mut self) -> Vec<AnsweredMessage> {
-        for PendingConfirmation {
-            message,
-            confirmation,
-            ..
-        } in self.pending
-        {
-            let answer = match unconstrained(confirmation).now_or_never() {
-                Some(result) => match result {
-                    Ok(answer) => Some(answer),
-                    failed @ Err(_) => {
-                        failed.discarded(
-                            "the write reports the failure that ends its window; this record's \
-                             outcome remains unknown for retry",
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
-            self.answered.push(AnsweredMessage { message, answer });
-        }
-        self.answered
-    }
-
-    async fn read(mut self) -> WindowEnd {
-        while let Some(PendingConfirmation {
-            message,
-            deadline,
-            mut confirmation,
-        }) = self.pending.pop_front()
-        {
-            nervix_primitives::task::consume_budget().await;
-            let result = timeout_at(deadline, &mut confirmation).await;
-            match result {
-                Ok(Ok(answer)) => self.answered.push(AnsweredMessage {
-                    message,
-                    answer: Some(answer),
-                }),
-                Ok(Err(source)) => {
-                    self.answered.push(AnsweredMessage {
-                        message,
-                        answer: None,
-                    });
-                    return WindowEnd::ChannelLost {
-                        source,
-                        answered: self.into_answered(),
-                    };
-                }
-                Err(_) => {
-                    self.pending.push_front(PendingConfirmation {
-                        message,
-                        deadline,
-                        confirmation,
-                    });
-                    return WindowEnd::TimedOut(self.into_answered());
-                }
-            }
-        }
-        WindowEnd::Answered(self.answered)
-    }
-
-    /// An individual confirm cannot prove the absence of a return: another future can carry it.
-    /// Complete the bounded set before attributing its returns and refilling the window.
-    pub(super) async fn settle(
-        self,
+impl RabbitMqChannel {
+    /// A positive mandatory confirm can be attributed only after reading the whole group.
+    /// An interruption still settles returns and safe answers the driver already supplied.
+    pub(super) async fn settle_confirmation_group<A>(
+        window: &mut ConfirmationWindow<A, RabbitMqMessage, ()>,
         exchange: &str,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
-    ) -> Result<(), ConfirmedStop> {
-        let timeout = self.settings.timeout;
-        match self.read().await {
-            WindowEnd::Answered(answered) => {
-                let attribution = RabbitMqChannel::settle_answered(exchange, &answered, outcome)
+    ) -> Result<(), ConfirmedStop>
+    where
+        A: Future<Output = lapin::Result<Confirmation>> + Unpin,
+    {
+        let group = window.read_group().await;
+        match group.end {
+            ConfirmationGroupEnd::Answered => {
+                let attribution = Self::settle_answered(exchange, &group.replies, outcome)
                     .map_err(ConfirmedStop::Failed)?;
                 attribution.require_decided().map_err(ConfirmedStop::Failed)
             }
-            WindowEnd::TimedOut(answered) => {
-                RabbitMqChannel::settle_answered(exchange, &answered, outcome)
+            ConfirmationGroupEnd::TimedOut(error) => {
+                Self::settle_answered(exchange, &group.replies, outcome)
                     .map_err(ConfirmedStop::Failed)?;
-                Err(ConfirmedStop::Failed(
-                    RabbitMqChannel::confirm_timeout_error(timeout),
-                ))
+                Err(ConfirmedStop::Failed(Self::confirmation_window_error(
+                    error,
+                )))
             }
-            WindowEnd::ChannelLost { source, answered } => Err(ConfirmedStop::ChannelLost {
-                observed: source,
-                answered,
+            ConfirmationGroupEnd::AnswerFailed(observed) => Err(ConfirmedStop::ChannelLost {
+                observed,
+                answered: group.replies,
             }),
         }
     }
-}
-
-#[derive(Debug, Error)]
-enum RabbitMqConfirmationError {
-    #[error(
-        "{connector} returned a message this window did not publish, with reply code {reply_code}: \
-         {reply_text}", connector = ConnectorKind::RabbitMq
-    )]
-    UnattributedReturn {
-        reply_code: u16,
-        reply_text: ShortString,
-    },
-    #[error("{connector} publisher confirm returned nack", connector = ConnectorKind::RabbitMq)]
-    Nack,
-    #[error("{connector} publisher confirms were not enabled", connector = ConnectorKind::RabbitMq)]
-    NotRequested,
-    #[error(
-        "{connector} confirmation window ended before mandatory returns could be fully attributed",
-        connector = ConnectorKind::RabbitMq
-    )]
-    IncompleteAttribution,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -256,11 +106,10 @@ impl ReturnedRecord<'_> {
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) -> EmitterWriteResult<PositiveAnswerAttribution> {
         if let Some(returned) = self.returned {
-            outcome.reject(
-                self.message
-                    .record
-                    .rejected(RabbitMqChannel::returned_message_reason(returned)),
-            );
+            outcome.reject(self.message.record.rejected(
+                RabbitMqChannel::returned_message_reason(returned),
+                super::reply_code(returned.reply_code),
+            ));
             return Ok(PositiveAnswerAttribution::Decided);
         }
         match self.answer {
@@ -274,31 +123,10 @@ impl ReturnedRecord<'_> {
                     Ok(PositiveAnswerAttribution::Incomplete)
                 }
             }
-            Some(Confirmation::Nack(_)) => Err(RabbitMqConfirmationError::Nack.report()),
-            Some(Confirmation::NotRequested) => {
-                Err(RabbitMqConfirmationError::NotRequested.report())
-            }
+            Some(Confirmation::Nack(_)) => Err(RabbitMqWriteError::Nack.report()),
+            Some(Confirmation::NotRequested) => Err(RabbitMqWriteError::NotRequested.report()),
             None => Ok(PositiveAnswerAttribution::Decided),
         }
-    }
-}
-
-impl RabbitMqConfirmationError {
-    fn report(self) -> Report<EmitterWriteError> {
-        let message = self.to_string();
-        Report::new(self)
-            .change_context(EmitterWriteError::Publish {
-                connector: RABBITMQ,
-            })
-            .attach_printable(message)
-    }
-
-    fn unattributed(returned: &BasicReturnMessage) -> Report<EmitterWriteError> {
-        Self::UnattributedReturn {
-            reply_code: returned.reply_code,
-            reply_text: returned.reply_text.clone(),
-        }
-        .report()
     }
 }
 
@@ -313,7 +141,7 @@ impl RabbitMqChannel {
         let mut records: Vec<_> = answered
             .iter()
             .map(|entry| ReturnedRecord {
-                message: &entry.message,
+                message: &entry.record,
                 answer: &entry.answer,
                 returned: None,
             })
@@ -338,14 +166,14 @@ impl RabbitMqChannel {
                 continue;
             };
             if returned.delivery.exchange.as_str() != exchange {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             }
             let key = ReturnKey {
                 routing_key: returned.delivery.routing_key.as_str(),
                 body: &returned.delivery.data,
             };
             let Some(bucket) = candidates.get_mut(&key) else {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             };
             // Only identical routing keys and bodies share this bucket. The remaining exact
             // properties comparison is bounded by the configured confirmation window's members.
@@ -353,7 +181,7 @@ impl RabbitMqChannel {
                 .iter()
                 .position(|target| target.message.is_returned_by(exchange, returned))
             else {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             };
             let target = bucket.remove(index).verified(
                 "the matching index came from this same bucket, with no intervening mutation",

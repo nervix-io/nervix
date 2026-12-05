@@ -1,7 +1,9 @@
 //! Outbound peer target registration and exact retirement.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint selection, topology admission and retirement of target-owned pool slots.
+//! - **Owns.** Endpoint selection, the target of every peer the transport dials, the nodes whose
+//!   target is kept although membership does not hold them live, and retirement of target-owned pool
+//!   slots.
 //! - **Depends on.** The transport owner, vocabulary identities and primitive publications.
 //! - **Must not know.** Runtime graphs, scheduling or connector behavior.
 
@@ -12,8 +14,6 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
-
-use nervix_recovery::Reported as _;
 
 use super::*;
 use crate::Transport;
@@ -69,36 +69,72 @@ impl TransportState {
     pub(crate) fn local_receive_bounds(&self) -> nervix_models::PeerReceiveBounds {
         self.peer_receive.bounds()
     }
+    /// Makes `endpoints` the peers this node dials: every one of them, however many there are,
+    /// because every member must reach every other member.
     pub(crate) fn replace_outbound_targets(
         &self,
         endpoints: &BTreeMap<ClusterNodeName, NodeEndpoint>,
     ) {
-        let accepted = endpoints
-            .iter()
-            .take(self.options.max_peers)
-            .map(|(node, endpoint)| (node.clone(), endpoint.clone()))
-            .collect::<BTreeMap<_, _>>();
-
         // Retire in node order, not map order, so the cancellations a replacement causes happen in
         // the same sequence in every process.
-        let removed = self
-            .targets
-            .load()
-            .iter()
-            .filter(|entry| accepted.get(entry.0) != Some(&entry.1.endpoint))
-            .map(|entry| entry.0.clone())
-            .collect::<BTreeSet<_>>();
+        let kept = self.kept_targets.load();
+        let mut removed = BTreeSet::new();
+        for (node, target) in self.targets.load().iter() {
+            let stays = match endpoints.get(node) {
+                Some(endpoint) => *endpoint == target.endpoint,
+                None => kept.contains(node),
+            };
+            if !stays {
+                removed.insert(node.clone());
+            }
+        }
         for node in removed {
             self.remove_target(&node);
         }
 
-        for (node, endpoint) in accepted {
-            if let Ok(outbound) = self
-                .install_outbound_target(node, endpoint, OutboundDial::Advertised)
-                .inspect_err(|error| Err::<(), _>(error).reported("replace outbound peer target"))
+        for (node, endpoint) in endpoints {
+            let outbound = self.install_outbound_target(
+                node.clone(),
+                endpoint.clone(),
+                OutboundDial::Advertised,
+            );
+            self.ensure_preconnected_slots(&outbound);
+        }
+    }
+
+    /// Makes `kept` the nodes whose target stays although membership does not hold them live. Each
+    /// keeps the target it has, with its connections, and gets one at its endpoint only when it has
+    /// none. A node that is kept no longer is dialled at once where it is not connected: something
+    /// found it, or it is about to be retired.
+    pub(crate) fn keep_outbound_targets(&self, kept: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
+        let preceding = self.kept_targets.load_full();
+        self.kept_targets
+            .store(StdArc::new(kept.keys().cloned().collect()));
+        for (node, endpoint) in kept {
+            self.restore_outbound_target(node.clone(), endpoint.clone());
+        }
+        let targets = self.targets.load();
+        for node in preceding.iter() {
+            if !kept.contains_key(node)
+                && let Some(target) = targets.get(node)
             {
-                self.ensure_preconnected_slots(&outbound);
+                target.redial();
             }
+        }
+    }
+
+    /// Retires the target of every node `live_nodes` does not hold, unless it is kept.
+    pub(crate) fn retire_departed_connections(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
+        self.retire_departed_relay_owners(live_nodes);
+        let kept = self.kept_targets.load();
+        let mut departed = BTreeSet::new();
+        for (node, _) in self.targets.load().iter() {
+            if !live_nodes.contains(node) && !kept.contains(node) {
+                departed.insert(node.clone());
+            }
+        }
+        for node in departed {
+            self.remove_target(&node);
         }
     }
 
@@ -106,10 +142,44 @@ impl TransportState {
         &self,
         node_id: ClusterNodeName,
         endpoint: NodeEndpoint,
-    ) -> Result<(), Report<TransportError>> {
-        let outbound = self.install_outbound_target(node_id, endpoint, OutboundDial::Advertised)?;
+    ) {
+        let kept = self.kept_targets.load().contains(&node_id);
+        let outbound = self.install_outbound_target(node_id, endpoint, OutboundDial::Advertised);
         self.ensure_preconnected_slots(&outbound);
-        Ok(())
+        if kept {
+            // The node is heard from again, so a delay its silence stretched is not waited out.
+            outbound.redial();
+        }
+    }
+
+    /// Make `endpoint` the endpoint `node_id` is reached at only when the node has none, and
+    /// return the endpoint it is reached at afterwards. A registered endpoint, whichever it is,
+    /// keeps its slots and connections, so a probe of an address one of the node's earlier runs
+    /// advertised never moves the node away from where it runs now.
+    pub(crate) fn restore_outbound_target(
+        &self,
+        node_id: ClusterNodeName,
+        endpoint: NodeEndpoint,
+    ) -> NodeEndpoint {
+        loop {
+            let current = self.targets.load_full();
+            if let Some(registered) = current.get(&node_id) {
+                return registered.endpoint.clone();
+            }
+            let outbound = Arc::new(OutboundTarget::new(
+                &node_id,
+                endpoint.clone(),
+                OutboundDial::Advertised,
+            ));
+            let mut next = (*current).clone();
+            next.insert(node_id.clone(), outbound.clone());
+            let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
+            if StdArc::ptr_eq(&current, &observed) {
+                self.connection_changed.notify_waiters();
+                self.ensure_preconnected_slots(&outbound);
+                return endpoint;
+            }
+        }
     }
 
     /// Install the address a bootstrap exchange authenticated as `node_id`. An endpoint the node
@@ -119,13 +189,13 @@ impl TransportState {
         &self,
         node_id: ClusterNodeName,
         target: PeerTarget,
-    ) -> Result<Arc<OutboundTarget>, Report<TransportError>> {
+    ) -> Arc<OutboundTarget> {
         let endpoint = target.endpoint();
         let current = self.targets.load().get(&node_id).cloned();
         if let Some(current) = current
             && current.endpoint == endpoint
         {
-            return Ok(current);
+            return current;
         }
         self.install_outbound_target(node_id, endpoint, OutboundDial::Authenticated(target.addr))
     }
@@ -139,18 +209,15 @@ impl TransportState {
         node_id: ClusterNodeName,
         endpoint: NodeEndpoint,
         dial: OutboundDial,
-    ) -> Result<Arc<OutboundTarget>, Report<TransportError>> {
+    ) -> Arc<OutboundTarget> {
         loop {
             let current = self.targets.load_full();
             let registered = current.get(&node_id);
-            if registered.is_none() && current.len() >= self.options.max_peers {
-                return Err(Report::new(TransportError::PoolExhausted));
-            }
             let outbound = if let Some(registered) = registered
                 && registered.endpoint == endpoint
             {
                 if registered.dial == dial {
-                    return Ok(registered.clone());
+                    return registered.clone();
                 }
                 Arc::new(registered.with_dial(dial))
             } else {
@@ -164,7 +231,7 @@ impl TransportState {
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
                 self.connection_changed.notify_waiters();
-                return Ok(outbound);
+                return outbound;
             }
         }
     }
@@ -222,3 +289,7 @@ impl TransportState {
 #[cfg(test)]
 #[path = "target_order_tests.rs"]
 mod target_order_tests;
+
+#[cfg(test)]
+#[path = "target_table_tests.rs"]
+mod target_table_tests;

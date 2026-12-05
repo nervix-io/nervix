@@ -1,7 +1,7 @@
 Feature: Schema type strictness
-  Scenario Outline: Branching values must exactly match branch schema field types
+  Scenario Outline: Parametrization values must exactly match branch schema field types
     Given a <cluster_size> node nervix cluster is started
-    When these Plexus commands fail with "branch SET compile failed: SET field 'tenant' has expression type Utf8, expected declared output type UInt32"
+    When these Plexus commands fail with "parametrization compile failed"
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING );
@@ -9,18 +9,21 @@ Feature: Schema type strictness
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch ( tenant U32 );
       CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
         FROM kafka_main TOPIC 'notifications' OFFSET BY CONSUMER GROUP 'strict_types' START AT LATEST MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
+      """
+    Then the last command error contains
+      """
+      SET field 'tenant' has expression type Utf8, expected declared output type UInt32
       """
 
     Examples:
@@ -71,9 +74,9 @@ Feature: Schema type strictness
       CREATE SCHEMA projected_event (
         id STRING
       );
-      CREATE RELAY inbound_events SCHEMA inbound_event UNBRANCHED;
-      CREATE RELAY unknown_set_events SCHEMA projected_event UNBRANCHED;
-      CREATE RELAY valid_projected_events SCHEMA projected_event UNBRANCHED;
+      CREATE RELAY inbound_events SCHEMA inbound_event UNPARAMETRIZED;
+      CREATE RELAY unknown_set_events SCHEMA projected_event UNPARAMETRIZED;
+      CREATE RELAY valid_projected_events SCHEMA projected_event UNPARAMETRIZED;
       """
     When these Plexus commands fail with "SET targets unknown output field 'extra'"
       """
@@ -81,11 +84,10 @@ Feature: Schema type strictness
         FROM inbound_events
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO unknown_set_events
           SET extra = "x"
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -93,11 +95,10 @@ Feature: Schema type strictness
         FROM inbound_events
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO valid_projected_events
           SET id = input.id
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -122,9 +123,9 @@ Feature: Schema type strictness
         id STRING,
         memo STRING
       );
-      CREATE RELAY nullable_inbound_events SCHEMA nullable_inbound_event UNBRANCHED;
-      CREATE RELAY nullable_projected_events SCHEMA nullable_projected_event UNBRANCHED;
-      CREATE RELAY required_projected_events SCHEMA required_projected_event UNBRANCHED;
+      CREATE RELAY nullable_inbound_events SCHEMA nullable_inbound_event UNPARAMETRIZED;
+      CREATE RELAY nullable_projected_events SCHEMA nullable_projected_event UNPARAMETRIZED;
+      CREATE RELAY required_projected_events SCHEMA required_projected_event UNPARAMETRIZED;
       """
     When these Plexus commands fail with "SET field 'memo' may be null but the output field is required"
       """
@@ -132,12 +133,11 @@ Feature: Schema type strictness
         FROM nullable_inbound_events
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO required_projected_events
           SET id = input.id,
               memo = NULL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -145,12 +145,11 @@ Feature: Schema type strictness
         FROM nullable_inbound_events
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO nullable_projected_events
           SET id = input.id,
               memo = NULL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -65,10 +65,10 @@ restore_seed_guest_state() {
 restore_guest_checkpoints_committed() {
     local output="$1"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSON;' >"${output%.json}.txt" 2>&1 \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' >"${output%.json}.txt" 2>&1 \
         || return 1
-    # The answer is the JSON document after the administration container's own progress lines.
-    sed -n '/^{/,$p' "${output%.json}.txt" >"${output}"
+    sed -n '/^{.*}$/p' "${output%.json}.txt" \
+        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     # One page must list every branch entry, so a continuation means entries were left unread.
     jq -e --argjson branches "${#restore_branches[@]}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" '
         [.units[].wasm.branches[].checkpoint | select(. != null)] as $checkpoints
@@ -94,7 +94,7 @@ restore_sampler_start() {
     : >"${restore_sampler_dir}/samples.txt"
     chmod 0666 "${restore_sampler_dir}/samples.txt"
     restore_sampler_name="${project_name}-restore-sampler"
-    local series='^(nervix_restore_[a-z_]+|nervix_execution_jobs_(running|pending)[{]class="filesystem_storage"[}]|nervix_execution_memory_reserved_bytes[{]class="(bulk|restore_metadata)"[}]|nervix_jemalloc_resident_bytes) '
+    local series='^(nervix_restore_[a-z_]+|nervix_execution_memory_reserved_bytes[{]class="(bulk|restore_metadata)"[}]|nervix_jemalloc_resident_bytes) '
     compose run --detach --no-deps --name "${restore_sampler_name}" \
         -v "${restore_sampler_dir}:/samples" probe sh -c "
             ordinal=0

@@ -15,9 +15,7 @@ use std::ops::Range;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuClass, MemoryClass, Reservation, StorageClass,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuClass, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact};
@@ -60,36 +58,32 @@ impl StagedArtifact {
             .change_context(SnapshotStagingError::Admission)?;
         let mapped_executor = executor.clone();
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                memory,
-                move |memory, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    let (file, path) = self.file.into_parts();
-                    path.close()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    // SAFETY: close successfully removed the private temporary file's name. The only remaining
-                    // file handle is owned here, never cloned or handed to a writer, and is dropped
-                    // after creating this read-only mapping. Its bytes and length cannot change.
-                    let bytes = unsafe { memmap2::Mmap::map(&file) }
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    Ok::<_, Report<SnapshotStagingError>>(MappedArtifact {
-                        inner: Arc::new(MappedArtifactData {
-                            bytes,
-                            executor: mapped_executor,
-                            _memory: memory,
-                            _disk: self._reservation,
-                        }),
-                    })
-                },
-            )
+            .run_blocking(memory, move |memory, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let (file, path) = self.file.into_parts();
+                path.close()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                // SAFETY: close successfully removed the private temporary file's name. The only remaining
+                // file handle is owned here, never cloned or handed to a writer, and is dropped
+                // after creating this read-only mapping. Its bytes and length cannot change.
+                let bytes = unsafe { memmap2::Mmap::map(&file) }
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                Ok::<_, Report<SnapshotStagingError>>(MappedArtifact {
+                    inner: Arc::new(MappedArtifactData {
+                        bytes,
+                        executor: mapped_executor,
+                        _memory: memory,
+                        _disk: self._reservation,
+                    }),
+                })
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?
     }
@@ -168,7 +162,7 @@ impl MappedArtifact {
 mod tests {
     use std::time::Duration;
 
-    use nervix_execution::{ExecutionConfig, Executor};
+    use nervix_execution::{ADMISSION_TOKEN_BYTES, ExecutionConfig, Executor};
 
     use super::*;
     use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
@@ -254,7 +248,7 @@ mod tests {
             expected
         );
         let working = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("inspection is admitted");
         let bytes = view
             .inspect(working, |bytes, _working, cancellation| {
@@ -348,7 +342,7 @@ mod tests {
             .await
             .assured("the immutable view is admitted");
         let working = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("inspection is admitted");
         let (started, ready) = nervix_primitives::sync::oneshot::channel();
         let (finished, done) = nervix_primitives::sync::oneshot::channel();

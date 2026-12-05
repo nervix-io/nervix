@@ -18,7 +18,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-dns-{{test_id}}'
@@ -28,9 +28,8 @@ Feature: Iceberg emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_dns_addr}}',
@@ -46,7 +45,6 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'dns_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/dns_notifications_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -85,7 +83,7 @@ Feature: Iceberg emission
         action STRING
       );
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE GCS CLIENT gcs_main
         CONFIG {
@@ -100,7 +98,6 @@ Feature: Iceberg emission
         };
 
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO gcs_main TABLE 'gcs_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 'gs://nervix-iceberg/tables/gcs_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       SHOW CREATE EMITTER iceberg_notifications;
@@ -115,13 +112,13 @@ Feature: Iceberg emission
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: An Iceberg GCS client whose no_auth is false signs its object requests
+  Scenario Outline: An Iceberg GCS client signs its object requests and reports rejected credentials
     Given HTTP receiver "gcs_catalog" is running
     And HTTP receiver "gcs_objects" is running
     And HTTP receiver "gcs_catalog" answers requests for "/v1/config" with 'respond 200; header Content-Type: application/json; body {"defaults":{},"overrides":{}}'
     And HTTP receiver "gcs_catalog" answers requests for "/v1/namespaces/{{domain}}/tables/events" with 'respond 200; header Content-Type: application/json; body {"metadata-location":"gs://nervix-gcs/tables/events/metadata/00000-6f0a3c0e-0d5b-4f0e-9a43-3a1c2b4d5e6f.metadata.json","metadata":{"format-version":2,"table-uuid":"6f0a3c0e-0d5b-4f0e-9a43-3a1c2b4d5e6f","location":"gs://nervix-gcs/tables/events","last-sequence-number":0,"last-updated-ms":1767225600000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"user_id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]},"config":{}}'
     And HTTP receiver "gcs_catalog" answers unscripted requests with "respond 503"
-    And HTTP receiver "gcs_objects" answers unscripted requests with 'respond 200; header Content-Type: application/json; body {"name":"object","bucket":"nervix-gcs","size":"0"}'
+    And HTTP receiver "gcs_objects" answers unscripted requests with "respond 401"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -132,14 +129,14 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-gcs-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notification_input
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE GCS CLIENT gcs_main CONFIG {
         'service_path' = '{{http_receiver.gcs_objects}}',
         'token' = 'fixture-token',
@@ -154,7 +151,7 @@ Feature: Iceberg emission
         CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
         VALUES { 'user_id' = input.user_id }
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
@@ -167,6 +164,14 @@ Feature: Iceberg emission
       """
     Then HTTP receiver "gcs_objects" eventually receives at least 1 request
     And HTTP receiver "gcs_objects" request 1 has header "authorization" with value "Bearer fixture-token"
+    And within "20s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
+      """
+      misconfigured: failed to commit Iceberg staged batches
+      """
+    And the last command output contains
+      """
+      status: 401
+      """
 
     Examples:
       | cluster_size |
@@ -209,8 +214,8 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -222,9 +227,8 @@ Feature: Iceberg emission
       TIMESTAMP NOW
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
       CONFIG {
@@ -252,7 +256,7 @@ Feature: Iceberg emission
           ELSE 'physical'
         END
       } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           error_operation = error.operation,
           source_user_id = input.user_id
@@ -305,7 +309,7 @@ Feature: Iceberg emission
         action STRING
       );
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE AZURE_BLOB CLIENT azure_main
         CONFIG {
@@ -320,7 +324,6 @@ Feature: Iceberg emission
         };
 
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO azure_main TABLE 'azure_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 'wasb://nervix-iceberg@input.input.input.input.net/tables/azure_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       SHOW CREATE EMITTER iceberg_notifications;
@@ -368,7 +371,7 @@ Feature: Iceberg emission
         ENCODE created_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -379,10 +382,9 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
         CONFIG {
@@ -398,7 +400,6 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action, 'created_at' = input.created_at } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -452,7 +453,7 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-batch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -462,9 +463,8 @@ Feature: Iceberg emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
       CONFIG {
@@ -481,7 +481,6 @@ Feature: Iceberg emission
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'batched_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/batched_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -528,14 +527,13 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -556,7 +554,6 @@ Feature: Iceberg emission
         VALUES { 'user_id' = input.user_id, 'action' = input.action }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -602,15 +599,14 @@ Feature: Iceberg emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA emitter_error (error_code STRING, error_operation STRING, source_user_id I64);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -631,7 +627,7 @@ Feature: Iceberg emission
         VALUES { 'user_id' = input.user_id, 'action' = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 3KiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO emitter_errors
+        ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
               error_operation = error.operation,
               source_user_id = input.user_id
@@ -674,14 +670,13 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -702,7 +697,6 @@ Feature: Iceberg emission
         VALUES { 'user_id' = input.user_id, 'action' = input.action }
         <batch>
         FLUSH EACH 20s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -771,7 +765,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, observed <nested_type>);
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-nested-{{test_id}}'
@@ -779,9 +773,8 @@ Feature: Iceberg emission
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_nested_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
-      TO notifications INHERIT ALL UNBRANCHED
+      TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -797,7 +790,6 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'nested_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/nested_notifications_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'observed' = input.observed } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -837,7 +829,7 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-provisioning-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -847,9 +839,8 @@ Feature: Iceberg emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
       CONFIG {
@@ -866,7 +857,6 @@ Feature: Iceberg emission
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'pending_{{test_id}}' NAMESPACE 'Pending_{{test_id}}.Events' LOCATION 's3://nervix-iceberg/tables/pending_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -876,12 +866,12 @@ Feature: Iceberg emission
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: ICEBERG namespace 'Pending_{{test_id}}.Events' does not exist
+      misconfigured: namespace 'Pending_{{test_id}}.Events' does not exist
       """
     When the operator provisions Iceberg namespace "Pending_{{test_id}}.Events"
     Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: ICEBERG table 'pending_{{test_id}}' does not exist in namespace 'Pending_{{test_id}}.Events'
+      misconfigured: table 'Pending_{{test_id}}.Events.pending_{{test_id}}' does not exist
       """
     When the operator provisions Iceberg table "pending_{{test_id}}" in namespace "Pending_{{test_id}}.Events" at "s3://nervix-iceberg/tables/pending_{{test_id}}" with columns
       """
@@ -924,7 +914,7 @@ Feature: Iceberg emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (user_id STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -939,11 +929,14 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'incompatible_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/incompatible_notifications_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      misconfigured: table '{{domain}}.incompatible_notifications_{{test_id}}' cannot be used as configured
+      """
+    And the last command output contains
       """
       mapped column 'user_id' has Iceberg type string, but the table requires long
       """
@@ -974,7 +967,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING, attempts U16, readings <readings_type>);
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-by-name-{{test_id}}'
@@ -982,9 +975,8 @@ Feature: Iceberg emission
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_by_name_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
-      TO notifications INHERIT ALL UNBRANCHED
+      TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -1002,7 +994,6 @@ Feature: Iceberg emission
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
       VALUES { 'readings' = input.readings, 'action' = input.action, 'attempts' = input.attempts, 'user_id' = input.user_id }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -1035,7 +1026,7 @@ Feature: Iceberg emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (user_id <user_id_type>, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -1052,7 +1043,6 @@ Feature: Iceberg emission
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
       VALUES { <values> }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -1112,7 +1102,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1123,10 +1113,9 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1142,16 +1131,12 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_a FROM notifications TO s3_main TABLE 'namespace_notifications_a_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_a_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_b FROM notifications TO s3_main TABLE 'namespace_notifications_b_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_b_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_c FROM notifications TO s3_main TABLE 'namespace_notifications_c_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_c_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ICEBERG TABLE EMITTER iceberg_notifications_d FROM notifications TO s3_main TABLE 'namespace_notifications_d_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/namespace_notifications_d_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1211,7 +1196,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1222,10 +1207,9 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1241,7 +1225,6 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'temp_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/temp_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 10s MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1297,7 +1280,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1308,10 +1291,9 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1327,7 +1309,6 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'shutdown_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/shutdown_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } <batch> FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1353,11 +1334,12 @@ Feature: Iceberg emission
       | 1            | 0             | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
       | 3            | 0             | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
 
-  Scenario Outline: Iceberg emitter reports a REST catalog failure while opening its table
+  Scenario Outline: Iceberg emitter distinguishes refused catalog access from a catalog outage
     Given MQTT is running
     And Iceberg dependencies are running
     And HTTP receiver "broken_catalog" is running
-    And HTTP receiver "broken_catalog" answers unscripted requests with "respond 503"
+    And HTTP receiver "broken_catalog" answers requests for "/v1/config" with 'respond 200; header Content-Type: application/json; body {"defaults":{},"overrides":{}}'
+    And HTTP receiver "broken_catalog" answers unscripted requests with "respond <status>"
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1370,6 +1352,7 @@ Feature: Iceberg emission
         user_id I64,
         action STRING
       );
+        CREATE SCHEMA failed_notification (user_id I64, external_code STRING OPTIONAL);
         CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
         user_id integer,
         action string
@@ -1377,9 +1360,8 @@ Feature: Iceberg emission
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+        CREATE RELAY failed_notifications SCHEMA failed_notification UNPARAMETRIZED;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1390,10 +1372,8 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
-        SET user_id = message.user_id
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1405,32 +1385,45 @@ Feature: Iceberg emission
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{http_receiver.broken_catalog}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          'uri' = '{{http_receiver.broken_catalog}}'
         };
-        CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'init_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/init_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
+        CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'init_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/init_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO failed_notifications
+          SET user_id = input.user_id, external_code = error.external_code
         ON GENERAL ERROR LOG;
+        CREATE SUBSCRIPTION failed_notifications_subscription TO failed_notifications;
         START;
       """
-    And MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
+    Then within "30s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
       """
       {"user_id":45,"action":"INIT"}
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: failed to load ICEBERG table 'init_notifications_{{test_id}}' in namespace '{{domain}}':
+      <error_class> <table_diagnostic>
       """
     And the last command output contains
       """
-      503 Service Unavailable
+      <catalog_answer>
       """
-    And HTTP receiver "broken_catalog" eventually receives at least 1 request
+    And HTTP receiver "broken_catalog" eventually receives at least 2 requests
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":45 | "external_code":"<status>"
+      """
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
+      | cluster_size | replica_count | status | error_class      | table_diagnostic                                                        | catalog_answer          |
+      | 1            | 0             | 401    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 401 Unauthorized        |
+      | 3            | 0             | 401    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 401 Unauthorized        |
+      | 1            | 0             | 403    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 403 Forbidden           |
+      | 3            | 0             | 403    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 403 Forbidden           |
+      | 1            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
+      | 3            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
 
   Scenario Outline: Iceberg emitter holds ACK until the append succeeds
     Given MQTT is running
@@ -1463,7 +1456,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1487,13 +1480,11 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'ack_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/ack_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1543,15 +1534,14 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-memory-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1567,7 +1557,6 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_memory FROM notifications TO s3_main TABLE 'memory_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/memory_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 30s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1616,15 +1605,14 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-encrypted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1640,7 +1628,6 @@ Feature: Iceberg emission
           'warehouse' = 's3://nervix-iceberg/warehouse'
         };
       CREATE ICEBERG TABLE EMITTER iceberg_encrypted FROM notifications TO s3_main TABLE 'encrypted_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/encrypted_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1693,7 +1680,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA user_key (user_id I64);
       CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_user;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_user;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1701,9 +1688,8 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_user SET user_id = message.user_id
+          PARAMETRIZED BY by_user SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1721,7 +1707,6 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_refused FROM notifications
         COLLECT FOR 5s
         TO s3_main TABLE 'refused_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/refused_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 1B MODE ACK RETRY POLICY BACKOFF 10s MAX 10s VALUES { 'user_id' = input.user_id, 'action' = input.action } <batch> FLUSH EACH 1h MAX BATCH SIZE 1B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1793,13 +1778,13 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA large_message (value I64, message STRING);
-      CREATE RELAY large_messages SCHEMA large_message UNBRANCHED;
+      CREATE RELAY large_messages SCHEMA large_message UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR large_messages_in
         FROM SCHEMA large_message MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO large_messages INHERIT ALL UNBRANCHED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO large_messages INHERIT ALL UNPARAMETRIZED
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1817,7 +1802,6 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_oversized FROM large_messages
         COLLECT FOR 1h MAX BATCH SIZE 1B
         TO s3_main TABLE 'oversized_messages_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/oversized_messages_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 1h MAX SIZE 1B MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value, 'message' = repeat(input.message, 17825792) } FLUSH EACH 100ms MAX BATCH SIZE 64MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1863,7 +1847,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA user_key (user_id I64);
       CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_user;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_user;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1871,9 +1855,8 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_user SET user_id = message.user_id
+          PARAMETRIZED BY by_user SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
         CONFIG {
@@ -1890,7 +1873,6 @@ Feature: Iceberg emission
         };
       CREATE ICEBERG TABLE EMITTER iceberg_one_staging_file FROM notifications
         TO s3_main TABLE 'one_staging_file_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/one_staging_file_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 20s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 1s MAX 10s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

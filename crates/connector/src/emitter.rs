@@ -5,11 +5,12 @@
 //! - **Owns.** The record, mapped-row, row request and HTTP request emitter traits, their lifecycle
 //!   hooks, typed start and publish failures, the carriers one mapped-row write covers, the
 //!   identities an emitter answers for — a record or request the host assigned, or a mapped row's ingestor
-//!   position — the requests a row request emitter prepares from mapped rows, the outcome it answers
-//!   with, and the opaque handles through which an emitter reports to its host or keeps host-owned
-//!   acknowledgements alive.
-//! - **Depends on.** Arrow batches, vocabulary values, `error-stack`, Tokio's monotonic instant,
-//!   and trait-object support.
+//!   position — the requests a row request emitter prepares from mapped rows and the parts it divides
+//!   a refused one into, the outcome it answers with, and the opaque handles through which an emitter
+//!   reports to its host or keeps host-owned acknowledgements alive.
+//! - **Depends on.** Arrow batches, vocabulary values, `error-stack`, the node's resolver,
+//!   bounded executor, outward TLS policy and pooled clients a host hands over, the primitive
+//!   boundary's monotonic instant and cancellation token, and trait-object support.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, error-policy
 //!   implementations, or any connector driver.
 
@@ -35,16 +36,24 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
 use nervix_models::{
-    ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
+    ConnectorOutcome, ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
     MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
     Timestamp,
 };
-use nervix_primitives::{sync::Arc, time::Instant};
+use nervix_primitives::{
+    sync::{Arc, CancellationToken},
+    time::Instant,
+};
+use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
-use crate::{EmitterPayloadMeasurement, EmitterPayloadObserver};
+use crate::{
+    EmitterPayloadMeasurement, EmitterPayloadObserver, EntityVerification, HostServiceError,
+    MissingExternalEntity, PooledClient, PooledClientLease, pooled_client::ErasedPooledClientLease,
+};
 
 /// How many publishes may await confirmation at once, and how long each one may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,8 +368,36 @@ impl EmitterRecord {
         self
     }
 
-    pub fn rejected(&self, message: String) -> RejectedEmitterMember<EmitterRecordId> {
-        RejectedEmitterMember::external(self.id, self.occurred_at, message)
+    /// The rejection of this record its outside system refused, with the code that system gave
+    /// the refusal, or `None` where its answer carries no code.
+    pub fn rejected(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::external(self.id, self.occurred_at, message, external_code)
+    }
+
+    /// The rejection of this record as larger than its destination can take, with the code the
+    /// destination answered with, or `None` where the connector found the limit before sending
+    /// or the answer carries no code.
+    pub fn over_destination_limit(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::over_destination_limit(
+            self.id,
+            self.occurred_at,
+            message,
+            external_code,
+        )
+    }
+
+    /// The rejection of this record as carrying a value its destination cannot hold, which the
+    /// connector found while it built the record's message, before sending it.
+    pub fn unrepresentable(&self, message: String) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::unrepresentable(self.id, self.occurred_at, message)
     }
 }
 
@@ -383,8 +420,29 @@ pub struct EmitterHttpRequest {
 }
 
 impl EmitterHttpRequest {
-    pub fn rejected(&self, message: String) -> RejectedEmitterMember<EmitterRecordId> {
-        RejectedEmitterMember::external(self.id, self.occurred_at, message)
+    /// The rejection of this request its outside system refused, with the code that system gave
+    /// the refusal, or `None` where its answer carries no code.
+    pub fn rejected(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::external(self.id, self.occurred_at, message, external_code)
+    }
+
+    /// The rejection of this request as larger than its outside system can take, with the code
+    /// that system answered with, or `None` where its answer carries no code.
+    pub fn over_destination_limit(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::over_destination_limit(
+            self.id,
+            self.occurred_at,
+            message,
+            external_code,
+        )
     }
 }
 
@@ -398,6 +456,9 @@ impl EmitterHttpRequest {
 #[derive(Debug)]
 pub struct EmitterRowRequest {
     pub id: EmitterRecordId,
+    /// How many source rows the request carries: the members of the request as the emitter
+    /// prepared it, or of the part of a request it divided.
+    pub members: NonZeroUsize,
     /// Exactly the bytes the emitter prepared.
     pub body: Vec<u8>,
     /// When the host evaluated the mapping the request was prepared from, which a rejection of the
@@ -406,8 +467,99 @@ pub struct EmitterRowRequest {
 }
 
 impl EmitterRowRequest {
-    pub fn rejected(&self, message: String) -> RejectedEmitterMember<EmitterRecordId> {
-        RejectedEmitterMember::external(self.id, self.occurred_at, message)
+    /// The rejection of this request its outside system refused, with the code that system gave
+    /// the refusal, or `None` where its answer carries no code.
+    pub fn rejected(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::external(self.id, self.occurred_at, message, external_code)
+    }
+}
+
+/// One part of a request a row request emitter divided: a run of the request's members, in the
+/// order the request carried them, and the bytes every attempt to send the part writes.
+#[derive(Debug)]
+pub struct RowRequestPart {
+    /// How many of the request's members the part carries, following the members of the parts
+    /// before it.
+    pub members: NonZeroUsize,
+    /// Exactly the bytes every attempt sends.
+    pub body: Vec<u8>,
+}
+
+/// A request its outside system refused as a whole, in an answer that names none of the source rows
+/// the request carries, which the emitter divides so that the answer to each part settles only the
+/// rows that part carries.
+#[derive(Debug)]
+pub struct RowRequestDivision {
+    /// The request the outside system refused.
+    pub id: EmitterRecordId,
+    /// The parts, which carry every member of the request once and in the request's order: the
+    /// first part its first members, and each later part the members after those of the part
+    /// before it. There are at least two, so each part carries fewer members than the request did.
+    pub parts: Vec<RowRequestPart>,
+}
+
+/// What one write of a row request emitter answered: its answer for each request it settled, and
+/// the request it divided, if it divided one.
+///
+/// A division ends the write. The requests handed over after the divided one stay unanswered, which
+/// says nothing about them: the host retains the parts in the divided request's place and sends
+/// them, then those requests, at once, in its next write. A write that failed ends without a
+/// division.
+pub struct RowRequestOutcome {
+    answers: PerRecordOutcome<EmitterRecordId>,
+    division: Option<RowRequestDivision>,
+}
+
+/// The named parts of a [`RowRequestOutcome`] consumed by the host.
+pub struct RowRequestOutcomeParts {
+    pub answers: PerRecordOutcome<EmitterRecordId>,
+    pub division: Option<RowRequestDivision>,
+}
+
+impl RowRequestOutcome {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            answers: PerRecordOutcome::with_capacity(capacity),
+            division: None,
+        }
+    }
+
+    pub fn deliver(&mut self, id: EmitterRecordId) {
+        self.answers.deliver(id);
+    }
+
+    pub fn reject(&mut self, rejected: RejectedEmitterMember<EmitterRecordId>) {
+        self.answers.reject(rejected);
+    }
+
+    pub fn fail(&mut self, error: Report<EmitterWriteError>) {
+        self.answers.fail(error);
+    }
+
+    /// Divides the request `division` names and ends the write there.
+    pub fn divide(&mut self, division: RowRequestDivision) {
+        self.division = Some(division);
+    }
+
+    pub fn into_parts(self) -> RowRequestOutcomeParts {
+        RowRequestOutcomeParts {
+            answers: self.answers,
+            division: self.division,
+        }
+    }
+}
+
+/// The outcome of a write that divided no request.
+impl From<PerRecordOutcome<EmitterRecordId>> for RowRequestOutcome {
+    fn from(answers: PerRecordOutcome<EmitterRecordId>) -> Self {
+        Self {
+            answers,
+            division: None,
+        }
     }
 }
 
@@ -446,8 +598,16 @@ pub struct RejectedEmitterMember<Id> {
 }
 
 impl<Id> RejectedEmitterMember<Id> {
-    /// A record the external system itself refused.
-    pub fn external(id: Id, occurred_at: Timestamp, message: String) -> Self {
+    /// A record the external system itself refused, with the code that system gave the refusal in
+    /// its own spelling, which the error route reads as `error.external_code`, or `None` where the
+    /// system's answer carries no code. The connector takes the code from the typed value its
+    /// driver gave the answer, never from the answer's text.
+    pub fn external(
+        id: Id,
+        occurred_at: Timestamp,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> Self {
         Self::rejected(
             id,
             RejectedErrorClass::Refused,
@@ -455,11 +615,52 @@ impl<Id> RejectedEmitterMember<Id> {
             message,
             MessageErrorOperation::Publish,
             std::iter::empty(),
+            external_code,
+        )
+    }
+
+    /// A record larger than its destination can take: a message, packet, request or document over
+    /// the destination's own limit, or more parts than the destination carries in one message.
+    /// The destination's answer gives the code in its own spelling, such as Kafka's
+    /// `MSG_SIZE_TOO_LARGE` or the HTTP status `413`, or `None` where the connector found the limit
+    /// before sending, or the answer carries no code. A limit Nervix declares itself, such as
+    /// `MAX SIZE`, is [`Self::oversize`].
+    pub fn over_destination_limit(
+        id: Id,
+        occurred_at: Timestamp,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> Self {
+        Self::rejected(
+            id,
+            RejectedErrorClass::DestinationLimit,
+            occurred_at,
+            message,
+            MessageErrorOperation::Publish,
+            std::iter::empty(),
+            external_code,
+        )
+    }
+
+    /// A record carrying a value its destination cannot hold in the form or type the destination
+    /// gives it, such as a timestamp before the earliest one a Kafka record carries or a property
+    /// longer than an AMQP short string, which the connector found while it built the record's
+    /// message. It never reaches the destination, so no outside system gives it a code.
+    pub fn unrepresentable(id: Id, occurred_at: Timestamp, message: String) -> Self {
+        Self::rejected(
+            id,
+            RejectedErrorClass::Validation,
+            occurred_at,
+            message,
+            MessageErrorOperation::Publish,
+            std::iter::empty(),
+            None,
         )
     }
 
     /// A record whose own request measures more than the emitter's `MAX SIZE`, which the connector
-    /// found by measuring the record alone. It never reaches the destination.
+    /// found by measuring the record alone. It never reaches the destination, so no outside
+    /// system gives it a code.
     pub fn oversize(id: Id, occurred_at: Timestamp, message: String) -> Self {
         Self::rejected(
             id,
@@ -468,11 +669,12 @@ impl<Id> RejectedEmitterMember<Id> {
             message,
             MessageErrorOperation::Encode,
             std::iter::empty(),
+            None,
         )
     }
 
     /// A record whose mapped values the connector's own validation refused, naming the fields that
-    /// carry them.
+    /// carry them. The connector refused it itself, so no outside system gives it a code.
     pub fn invalid(
         id: Id,
         occurred_at: Timestamp,
@@ -486,14 +688,8 @@ impl<Id> RejectedEmitterMember<Id> {
             message,
             MessageErrorOperation::Values,
             fields,
+            None,
         )
-    }
-
-    /// This rejection with the code its external system gave the refusal, in that system's own
-    /// spelling, which the error route reads as `error.external_code`.
-    pub fn with_external_code(mut self, code: ExternalErrorCode) -> Self {
-        self.error.external_code = Some(code);
-        self
     }
 
     fn rejected(
@@ -503,6 +699,7 @@ impl<Id> RejectedEmitterMember<Id> {
         message: String,
         operation: MessageErrorOperation,
         fields: impl IntoIterator<Item = FieldPath>,
+        external_code: Option<ExternalErrorCode>,
     ) -> Self {
         Self {
             id,
@@ -514,7 +711,7 @@ impl<Id> RejectedEmitterMember<Id> {
                 operation_index: None,
                 fields: fields.into_iter().collect(),
                 occurred_at,
-                external_code: None,
+                external_code,
             },
         }
     }
@@ -568,6 +765,12 @@ impl<Id> PerRecordOutcome<Id> {
 
     pub fn fail(&mut self, error: Report<EmitterWriteError>) {
         self.infrastructure_error = Some(error);
+    }
+
+    /// The failure that left this outcome's unanswered records for the host's retry, where one
+    /// did.
+    pub fn infrastructure_error(&self) -> Option<&Report<EmitterWriteError>> {
+        self.infrastructure_error.as_ref()
     }
 
     /// Whether this write already failed for a reason the host must retry, which an emitter writing
@@ -692,28 +895,67 @@ pub enum EmitterStagedCommit {
 }
 
 /// Why a connector could not initialize its emitter client.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a typed setup or initialization failure leaves no usable transport"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EmitterOpenError {
     #[error("invalid {connector} emitter configuration")]
     InvalidConfiguration { connector: &'static str },
     #[error("failed to initialize {connector} emitter")]
     Initialize { connector: &'static str },
+    /// The destination refused the connection as configured. A later open can succeed after repair.
+    #[error("the external setup for the {connector} emitter prevents it from opening")]
+    DestinationMisconfigured { connector: &'static str },
     /// Nervix creates nothing in an external system, so an entity an emitter writes to has to exist
     /// before it starts. A connector reports the entity it looked for rather than creating one.
-    #[error("{kind} '{name}' does not exist")]
+    #[error("{entity}")]
     MissingExternalEntity {
+        connector: &'static str,
+        entity: MissingExternalEntity,
+    },
+}
+
+impl EmitterOpenError {
+    pub fn missing_external_entity(
         connector: &'static str,
         kind: &'static str,
         name: String,
-    },
+    ) -> Self {
+        Self::MissingExternalEntity {
+            connector,
+            entity: MissingExternalEntity { kind, name },
+        }
+    }
+
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::InvalidConfiguration { .. }
+            | Self::DestinationMisconfigured { .. }
+            | Self::MissingExternalEntity { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Initialize { .. } => ConnectorOutcome::Transient,
+        }
+    }
 }
 
 pub type EmitterStartResult<T> = Result<T, Report<EmitterOpenError>>;
 
 /// Why a connector could not complete an emitter operation.
 ///
-/// Every variant but [`EmitterWriteError::Misconfigured`] describes a condition the host retries on
-/// its declared backoff.
+/// These failures leave records unresolved. The host retries a misconfiguration at the declared
+/// maximum delay and every other failure on the ordinary backoff. The emitter's `GIVE UP AFTER`
+/// applies to all of them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a failed write retains unanswered records for retry and keeps the typed cause"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EmitterWriteError {
     #[error("{connector} emitter is not initialized")]
@@ -724,6 +966,17 @@ pub enum EmitterWriteError {
     Commit { connector: &'static str },
     #[error("{connector} emitter cannot accept this write as it is configured")]
     Misconfigured { connector: &'static str },
+}
+
+impl EmitterWriteError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::NotInitialized { .. } | Self::Publish { .. } | Self::Commit { .. } => {
+                ConnectorOutcome::Transient
+            }
+        }
+    }
 }
 
 pub type EmitterWriteResult<T> = Result<T, Report<EmitterWriteError>>;
@@ -763,14 +1016,6 @@ pub enum EmitterFinishError {
 
 pub type EmitterFinishResult = Result<EmitterFinish, Report<EmitterFinishError>>;
 
-/// How long the external system asked the host to wait before its next attempt.
-///
-/// A connector attaches this to a publish failure when the receiver stated a delay of its own, such
-/// as an OTLP `retry_info` or an HTTP `Retry-After`. The host waits at least this long, and never
-/// less than its own backoff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmitterRetryDelay(pub Duration);
-
 /// The result of acquiring an emitter's transport without replacing its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitterResume {
@@ -779,14 +1024,35 @@ pub enum EmitterResume {
 }
 
 /// A failure of a retained emitter's transport lifecycle.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a typed lifecycle failure records why the transport cannot complete the \
+                  operation"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EmitterLifecycleError {
     #[error("failed to suspend {connector} emitter")]
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} emitter")]
     Resume { connector: &'static str },
+    #[error("the external setup for the {connector} emitter's transport prevents resuming it")]
+    ResumeMisconfigured { connector: &'static str },
     #[error("failed to close {connector} emitter")]
     Close { connector: &'static str },
+}
+
+impl EmitterLifecycleError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::ResumeMisconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Suspend { .. } | Self::Resume { .. } | Self::Close { .. } => {
+                ConnectorOutcome::Transient
+            }
+        }
+    }
 }
 
 pub type EmitterLifecycleResult<T> = Result<T, Report<EmitterLifecycleError>>;
@@ -877,6 +1143,13 @@ pub trait EmitterLifecycle: Send {
         EmitterLifecycleStep::ready(Ok(EmitterResume::Ready))
     }
 
+    /// Checks an operator-provisioned entity through the retained transport after resume.
+    /// Use a bounded, read-only request and keep the cause if it could not answer. Return
+    /// `None` when the emitter performs no separate verification.
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        None
+    }
+
     /// Ends this exact instance, after the host has received its finish outcome.
     fn close(&mut self) -> EmitterLifecycleStep<'_, ()> {
         EmitterLifecycleStep::ready(Ok(()))
@@ -922,6 +1195,17 @@ pub trait EmitterLifecycle: Send {
         0
     }
 
+    /// Releases as done the acknowledgements this emitter retained for the messages it staged and
+    /// has not committed, forgets those messages without publishing them, and answers how many
+    /// they were.
+    ///
+    /// The host calls this only as a drop destroys the emitter: the drop counts the emitter's
+    /// share of every message it held as done, so nothing the emitter does afterwards, its own
+    /// end included, may resolve those acknowledgements again.
+    fn release_staged_as_done(&mut self) -> u64 {
+        0
+    }
+
     /// Publishes everything this emitter staged and resolves the acknowledgements it retained.
     ///
     /// The host calls this when the commit [`EmitterLifecycle::staged_commit`] describes is due, and
@@ -930,6 +1214,18 @@ pub trait EmitterLifecycle: Send {
     /// nothing to commit.
     async fn commit(&mut self) -> EmitterWriteResult<Option<EmitterCommitReport>> {
         Ok(None)
+    }
+
+    /// Drops everything this emitter staged and has not committed, because the host gave up on
+    /// committing it, and hands back the acknowledgements it retained for those rows.
+    ///
+    /// The host calls this only once the emitter's `GIVE UP AFTER` passed since the first failed
+    /// attempt to commit what is staged. It fails the acknowledgements it receives; the emitter
+    /// keeps nothing of the dropped rows and never commits them later. A commit that already
+    /// published part of what was staged keeps that part published. An emitter that writes each
+    /// batch as it arrives stages nothing and hands nothing back.
+    async fn abandon_staged(&mut self) -> Option<EmitterRecordAcknowledgements> {
+        None
     }
 }
 
@@ -983,7 +1279,8 @@ pub trait RecordEmitter: EmitterLifecycle {
 pub trait HttpRequestEmitter: EmitterLifecycle {
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which sends it
-    /// again unchanged.
+    /// again unchanged. The host hands over one request per publish, so it resolves a request's
+    /// record from the response before it sends the next one.
     async fn publish(
         &mut self,
         requests: Vec<EmitterHttpRequest>,
@@ -1014,6 +1311,9 @@ pub trait RowEmitter: EmitterLifecycle {
 /// The host retains every prepared request with the source rows it carries, beside the batches they
 /// came from, so an attempt that follows an unknown outcome, such as a lost response or a timeout,
 /// sends exactly what the first attempt sent, even through a connector the host reopened in between.
+/// A request the outside system refused as a whole can be divided: the connector prepares each part
+/// once from the request's own bytes, and the host retains and sends each part unchanged in the same
+/// way.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -1033,11 +1333,10 @@ pub trait RowRequestEmitter: EmitterLifecycle {
 
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which hands it over
-    /// again unchanged.
-    async fn publish(
-        &mut self,
-        requests: Vec<EmitterRowRequest>,
-    ) -> PerRecordOutcome<EmitterRecordId>;
+    /// again unchanged. A request of several rows that its outside system refuses as a whole, in an
+    /// answer naming none of them, can be divided instead of rejected, which ends the write:
+    /// [`RowRequestOutcome::divide`].
+    async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome;
 }
 
 /// Operations the host owns for acknowledgements retained by an emitter.
@@ -1092,7 +1391,7 @@ impl EmitterRecordAcknowledgements {
     }
 }
 
-/// Transient-error status a connector may update while it retains a live client.
+/// Error status a connector may update while it retains a live client.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1103,6 +1402,16 @@ impl EmitterRecordAcknowledgements {
 )]
 pub trait EmitterTransientErrorStatus: Send + Sync + 'static {
     fn record_transient_error(&self, reason: String, retry_after: Duration);
+    /// Publishes a refused connection that requires a change to its configuration.
+    fn record_misconfiguration(
+        &self,
+        _reason: String,
+        _retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        Err(Report::new(
+            HostServiceError::EmitterMisconfigurationStatusNotProvided,
+        ))
+    }
     fn clear_transient_error(&self);
 }
 
@@ -1181,6 +1490,45 @@ pub trait EmitterReadiness: Send + Sync + 'static {
     fn mark_unready(&self);
 }
 
+/// The node's resolver, through which an emitter dials every host it names.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a connector takes the node's resolver while it opens or resumes"
+    )
+)]
+pub trait EmitterNameResolution: Send + Sync + 'static {
+    /// The resolver, or `None` on a node that runs without one.
+    fn dns(&self) -> Option<DnsResolver>;
+}
+
+/// The node's committed outward TLS policy, which every TLS client an emitter builds captures for
+/// its handshakes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a connector takes the node's outward TLS policy while it opens or resumes"
+    )
+)]
+pub trait EmitterOutwardTls: Send + Sync + 'static {
+    fn tls_policy(&self) -> OutwardTlsPolicy;
+}
+
+/// The end of the host task that drives this exact emitter instance.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a connector takes the end of its instance's task while it opens or resumes"
+    )
+)]
+pub trait EmitterTaskEnd: Send + Sync + 'static {
+    /// A token cancelled once the task has ended.
+    fn cancellation(&self) -> CancellationToken;
+}
+
 /// Every service exposed through one emitter host handle.
 #[cfg_attr(
     nervix_lint,
@@ -1196,6 +1544,9 @@ pub trait EmitterHostServices:
     + EmitterStagingDirectory
     + EmitterGeneralErrorHandler
     + EmitterBoundedExecution
+    + EmitterNameResolution
+    + EmitterOutwardTls
+    + EmitterTaskEnd
     + EmitterPayloadObserver
     + crate::ConnectorEventProvider
     + Send
@@ -1211,6 +1562,9 @@ impl<T> EmitterHostServices for T where
         + EmitterStagingDirectory
         + EmitterGeneralErrorHandler
         + EmitterBoundedExecution
+        + EmitterNameResolution
+        + EmitterOutwardTls
+        + EmitterTaskEnd
         + EmitterPayloadObserver
         + crate::ConnectorEventProvider
         + Send
@@ -1224,28 +1578,69 @@ struct EmitterHostInner {
 }
 
 /// The task-scoped host services a connector may retain without learning a runtime type.
+///
+/// The handle is the only way an emitter reaches its node: its plan carries configuration and no
+/// service. Every method hands over one named service, and the code that calls it declares that
+/// service in a `nervix::host_services` contract.
 #[derive(Clone)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::value(
+        host_handle,
+        reason = "the handle an emitter host gives the connector it drives"
+    )
+)]
 pub struct EmitterHost {
     inner: Arc<EmitterHostInner>,
-}
-
-impl EmitterReadiness for EmitterHost {
-    fn mark_ready(&self) {
-        self.inner.services.mark_ready();
-    }
-
-    fn mark_unready(&self) {
-        self.inner.services.mark_unready();
-    }
+    /// The pooled client the host leased for this emitter before it opened, for an entity whose
+    /// client pools.
+    pooled_client: Option<ErasedPooledClientLease>,
 }
 
 impl EmitterHost {
+    pub fn new(services: impl EmitterHostServices) -> Self {
+        Self {
+            inner: Arc::new(EmitterHostInner {
+                services: Box::new(services),
+            }),
+            pooled_client: None,
+        }
+    }
+
+    /// A handle that also carries the pooled client the host leased for its emitter, which the
+    /// emitter takes with [`EmitterHost::pool`].
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the host installs one retained lease when it composes a pooled emitter"
+        )
+    )]
+    pub fn leasing<K: PooledClient>(
+        services: impl EmitterHostServices,
+        lease: PooledClientLease<K>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(EmitterHostInner {
+                services: Box::new(services),
+            }),
+            pooled_client: Some(lease.erased()),
+        }
+    }
+
     /// Resolves one declared observation at connector construction.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
             reason = "resolves a declared event once before publication"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            metrics,
+            reason = "hands over the recorder of one event the emitter's entity declares"
         )
     )]
     pub fn event_counter(
@@ -1255,58 +1650,188 @@ impl EmitterHost {
         self.inner.services.event_counter(event)
     }
 
-    pub fn new(services: impl EmitterHostServices) -> Self {
-        Self {
-            inner: Arc::new(EmitterHostInner {
-                services: Box::new(services),
-            }),
-        }
-    }
-
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
+            reason = "publishes the transient status of the instance's retained client"
+        )
+    )]
     pub fn record_transient_error(&self, reason: String, retry_after: Duration) {
         self.inner
             .services
             .record_transient_error(reason, retry_after);
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
+            reason = "publishes a classified configuration failure of the retained client"
+        )
+    )]
+    pub fn record_misconfiguration(
+        &self,
+        reason: String,
+        retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        self.inner
+            .services
+            .record_misconfiguration(reason, retry_after)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
+            reason = "withdraws the transient status of the instance's retained client"
+        )
+    )]
     pub fn clear_transient_error(&self) {
         self.inner.services.clear_transient_error();
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
+            reason = "withdraws the retained client's error after its connection recovers"
+        )
+    )]
+    pub fn clear_connector_error(&self) {
+        self.inner.services.clear_transient_error();
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(readiness, reason = "publishes that the exact instance is ready")
+    )]
     pub fn mark_ready(&self) {
         self.inner.services.mark_ready();
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(readiness, reason = "publishes that the exact instance is not ready")
+    )]
     pub fn mark_unready(&self) {
         self.inner.services.mark_unready();
     }
 
     /// Records a native payload once its encoder or file writer has prepared it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(metrics, reason = "records one prepared native payload")
+    )]
     pub fn record_prepared_payload(&self, measurement: EmitterPayloadMeasurement) {
         self.inner.services.record_prepared_payload(measurement);
     }
 
     /// Reports the existing size divider's candidate halvings, excluding count boundaries.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(metrics, reason = "records the size divider's subdivisions")
+    )]
     pub fn record_payload_subdivisions(&self, subdivisions: u64) {
         self.inner
             .services
             .record_payload_subdivisions(subdivisions);
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(status, reason = "reports an error event of the emitter")
+    )]
     pub fn report_error(&self, message: String) {
         self.inner.services.report_error(message);
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            staging,
+            reason = "hands over the directory a connector stages local files in"
+        )
+    )]
     pub fn staging_directory(&self) -> PathBuf {
         self.inner.services.staging_directory()
     }
 
     /// The node's bounded executor. A connector keeps the handle it is given for as long as it
     /// stages work through it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(executor, reason = "hands over the node's bounded executor")
+    )]
     pub fn executor(&self) -> Executor {
         self.inner.services.executor()
     }
 
+    /// The node's resolver, through which a connector dials every host it names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(dns, reason = "hands over the node's resolver")
+    )]
+    pub fn dns(&self) -> Result<DnsResolver, Report<HostServiceError>> {
+        match self.inner.services.dns() {
+            Some(dns) => Ok(dns),
+            None => Err(Report::new(HostServiceError::DnsNotInstalled)),
+        }
+    }
+
+    /// The node's committed outward TLS policy, which every TLS client a connector builds captures
+    /// for its handshakes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            tls_policy,
+            reason = "hands over the node's committed outward TLS policy"
+        )
+    )]
+    pub fn tls_policy(&self) -> OutwardTlsPolicy {
+        self.inner.services.tls_policy()
+    }
+
+    /// A token cancelled once the host task that drives this exact instance has ended, so work a
+    /// connector started beside its publishes can end with it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            cancellation,
+            reason = "hands over the end of the host task that drives the instance"
+        )
+    )]
+    pub fn cancellation(&self) -> CancellationToken {
+        self.inner.services.cancellation()
+    }
+
+    /// The pooled client the host leased for this emitter, as the pool type `K` of its connector.
+    ///
+    /// The host leases the node's shared instance before it opens the emitter, so taking the lease
+    /// performs no I/O. The lease gives the interest back when its last clone is dropped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            pool,
+            reason = "hands over the pooled client the host leased for the emitter"
+        )
+    )]
+    pub fn pool<K: PooledClient>(&self) -> Result<PooledClientLease<K>, Report<HostServiceError>> {
+        match &self.pooled_client {
+            Some(lease) => lease.typed(),
+            None => Err(Report::new(HostServiceError::PooledClientNotLeased)),
+        }
+    }
+
+    /// Applies the node's general error policy to acknowledgements this connector retained, for a
+    /// failure of `class` that it describes in `reason`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            general_errors,
+            reason = "applies the node's general error policy to retained acknowledgements"
+        )
+    )]
     pub fn handle_general_error(
         &self,
         acks: &EmitterRecordAcknowledgements,

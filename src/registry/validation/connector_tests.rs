@@ -17,19 +17,19 @@ use std::fs;
 use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
-    CreateWireSchema, EmitterEntityKind, ErrorPolicies, FlushPolicy, GeneralErrorPolicy,
+    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, GeneralErrorPolicy,
     HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError,
     HttpRequestIngestMode, HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter,
     IngestorEntity, IngestorName, JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, MaterializedRelayState,
-    MessageErrorPolicy, MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor,
-    NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric,
-    OtelValueMapping, OutputBranch, PostgresEmitter, PostgresTableEmitter, ProcessorInputs,
-    ProcessorOutputs, PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
-    SentryEmitter, SentryEventEmitter, SignalingProtobufConfig, SqsEmitterEntity,
-    SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor, WireSchemaField, WireSchemaName,
-    ZeroMqEmitter, ZeroMqPushEmitter,
+    MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, NatsEmitter,
+    NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric, OtelValueMapping,
+    PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
+    PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
+    RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
+    RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
+    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
+    WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nonzero_ext::nonzero;
 
@@ -38,29 +38,37 @@ use crate::registry::{
     storage::Registry,
     test_fixtures::{
         TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema, branch_schema_with_types,
-        branched_by, client_model, codec, emitter, endpoint, explicitly_unbranched_relay,
-        ingestor_statement, jaq_native_codec, named, protobuf_codec, relay, relay_branched_by,
-        relay_branched_by_relay_branch, schema, signaling_protocol, temp_db_path,
-        unbranched_transforming_outputs, vhost, wire_schema,
+        client_model, codec, emitter, endpoint, explicitly_unparametrized_relay,
+        ingestor_statement, jaq_native_codec, named, parametrized_by, protobuf_codec, relay,
+        relay_parametrized_by, relay_parametrized_by_relay_branch, schema, signaling_protocol,
+        temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
     },
 };
+
+/// An emitter retry policy paced by `pacing` that never gives up, as most fixtures declare.
+fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRetryPolicy {
+    nervix_models::EmitterRetryPolicy {
+        pacing,
+        give_up_after: None,
+    }
+}
 
 #[test]
 fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     let domain: DomainName = named("validation");
-    let identifier: ModelName = named("incoming");
+    let name: IngestorName = named("incoming");
     let retry = RetryPolicy {
         backoff: "10ms".to_string(),
         max_backoff: "1s".to_string(),
     };
-    let Err(error) = validate_transport_delivery(
-        &domain,
-        &identifier,
-        nervix_models::IngestAcknowledgement::Sequential {
-            timeout: "nonsense",
-            retry: &retry,
-        },
-    ) else {
+    let delivery = IngestorDelivery {
+        domain: &domain,
+        name: &name,
+    };
+    let Err(error) = delivery.validate(nervix_models::IngestAcknowledgement::Sequential {
+        timeout: "nonsense",
+        retry: &retry,
+    }) else {
         panic!("an unreadable ACK TIMEOUT must be refused before execution");
     };
     let RegistryError::InvalidConnectorDeclaration {
@@ -74,7 +82,7 @@ fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     assert_eq!(actual_domain, &domain);
     assert_eq!(
         node,
-        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, identifier)
+        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, ModelName::from(&name))
     );
     assert_eq!(
         issue,
@@ -243,10 +251,10 @@ fn emitter_publishing_contract_rejects_model_level_bypasses() {
     let models = ModelIndex::new();
 
     *kafka_publication(&mut emitter) = nervix_models::KafkaTopicPublishingMode::NoAck {
-        retry_policy: RetryPolicy {
+        retry_policy: without_limit(RetryPolicy {
             backoff: "0s".to_string(),
             max_backoff: "1s".to_string(),
-        },
+        }),
     };
     let error = validate_emitter_publishing_contract(
         &domain,
@@ -260,10 +268,10 @@ fn emitter_publishing_contract_rejects_model_level_bypasses() {
     *kafka_publication(&mut emitter) = nervix_models::KafkaTopicPublishingMode::Ack {
         window: AckWindow::Sequential,
         ack_timeout: "0s".to_string(),
-        retry_policy: RetryPolicy {
+        retry_policy: without_limit(RetryPolicy {
             backoff: "10ms".to_string(),
             max_backoff: "1s".to_string(),
-        },
+        }),
     };
     let error = validate_emitter_publishing_contract(
         &domain,
@@ -276,10 +284,10 @@ fn emitter_publishing_contract_rejects_model_level_bypasses() {
 
     *emitter.connector = EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
         mode: nervix_models::SqsQueuePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("sqs_main"),
         send: nervix_models::SqsSend::Single,
@@ -289,10 +297,10 @@ fn emitter_publishing_contract_rejects_model_level_bypasses() {
         ))),
     }));
     *sqs_publication(&mut emitter) = nervix_models::SqsQueuePublishingMode::Ack {
-        retry_policy: RetryPolicy {
+        retry_policy: without_limit(RetryPolicy {
             backoff: "1s".to_string(),
             max_backoff: "100ms".to_string(),
-        },
+        }),
     };
     let error = validate_emitter_publishing_contract(
         &domain,
@@ -304,7 +312,7 @@ fn emitter_publishing_contract_rejects_model_level_bypasses() {
     assert!(format!("{error:#}").contains("must be at least BACKOFF"));
 
     let nervix_models::SqsQueuePublishingMode::Ack { retry_policy } = sqs_publication(&mut emitter);
-    retry_policy.max_backoff = "1s".to_string();
+    retry_policy.pacing.max_backoff = "1s".to_string();
     let error = validate_emitter_publishing_contract(
         &domain,
         &ModelName::from(&emitter.name),
@@ -325,10 +333,10 @@ fn a_publishing_mode_needs_the_option_choices_its_entity_declares_beside_it() {
     *emitter.connector = EmitterEntity::Mqtt(nervix_models::MqttEmitter::Topic(
         nervix_models::MqttTopicEmitter {
             mode: nervix_models::MqttTopicPublishingMode::NoAck {
-                retry_policy: RetryPolicy {
+                retry_policy: without_limit(RetryPolicy {
                     backoff: "250ms".to_string(),
                     max_backoff: "30s".to_string(),
-                },
+                }),
             },
             client: named("mqtt_main"),
             topic,
@@ -381,10 +389,10 @@ fn publishing_contract_checks_the_batch_clause_against_its_emitter() {
 
     *emitter.connector = EmitterEntity::Postgres(PostgresEmitter::Table(PostgresTableEmitter {
         mode: nervix_models::PostgresTablePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("postgres_main"),
         table: named("events"),
@@ -405,10 +413,10 @@ fn publishing_contract_checks_the_batch_clause_against_its_emitter() {
 
     *emitter.connector = EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
         mode: nervix_models::SqsQueuePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("sqs_main"),
         send: nervix_models::SqsSend::Single,
@@ -419,10 +427,10 @@ fn publishing_contract_checks_the_batch_clause_against_its_emitter() {
         codec: named("event_codec"),
     };
     *sqs_publication(&mut emitter) = nervix_models::SqsQueuePublishingMode::Ack {
-        retry_policy: RetryPolicy {
+        retry_policy: without_limit(RetryPolicy {
             backoff: "10ms".to_string(),
             max_backoff: "1s".to_string(),
-        },
+        }),
     };
     let error = validate_emitter_publishing_contract(&domain, &identifier, &models, &emitter)
         .expect_err("an SQS batch larger than one SQS message must be rejected");
@@ -463,10 +471,10 @@ fn batching_emitters_require_a_codec_container_their_emitter_can_publish() {
     *emitter.connector = EmitterEntity::Sentry(SentryEmitter::Event(SentryEventEmitter {
         platform: None,
         mode: nervix_models::SentryEventPublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("sentry_main"),
     }));
@@ -516,17 +524,17 @@ fn direct_values_sensitivity_reports_the_typed_external_target() {
             sensitive: true,
         }],
     };
-    let mapping = nervix_models::ClickHouseValueMapping {
+    let mapping = nervix_models::PostgresValueMapping {
         column: "external_secret".to_string(),
         expression: nervix_plexus::parse_expression("input.secret")
             .assured("input.secret is a valid expression"),
     };
     *emitter.connector = EmitterEntity::Postgres(PostgresEmitter::Table(PostgresTableEmitter {
         mode: nervix_models::PostgresTablePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("database"),
         table: named("events"),
@@ -577,17 +585,17 @@ fn direct_values_type_failure_keeps_the_vm_compile_cause() {
             sensitive: false,
         }],
     };
-    let mapping = |column: &str, expression: &str| nervix_models::ClickHouseValueMapping {
+    let mapping = |column: &str, expression: &str| nervix_models::PostgresValueMapping {
         column: column.to_string(),
         expression: nervix_plexus::parse_expression(expression)
             .expect("the mapping expression is valid syntax"),
     };
     *emitter.connector = EmitterEntity::Postgres(PostgresEmitter::Table(PostgresTableEmitter {
         mode: nervix_models::PostgresTablePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("database"),
         table: named("events"),
@@ -651,10 +659,10 @@ fn http_request_type_failure_keeps_the_vm_compile_cause() {
     emitter.body = nervix_models::EmitterBody::WithoutBody;
     *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
         mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("api"),
         method: nervix_plexus::parse_expression("input.value")
@@ -698,10 +706,10 @@ fn otel_literal_domains_are_admitted_by_the_registry_with_typed_refusals() {
     for value in [-1, 0, 24, 25] {
         let connector = OtelEmitter::Logs(OtelLogsEmitter {
             mode: nervix_models::OtelLogsPublishingMode::Ack {
-                retry_policy: nervix_models::RetryPolicy {
+                retry_policy: without_limit(nervix_models::RetryPolicy {
                     backoff: "250ms".into(),
                     max_backoff: "1s".into(),
-                },
+                }),
             },
             client: named("destination"),
             mappings: OtelMappings {
@@ -758,10 +766,10 @@ fn otel_mapping_contract_validates_signal_keys_before_runtime() {
 
     *emitter.connector = EmitterEntity::from(OtelLogsEmitter {
         mode: nervix_models::OtelLogsPublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("otel_main"),
         mappings: OtelMappings {
@@ -801,10 +809,10 @@ fn otel_mapping_contract_validates_signal_keys_before_runtime() {
 
     *emitter.connector = EmitterEntity::from(OtelMetricsEmitter {
         mode: nervix_models::OtelMetricsPublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("otel_main"),
         metric: OtelMetric {
@@ -855,13 +863,13 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                 schema("event_schema"),
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
-                explicitly_unbranched_relay("events", "event_schema"),
+                explicitly_unparametrized_relay("events", "event_schema"),
                 branch_schema_with_types(
                     "tenant_branch_schema",
                     &[("tenant", ParseAsType::String)],
                 ),
                 branch("tenant_branch", "tenant_branch_schema"),
-                relay_branched_by("tenant_events", "event_schema", "tenant_branch"),
+                relay_parametrized_by("tenant_events", "event_schema", "tenant_branch"),
                 Model::ClientSqs(CreateClientSqs {
                     labels: Default::default(),
                     name: named("sqs_main"),
@@ -895,10 +903,10 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
     };
     *valid.connector = EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
         mode: nervix_models::SqsQueuePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("sqs_main"),
         send: nervix_models::SqsSend::Single,
@@ -952,10 +960,10 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
         connector: Box::new(EmitterEntity::ZeroMq(ZeroMqEmitter::Push(
             ZeroMqPushEmitter {
                 mode: nervix_models::ZeroMqPushPublishingMode::NoAck {
-                    retry_policy: RetryPolicy {
+                    retry_policy: without_limit(RetryPolicy {
                         backoff: "250ms".to_string(),
                         max_backoff: "30s".to_string(),
-                    },
+                    }),
                 },
                 client: named("zeromq_main"),
             },
@@ -966,7 +974,8 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header(\"tenant\", input.tenant)",
         )
@@ -987,10 +996,10 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
 
     *emitter.connector = EmitterEntity::Syslog(SyslogEmitter::Collector(SyslogCollectorEmitter {
         mode: nervix_models::SyslogCollectorPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("syslog_main"),
     }));
@@ -1007,10 +1016,10 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
 
     *emitter.connector = EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
         mode: nervix_models::KafkaTopicPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("kafka_main"),
         topic: named("events_out"),
@@ -1056,10 +1065,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
         connector: Box::new(EmitterEntity::Pulsar(PulsarEmitter::Topic(
             PulsarTopicEmitter {
                 mode: nervix_models::PulsarTopicPublishingMode::NoAck {
-                    retry_policy: RetryPolicy {
+                    retry_policy: without_limit(RetryPolicy {
                         backoff: "250ms".to_string(),
                         max_backoff: "30s".to_string(),
-                    },
+                    }),
                 },
                 client: named("pulsar_main"),
                 topic: named("events_out"),
@@ -1071,7 +1080,8 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header('route', 'a'), write_header('tenant', input.tenant), \
              write_header('route', 'b')",
@@ -1121,10 +1131,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
 
     *emitter.connector = EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
         mode: nervix_models::SqsQueuePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("sqs_main"),
         send: nervix_models::SqsSend::Single,
@@ -1139,10 +1149,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
 
     *emitter.connector = EmitterEntity::RabbitMq(RabbitMqEmitter::Queue(RabbitMqQueueEmitter {
         mode: nervix_models::RabbitMqQueuePublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("rabbitmq_main"),
         queue: named("events_out"),
@@ -1156,10 +1166,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     // HTTP records field names in lowercase, so two spellings of one name are one name.
     *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
         mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("api"),
         method: Expression::Literal(nervix_models::Literal::String("POST".to_string())),
@@ -1179,10 +1189,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     // Names that differ in letter case are two names where an emitter keeps them exactly.
     *emitter.connector = EmitterEntity::Pulsar(PulsarEmitter::Topic(PulsarTopicEmitter {
         mode: nervix_models::PulsarTopicPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("pulsar_main"),
         topic: named("events_out"),
@@ -1196,10 +1206,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     .expect("valid construction");
     *emitter.connector = EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
         mode: nervix_models::KafkaTopicPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("kafka_main"),
         topic: named("events_out"),
@@ -1207,10 +1217,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     validate(&emitter).expect("a Kafka record keeps both headers");
     *emitter.connector = EmitterEntity::Nats(NatsEmitter::Subject(NatsSubjectEmitter {
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("nats_main"),
         subject: named("events_out"),
@@ -1224,10 +1234,10 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     .expect("valid construction");
     *emitter.connector = EmitterEntity::Pulsar(PulsarEmitter::Topic(PulsarTopicEmitter {
         mode: nervix_models::PulsarTopicPublishingMode::NoAck {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("pulsar_main"),
         topic: named("events_out"),
@@ -1260,7 +1270,7 @@ fn mqtt_instances_greater_than_one_are_valid() {
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: IngestorName::parse("mqtt_ing").expect("valid identifier"),
-                output_routes: unbranched_transforming_outputs("notifications"),
+                output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
@@ -1339,7 +1349,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: IngestorName::parse("ing").expect("valid identifier"),
-                output_routes: unbranched_transforming_outputs("notifications"),
+                output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
@@ -1383,7 +1393,7 @@ fn client_ingestor(mode: nervix_models::ClientIngestMode) -> Model {
     Model::Ingestor(CreateIngestor {
         labels: Default::default(),
         name: IngestorName::parse("app_in").expect("valid identifier"),
-        output_routes: unbranched_transforming_outputs("notifications"),
+        output_routes: unparametrized_transforming_outputs("notifications"),
         input: nervix_models::IngestorInput::Client(nervix_models::ClientProducerIngestor {
             schema: SchemaName::parse("event_schema").expect("valid identifier"),
             mode,
@@ -1512,8 +1522,9 @@ fn an_emitter_publishing_contract_says_why_a_duration_names_no_duration() {
             },
         ];
         for (retry_policy, clause) in retry_policies.into_iter().zip(["BACKOFF", "MAX"]) {
-            *kafka_publication(&mut emitter) =
-                nervix_models::KafkaTopicPublishingMode::NoAck { retry_policy };
+            *kafka_publication(&mut emitter) = nervix_models::KafkaTopicPublishingMode::NoAck {
+                retry_policy: without_limit(retry_policy),
+            };
             let error = validate_emitter_publishing_contract(
                 &domain,
                 &ModelName::from(&emitter.name),
@@ -1530,10 +1541,10 @@ fn an_emitter_publishing_contract_says_why_a_duration_names_no_duration() {
         *kafka_publication(&mut emitter) = nervix_models::KafkaTopicPublishingMode::Ack {
             window: AckWindow::Sequential,
             ack_timeout: value.to_string(),
-            retry_policy: RetryPolicy {
+            retry_policy: without_limit(RetryPolicy {
                 backoff: "10ms".to_string(),
                 max_backoff: "1s".to_string(),
-            },
+            }),
         };
         let error = validate_emitter_publishing_contract(
             &domain,
@@ -1833,7 +1844,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker"),
-                relay_branched_by_relay_branch("notifications", "transformed_schema"),
+                relay_parametrized_by_relay_branch("notifications", "transformed_schema"),
                 branch_schema("tenant_branch", &["tenant"]),
                 branch_for_relay("notifications", "tenant_branch"),
                 Model::Ingestor(CreateIngestor {
@@ -1846,8 +1857,8 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                         )
                         .expect("route construction must parse"),
                         flush_policy: None,
-                        message_error_policy: MessageErrorPolicy::Log,
-                        branch: Some(branched_by("notifications", &["tenant"])),
+                        error_arms: ErrorArms::NONE,
+                        parametrization: Some(parametrized_by("notifications", &["tenant"])),
                     }]))
                     .with_flush_policy(FlushPolicy::Each {
                         interval: "100ms".to_string(),
@@ -1939,8 +1950,8 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
                     )
                     .expect("route construction must parse"),
                     flush_policy: None,
-                    message_error_policy: MessageErrorPolicy::Log,
-                    branch: Some(OutputBranch::Unbranched),
+                    error_arms: ErrorArms::NONE,
+                    parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {
                     interval: "100ms".to_string(),
@@ -2039,8 +2050,8 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
                     )
                     .expect("route construction must parse"),
                     flush_policy: None,
-                    message_error_policy: MessageErrorPolicy::Log,
-                    branch: Some(OutputBranch::Unbranched),
+                    error_arms: ErrorArms::NONE,
+                    parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {
                     interval: "100ms".to_string(),
@@ -2115,8 +2126,8 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_out"),
-                relay_branched_by("source_a", "event_schema", "branch_a"),
-                relay_branched_by("source_b", "event_schema", "branch_b"),
+                relay_parametrized_by("source_a", "event_schema", "branch_a"),
+                relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 branch_schema("value_branch", &["value"]),
                 branch("branch_a", "value_branch"),
                 branch("branch_b", "value_branch"),
@@ -2206,7 +2217,7 @@ fn emitter_materialized_state_must_match_every_input_branch() {
         relay: named("profiles"),
         policy: nervix_models::MaterializedStatePolicy::RequiredSkip,
     }];
-    let Model::Relay(mut profiles) = relay_branched_by("profiles", "event_schema", "branch_a")
+    let Model::Relay(mut profiles) = relay_parametrized_by("profiles", "event_schema", "branch_a")
     else {
         unreachable!("relay helper must build a relay model")
     };
@@ -2220,8 +2231,8 @@ fn emitter_materialized_state_must_match_every_input_branch() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_out"),
-                relay_branched_by("source_a", "event_schema", "branch_a"),
-                relay_branched_by("source_b", "event_schema", "branch_b"),
+                relay_parametrized_by("source_a", "event_schema", "branch_a"),
+                relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 Model::Relay(profiles),
                 branch_schema("value_branch", &["value"]),
                 branch("branch_a", "value_branch"),
@@ -2256,10 +2267,10 @@ fn sentry_emitter_rejects_http_client() {
         SentryEventEmitter {
             platform: None,
             mode: nervix_models::SentryEventPublishingMode::Ack {
-                retry_policy: nervix_models::RetryPolicy {
+                retry_policy: without_limit(nervix_models::RetryPolicy {
                     backoff: "250ms".to_string(),
                     max_backoff: "30s".to_string(),
-                },
+                }),
             },
             client: named("sentry_main"),
         },
@@ -2321,7 +2332,7 @@ fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: named("syslog_ing"),
-                    output_routes: unbranched_transforming_outputs("notifications"),
+                    output_routes: unparametrized_transforming_outputs("notifications"),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::from(SyslogListenerIngestor {
@@ -2387,7 +2398,7 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: named("web_in"),
-                    output_routes: unbranched_transforming_outputs("notifications"),
+                    output_routes: unparametrized_transforming_outputs("notifications"),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::Http(HttpIngestor::Endpoint(
@@ -2447,10 +2458,10 @@ fn an_iceberg_emitter_rejects_a_catalog_client_of_another_connector() {
     iceberg_emitter.construction = nervix_models::RouteConstruction::default();
     iceberg_emitter.connector = Box::new(EmitterEntity::from(IcebergTableEmitter {
         mode: nervix_models::IcebergTablePublishingMode::Ack {
-            retry_policy: nervix_models::RetryPolicy {
+            retry_policy: without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
         client: named("lake"),
         table: named("events"),
@@ -2626,10 +2637,10 @@ fn literal_nats_reply_subjects_are_validated_before_execution() {
         client: named("nats_main"),
         subject: named("requests"),
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: RetryPolicy {
+            retry_policy: without_limit(RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
     }));
     let check = |emitter: &CreateEmitter| {
@@ -2777,10 +2788,10 @@ fn sqs_emitter(queue: &str) -> CreateEmitter {
         fifo_group,
         send: nervix_models::SqsSend::Single,
         mode: nervix_models::SqsQueuePublishingMode::Ack {
-            retry_policy: RetryPolicy {
+            retry_policy: without_limit(RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
-            },
+            }),
         },
     }));
     emitter
@@ -2934,10 +2945,10 @@ fn a_routing_key_is_an_exact_non_null_non_sensitive_string() {
         emitter.connector = Box::new(EmitterEntity::RabbitMq(
             nervix_models::RabbitMqEmitter::Exchange(nervix_models::RabbitMqExchangeEmitter {
                 mode: nervix_models::RabbitMqExchangePublishingMode::NoAck {
-                    retry_policy: RetryPolicy {
+                    retry_policy: without_limit(RetryPolicy {
                         backoff: "1s".to_string(),
                         max_backoff: "30s".to_string(),
-                    },
+                    }),
                 },
                 client: named("rabbit_main"),
                 exchange: nervix_models::RabbitMqExchangeName::parse("events")

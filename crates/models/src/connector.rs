@@ -6,8 +6,8 @@
 //!   nested connector by entity, the kinds that name each connector and entity pair, the
 //!   alterations of the ingestors that read each pair, the shape of the names an external system
 //!   gives the entities an ingestor reads, and what a pair declares whatever its statement says:
-//!   the header model of each side, the metadata namespace, where an ingestor executes, what an emitter
-//!   requires of its emitter, and what a body references. Each connector's own module owns its
+//!   the header model of each side, the metadata namespace, how the host runs an ingestor, what an
+//!   emitter requires of its emitter, and what a body references. Each connector's own module owns its
 //!   client Model, its entity Models, their modes and the rules its external names follow.
 //!   Ingest entities also own the required payload facts their programs may read.
 //! - **Depends on.** Validated names, expressions, schema types, and the acknowledgement, retry and
@@ -37,6 +37,7 @@ mod entity_union;
 mod external_name;
 mod header_model;
 mod header_pairs;
+mod host_policy;
 mod host_port;
 mod http;
 mod iceberg;
@@ -68,10 +69,10 @@ use strum::{AsRefStr, Display, EnumIter, IntoStaticStr};
 pub use self::{
     bounds::*, clickhouse::*, client::*, config_schema::*, configured_client::*, deadline::*,
     declaration::*, emitter::*, external_name::ExternalNameError, header_model::*, header_pairs::*,
-    host_port::*, http::*, iceberg::*, ingestor::*, ingestor_metadata::*, ingestor_payload::*,
-    kafka::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*, otel::*, postgres::*,
-    prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*, sentry::*, sqs::*, syslog::*,
-    websockets::*, zeromq::*,
+    host_policy::*, host_port::*, http::*, iceberg::*, ingestor::*, ingestor_metadata::*,
+    ingestor_payload::*, kafka::*, mapped_values::*, mongodb::*, mqtt::*, mysql::*, nats::*,
+    otel::*, postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*, redis::*,
+    sentry::*, sqs::*, syslog::*, websockets::*, zeromq::*,
 };
 pub(crate) use self::{
     entity_union::ALTERED_PAIR_CHECKED, ingestor::AlteredIngestorEntity, rate_limit::NO_RATE_LIMITS,
@@ -82,6 +83,8 @@ pub(crate) use self::{
 ///
 /// The keyword of a kind is how Plexus spells it, and it is what diagnostics name a client by and
 /// what the phrase naming an ingestor or an emitter starts with. A kind displays as its keyword.
+/// It crosses between nodes where a report names the connector that produced it, such as a decode
+/// rejection a connector made.
 #[derive(
     Debug,
     Clone,
@@ -95,6 +98,9 @@ pub(crate) use self::{
     IntoStaticStr,
     EnumIter,
     Display,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
 )]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum ConnectorKind {

@@ -28,10 +28,10 @@ Feature: Relay junction
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss2 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss10 SCHEMA notification_projection BRANCHED BY by_source_one;
-        CREATE RELAY ss20 SCHEMA notification_projection BRANCHED BY by_source_one;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss10 SCHEMA notification_projection PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss20 SCHEMA notification_projection PARAMETRIZED BY by_source_one;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress_one
         ON edge
@@ -44,38 +44,34 @@ Feature: Relay junction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
           INHERIT ALL
-          BRANCHED BY by_source_one
+          PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss2
           INHERIT ALL
-          BRANCHED BY by_source_one
+          PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION join_streams
         FROM ss1 WHERE input.source != "drop-left",
              ss2 WHERE input.source != "drop-right"
         FILTER WHERE input.user_id > 0
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         TO ss10
           INHERIT ALL EXCEPT raw
           SET lane = "left"
           WHERE output.source = "left"
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO ss20
           INHERIT ALL EXCEPT raw
           SET lane = "right"
           WHERE output.source = "right"
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         CREATE SUBSCRIPTION ss20_subscription TO ss20;
         START;
@@ -105,7 +101,7 @@ Feature: Relay junction
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Junction preserves branch keys for interleaved concrete branches
+  Scenario Outline: Junction preserves branch keys for interleaved branches
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -127,9 +123,9 @@ Feature: Relay junction
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss2 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_source_one;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress_one
         ON edge
@@ -142,27 +138,24 @@ Feature: Relay junction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss2
         INHERIT ALL
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams FROM ss1, ss2
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         TO ss10
         INHERIT ALL
-        <flush_policy>
-        ON MESSAGE ERROR LOG;
+        <flush_policy>;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -220,11 +213,11 @@ Feature: Relay junction
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_state_source SCHEMA user_id_branch TTL 5m;
         CREATE RELAY state_notifications
-        SCHEMA notification BRANCHED BY by_state_source
+        SCHEMA notification PARAMETRIZED BY by_state_source
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_state_source;
-        CREATE RELAY ss2 SCHEMA notification BRANCHED BY by_state_source;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_state_source;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_state_source;
+        CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_state_source;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_state_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT state_ingress
         ON edge
@@ -240,40 +233,36 @@ Feature: Relay junction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO state_notifications
         INHERIT ALL
-        BRANCHED BY by_state_source
+        PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_one
         FROM ingress_one MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_state_source
+        PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss2
         INHERIT ALL
-        BRANCHED BY by_state_source
+        PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams
         FROM ss1, ss2
-        BRANCHED BY by_state_source
+        PARAMETRIZED BY by_state_source
         USING MATERIALIZED STATE state_notifications REQUIRED WAIT
         TO ss10
         INHERIT ALL
         SET source = relay_state.state_notifications.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -320,15 +309,14 @@ Feature: Relay junction
       );
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_join_streams SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_join_streams;
-        CREATE RELAY ss2 SCHEMA wide_notification BRANCHED BY by_join_streams;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_join_streams;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_join_streams;
+        CREATE RELAY ss2 SCHEMA wide_notification PARAMETRIZED BY by_join_streams;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_join_streams;
         CREATE JUNCTION join_streams FROM ss1, ss2
-        BRANCHED BY by_join_streams
+        PARAMETRIZED BY by_join_streams
         TO ss10
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
 
     Examples:
@@ -367,10 +355,10 @@ Feature: Relay junction
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_default_state SCHEMA user_id_branch TTL 5m;
         CREATE RELAY default_preferences
-        SCHEMA preference BRANCHED BY by_default_state
+        SCHEMA preference PARAMETRIZED BY by_default_state
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_default_state;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_default_state;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_default_state;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_default_state;
         CREATE VHOST edge http-junction-default-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -380,21 +368,19 @@ Feature: Relay junction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_default_state
+        PARAMETRIZED BY by_default_state
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION apply_defaults
         FROM ss1
-        BRANCHED BY by_default_state
+        PARAMETRIZED BY by_default_state
         USING MATERIALIZED STATE default_preferences DEFAULT { user_id = 0, theme = "system", hint = "unset" }
         TO ss10
         INHERIT ALL
         SET source = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -442,10 +428,10 @@ Feature: Relay junction
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_optional_default SCHEMA user_id_branch TTL 5m;
         CREATE RELAY optional_preferences
-        SCHEMA preference BRANCHED BY by_optional_default
+        SCHEMA preference PARAMETRIZED BY by_optional_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_optional_default;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_optional_default;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_optional_default;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_optional_default;
         CREATE VHOST edge http-junction-optional-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -455,20 +441,18 @@ Feature: Relay junction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_optional_default
+        PARAMETRIZED BY by_optional_default
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION apply_optional_defaults
         FROM ss1
-        BRANCHED BY by_optional_default
+        PARAMETRIZED BY by_optional_default
         USING MATERIALIZED STATE optional_preferences DEFAULT { user_id = 0, theme = "system", hint = "unset" }
         TO ss10
         INHERIT ALL
         SET note = relay_state.optional_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """

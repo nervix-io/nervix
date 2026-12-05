@@ -32,6 +32,7 @@ pub(in crate::runtime) struct RoutedDelivery<'a> {
     pub(in crate::runtime) ack_timing: nervix_models::RemoteAckTiming,
     pub(in crate::runtime) decoded_bytes: u64,
     pub(in crate::runtime) delivery: RelayDelivery,
+    pub(in crate::runtime) first_message: RelayMessagePosition,
     pub(in crate::runtime) domain: &'a DomainName,
     /// The unit of the relay whose owner routes the batch.
     pub(in crate::runtime) unit: Unit,
@@ -54,7 +55,7 @@ pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayP
         ack_timing: delivery.ack_timing,
         decoded_bytes: delivery.decoded_bytes,
         delivery: delivery.delivery,
-        kind: RelayPayloadKind::Routed,
+        route: RelayPayloadRoute::Routed(delivery.first_message),
         domain: delivery.domain.clone(),
         relay: delivery.consumer.relay.clone(),
         unit: delivery.unit,
@@ -94,6 +95,10 @@ pub(in crate::runtime) enum RuntimeConsumerDispatch {
     /// The owner of the relay on another node routed the batch here, because its schedule places an
     /// attached consumer of the relay on this node.
     Routed,
+    /// The owner routed the batch here for attached consumers a drop destroyed on this node before
+    /// that owner applied the drop. Their share counts as done, as the share of every message they
+    /// held does, so the batch needs no attached consumer here.
+    RoutedToDroppedConsumers,
 }
 
 impl RuntimeConsumerDispatch {
@@ -106,7 +111,7 @@ impl RuntimeConsumerDispatch {
     /// completing them would report records no consumer processed.
     pub(super) fn requires_local_attached_consumer(self) -> bool {
         match self {
-            Self::Owner => false,
+            Self::Owner | Self::RoutedToDroppedConsumers => false,
             Self::Routed => true,
         }
     }

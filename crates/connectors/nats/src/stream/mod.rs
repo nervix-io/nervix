@@ -1,12 +1,13 @@
-//! NATS JetStream ingestor connector.
+//! The JetStream entities: the `NATS STREAM` ingestor and emitter, each in a module of its own, and
+//! the pull the ingestor reads through.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The durable pull consumer a NATS STREAM ingestor instance reads, the pull requests
-//!   it sends and the deliveries they bring, and the acknowledgement and negative acknowledgement
-//!   of each delivery.
-//! - **Depends on.** The connector contract, vocabulary values, the crate's NATS client
-//!   connection, `error-stack`, the primitive boundary and `async-nats`.
+//! - **Owns.** The public surface of the two `NATS STREAM` entities: the plan each opens from, the
+//!   ingestor's messages, positions and errors, and the refusal a pull request can end with.
+//! - **Depends on.** Its `emitter`, `ingestor` and `pull` modules, and through them the connector
+//!   contract, vocabulary values, the `subject` module's client connections and message headers,
+//!   `error-stack`, the primitives boundary, and `async-nats`' JetStream API.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 

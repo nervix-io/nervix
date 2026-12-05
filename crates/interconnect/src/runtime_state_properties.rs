@@ -23,9 +23,10 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PrepareOwnershipHandoffStateRequest,
-    RemoteOperationSubject, TransportError, request::RkyvMessage,
+    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    request::RkyvMessage,
 };
 
 const CASE_BYTES: usize = 2048;
@@ -165,14 +166,14 @@ impl<'a> Messages<'a> {
         }
     }
 
-    /// One handoff refusal of either kind a participant answers with.
+    /// One handoff refusal of any kind a participant answers with.
     fn handoff_failure(&mut self) -> OwnershipHandoffFailure {
-        if self.arbitrary.entropy().flag() {
-            OwnershipHandoffFailure::rejected(self.arbitrary.string())
-        } else {
-            OwnershipHandoffFailure::DestinationTerminating {
+        match self.arbitrary.entropy().byte() % 3 {
+            0 => OwnershipHandoffFailure::rejected(self.arbitrary.string()),
+            1 => OwnershipHandoffFailure::DestinationTerminating {
                 node: self.arbitrary.cluster_node(),
-            }
+            },
+            _ => OwnershipHandoffFailure::BudgetPassed,
         }
     }
 
@@ -888,9 +889,9 @@ fn runtime_state_wire_variant_boundaries() {
             for kind in ModelKind::iter() {
                 nervix_primitives::task::consume_budget().await;
                 for branch_key in [
-                    nervix_models::RemoteBranchKey::Unbranched,
+                    nervix_models::RemoteBranchKey::Unparametrized,
                     nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
-                    nervix_models::RemoteBranchKey::branched(
+                    nervix_models::RemoteBranchKey::parametrized(
                         fields.clone().into(),
                         Some(nervix_models::InheritedPartitionOrigin {
                             partition: nervix_models::ExternalPartition::new(7),
@@ -985,7 +986,7 @@ fn runtime_state_wire_variant_boundaries() {
                 sequence: u64::MAX,
             },
             removed: vec![
-                nervix_models::RemoteBranchKey::Unbranched,
+                nervix_models::RemoteBranchKey::Unparametrized,
                 nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
             ],
             revised: states
@@ -1043,11 +1044,20 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 reason: messages.arbitrary.string(),
             };
             let status = EntityDrainStatusRequest {
-                coordination,
+                coordination: coordination.clone(),
                 domain: domain.clone(),
                 relays: gate.relays.clone(),
                 targets: gate.targets.clone(),
                 purpose,
+            };
+            let release = EntityGateReleaseRequest {
+                coordination,
+                domain: domain.clone(),
+                settled_at: if messages.arbitrary.entropy().flag() {
+                    Some(messages.number())
+                } else {
+                    None
+                },
             };
             let describe = DescribeIngestorRequest {
                 domain,
@@ -1065,6 +1075,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 round_trip(&executor, EntityDrainStatusRequest::CLASS, &status).await;
+                round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });
             assert_no_charge(&executor);

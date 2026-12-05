@@ -10,6 +10,8 @@
     nervix::layer(decisions, reason = "owns pure licensing decisions")
 )]
 
+use std::collections::BTreeMap;
+
 use meticulous::ResultExt as _;
 use nervix_consensus::LicensingSnapshot;
 use nervix_licensing_protocol::conditions::{Capability, FREE_POLICY, UsageConditions};
@@ -21,6 +23,10 @@ pub struct LicensingPolicy {
     pub snapshot: LicensingSnapshot,
     pub conditions: UsageConditions,
     pub state: PolicyState,
+    /// For each catalog capability a committed transition keeps after its removal at committed
+    /// licensing time, when the latest such grace ends. Evaluated with the cut, so a capability
+    /// verdict reads it without allocating.
+    pub capability_grants: BTreeMap<CapabilityName, Timestamp>,
 }
 
 /// The revision must travel with identity/record: separate observations could mix cuts.
@@ -29,6 +35,7 @@ pub fn evaluate_policy(snapshot: LicensingSnapshot) -> LicensingPolicy {
         snapshot,
         conditions: FREE_POLICY.usage(),
         state: PolicyState::Free,
+        capability_grants: BTreeMap::new(),
     };
     if let Some(initialized) = &policy.snapshot.initialized
         && let nervix_consensus::LicensingMode::Activated(_) = &initialized.record.mode
@@ -63,8 +70,10 @@ pub fn evaluate_policy(snapshot: LicensingSnapshot) -> LicensingPolicy {
         }
         // The stop gate derives from the committed binding alone, so it holds whatever the
         // decision's verification: an ephemeral cluster never falls back to the free policy.
+        // Its activation has ended, and every capability ends with it.
         if let Some(reason) = initialized.record.processing_stop() {
             policy.state = PolicyState::Stopped { reason };
+            policy.conditions = FREE_POLICY.usage();
         }
     }
     if let Some(initialized) = &policy.snapshot.initialized
@@ -75,6 +84,7 @@ pub fn evaluate_policy(snapshot: LicensingSnapshot) -> LicensingPolicy {
     {
         policy.state = PolicyState::Releasing;
     }
+    policy.capability_grants = policy.active_capability_grants();
     policy
 }
 
@@ -159,6 +169,8 @@ pub fn next_deadline(policy: &LicensingPolicy) -> Option<Timestamp> {
 }
 
 impl LicensingPolicy {
+    /// The policy state under its declared name, which `DESCRIBE LICENSE` reports as `policy` and
+    /// the licensing metrics as their `state` label.
     pub fn state_name(&self) -> &'static str {
         match self.state {
             PolicyState::Free => "free",
@@ -172,25 +184,52 @@ impl LicensingPolicy {
         }
     }
 
-    pub fn display_state(&self) -> &'static str {
-        match self.state {
-            PolicyState::LicensedFresh => "licensed fresh",
-            PolicyState::LicensedDue => "licensed due",
-            PolicyState::LicensedOverdue => "licensed overdue",
-            PolicyState::Lapsed => "lapsed freeze",
-            _ => self.state_name(),
-        }
-    }
-
+    /// The capability's state for its owner: enabled by the conditions in force, permitted until
+    /// the grace of its removal ends, or disabled.
     pub fn capability(&self, name: CapabilityName) -> CapabilityVerdict {
         let state = self.conditions.capability(name.as_str()).verified(
             "the embedded free policy holds known values, and verification refuses an extension \
              value for a catalog name",
         );
-        match state {
-            Capability::Enabled => CapabilityVerdict::Enabled,
-            Capability::Disabled => CapabilityVerdict::Disabled,
+        if state == Capability::Enabled {
+            return CapabilityVerdict::Enabled;
         }
+        match self.capability_grants.get(&name) {
+            Some(deadline) => CapabilityVerdict::PermittedUntil {
+                deadline: *deadline,
+            },
+            None => CapabilityVerdict::Disabled,
+        }
+    }
+
+    /// When the grace of each catalog capability a committed transition keeps at committed
+    /// licensing time ends: the latest effective deadline of the transitions that keep it, once
+    /// they started and while they last. A closed stop gate ends every grace.
+    fn active_capability_grants(&self) -> BTreeMap<CapabilityName, Timestamp> {
+        let mut grants = BTreeMap::new();
+        let Some(initialized) = &self.snapshot.initialized else {
+            return grants;
+        };
+        if self.processing_stop().is_some() {
+            return grants;
+        }
+        let now = initialized.record.licensing_time;
+        for (transition, until, _) in self.transitions() {
+            if transition.started_at > now.into_datetime() || until <= now {
+                continue;
+            }
+            for name in CapabilityName::ALL {
+                if !transition.affected.keeps_capability(name.as_str()) {
+                    continue;
+                }
+                let latest = match grants.get(&name) {
+                    Some(earlier) => until.max(*earlier),
+                    None => until,
+                };
+                grants.insert(name, latest);
+            }
+        }
+        grants
     }
 
     pub fn processing_stop(&self) -> Option<LicensingStopReason> {
@@ -201,9 +240,9 @@ impl LicensingPolicy {
     }
 }
 
-/// A capability's state for its owner. A capability whose removal has a grace period stays
-/// permitted until that deadline; no current capability has one, so `licensing.dummy` is only ever
-/// enabled or disabled.
+/// A capability's state for its owner. A capability whose removal affects existing use, such as
+/// `storage.encryption`, stays permitted until its removal grace ends; `licensing.dummy`, whose
+/// removal affects nothing, is only ever enabled or disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapabilityVerdict {
     Enabled,
@@ -337,6 +376,37 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_keeps_a_capability_the_conditions_disable_permitted_until_it_ends() {
+        let mut policy = free_policy();
+        let deadline = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        policy
+            .capability_grants
+            .insert(CapabilityName::StorageEncryption, deadline);
+        assert_eq!(
+            policy.capability(CapabilityName::StorageEncryption),
+            CapabilityVerdict::PermittedUntil { deadline }
+        );
+        assert_eq!(
+            policy.capability(CapabilityName::Dummy),
+            CapabilityVerdict::Disabled,
+            "a grant keeps only the capability it names"
+        );
+        policy.conditions.capabilities.insert(
+            CapabilityName::StorageEncryption.as_str().to_owned(),
+            nervix_licensing_protocol::conditions::ConditionValue::Known(Capability::Enabled),
+        );
+        assert_eq!(
+            policy.capability(CapabilityName::StorageEncryption),
+            CapabilityVerdict::Enabled,
+            "conditions that enable the capability again end its grace"
+        );
+        assert!(
+            free_policy().capability_grants.is_empty(),
+            "a cluster without a license has no grant"
+        );
+    }
+
+    #[test]
     fn a_closed_stop_gate_reports_its_reason() {
         let mut policy = free_policy();
         let reason = LicensingStopReason::EphemeralExpired {
@@ -344,7 +414,6 @@ mod tests {
         };
         policy.state = PolicyState::Stopped { reason };
         assert_eq!(policy.state_name(), "stopped");
-        assert_eq!(policy.display_state(), "stopped");
         assert_eq!(policy.processing_stop(), Some(reason));
     }
 }

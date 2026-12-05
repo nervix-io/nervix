@@ -11,8 +11,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_execution::{
-    ConnectorStorageWorkers, ExecutionConfig, ExecutionError, Executor, MemoryClass, StorageClass,
-    WorkerClassSnapshot, WorkerCounts,
+    ConnectorBlockingSnapshot, ExecutionConfig, ExecutionError, Executor, MemoryClass,
 };
 use nervix_primitives::{
     sync::oneshot,
@@ -26,15 +25,10 @@ pub(crate) const WORKER_DEADLINE: Duration = Duration::from_secs(60);
 /// How often a test reads the connector workers' counters while it waits for a retirement.
 const COUNTER_POLL: Duration = Duration::from_millis(10);
 
-/// An executor with one connector worker and one place in the connector queue.
+/// An executor with one connector worker.
 pub(crate) fn single_connector_worker() -> Executor {
     Executor::new(ExecutionConfig {
-        workers: WorkerCounts {
-            connector_storage: ConnectorStorageWorkers::resolve(Some(NonZeroUsize::MIN))
-                .assured("one worker fits the primitive permit bound"),
-            pending_jobs: nervix_execution::PendingJobCounts::uniform(NonZeroUsize::MIN),
-            ..WorkerCounts::default()
-        },
+        connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
     })
     .assured("the test changes only worker counts")
@@ -45,25 +39,25 @@ pub(crate) fn single_connector_worker() -> Executor {
 pub(crate) async fn connector_workers_reach(
     executor: &Executor,
     awaited: &str,
-    reached: impl Fn(&WorkerClassSnapshot) -> bool,
+    reached: impl Fn(&ConnectorBlockingSnapshot) -> bool,
 ) {
     let waited = connector_workers_reached(executor, reached).await;
     assert!(
         waited,
         "{awaited}; connector workers: {:?}",
-        executor.snapshot().connector_storage
+        executor.connector_blocking()
     );
 }
 
 /// Whether the connector workers' counters show `reached` before [`WORKER_DEADLINE`] passes.
 pub(crate) async fn connector_workers_reached(
     executor: &Executor,
-    reached: impl Fn(&WorkerClassSnapshot) -> bool,
+    reached: impl Fn(&ConnectorBlockingSnapshot) -> bool,
 ) -> bool {
     let waited = timeout(WORKER_DEADLINE, async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if reached(&executor.snapshot().connector_storage) {
+            if reached(&executor.connector_blocking()) {
                 return;
             }
             sleep(COUNTER_POLL).await;
@@ -75,15 +69,15 @@ pub(crate) async fn connector_workers_reached(
 
 type ConnectorJob = JoinHandle<Result<(), Report<ExecutionError>>>;
 
-/// The only connector worker, held by a job the test releases, and the only place in the queue,
-/// taken by a job waiting behind it.
-pub(crate) struct FullConnectorQueue {
+/// The only connector worker, held by a job the test releases, with another job waiting behind it,
+/// so the next connector job waits for the worker too.
+pub(crate) struct BusyConnectorWorker {
     release: oneshot::Sender<()>,
     occupying: ConnectorJob,
     queued: ConnectorJob,
 }
 
-impl FullConnectorQueue {
+impl BusyConnectorWorker {
     pub(crate) async fn fill(executor: &Executor) -> Self {
         let (started, has_started) = oneshot::channel();
         let (release, released) = oneshot::channel::<()>();
@@ -93,7 +87,9 @@ impl FullConnectorQueue {
             .assured("the occupying job's envelope fits");
         let occupying = nervix_primitives::task::spawn(async move {
             occupier
-                .run_storage(StorageClass::Connector, charge, move |_, _| {
+                .connector_blocking_permit()
+                .await
+                .run(charge, move |_, _| {
                     started.send(()).assured("the test awaits worker admission");
                     released
                         .blocking_recv()
@@ -107,16 +103,18 @@ impl FullConnectorQueue {
         let waiter = executor.clone();
         let charge = executor
             .try_reserve(MemoryClass::Commands, 1)
-            .assured("the queued job's envelope fits");
+            .assured("the waiting job's envelope fits");
         let queued = nervix_primitives::task::spawn(async move {
             waiter
-                .run_storage(StorageClass::Connector, charge, |_, _| ())
+                .connector_blocking_permit()
+                .await
+                .run(charge, |_, _| ())
                 .await
         });
         connector_workers_reach(
             executor,
-            "the second job takes the only queue place",
-            |workers| workers.pending == 1,
+            "the second job waits for the only connector worker",
+            |workers| workers.waiting == 1,
         )
         .await;
         Self {

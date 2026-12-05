@@ -24,14 +24,14 @@ use nervix_models::{
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, ModelKind, ModelName, NodeRef, ParseAsType, PlacementPolicy,
-    RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport,
-    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
-    Timestamp,
+    DomainClockTickObservation, DropReport, ModelKind, ModelName, NodeRef, NodeStopReport,
+    ParseAsType, PlacementPolicy, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive,
+    RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaField, StopEnding, StopReport, StopRequestId, Timestamp,
 };
 
 use super::{
-    fixtures::{limits, name, non_zero, request},
+    fixtures::{limits, name, non_zero, reference, request},
     samples::{
         client_messages, command_outcome, diagnostics, domain_clock_observations, leader, producer,
         producer_description, producer_fields, row_schema, rows_frame, subscription,
@@ -263,7 +263,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         .assured("a corpus upload reply fits the default limits")
         .into_bytes()
     };
-    vec![
+    let mut frames = vec![
         (
             "backup_download_chunk.nxbd",
             download(
@@ -518,6 +518,20 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_drop_report.nxsm",
+            reply(
+                32,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.drop_report =
+                        Some(Box::new(crate::command_reports::tests::drop_example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_failed.nxsm",
             command(1, CommandDisposition::Failed),
         ),
@@ -626,6 +640,22 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_operations_refused.nxsm",
+            reply(
+                23,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.state = Some(Box::new(crate::StateInspection {
+                        entity: crate::StateInspectionEntity::ClusterOperations,
+                        result: crate::StateInspectionResult::Rejected(
+                            crate::StateInspectionRejection::NotReady,
+                        ),
+                    }));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_nodes.nxsm",
             reply(
                 31,
@@ -706,6 +736,57 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_stop_completed.nxsm",
+            reply(
+                33,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Completed),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_stop_enforced.nxsm",
+            reply(
+                34,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Enforced {
+                            by: StopRequestId::Operator(reference(
+                                "0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44",
+                            )),
+                        }),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_stop_licensing.nxsm",
+            reply(
+                35,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Enforced {
+                            by: StopRequestId::Licensing,
+                        }),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_unknown.nxsm",
             command(
                 4,
@@ -728,20 +809,6 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                             false,
                             41,
                         )));
-                    outcome
-                })),
-            ),
-        ),
-        (
-            "server_command_wasm_state.nxsm",
-            reply(
-                27,
-                ReplyBody::Command(Box::new({
-                    let mut outcome = command_outcome(CommandDisposition::Completed {
-                        already_existed: false,
-                    });
-                    outcome.state =
-                        Some(Box::new(crate::state_inspection::tests::wasm_inspection()));
                     outcome
                 })),
             ),
@@ -1003,6 +1070,24 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             "server_request_progress.nxsm",
             crate::RequestProgress {
                 request_id: request(9),
+                waiting: None,
+            }
+            .encode(&limits())
+            .assured("a progress report fits the default limits")
+            .into_bytes(),
+        ),
+        (
+            "server_request_waiting.nxsm",
+            crate::RequestProgress {
+                request_id: request(9),
+                waiting: Some(crate::WaitingOperation {
+                    id: Some(
+                        nervix_models::CommandExecutionReference::parse("stop-orders")
+                            .assured("the literal is a valid reference"),
+                    ),
+                    kind: nervix_models::WaitingOperationKind::Stop,
+                    since: nervix_models::Timestamp::from_unix_nanos(1_700_000_000_000_000_000),
+                }),
             }
             .encode(&limits())
             .assured("a progress report fits the default limits")
@@ -1189,7 +1274,29 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             .assured("a corpus upload start fits the default limits")
             .into_bytes(),
         ),
-    ]
+    ];
+    let records = crate::state_inspection::tests::wasm_records(
+        crate::state_inspection::tests::wasm_inspection(),
+        nervix_models::WasmStateInspectionFormat::Jsonl,
+        0,
+        "branch-position",
+    );
+    let names = [
+        "server_command_wasm_state_started.nxsm",
+        "server_command_wasm_state_unit.nxsm",
+        "server_command_wasm_state_described_branch.nxsm",
+        "server_command_wasm_state_failed_render.nxsm",
+        "server_command_wasm_state_completed.nxsm",
+    ];
+    assert_eq!(records.len(), names.len());
+    frames.extend(names.into_iter().zip(records).map(|(name, record)| {
+        (
+            name,
+            reply(27, ReplyBody::WasmStateRecord(Box::new(record))),
+        )
+    }));
+    frames.sort_by_key(|(name, _)| *name);
+    frames
 }
 
 /// A backup summary at the edges of every field's range: the largest archive, the earliest and
@@ -1476,7 +1583,7 @@ fn submission_line(id: u64, outcome: &SubmissionOutcome) -> String {
 }
 
 /// A row schema: a FIELD line per field, then the branch and a KEY line per key field when the
-/// relay is branched.
+/// relay is parametrized.
 fn schema_lines(schema: &RowSchema, lines: &mut Vec<String>) {
     for field in &schema.fields {
         lines.push(field_line("FIELD", field));
@@ -1508,6 +1615,9 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             match &reply.body {
                 ReplyBody::Command(outcome) => {
                     render_command(&format!("REPLY {id} COMMAND"), outcome, lines);
+                }
+                ReplyBody::WasmStateRecord(record) => {
+                    render_wasm_state_record(id.get(), record, lines);
                 }
                 ReplyBody::Rejected(rejected) => {
                     let field = rejected.field.as_deref().unwrap_or("none");
@@ -1852,7 +1962,21 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             ));
         }
         ServerMessage::Progress(progress) => {
-            lines.push(format!("REPLY {} PROGRESS", progress.request_id.get()));
+            let id = progress.request_id.get();
+            match &progress.waiting {
+                None => lines.push(format!("REPLY {id} PROGRESS")),
+                Some(waiting) => {
+                    let operation = match &waiting.id {
+                        Some(operation) => operation.as_str(),
+                        None => "none",
+                    };
+                    lines.push(format!(
+                        "REPLY {id} PROGRESS WAITING id={operation} kind={} since={}",
+                        schema_name(wire::WaitingOperationKind::from(waiting.kind).variant_name()),
+                        waiting.since.unix_nanos()
+                    ));
+                }
+            }
         }
         other => panic!("the corpus holds no {other:?} message"),
     }
@@ -2073,6 +2197,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.restore {
         render_restore_report(report, lines);
     }
+    if let Some(report) = &outcome.drop_report {
+        render_drop_report(report, lines);
+    }
+    if let Some(report) = &outcome.stop_report {
+        render_stop_report(report, lines);
+    }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
     }
@@ -2085,6 +2215,14 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                 "NODE name={} live={} voter={} cordoned={} terminating={}",
                 row.name, row.live, row.voter, row.cordoned, row.terminating
             ));
+            if let Some(loss) = &row.lost {
+                lines.push(format!(
+                    "NODE_LOSS incarnation={} since={} term={}",
+                    loss.incarnation,
+                    loss.since.unix_nanos(),
+                    loss.term
+                ));
+            }
             let Some(record) = &row.record else {
                 lines.push("NODE_RECORD none".to_string());
                 continue;
@@ -2150,6 +2288,61 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
             "RESTORE_STEP kind={kind} domain={domain} outcome={:?}",
             step.outcome
         ));
+    }
+}
+
+fn render_drop_report(report: &DropReport, lines: &mut Vec<String>) {
+    let mut unreported = report
+        .unreported
+        .iter()
+        .map(|node| node.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    if unreported.is_empty() {
+        unreported = "none".to_string();
+    }
+    lines.push(format!("DROP unreported={unreported}"));
+    for (entity, discarded) in &report.entities {
+        lines.push(format!(
+            "DROPPED entity={:?}/{}",
+            entity.kind, entity.identifier
+        ));
+        for (kind, items) in discarded {
+            lines.push(format!("DISCARDED kind={kind:?} items={items}"));
+        }
+    }
+}
+
+fn render_stop_report(report: &StopReport, lines: &mut Vec<String>) {
+    let ending = match &report.ending {
+        StopEnding::Completed => "completed".to_string(),
+        StopEnding::Enforced {
+            by: StopRequestId::Operator(reference),
+        } => format!("enforced by=operator:{reference}"),
+        StopEnding::Enforced {
+            by: StopRequestId::Licensing,
+        } => "enforced by=licensing".to_string(),
+    };
+    lines.push(format!(
+        "STOP domain={} ending={ending}",
+        report.domain.as_str()
+    ));
+    for (node, teardown) in &report.teardown.nodes {
+        let cuts = match teardown {
+            NodeStopReport::Reported { cuts } => cuts,
+            NodeStopReport::Unreported => {
+                lines.push(format!("STOP_NODE name={node} cuts=unreported"));
+                continue;
+            }
+        };
+        let cuts = cuts.list();
+        lines.push(format!("STOP_NODE name={node} cuts={}", cuts.len()));
+        for cut in cuts {
+            lines.push(format!(
+                "STOP_CUT entity={:?}/{} kind={:?} items={}",
+                cut.entity.kind, cut.entity.identifier, cut.kind, cut.items
+            ));
+        }
     }
 }
 
@@ -2422,6 +2615,9 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
         crate::StateInspectionEntity::ClusterLicense => {
             lines.push("STATE scope=cluster_license kind=LICENSE".to_string())
         }
+        crate::StateInspectionEntity::ClusterOperations => {
+            lines.push("STATE scope=cluster_operations kind=OPERATIONS".to_string())
+        }
     }
     let crate::StateInspectionResult::Page(page) = &state.result else {
         let crate::StateInspectionResult::Rejected(reason) = &state.result else {
@@ -2438,43 +2634,8 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
         page.unit_count,
         page.continuation.as_deref().unwrap_or("none")
     ));
-    if let Some(binding) = &page.wasm_binding {
-        lines.push(format!(
-            "STATE_WASM_BINDING resource={} version={} file={}",
-            binding.resource.as_str(),
-            binding.version,
-            binding.file
-        ));
-    }
     for unit in &page.units {
-        let placement = match unit.unit.kind() {
-            nervix_models::UnitKind::Single => "single".to_string(),
-            nervix_models::UnitKind::Partition(index) => format!("partition:{index}"),
-            nervix_models::UnitKind::Instance(index) => format!("instance:{index}"),
-        };
-        lines.push(format!("STATE_PLACEMENT {placement}"));
-        lines.push(format!(
-            "STATE_UNIT owner={} replicas={} node={} incarnation={} fingerprint={} generation={} \
-             revision={} stage={:?} branches={} rows={} bytes={}",
-            unit.owner,
-            unit.replicas
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-            unit.origin.node.node_id(),
-            unit.origin.node.incarnation(),
-            hex(&unit.origin.fingerprint),
-            unit.origin.generation,
-            unit.origin.revision,
-            unit.origin.stage,
-            unit.counts.branches,
-            unit.counts.rows,
-            unit.counts.bytes
-        ));
-        if let Some(state) = &unit.wasm {
-            render_wasm_unit_state(state, lines);
-        }
+        render_state_unit_header(unit, lines);
         for section in &unit.sections {
             lines.push(format!(
                 "STATE_SECTION name={} omitted={} watermarks={}",
@@ -2540,6 +2701,100 @@ fn render_entity_labels(value: &nervix_models::EntityLabelsInspection, lines: &m
     }
 }
 
+fn state_placement(unit: nervix_models::Unit) -> String {
+    match unit.kind() {
+        nervix_models::UnitKind::Single => "single".to_string(),
+        nervix_models::UnitKind::Partition(index) => format!("partition:{index}"),
+        nervix_models::UnitKind::Instance(index) => format!("instance:{index}"),
+    }
+}
+
+fn render_state_unit_header(unit: &crate::StateInspectionUnit, lines: &mut Vec<String>) {
+    let placement = state_placement(unit.unit);
+    lines.push(format!("STATE_PLACEMENT {placement}"));
+    lines.push(format!(
+        "STATE_UNIT owner={} replicas={} node={} incarnation={} fingerprint={} generation={} \
+         revision={} stage={:?} branches={} rows={} bytes={}",
+        unit.owner,
+        unit.replicas
+            .iter()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        unit.origin.node.node_id(),
+        unit.origin.node.incarnation(),
+        hex(&unit.origin.fingerprint),
+        unit.origin.generation,
+        unit.origin.revision,
+        unit.origin.stage,
+        unit.counts.branches,
+        unit.counts.rows,
+        unit.counts.bytes
+    ));
+}
+
+fn render_wasm_state_record(id: u64, record: &crate::WasmStateRecord, lines: &mut Vec<String>) {
+    use crate::WasmStateRecord;
+
+    match record {
+        WasmStateRecord::Started {
+            entity,
+            binding,
+            unit_count,
+            statement,
+            format,
+        } => {
+            lines.push(format!(
+                "REPLY {id} WASM_STATE_STARTED statement={statement} format={format:?} \
+                 units={unit_count}"
+            ));
+            lines.push(format!(
+                "STATE domain={} kind={:?} name={}",
+                entity.domain,
+                entity.kind(),
+                entity.identifier()
+            ));
+            lines.push(format!(
+                "STATE_WASM_BINDING resource={} version={} file={}",
+                binding.resource, binding.version, binding.file
+            ));
+        }
+        WasmStateRecord::Unit(unit) => {
+            lines.push(format!("REPLY {id} WASM_STATE_UNIT"));
+            render_state_unit_header(unit, lines);
+            render_wasm_unit_state(
+                unit.wasm
+                    .as_ref()
+                    .assured("a streamed unit carries WASM facts"),
+                lines,
+            );
+        }
+        WasmStateRecord::Branch {
+            unit,
+            entry,
+            continuation,
+        } => {
+            lines.push(format!(
+                "REPLY {id} WASM_STATE_BRANCH placement={} continuation={continuation}",
+                state_placement(*unit)
+            ));
+            render_wasm_branch(entry, lines);
+        }
+        WasmStateRecord::Completed {
+            counts,
+            continuation,
+        } => {
+            lines.push(format!(
+                "REPLY {id} WASM_STATE_COMPLETED branches={} rows={} bytes={} continuation={}",
+                counts.branches,
+                counts.rows,
+                counts.bytes,
+                continuation.as_deref().unwrap_or("none")
+            ));
+        }
+    }
+}
+
 fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines: &mut Vec<String>) {
     let counts = &state.checkpoints;
     lines.push(format!(
@@ -2561,7 +2816,7 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
     ));
     if let Some(reset) = &state.reset {
         let scope = match reset.reset.scope() {
-            nervix_models::WasmStateResetScope::Unbranched => "unbranched".to_string(),
+            nervix_models::WasmStateResetScope::Unparametrized => "unparametrized".to_string(),
             nervix_models::WasmStateResetScope::Branch(branch) => format!("branch:{branch}"),
             nervix_models::WasmStateResetScope::AllBranches => "all_branches".to_string(),
         };
@@ -2575,36 +2830,37 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
             reset.readiness
         ));
     }
-    for entry in &state.branches {
-        let branch = match &entry.branch {
-            Some(branch) => branch.to_string(),
-            None => "unbranched".to_string(),
-        };
-        if let Some(checkpoint) = &entry.checkpoint {
-            lines.push(format!(
-                "STATE_WASM_CHECKPOINT branch={branch} generation={} committed={} latest={} \
-                 stage={:?} required={} confirmed={}",
-                checkpoint.generation,
-                optional_text(checkpoint.committed_revision),
-                optional_text(checkpoint.latest_revision),
-                checkpoint.stage,
-                optional_text(checkpoint.required_replicas),
-                optional_text(checkpoint.confirmed_replicas)
-            ));
-        }
-        if let Some(recovery) = &entry.recovery {
-            lines.push(format!(
-                "STATE_WASM_RECOVERY branch={branch} generation={} rejection={:?} request={} \
-                 outcome={:?}",
-                recovery.generation,
-                recovery.rejection,
-                recovery.request.as_str(),
-                recovery.outcome
-            ));
-        }
-        if let Some(description) = &entry.description {
-            render_wasm_description(&branch, description, lines);
-        }
+}
+
+fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &mut Vec<String>) {
+    let branch = match &entry.branch {
+        Some(branch) => branch.to_string(),
+        None => "unparametrized".to_string(),
+    };
+    if let Some(checkpoint) = &entry.checkpoint {
+        lines.push(format!(
+            "STATE_WASM_CHECKPOINT branch={branch} generation={} committed={} latest={} \
+             stage={:?} required={} confirmed={}",
+            checkpoint.generation,
+            optional_text(checkpoint.committed_revision),
+            optional_text(checkpoint.latest_revision),
+            checkpoint.stage,
+            optional_text(checkpoint.required_replicas),
+            optional_text(checkpoint.confirmed_replicas)
+        ));
+    }
+    if let Some(recovery) = &entry.recovery {
+        lines.push(format!(
+            "STATE_WASM_RECOVERY branch={branch} generation={} rejection={:?} request={} \
+             outcome={:?}",
+            recovery.generation,
+            recovery.rejection,
+            recovery.request.as_str(),
+            recovery.outcome
+        ));
+    }
+    if let Some(description) = &entry.description {
+        render_wasm_description(&branch, description, lines);
     }
 }
 

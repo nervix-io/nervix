@@ -1,0 +1,225 @@
+//! What a planned handoff or a forced recovery of one unit was prepared against.
+//!
+//! Layer: decisions.
+//! - **Owns.** The fingerprints of one unit's placement and guest-state lifetime beside the Models
+//!   they are owned under: beside all of them for the base a move is planned against, and beside
+//!   the definition of the unit's own node for the target it leaves committed.
+//! - **Depends on.** The domain schedule and placement vocabulary.
+//! - **Must not know.** How a handoff is prepared, committed or activated.
+//!
+//! A preparation is fenced by the fingerprints of the one unit it prepares, so a change of another
+//! unit never makes it stale. A move commits only against the Models it was planned from, which its
+//! base covers whole. A committed move stays good whatever becomes of another node afterwards, so
+//! its target covers none of them. An ingestor's units hand over one state, so each carries the
+//! fingerprints of all of them.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(decisions, reason = "owns the decisions boundary declared above")
+)]
+
+use std::collections::BTreeMap;
+
+use error_stack::Report;
+use meticulous::ResultExt as _;
+use nervix_models::{
+    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind, NodeRef, NodeUnitRef,
+    PartitionTopology, PlacementGroup, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    ScheduledUnit, SchemaFingerprint, SourcePartitionObservation, Unit, WasmStateGenerations,
+    WasmStateReset,
+};
+
+use super::execution_revision::{ExecutionRevisionError, ExecutionUnit};
+
+/// The committed placement and guest-state lifetime of one unit.
+#[derive(serde::Serialize)]
+pub(in crate::registry) struct UnitOwnership<'a> {
+    unit: Unit,
+    primary_node: &'a Option<ClusterNodeName>,
+    assigned_nodes: &'a [ClusterNodeName],
+    wasm_state_generations: Option<&'a WasmStateGenerations>,
+    wasm_state_reset: Option<&'a WasmStateReset>,
+}
+
+impl<'a> UnitOwnership<'a> {
+    fn scheduled((unit, scheduled): (&Unit, &'a ScheduledUnit)) -> Self {
+        Self {
+            unit: *unit,
+            primary_node: &scheduled.primary_node,
+            assigned_nodes: &scheduled.assigned_nodes,
+            wasm_state_generations: scheduled.wasm_state_generations.as_ref(),
+            wasm_state_reset: scheduled.wasm_state_reset.as_ref(),
+        }
+    }
+
+    pub(in crate::registry) fn revised((unit, revised): (&Unit, &'a ExecutionUnit)) -> Self {
+        Self {
+            unit: *unit,
+            primary_node: &revised.primary_node,
+            assigned_nodes: &revised.assigned_nodes,
+            wasm_state_generations: revised.wasm_state_generations.as_ref(),
+            wasm_state_reset: revised.wasm_state_reset.as_ref(),
+        }
+    }
+}
+
+/// A domain's Models as the owners of its units execute them, by fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedModels {
+    /// All of them together.
+    whole: [u8; 32],
+    /// Each node's own definition.
+    nodes: BTreeMap<NodeRef, [u8; 32]>,
+}
+
+impl OwnedModels {
+    /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
+    pub(crate) fn of(
+        schedule: &DomainSchedule,
+    ) -> error_stack::Result<Self, ExecutionRevisionError> {
+        #[derive(serde::Serialize)]
+        struct OwnedSchedule<'a> {
+            domain: &'a DomainName,
+            nodes: Vec<(&'a NodeRef, &'a [u8; 32])>,
+            placement_groups: &'a [PlacementGroup],
+            partition_topology: &'a PartitionTopology,
+        }
+
+        let unencodable = |error| {
+            Report::new(ExecutionRevisionError::Fingerprint {
+                domain: schedule.domain.clone(),
+            })
+            .attach_printable(error)
+        };
+        let mut nodes = BTreeMap::new();
+        for (identity, node) in &schedule.nodes {
+            let definition = Self::definition(identity, node, schedule).map_err(unencodable)?;
+            nodes.insert(identity.clone(), definition);
+        }
+        let encoded = serde_json::to_vec(&OwnedSchedule {
+            domain: &schedule.domain,
+            nodes: schedule
+                .nodes
+                .keys()
+                .map(|identity| (identity, &nodes[identity]))
+                .collect(),
+            placement_groups: &schedule.placement_groups,
+            partition_topology: &schedule.partition_topology,
+        })
+        .map_err(unencodable)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nervix/ownership-handoff/domain-models");
+        hasher.update(&encoded);
+        let whole = *hasher.finalize().as_bytes();
+        Ok(Self { whole, nodes })
+    }
+
+    /// The fingerprint of what `node` is defined as, with the source an ingestor's units deal among
+    /// themselves.
+    /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
+    fn definition(
+        identity: &NodeRef,
+        node: &ScheduledNode,
+        schedule: &DomainSchedule,
+    ) -> Result<[u8; 32], serde_json::Error> {
+        #[derive(serde::Serialize)]
+        struct OwnedNode<'a> {
+            identity: &'a NodeRef,
+            config: std::borrow::Cow<'a, nervix_models::Model>,
+            resolved_parametrization: &'a Option<ResolvedParametrization>,
+            schema_fingerprint: SchemaFingerprint,
+            source: Option<&'a SourcePartitionObservation>,
+        }
+
+        let encoded = serde_json::to_vec(&OwnedNode {
+            identity,
+            config: node.config.execution_configuration(),
+            resolved_parametrization: &node.resolved_parametrization,
+            schema_fingerprint: node.schema_fingerprint,
+            source: schedule.observed_source_of(identity),
+        })?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nervix/ownership-handoff/node-definition");
+        hasher.update(&encoded);
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    /// What a handoff that moves `units` of `node` is planned against.
+    /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
+    pub(in crate::registry) fn base(
+        &self,
+        node: &NodeRef,
+        units: &[UnitOwnership<'_>],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nervix/ownership-handoff/base");
+        hasher.update(&self.whole);
+        hasher.update(&Self::encoded_units(node, units));
+        *hasher.finalize().as_bytes()
+    }
+
+    /// What a handoff that places `units` of `node` leaves committed.
+    /// Non-security BLAKE3: identifies a trusted schedule successor, not an ownership credential.
+    pub(in crate::registry) fn target(
+        &self,
+        node: &NodeRef,
+        units: &[UnitOwnership<'_>],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nervix/ownership-handoff/target");
+        if let Some(definition) = self.nodes.get(node) {
+            hasher.update(definition);
+        }
+        hasher.update(&Self::encoded_units(node, units));
+        *hasher.finalize().as_bytes()
+    }
+
+    fn encoded_units(node: &NodeRef, units: &[UnitOwnership<'_>]) -> Vec<u8> {
+        serde_json::to_vec(&(node, units))
+            .assured("node names, unit numbers and guest-state lifetimes serialize")
+    }
+}
+
+/// Whether the units of `node` hand over one state together.
+pub(in crate::registry) fn owns_units_together(node: &NodeRef) -> bool {
+    node.kind == ModelKind::Ingestor
+}
+
+/// The ownership fingerprints of one domain as one schedule holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnershipFingerprints<'a> {
+    models: OwnedModels,
+    placement: &'a DomainPlacement,
+}
+
+impl<'a> OwnershipFingerprints<'a> {
+    pub(crate) fn of(
+        scheduled: &'a ScheduledDomain,
+    ) -> error_stack::Result<Self, ExecutionRevisionError> {
+        Ok(Self {
+            models: OwnedModels::of(&scheduled.schedule)?,
+            placement: &scheduled.placement,
+        })
+    }
+
+    /// What a handoff of `unit` is planned against when this schedule is committed. The unit may be
+    /// one this schedule does not have yet.
+    pub(crate) fn base(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.models.base(&unit.node, &self.owned_units(unit))
+    }
+
+    /// What a handoff of `unit` leaves committed when it commits this schedule.
+    pub(crate) fn target(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.models.target(&unit.node, &self.owned_units(unit))
+    }
+
+    fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
+        let mut owned = Vec::new();
+        for scheduled in &self.placement.of(&unit.node).units {
+            if owns_units_together(&unit.node) || *scheduled.0 == unit.unit {
+                owned.push(UnitOwnership::scheduled(scheduled));
+            }
+        }
+        owned
+    }
+}

@@ -67,26 +67,23 @@ wire_enum!(ALL_WASM_GUEST_STATE_RENDER_STAGES: WasmGuestStateRenderStage => wire
 )]
 pub const MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES: usize = 512;
 
-/// The table depth of a guest section's fields within a frame, counting the root as depth 1: the
-/// inspection unit is at depth 6, its WASM facts at 7, a branch entry at 8, its description at 9,
-/// the described sections at 10 and one section at 11.
+/// A guest section's field is at depth 9 from the server frame root. The reply, record envelope,
+/// branch record, entry, description, sections and section each add one level.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the session schema nests a guest section's RowField at table depth 12 below the \
-                  frame root (inspection unit 6, WASM facts 7, branch entry 8, description 9, \
-                  sections 10, section 11), which the codec's nesting check must use"
+        reason = "the session schema nests a guest section's RowField at table depth 9 in a \
+                  branch record, which the codec's nesting check must use"
     )
 )]
-const GUEST_FIELD_DEPTH: usize = 12;
+const GUEST_FIELD_DEPTH: usize = 9;
 
 /// The session-encoded bytes `entry` takes on its own under `limits`, its description included.
 ///
 /// An owner sums them against the byte budget of the coordinator's reply before it returns an
-/// entry, and the coordinator charges the same measure for the entries it receives. A reply adds
-/// one offset per entry and shares vtables among them, so the sum tracks the reply's entry tables
-/// within those few bytes per entry.
+/// entry, and the coordinator charges the same measure for the entries it receives. Each record's
+/// envelope and continuation are independently bounded by the session encoder.
 pub fn encoded_wasm_branch_entry_bytes(
     entry: &WasmBranchStateInspection,
     limits: &SessionLimits,
@@ -94,19 +91,6 @@ pub fn encoded_wasm_branch_entry_bytes(
     let mut encoder = Encoder::new(limits.transfer_bytes(), limits);
     encode_entry(entry, &mut encoder)?;
     Ok(encoder.encoded_bytes())
-}
-
-fn ordered_entries(entries: &[WasmBranchStateInspection], total: usize) -> bool {
-    if entries.len() > total || !entries.iter().all(WasmBranchStateInspection::has_state) {
-        return false;
-    }
-    if !entries
-        .iter()
-        .all(WasmBranchStateInspection::describes_its_checkpoint)
-    {
-        return false;
-    }
-    entries.windows(2).all(|pair| pair[0].key() < pair[1].key())
 }
 
 fn invalid_reference(field: &'static str) -> WireDecodeError {
@@ -155,11 +139,13 @@ fn encode_scope(
     encoder: &mut Encoder<'_>,
 ) -> Result<EncodedUnion<wire::WasmStateScope>, Report<WireEncodeError>> {
     match scope {
-        WasmStateResetScope::Unbranched => {
-            let table =
-                wire::WasmUnbranchedScope::create(encoder.fbb(), &wire::WasmUnbranchedScopeArgs {});
+        WasmStateResetScope::Unparametrized => {
+            let table = wire::WasmUnparametrizedScope::create(
+                encoder.fbb(),
+                &wire::WasmUnparametrizedScopeArgs {},
+            );
             Ok(EncodedUnion::new(
-                wire::WasmStateScope::WasmUnbranchedScope,
+                wire::WasmStateScope::WasmUnparametrizedScope,
                 table,
             ))
         }
@@ -194,7 +180,7 @@ fn decode_scope(
     reset: wire::WasmResetFacts<'_>,
 ) -> Result<WasmStateResetScope, Report<WireDecodeError>> {
     match reset.scope_type() {
-        wire::WasmStateScope::WasmUnbranchedScope => Ok(WasmStateResetScope::Unbranched),
+        wire::WasmStateScope::WasmUnparametrizedScope => Ok(WasmStateResetScope::Unparametrized),
         wire::WasmStateScope::WasmBranchScope => {
             let scope = reset.scope_as_wasm_branch_scope().ok_or_else(|| {
                 Report::new(WireDecodeError::MissingField {
@@ -569,10 +555,16 @@ fn decode_description(
     })
 }
 
-fn encode_entry<'fbb>(
+pub(super) fn encode_entry<'fbb>(
     entry: &WasmBranchStateInspection,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::WasmBranchStateFacts<'fbb>>, Report<WireEncodeError>> {
+    if !entry.has_state() || !entry.describes_its_checkpoint() {
+        return Err(Report::new(WireEncodeError::InvalidValue {
+            field: "WasmBranchStateFacts",
+            kind: ENTRY_KIND,
+        }));
+    }
     let branch = match &entry.branch {
         Some(branch) => {
             Some(encoder.fingerprint("WasmBranchStateFacts.branch", branch.fingerprint())?)
@@ -602,7 +594,7 @@ fn encode_entry<'fbb>(
     ))
 }
 
-fn decode_entry(
+pub(super) fn decode_entry(
     decoder: Decoder<'_>,
     entry: wire::WasmBranchStateFacts<'_>,
 ) -> Result<WasmBranchStateInspection, Report<WireDecodeError>> {
@@ -624,39 +616,34 @@ fn decode_entry(
         Some(description) => Some(decode_description(decoder, description)?),
         None => None,
     };
-    Ok(WasmBranchStateInspection {
+    let entry = WasmBranchStateInspection {
         branch,
         checkpoint,
         recovery,
         description,
-    })
+    };
+    if !entry.has_state() || !entry.describes_its_checkpoint() {
+        return Err(Report::new(WireDecodeError::InvalidValue {
+            field: "WasmBranchStateFacts",
+            kind: ENTRY_KIND,
+        }));
+    }
+    Ok(entry)
 }
 
-const ENTRIES_KIND: &str = "branch entries in strictly increasing branch order, each with a \
-                            checkpoint or a recovery and a guest-state description only beside a \
-                            checkpoint, within the complete entry count";
+const ENTRY_KIND: &str =
+    "a checkpoint or a recovery, with a guest-state description only beside a checkpoint";
 
 pub(super) fn encode_unit<'fbb>(
     state: &WasmUnitStateInspection,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::WasmUnitStateFacts<'fbb>>, Report<WireEncodeError>> {
-    if !ordered_entries(&state.branches, state.entries) {
-        return Err(Report::new(WireEncodeError::InvalidValue {
-            field: "WasmUnitStateFacts.branches",
-            kind: ENTRIES_KIND,
-        }));
-    }
     let reset = match &state.reset {
         Some(reset) => Some(encode_reset(reset, encoder)?),
         None => None,
     };
     let checkpoints = encode_checkpoint_counts(&state.checkpoints, encoder);
     let recoveries = encode_recovery_counts(&state.recoveries, encoder);
-    let branches = encoder.table_vector(
-        "WasmUnitStateFacts.branches",
-        &state.branches,
-        |entry, encoder| encode_entry(entry, encoder),
-    )?;
     Ok(wire::WasmUnitStateFacts::create(
         encoder.fbb(),
         &wire::WasmUnitStateFactsArgs {
@@ -665,7 +652,6 @@ pub(super) fn encode_unit<'fbb>(
             entries: wire_size(state.entries),
             checkpoints: Some(checkpoints),
             recoveries: Some(recoveries),
-            branches: Some(branches),
         },
     ))
 }
@@ -684,23 +670,13 @@ pub(super) fn decode_unit(
         None => None,
     };
     let entries = decoder.size("WasmUnitStateFacts.entries", state.entries())?;
-    let branches =
-        decoder.table_vector("WasmUnitStateFacts.branches", state.branches(), |entry| {
-            decode_entry(decoder, entry)
-        })?;
-    if !ordered_entries(&branches, entries) {
-        return Err(Report::new(WireDecodeError::InvalidValue {
-            field: "WasmUnitStateFacts.branches",
-            kind: ENTRIES_KIND,
-        }));
-    }
     Ok(WasmUnitStateInspection {
         default_generation,
         reset,
         entries,
         checkpoints: decode_checkpoint_counts(decoder, state.checkpoints())?,
         recoveries: decode_recovery_counts(decoder, state.recoveries())?,
-        branches,
+        branches: Vec::new(),
     })
 }
 
@@ -781,7 +757,7 @@ pub(super) fn entry_lines(state: &WasmUnitStateInspection) -> Vec<String> {
     for entry in &state.branches {
         let branch = match &entry.branch {
             Some(fingerprint) => fingerprint.to_string(),
-            None => "unbranched".to_string(),
+            None => "unparametrized".to_string(),
         };
         if let Some(checkpoint) = &entry.checkpoint {
             lines.push(format!(
@@ -941,7 +917,9 @@ impl Serialize for ScopeJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut output = serializer.serialize_map(None)?;
         match self.0 {
-            WasmStateResetScope::Unbranched => output.serialize_entry("kind", "unbranched")?,
+            WasmStateResetScope::Unparametrized => {
+                output.serialize_entry("kind", "unparametrized")?
+            }
             WasmStateResetScope::Branch(branch) => {
                 output.serialize_entry("kind", "branch")?;
                 output.serialize_entry("branch", branch)?;
@@ -1087,7 +1065,7 @@ impl Serialize for DescriptionJson<'_> {
     }
 }
 
-struct EntryJson<'a>(&'a WasmBranchStateInspection);
+pub(super) struct EntryJson<'a>(pub(super) &'a WasmBranchStateInspection);
 
 impl Serialize for EntryJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

@@ -1,14 +1,16 @@
-//! Kafka ingestor transport and host-owned domain-offset services.
+//! The Kafka topic ingestor and its driver-side partition inspector.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Kafka consumer configuration, polling, headers and metadata, partition assignment,
-//!   offset acknowledgement, partition inspection, consumer retirement, and the opaque services
-//!   through which an ingestor reads and advances host-owned domain offsets.
-//! - **Depends on.** The connector contract, Kafka vocabulary values, the bounded executor,
-//!   the primitive boundary, `error-stack` and `rust-rdkafka`.
+//! - **Owns.** Kafka consumer configuration, polling, headers and metadata, applying partition
+//!   assignments to the consumer, offset acknowledgement, partition metadata lookups and consumer
+//!   retirement.
+//! - **Depends on.** The connector contract, Kafka vocabulary values, the primitive boundary,
+//!   `error-stack` and `rust-rdkafka`. `IngestorHost` supplies the bounded executor and the
+//!   `DomainOffsets` service for domain-offset mode. `PartitionInspectorHost` supplies the
+//!   executor for the inspector's metadata lookups and consumer retirement.
 //! - **Must not know.** Runtime offset-state types, domain execution maps, relays, branches,
-//!   schedules outside the typed Kafka partition schedule, or registry state.
+//!   how the cluster observes and schedules partitions, or registry state.
 
 #![cfg_attr(
     nervix_lint,
@@ -19,6 +21,16 @@
     nervix::layer(
         engine,
         reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        domain_offsets,
+        executor,
+        reason = "the Kafka topic ingestor admits its consumer's driver jobs and destruction \
+                  through its node's bounded executor, and a domain-offset instance keeps its \
+                  positions in the domain-owned offsets its host keeps for it"
     )
 )]
 
@@ -48,20 +60,19 @@ use control::{CommitTask, ControlBudget, KafkaControl};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
+    BrokerIngestorConnector, DomainOffsetPosition, DomainOffsetResult, DomainOffsetStart,
+    DomainOffsets, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestTransportPosition, IngestorAckPolicy,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorMessage,
-    IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
+    PartitionInspectorHost,
 };
-use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalPartitionAssignment, IngestStartPosition,
-    IngestorMetadataType, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalPartition,
+    ExternalPartitionAssignment, ExternalPartitionSet, IngestStartPosition, IngestorMetadataType,
+    KAFKA_COMMIT_ANSWER_DEADLINE, KafkaTopicName, Timestamp,
 };
-use nervix_primitives::{
-    sync::Arc,
-    time::{Instant, sleep_until, timeout},
-};
+use nervix_primitives::time::{Instant, sleep_until, timeout};
 use nervix_recovery::{Discarded as _, Reported as _};
 use rdkafka::{
     config::ClientConfig,
@@ -73,162 +84,30 @@ use rdkafka::{
 use rejection::KafkaConsumer;
 use retirement::KafkaConsumerHandle;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::debug;
+
+use super::{
+    ALLOW_TOPIC_CREATION,
+    outcomes::{ingestor_outcome, names_missing_topic},
+};
 
 const KAFKA: &str = "kafka";
 
-/// The next unread offset for one Kafka topic partition.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KafkaOffsetPosition {
-    pub topic: String,
-    pub partition: i32,
-    pub offset: i64,
-}
-
-/// Where a domain-owned Kafka ingestor resolves its next assignment from.
-pub enum KafkaDomainOffsetStart {
-    Resume {
-        positions: Vec<KafkaOffsetPosition>,
-        missing_partition_timestamp: Option<Timestamp>,
-    },
-    At(Timestamp),
-}
-
-/// Host-owned state needed to initialize one domain-offset ingestor instance.
-pub struct KafkaDomainOffsetInitialization {
-    pub generation: u64,
-    pub start: KafkaDomainOffsetStart,
-    pub assignment: Option<ExternalPartitionAssignment>,
-}
-
-/// Why host-owned Kafka offset state could not serve the ingestor connector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum KafkaDomainOffsetError {
-    #[error("failed to read host-owned Kafka offset state")]
-    Read,
-    #[error("failed to replace host-owned Kafka offsets")]
-    Reset,
-    #[error("failed to commit a host-owned Kafka offset")]
-    Commit,
-}
-
-pub type KafkaDomainOffsetResult<T> = Result<T, Report<KafkaDomainOffsetError>>;
-
-/// Runtime services used only by Kafka's domain-owned offset mode.
-#[async_trait]
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained host service is invoked by each admitted driver operation"
-    )
-)]
-pub trait KafkaDomainOffsetServices: Send + Sync + 'static {
-    fn generation(&self) -> Option<u64>;
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a resumed Kafka driver resolves its initial assigned offsets before \
-                      consuming records"
-        )
-    )]
-    async fn initialization(
-        &self,
-        partitions: &[i32],
-    ) -> KafkaDomainOffsetResult<KafkaDomainOffsetInitialization>;
-
-    /// Accepts the explicit generation start through persistence and its replica boundary.
-    /// An already accepted start retains its canonical positions. Subsequent initialization of
-    /// that same generation returns `Resume` with those recorded positions.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "an explicit start is selected and made durable before the driver polls \
-                      records; normal acknowledgements call commit instead"
-        )
-    )]
-    async fn reset(
-        &self,
-        generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
-    ) -> KafkaDomainOffsetResult<()>;
-
-    async fn commit(&self, position: KafkaOffsetPosition) -> KafkaDomainOffsetResult<()>;
-}
-
-struct KafkaDomainOffsetHostInner {
-    services: Box<dyn KafkaDomainOffsetServices>,
-}
-
-/// Opaque access to host-owned replicated Kafka offset state.
-#[derive(Clone)]
-pub struct KafkaDomainOffsetHost {
-    inner: Arc<KafkaDomainOffsetHostInner>,
-}
-
-impl KafkaDomainOffsetHost {
-    pub fn new(services: impl KafkaDomainOffsetServices) -> Self {
-        Self {
-            inner: Arc::new(KafkaDomainOffsetHostInner {
-                services: Box::new(services),
-            }),
-        }
-    }
-
-    pub fn generation(&self) -> Option<u64> {
-        self.inner.services.generation()
-    }
-
-    pub async fn initialization(
-        &self,
-        partitions: &[i32],
-    ) -> KafkaDomainOffsetResult<KafkaDomainOffsetInitialization> {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "Kafka resume installs its exact domain-offset placement before polling; the ingestor \
-             retains the resulting position",
-            self.inner.services.initialization(partitions)
-        )
-        .await
-    }
-
-    pub async fn reset(
-        &self,
-        generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
-    ) -> KafkaDomainOffsetResult<()> {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "Kafka initialization selects one explicit starting cut before polling; recurring \
-             record acknowledgements call commit instead",
-            self.inner.services.reset(generation, positions)
-        )
-        .await
-    }
-
-    pub async fn commit(&self, position: KafkaOffsetPosition) -> KafkaDomainOffsetResult<()> {
-        self.inner.services.commit(position).await
-    }
-}
-
 /// How one Kafka ingestor records the offsets it has accepted.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KafkaTopicIngestorOffsetMode {
     ConsumerGroup {
         group_id: String,
         commit: KafkaGroupCommit,
         /// Where a partition without a usable committed offset starts.
         start_at: IngestStartPosition,
-        /// The source topology committed by the host before this reader opens.
-        committed_partitions: Option<Box<KafkaGroupPartitionRead>>,
+        /// The topic's partitions as the host committed them before the instance opens, which takes
+        /// in no record of any other. Absent while the instance reads whatever its group assigns it.
+        committed_partitions: Option<ExternalPartitionSet>,
     },
-    Domain {
-        group_id: String,
-        offsets: KafkaDomainOffsetHost,
-    },
+    /// The ingestor's domain keeps its offsets. An instance reads, replaces and commits them
+    /// through the domain-owned offsets its host handle hands over when it opens.
+    Domain { group_id: String },
 }
 
 impl KafkaTopicIngestorOffsetMode {
@@ -280,21 +159,20 @@ impl KafkaTopicIngestorOffsetMode {
 
 /// An inherited group reader's fixed observation and at most one unadmitted native position.
 /// Its broker offset remains unstored while pause and rewind run through the bounded executor.
-#[derive(Clone)]
-pub struct KafkaGroupPartitionRead {
-    partitions: nervix_models::ExternalPartitionSet,
-    pending: Option<KafkaOffsetPosition>,
-    /// While this reader can be held, remembers the partitions whose native pause belongs to
-    /// topology. A hold ending must not reopen those partitions.
-    paused_for_topology: Option<BTreeSet<i32>>,
+struct KafkaGroupPartitionRead {
+    partitions: ExternalPartitionSet,
+    pending: Option<DomainOffsetPosition>,
+    /// The partitions whose native pause belongs to topology. A hold ending must not reopen them.
+    paused_for_topology: BTreeSet<i32>,
 }
 
 impl KafkaGroupPartitionRead {
-    pub fn new(partitions: nervix_models::ExternalPartitionSet) -> Self {
+    /// The reader of the topic's `partitions`, as the host committed them.
+    fn new(partitions: ExternalPartitionSet) -> Self {
         Self {
             partitions,
             pending: None,
-            paused_for_topology: None,
+            paused_for_topology: BTreeSet::new(),
         }
     }
 
@@ -308,9 +186,7 @@ impl KafkaGroupPartitionRead {
         group_id: &str,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let Some(position) = self.pending.clone() {
-            if let Some(paused) = &mut self.paused_for_topology {
-                paused.insert(position.partition);
-            }
+            self.paused_for_topology.insert(position.partition);
             control
                 .run(consumer, {
                     let position = position.clone();
@@ -381,10 +257,9 @@ impl KafkaGroupPartitionRead {
                 .recv()
                 .await
                 .map_err(|source| KafkaTopicIngestor::receive_failure(topic, source))?;
-            if u32::try_from(message.partition()).is_ok_and(|index| {
-                self.partitions
-                    .contains(nervix_models::ExternalPartition::new(index))
-            }) {
+            if u32::try_from(message.partition())
+                .is_ok_and(|index| self.partitions.contains(ExternalPartition::new(index)))
+            {
                 if message.offset().checked_add(1).is_none() {
                     return Err(Report::new(KafkaTopicIngestorError::OffsetOverflow {
                         topic: message.topic().to_owned(),
@@ -396,7 +271,7 @@ impl KafkaGroupPartitionRead {
                     .change_context(KafkaTopicIngestorError::StoreGroupOffset)?;
                 return Ok(message);
             }
-            self.pending = Some(KafkaOffsetPosition {
+            self.pending = Some(DomainOffsetPosition {
                 topic: message.topic().to_owned(),
                 partition: message.partition(),
                 offset: message.offset(),
@@ -431,11 +306,13 @@ impl KafkaGroupCommit {
 }
 
 /// The complete connector-owned plan for opening Kafka ingestor instances.
+///
+/// The plan carries configuration only. Each instance takes from its host handle the node-owned
+/// executor it admits its driver jobs through, which the node also hands its partition
+/// inspectors, and in domain-offset mode the domain-owned offsets its host keeps for it.
 #[derive(Clone)]
 pub struct KafkaTopicIngestorPlan {
     pub settings: super::KafkaTopicIngestorSettings,
-    /// The node-owned executor used by this ingestor and its inspectors.
-    pub executor: Executor,
     pub config: Vec<ClientConfigEntry>,
     pub topic: KafkaTopicName,
     pub offset_mode: KafkaTopicIngestorOffsetMode,
@@ -471,6 +348,8 @@ pub enum KafkaTopicIngestorError {
     RetirementAdmission,
     #[error("failed to initialize Kafka consumer")]
     Initialize,
+    #[error("failed to receive from {connector} topic '{topic}'", connector = ConnectorKind::Kafka)]
+    Receive { topic: String },
     #[error(
         "the {connector} start generation {accepted_generation} was accepted, but initialization \
          still requests an explicit start for generation {observed_generation}",
@@ -523,6 +402,8 @@ pub enum KafkaTopicIngestorError {
     ReadAssignment { topic: String },
     #[error("Kafka topic '{topic}' partition {partition} returned the maximum offset")]
     OffsetOverflow { topic: String, partition: i32 },
+    #[error("{connector} topic '{topic}' partition {partition} has no offset before its minimum offset", connector = ConnectorKind::Kafka)]
+    OffsetUnderflow { topic: String, partition: i32 },
     #[error("Kafka batch timeout exceeds the monotonic clock range")]
     BatchDeadline,
 }
@@ -680,7 +561,7 @@ impl fmt::Display for KafkaTimestampMillis {
 
 pub struct KafkaTopicIngestorMessage {
     message: rdkafka::message::OwnedMessage,
-    position: KafkaOffsetPosition,
+    position: DomainOffsetPosition,
 }
 
 impl KafkaTopicIngestorMessage {
@@ -693,7 +574,7 @@ impl KafkaTopicIngestorMessage {
                 partition: message.partition(),
             })
         })?;
-        let position = KafkaOffsetPosition {
+        let position = DomainOffsetPosition {
             topic: message.topic().to_string(),
             partition: message.partition(),
             offset: next_offset,
@@ -718,7 +599,7 @@ impl IngestMessageHeaders for KafkaTopicIngestorMessage {
 }
 
 impl IngestorMessage for KafkaTopicIngestorMessage {
-    type Position = KafkaOffsetPosition;
+    type Position = DomainOffsetPosition;
 
     fn payload(&self) -> &[u8] {
         self.message.payload().unwrap_or_default()
@@ -779,6 +660,24 @@ impl IngestMessageMetadata for KafkaTopicIngestorMessage {
     }
 }
 
+/// How one open Kafka ingestor instance records the offsets it has accepted: what its plan's
+/// [`KafkaTopicIngestorOffsetMode`] declares for the instance to act on, and what the instance
+/// took from its host handle for that mode when it opened.
+enum InstanceOffsetMode {
+    ConsumerGroup {
+        group_id: String,
+        commit: KafkaGroupCommit,
+        /// What this reader keeps of the topic's committed partitions: the position it has not
+        /// admitted yet and the partitions it paused for topology.
+        committed_partitions: Option<KafkaGroupPartitionRead>,
+    },
+    Domain {
+        /// The domain-owned offsets the host keeps for this ingestor, which the instance took from
+        /// its host handle when it opened and reads, replaces and commits its positions through.
+        offsets: DomainOffsets,
+    },
+}
+
 pub struct KafkaTopicIngestor {
     settings: super::KafkaTopicIngestorSettings,
     control: KafkaControl,
@@ -786,7 +685,7 @@ pub struct KafkaTopicIngestor {
     /// until librdkafka answers it, and whichever holder lets it go last retires it.
     consumer: KafkaConsumerHandle,
     topic: nervix_models::KafkaTopicName,
-    offset_mode: KafkaTopicIngestorOffsetMode,
+    offset_mode: InstanceOffsetMode,
     commits: GroupCommits,
     /// Whether a rejection's floor may still be outstanding in the consumer's context, so an
     /// acknowledged commit confirms it.
@@ -795,7 +694,7 @@ pub struct KafkaTopicIngestor {
     assignment: KafkaConsumerAssignment,
     observed_generation: Option<u64>,
     allowance_hold: Option<KafkaAllowanceHold>,
-    /// A conversion failure after a gathered prefix, reported by the next admitted read.
+    /// A failure after a gathered prefix, reported by the next admitted read.
     pending_read_error: Option<Report<KafkaTopicIngestorError>>,
 }
 
@@ -806,53 +705,85 @@ impl IngestorConnector for KafkaTopicIngestor {
 
     type Plan = KafkaTopicIngestorPlan;
 
-    async fn open(plan: &Self::Plan, instance_index: u64) -> IngestorResult<Self> {
-        let config = plan.offset_mode.consumer_config(&plan.config);
-        let control = KafkaControl::new(&config, plan.executor.clone())
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let consumer = KafkaConsumerHandle::create(&config, plan.executor.clone())
+    /// Opens one instance, which keeps what it takes from its host handle for as long as it
+    /// lives: the node-owned executor it admits its driver jobs and its consumer's retirement
+    /// through, and in domain-offset mode the domain-owned offsets it keeps its positions in.
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let KafkaTopicIngestorPlan {
+                settings,
+                config: entries,
+                topic,
+                offset_mode,
+            } = plan;
+            Box::pin(async move {
+                let config = offset_mode.consumer_config(&entries);
+                let control = KafkaControl::new(&config, host.executor())
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let consumer = KafkaConsumerHandle::create(&config, host.executor())
+                    .await
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let (offset_mode, allowance_hold) = match offset_mode {
+                    KafkaTopicIngestorOffsetMode::ConsumerGroup {
+                        group_id,
+                        commit,
+                        // The consumer's configuration above starts the group there.
+                        start_at: _,
+                        committed_partitions,
+                    } => {
+                        // A consumer-group member services its group whenever the host holds its
+                        // reads back: for its read allowance, and while a payload it read waits for
+                        // a data-path permit.
+                        let hold = KafkaAllowanceHold::new(&config)
+                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        let mode = InstanceOffsetMode::ConsumerGroup {
+                            group_id,
+                            commit,
+                            committed_partitions: committed_partitions
+                                .map(KafkaGroupPartitionRead::new),
+                        };
+                        (mode, Some(hold))
+                    }
+                    KafkaTopicIngestorOffsetMode::Domain { group_id: _ } => {
+                        let offsets = host
+                            .domain_offsets()
+                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        (InstanceOffsetMode::Domain { offsets }, None)
+                    }
+                };
+                Ok(Self {
+                    control,
+                    consumer,
+                    settings,
+                    topic,
+                    offset_mode,
+                    // librdkafka keeps retrying a commit it could not send for as long as the group has no
+                    // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
+                    // wait and the commit fails. The commit stays the instance's one commit in flight,
+                    // which the next commit waits for first.
+                    commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
+                    rejections_outstanding: false,
+                    instance_index,
+                    assignment: KafkaConsumerAssignment::default(),
+                    observed_generation: None,
+                    allowance_hold,
+                    pending_read_error: None,
+                })
+            })
             .await
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let mut offset_mode = plan.offset_mode.clone();
-        // A consumer-group member services its group whenever the host holds its reads back: for
-        // its read allowance, and while a payload it read waits for the node's extension workers.
-        let allowance_hold = if let KafkaTopicIngestorOffsetMode::ConsumerGroup {
-            committed_partitions,
-            ..
-        } = &mut offset_mode
-        {
-            if let Some(partitions) = committed_partitions {
-                partitions.paused_for_topology = Some(BTreeSet::new());
-            }
-            Some(
-                KafkaAllowanceHold::new(&config)
-                    .change_context(IngestorError::Open { connector: KAFKA })?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            control,
-            consumer,
-            settings: plan.settings,
-            topic: plan.topic.clone(),
-            offset_mode,
-            // librdkafka keeps retrying a commit it could not send for as long as the group has no
-            // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
-            // wait and the commit fails. The commit stays the instance's one commit in flight,
-            // which the next commit waits for first.
-            commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
-            rejections_outstanding: false,
-            instance_index,
-            assignment: KafkaConsumerAssignment::default(),
-            observed_generation: None,
-            allowance_hold,
-            pending_read_error: None,
-        })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
-        let KafkaTopicIngestorOffsetMode::Domain { offsets, .. } = &self.offset_mode else {
+        let InstanceOffsetMode::Domain { offsets } = &self.offset_mode else {
             return false;
         };
         offsets.generation() != self.observed_generation
@@ -866,22 +797,22 @@ impl IngestorConnector for KafkaTopicIngestor {
             .await
             .change_context(IngestorError::Suspend { connector: KAFKA })?;
         match &self.offset_mode {
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 group_id, commit, ..
             } => self
                 .commits
                 .leave_group(&self.control, &self.consumer, group_id, *commit)
                 .await
                 .change_context(IngestorError::Suspend { connector: KAFKA }),
-            KafkaTopicIngestorOffsetMode::Domain { .. } => self
+            InstanceOffsetMode::Domain { .. } => self
                 .clear_assignment()
                 .await
                 .change_context(IngestorError::Suspend { connector: KAFKA }),
         }
     }
 
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
-        if let KafkaTopicIngestorOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
+    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
+        if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
             let topic = self.topic.as_str().to_owned();
             self.control
                 .run(&self.consumer, move |consumer, _budget| {
@@ -890,7 +821,9 @@ impl IngestorConnector for KafkaTopicIngestor {
                         .change_context(KafkaTopicIngestorError::Subscribe { topic })
                 })
                 .await
-                .change_context(IngestorError::Resume { connector: KAFKA })?;
+                .map_err(|failure| {
+                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                })?;
             if let Some(hold) = &mut self.allowance_hold {
                 hold.subscribed();
             }
@@ -898,15 +831,12 @@ impl IngestorConnector for KafkaTopicIngestor {
         }
 
         let offsets = match &mut self.offset_mode {
-            KafkaTopicIngestorOffsetMode::Domain { offsets, .. } => offsets.clone(),
-            KafkaTopicIngestorOffsetMode::ConsumerGroup { .. } => {
+            InstanceOffsetMode::Domain { offsets } => offsets.clone(),
+            InstanceOffsetMode::ConsumerGroup { .. } => {
                 return Ok(IngestorResume::Ready);
             }
         };
-        let ready = self
-            .initialize_domain_offsets(&offsets)
-            .await
-            .change_context(IngestorError::Resume { connector: KAFKA })?;
+        let ready = self.initialize_domain_offsets(&offsets).await?;
         if ready {
             Ok(IngestorResume::Ready)
         } else {
@@ -924,14 +854,14 @@ impl IngestorConnector for KafkaTopicIngestor {
             .await
             .change_context(IngestorError::Close { connector: KAFKA })?;
         match &self.offset_mode {
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 group_id, commit, ..
             } => self
                 .commits
                 .leave_group(&self.control, &self.consumer, group_id, *commit)
                 .await
                 .change_context(IngestorError::Close { connector: KAFKA }),
-            KafkaTopicIngestorOffsetMode::Domain { .. } => self
+            InstanceOffsetMode::Domain { .. } => self
                 .clear_assignment()
                 .await
                 .change_context(IngestorError::Close { connector: KAFKA }),
@@ -942,7 +872,7 @@ impl IngestorConnector for KafkaTopicIngestor {
 #[async_trait]
 impl BrokerIngestorConnector for KafkaTopicIngestor {
     type Message = KafkaTopicIngestorMessage;
-    type Position = KafkaOffsetPosition;
+    type Position = DomainOffsetPosition;
 
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         if self.allowance_hold.is_some() {
@@ -954,6 +884,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
@@ -963,7 +894,10 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
             });
         }
         if let Some(error) = self.pending_read_error.take() {
-            return Err(error.change_context(IngestorError::Read { connector: KAFKA }));
+            return Err(ingestor_failure(
+                error,
+                IngestorError::Read { connector: KAFKA },
+            ));
         }
         if self
             .allowance_hold
@@ -978,10 +912,12 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     gathered: Vec::new(),
                 });
             };
-            resumed.change_context(IngestorError::Read { connector: KAFKA })?;
+            resumed.map_err(|failure| {
+                ingestor_failure(failure, IngestorError::Read { connector: KAFKA })
+            })?;
         }
         let first = match &mut self.offset_mode {
-            KafkaTopicIngestorOffsetMode::Domain { .. } => {
+            InstanceOffsetMode::Domain { .. } => {
                 nervix_primitives::select! {
                     message = self.consumer.recv() => message.map_err(|source| Self::receive_failure(&self.topic, source)),
                     () = cancellation.cancelled() => {
@@ -991,7 +927,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     }
                 }
             }
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 committed_partitions,
                 group_id,
                 ..
@@ -1000,7 +936,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     &self.consumer,
                     &self.control,
                     &self.topic,
-                    committed_partitions.as_deref_mut(),
+                    committed_partitions.as_mut(),
                     &mut self.commits,
                     group_id,
                 );
@@ -1012,12 +948,14 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 message
             }
         };
+        let first = first
+            .map_err(|failure| ingestor_failure(failure, IngestorError::Read { connector: KAFKA }))?
+            .detach();
+        // A read that hands over a record has just polled the driver; a failed read may have
+        // failed before it polled, so it leaves the hold's last recorded poll as it was.
         if let Some(hold) = &mut self.allowance_hold {
             hold.polled();
         }
-        let first = first
-            .change_context(IngestorError::Read { connector: KAFKA })?
-            .detach();
         let first = KafkaTopicIngestorMessage::from_message(first)
             .change_context(IngestorError::Read { connector: KAFKA })?;
         let mut messages = Vec::with_capacity(request.max_messages.get());
@@ -1028,14 +966,21 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         let Some(batch_timeout) = request.batch_timeout else {
             return Ok(IngestorBatch::Messages(messages));
         };
-        let deadline = Instant::now().checked_add(batch_timeout).ok_or_else(|| {
-            Report::new(IngestorError::Read { connector: KAFKA })
-                .attach(KafkaTopicIngestorError::BatchDeadline)
-        })?;
+        let Some(deadline) = Instant::now().checked_add(batch_timeout) else {
+            self.pending_read_error = Some(Report::new(KafkaTopicIngestorError::BatchDeadline));
+            return Ok(IngestorBatch::Messages(messages));
+        };
+        // Only a gather that ends on a record has just polled the driver. One that waits out its
+        // batch deadline or stops at a failure leaves the service a hold owes the group due from
+        // the first record's poll, which is no later than the driver's last poll.
+        let mut ended_on_record = true;
         while messages.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
-                _ = sleep_until(deadline) => break,
+                _ = sleep_until(deadline) => {
+                    ended_on_record = false;
+                    break;
+                }
                 next = Self::receive_next(&self.consumer, &self.control, &self.topic, &mut self.offset_mode, &mut self.commits) => {
                     match next {
                         Ok(message) => {
@@ -1048,11 +993,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                             }
                         }
                         Err(error) => {
-                            if matches!(self.offset_mode, KafkaTopicIngestorOffsetMode::ConsumerGroup { committed_partitions: Some(_), .. }) {
-                                self.pending_read_error = Some(error);
-                                break;
-                            }
-                            warn!(error = %format_args!("{error:#}"), "failed to receive another Kafka batch message");
+                            self.pending_read_error = Some(error);
+                            ended_on_record = false;
+                            break;
                         }
                     }
                 }
@@ -1061,7 +1004,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 }
             }
         }
-        if let Some(hold) = &mut self.allowance_hold {
+        if ended_on_record && let Some(hold) = &mut self.allowance_hold {
             hold.polled();
         }
         Ok(IngestorBatch::Messages(messages))
@@ -1075,11 +1018,11 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         match &self.offset_mode {
             // The driver commits the positions it delivered on its own cadence, so acknowledging
             // them confirms nothing on the transport.
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 commit: KafkaGroupCommit::DriverCadence,
                 ..
             } => Ok(()),
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 group_id,
                 commit: KafkaGroupCommit::EachAcknowledgedBatch,
                 ..
@@ -1089,7 +1032,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 self.commits
                     .commit(&self.control, &self.consumer, group_id, request)
                     .await
-                    .change_context(IngestorError::Acknowledge { connector: KAFKA })?;
+                    .map_err(|failure| {
+                        ingestor_failure(failure, IngestorError::Acknowledge { connector: KAFKA })
+                    })?;
                 // A commit past a rejected record confirms the record was delivered again, so the
                 // group may resume its partition from the committed offset from now on.
                 if self.rejections_outstanding {
@@ -1098,7 +1043,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 }
                 Ok(())
             }
-            KafkaTopicIngestorOffsetMode::Domain { offsets, .. } => {
+            InstanceOffsetMode::Domain { offsets } => {
                 for position in positions {
                     nervix_primitives::task::consume_budget().await;
                     offsets
@@ -1123,7 +1068,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         // earliest rejected record whenever the group assigns it to this consumer, until a commit
         // passes that record. Domain offsets need none: they record only acknowledged positions,
         // which never pass a rejected record.
-        if let KafkaTopicIngestorOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
+        if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
             self.consumer.context().record_rejection(&starts);
             self.rejections_outstanding = true;
         }
@@ -1163,13 +1108,15 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 Ok(())
             })
             .await
-            .change_context(IngestorError::Reject { connector: KAFKA })
+            .map_err(|failure| {
+                ingestor_failure(failure, IngestorError::Reject { connector: KAFKA })
+            })
     }
 }
 
 impl KafkaTopicIngestor {
     async fn finish_unadmitted_partition(&mut self) -> Result<(), Report<KafkaTopicIngestorError>> {
-        if let KafkaTopicIngestorOffsetMode::ConsumerGroup {
+        if let InstanceOffsetMode::ConsumerGroup {
             committed_partitions: Some(partitions),
             group_id,
             ..
@@ -1207,11 +1154,11 @@ impl KafkaTopicIngestor {
         consumer: &'a KafkaConsumerHandle,
         control: &KafkaControl,
         topic: &KafkaTopicName,
-        mode: &mut KafkaTopicIngestorOffsetMode,
+        mode: &mut InstanceOffsetMode,
         commits: &mut GroupCommits,
     ) -> Result<rdkafka::message::BorrowedMessage<'a>, Report<KafkaTopicIngestorError>> {
         match mode {
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
+            InstanceOffsetMode::ConsumerGroup {
                 committed_partitions,
                 group_id,
                 ..
@@ -1220,13 +1167,13 @@ impl KafkaTopicIngestor {
                     consumer,
                     control,
                     topic,
-                    committed_partitions.as_deref_mut(),
+                    committed_partitions.as_mut(),
                     commits,
                     group_id,
                 )
                 .await
             }
-            KafkaTopicIngestorOffsetMode::Domain { .. } => consumer
+            InstanceOffsetMode::Domain { .. } => consumer
                 .recv()
                 .await
                 .map_err(|source| Self::receive_failure(topic, source)),
@@ -1239,15 +1186,15 @@ impl KafkaTopicIngestor {
         topic: &KafkaTopicName,
         source: KafkaError,
     ) -> Report<KafkaTopicIngestorError> {
-        if let KafkaError::MessageConsumption(code) = &source
-            && names_missing_topic(*code)
-        {
+        if source.rdkafka_error_code().is_some_and(names_missing_topic) {
             return Report::new(KafkaTopicIngestorError::MissingTopic {
                 topic: topic.as_str().to_string(),
             })
             .attach(source);
         }
-        Report::new(source).change_context(KafkaTopicIngestorError::Initialize)
+        Report::new(source).change_context(KafkaTopicIngestorError::Receive {
+            topic: topic.as_str().to_string(),
+        })
     }
 
     async fn clear_assignment(&mut self) -> Result<(), Report<KafkaTopicIngestorError>> {
@@ -1263,10 +1210,7 @@ impl KafkaTopicIngestor {
         Ok(())
     }
 
-    async fn initialize_domain_offsets(
-        &mut self,
-        host: &KafkaDomainOffsetHost,
-    ) -> IngestorResult<bool> {
+    async fn initialize_domain_offsets(&mut self, host: &DomainOffsets) -> IngestorResult<bool> {
         let mut accepted_start = None;
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -1277,14 +1221,20 @@ impl KafkaTopicIngestor {
                     topic_partitions(consumer, &topic, budget)
                 })
                 .await
-                .change_context(IngestorError::Resume { connector: KAFKA })?;
-            let initialization = host
-                .initialization(&partitions)
-                .await
-                .change_context(IngestorError::Resume { connector: KAFKA })?;
+                .map_err(|failure| {
+                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                })?;
+            let initialization = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a resume installs its exact domain-offset placement before polling; the ingestor \
+                 retains the resulting position",
+                host.initialization(&partitions)
+            )
+            .await
+            .change_context(IngestorError::Resume { connector: KAFKA })?;
             let generation = initialization.generation;
             if let Some(accepted_generation) = accepted_start
-                && matches!(&initialization.start, KafkaDomainOffsetStart::At(_))
+                && matches!(&initialization.start, DomainOffsetStart::At(_))
             {
                 return Err(Report::new(KafkaTopicIngestorError::UnresolvedDomainStart {
                     accepted_generation,
@@ -1328,7 +1278,9 @@ impl KafkaTopicIngestor {
                     })
                 })
                 .await
-                .change_context(IngestorError::Resume { connector: KAFKA })?;
+                .map_err(|failure| {
+                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                })?;
             self.assignment = initialized.assignment;
             let applied_start = matches!(&initialized.record, DomainOffsetRecord::Reset { .. });
             initialized
@@ -1416,11 +1368,11 @@ impl DomainStart {
     fn resolve(
         consumer: &KafkaConsumer,
         scheduled: &ScheduledPartitions<'_>,
-        start: KafkaDomainOffsetStart,
+        start: DomainOffsetStart,
         budget: &ControlBudget<'_>,
     ) -> Result<Self, Report<KafkaTopicIngestorError>> {
         match start {
-            KafkaDomainOffsetStart::Resume {
+            DomainOffsetStart::Resume {
                 positions,
                 missing_partition_timestamp,
             } => {
@@ -1430,7 +1382,7 @@ impl DomainStart {
                 };
                 Self::resume(consumer, scheduled, positions, &unrecorded_start, budget)
             }
-            KafkaDomainOffsetStart::At(timestamp) => {
+            DomainOffsetStart::At(timestamp) => {
                 let offsets = offsets_at(
                     consumer,
                     scheduled.topic,
@@ -1449,7 +1401,7 @@ impl DomainStart {
     fn resume(
         consumer: &KafkaConsumer,
         scheduled: &ScheduledPartitions<'_>,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
         unrecorded_start: &UnrecordedPartitionStart,
         budget: &ControlBudget<'_>,
     ) -> Result<Self, Report<KafkaTopicIngestorError>> {
@@ -1501,7 +1453,7 @@ impl DomainStart {
                 let mut starts = Vec::with_capacity(unrecorded.len());
                 for (partition, offset) in offsets {
                     if unrecorded.contains(&partition) {
-                        starts.push(KafkaOffsetPosition {
+                        starts.push(DomainOffsetPosition {
                             topic: topic.to_string(),
                             partition,
                             offset,
@@ -1513,7 +1465,7 @@ impl DomainStart {
             Self::Reset { offsets } => {
                 let mut positions = Vec::with_capacity(offsets.len());
                 for (partition, offset) in offsets {
-                    positions.push(KafkaOffsetPosition {
+                    positions.push(DomainOffsetPosition {
                         topic: topic.to_string(),
                         partition,
                         offset,
@@ -1532,16 +1484,16 @@ impl DomainStart {
 enum DomainOffsetRecord {
     /// The start of each partition it took up without a domain offset, so a later resume restarts
     /// the partition there instead of placing it again, past what it has not acknowledged.
-    Starts(Vec<KafkaOffsetPosition>),
+    Starts(Vec<DomainOffsetPosition>),
     /// Every partition's start at a new start point, replacing what the domain offsets recorded.
     Reset {
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
     },
 }
 
 impl DomainOffsetRecord {
-    async fn store(self, host: &KafkaDomainOffsetHost) -> KafkaDomainOffsetResult<()> {
+    async fn store(self, host: &DomainOffsets) -> DomainOffsetResult<()> {
         match self {
             Self::Starts(positions) => {
                 for position in positions {
@@ -1553,7 +1505,15 @@ impl DomainOffsetRecord {
             Self::Reset {
                 generation,
                 positions,
-            } => host.reset(generation, positions).await,
+            } => {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "initialization selects one explicit starting cut before polling; recurring \
+                     record acknowledgements call commit instead",
+                    host.reset(generation, positions)
+                )
+                .await
+            }
         }
     }
 }
@@ -1569,7 +1529,7 @@ enum GroupCommitRequest {
 impl GroupCommitRequest {
     /// The exact next unread `positions` to retain in the broker's group cursor.
     fn positions(
-        positions: &[KafkaOffsetPosition],
+        positions: &[DomainOffsetPosition],
     ) -> Result<Self, Report<KafkaTopicIngestorError>> {
         let mut offsets = TopicPartitionList::new();
         for position in positions {
@@ -1590,7 +1550,7 @@ impl GroupCommitRequest {
     }
 
     /// An unadmitted partition's exact next unread offset, which a replacement must not skip.
-    fn starting(position: &KafkaOffsetPosition) -> Result<Self, Report<KafkaTopicIngestorError>> {
+    fn starting(position: &DomainOffsetPosition) -> Result<Self, Report<KafkaTopicIngestorError>> {
         Self::positions(std::slice::from_ref(position))
     }
 
@@ -1736,14 +1696,14 @@ impl AssignedPartitions {
         }
     }
 
-    fn contains(&self, position: &KafkaOffsetPosition) -> bool {
+    fn contains(&self, position: &DomainOffsetPosition) -> bool {
         position.topic == self.topic && self.partitions.contains(&position.partition)
     }
 }
 
 /// The latest acknowledged offset of every partition, ordered by topic and partition, which the
 /// ingestor commits.
-pub fn latest_positions(positions: &[KafkaOffsetPosition]) -> Vec<KafkaOffsetPosition> {
+pub fn latest_positions(positions: &[DomainOffsetPosition]) -> Vec<DomainOffsetPosition> {
     let mut topics = BTreeMap::<String, BTreeMap<i32, i64>>::new();
     for position in positions {
         // A topic is found by its borrowed name, so only its first position copies the name. A
@@ -1765,7 +1725,7 @@ pub fn latest_positions(positions: &[KafkaOffsetPosition]) -> Vec<KafkaOffsetPos
     let mut latest = Vec::new();
     for (topic, partitions) in topics {
         for (partition, offset) in partitions {
-            latest.push(KafkaOffsetPosition {
+            latest.push(DomainOffsetPosition {
                 topic: topic.clone(),
                 partition,
                 offset,
@@ -1778,12 +1738,12 @@ pub fn latest_positions(positions: &[KafkaOffsetPosition]) -> Vec<KafkaOffsetPos
 /// The earliest rejected message of every partition, ordered by topic and partition, from which the
 /// ingestor reads again.
 pub fn earliest_message_offsets(
-    positions: &[KafkaOffsetPosition],
-) -> Result<Vec<KafkaOffsetPosition>, Report<KafkaTopicIngestorError>> {
+    positions: &[DomainOffsetPosition],
+) -> Result<Vec<DomainOffsetPosition>, Report<KafkaTopicIngestorError>> {
     let mut topics = BTreeMap::<String, BTreeMap<i32, i64>>::new();
     for position in positions {
         let offset = position.offset.checked_sub(1).ok_or_else(|| {
-            Report::new(KafkaTopicIngestorError::UnsupportedDomainOffset {
+            Report::new(KafkaTopicIngestorError::OffsetUnderflow {
                 topic: position.topic.clone(),
                 partition: position.partition,
             })
@@ -1805,7 +1765,7 @@ pub fn earliest_message_offsets(
     let mut earliest = Vec::new();
     for (topic, partitions) in topics {
         for (partition, offset) in partitions {
-            earliest.push(KafkaOffsetPosition {
+            earliest.push(DomainOffsetPosition {
                 topic: topic.clone(),
                 partition,
                 offset,
@@ -1831,18 +1791,28 @@ fn consumer_config(
     config.set("group.id", group_id);
     config.set("enable.partition.eof", "false");
     config.set("enable.auto.commit", auto_commit);
-    config.set("allow.auto.create.topics", "false");
+    config.set(ALLOW_TOPIC_CREATION, "false");
     config
 }
 
-/// Whether a broker or driver error code says the topic does not exist. librdkafka reports a
-/// subscribed topic the broker lacks as the broker's own code, and a topic its metadata cache lacks
-/// as the local one.
-fn names_missing_topic(code: RDKafkaErrorCode) -> bool {
-    matches!(
-        code,
-        RDKafkaErrorCode::UnknownTopicOrPartition | RDKafkaErrorCode::UnknownTopic
-    )
+/// Whether the driver reported an error the Kafka declaration classifies as a setup problem.
+fn is_setup_refusal(failure: &Report<KafkaTopicIngestorError>) -> bool {
+    let code = failure
+        .downcast_ref::<KafkaError>()
+        .and_then(KafkaError::rdkafka_error_code);
+    ingestor_outcome(code) == ConnectorOutcome::Misconfiguration
+}
+
+fn ingestor_failure(
+    failure: Report<KafkaTopicIngestorError>,
+    operation: IngestorError,
+) -> Report<IngestorError> {
+    let context = if is_setup_refusal(&failure) {
+        IngestorError::Misconfigured { connector: KAFKA }
+    } else {
+        operation
+    };
+    failure.change_context(context)
 }
 
 fn topic_partitions(
@@ -1862,13 +1832,20 @@ fn topic_partitions(
             topic: topic.to_string(),
         }));
     };
-    if let Some(error) = topic_metadata.error()
-        && names_missing_topic(error.into())
-    {
-        return Err(Report::new(KafkaTopicIngestorError::MissingTopic {
-            topic: topic.to_string(),
-        })
-        .attach(KafkaError::MetadataFetch(error.into())));
+    if let Some(error) = topic_metadata.error() {
+        let code = error.into();
+        let source = KafkaError::MetadataFetch(code);
+        if names_missing_topic(code) {
+            return Err(Report::new(KafkaTopicIngestorError::MissingTopic {
+                topic: topic.to_string(),
+            })
+            .attach(source));
+        }
+        return Err(
+            Report::new(source).change_context(KafkaTopicIngestorError::FetchMetadata {
+                topic: topic.to_string(),
+            }),
+        );
     }
     Ok(topic_metadata
         .partitions()
@@ -1998,15 +1975,26 @@ pub struct TopicPartitionInspector {
     consumer: KafkaConsumerHandle,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        reason = "a Kafka partition inspector admits its consumer's metadata lookups and \
+                  destruction through its node's bounded executor"
+    )
+)]
 impl TopicPartitionInspector {
+    /// Opens the inspector's consumer under `group_id`, taking from `host` the executor its
+    /// metadata lookups and the consumer's destruction run on.
     pub async fn new(
         config: &[ClientConfigEntry],
         group_id: String,
-        executor: Executor,
+        host: &PartitionInspectorHost,
     ) -> Result<Self, Report<KafkaTopicIngestorError>> {
         let client_config = consumer_config(config, &group_id, false);
+        let executor = host.executor();
         let control = KafkaControl::new(&client_config, executor.clone())?;
-        let consumer = KafkaConsumerHandle::create(&client_config, executor).await?;
+        let consumer = KafkaConsumerHandle::create(&client_config, executor.clone()).await?;
         Ok(Self { control, consumer })
     }
 
@@ -2048,20 +2036,7 @@ mod tests {
         assignment
     }
 
-    /// Both KAFKA TOPIC sides declare ordered repeats with exact names: the record headers a
-    /// emitter writes keep every write in the order written, and a reader of the produced record
-    /// visits them in that order, a repeated name once for each of its values.
-    #[test]
-    fn written_headers_read_back_in_write_order_with_every_repeat() {
-        let mut written = Vec::new();
-        for (name, value) in [
-            ("trace", "a"),
-            ("Tenant", "x"),
-            ("trace", "b"),
-            ("tenant", "y"),
-        ] {
-            written.push((name.to_string(), value.to_string()));
-        }
+    fn read_written_headers(written: &[(String, String)]) -> Vec<(String, String)> {
         let message = rdkafka::message::OwnedMessage::new(
             Some(b"{}".to_vec()),
             None,
@@ -2069,13 +2044,69 @@ mod tests {
             rdkafka::Timestamp::NotAvailable,
             0,
             0,
-            Some(crate::KafkaTopicEmitter::owned_headers(&written)),
+            Some(crate::KafkaTopicEmitter::owned_headers(written)),
         );
         let message = KafkaTopicIngestorMessage::from_message(message)
             .assured("offset zero has a next offset");
         let mut visited = Vec::new();
-        message.visit(&mut |name, value| visited.push(format!("{name}={value}")));
-        assert_eq!(visited, ["trace=a", "Tenant=x", "trace=b", "tenant=y"]);
+        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
+        visited
+    }
+
+    #[test]
+    fn written_headers_read_back_in_write_order_with_every_repeat() {
+        let written = [
+            ("trace", "a"),
+            ("Tenant", "x"),
+            ("trace", "b"),
+            ("tenant", "y"),
+            ("trace", ""),
+            ("trace", "with\0a zero byte"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_written_headers(&written), written);
+    }
+
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct GeneratedHeaderWrite {
+        name_index: u8,
+        #[generator(bolero::generator::produce_with::<Vec<char>>().len(0_usize..=16))]
+        value: Vec<char>,
+    }
+
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct GeneratedHeaderWrites {
+        #[generator(bolero::generator::produce_with::<Vec<char>>().len(0_usize..=16))]
+        custom_name: Vec<char>,
+        #[generator(bolero::generator::produce_with::<Vec<GeneratedHeaderWrite>>().len(0_usize..=8))]
+        entries: Vec<GeneratedHeaderWrite>,
+    }
+
+    #[test]
+    fn bolero_written_kafka_headers_read_back_in_exact_order() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .with_type::<GeneratedHeaderWrites>()
+            .for_each(|generated| {
+                // The driver exposes header names as zero-terminated UTF-8, and values by length.
+                let custom_name: String = generated
+                    .custom_name
+                    .iter()
+                    .copied()
+                    .filter(|character| *character != '\0')
+                    .collect();
+                let names = ["trace", "Trace", "", custom_name.as_str()];
+                let written: Vec<_> = generated
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let name = names[usize::from(entry.name_index) % names.len()];
+                        (name.to_string(), entry.value.iter().copied().collect())
+                    })
+                    .collect();
+                assert_eq!(read_written_headers(&written), written);
+            });
     }
 
     /// A record hands over the values of the metadata KAFKA TOPIC declares, of the declared types
@@ -2211,10 +2242,10 @@ mod tests {
     }
 
     impl GeneratedPositions {
-        fn positions(&self) -> Vec<KafkaOffsetPosition> {
+        fn positions(&self) -> Vec<DomainOffsetPosition> {
             self.positions
                 .iter()
-                .map(|position| KafkaOffsetPosition {
+                .map(|position| DomainOffsetPosition {
                     topic: format!("topic-{}", position.topic % 3),
                     partition: i32::from(position.partition % 4),
                     offset: position.offset,
@@ -2223,17 +2254,17 @@ mod tests {
         }
     }
 
-    fn key(position: &KafkaOffsetPosition) -> PartitionKey {
+    fn key(position: &DomainOffsetPosition) -> PartitionKey {
         PartitionKey {
             topic: position.topic.clone(),
             partition: position.partition,
         }
     }
 
-    fn ordered(folded: BTreeMap<PartitionKey, i64>) -> Vec<KafkaOffsetPosition> {
+    fn ordered(folded: BTreeMap<PartitionKey, i64>) -> Vec<DomainOffsetPosition> {
         folded
             .into_iter()
-            .map(|(key, offset)| KafkaOffsetPosition {
+            .map(|(key, offset)| DomainOffsetPosition {
                 topic: key.topic,
                 partition: key.partition,
                 offset,
@@ -2242,7 +2273,7 @@ mod tests {
     }
 
     /// The greatest acknowledged offset of every topic partition, ordered by topic and partition.
-    fn latest_reference(positions: &[KafkaOffsetPosition]) -> Vec<KafkaOffsetPosition> {
+    fn latest_reference(positions: &[DomainOffsetPosition]) -> Vec<DomainOffsetPosition> {
         let mut folded = BTreeMap::new();
         for position in positions {
             let current = folded.entry(key(position)).or_insert(position.offset);
@@ -2253,7 +2284,7 @@ mod tests {
 
     /// The offset of the earliest rejected message of every topic partition, or absent when a
     /// position has no message before it.
-    fn earliest_reference(positions: &[KafkaOffsetPosition]) -> Option<Vec<KafkaOffsetPosition>> {
+    fn earliest_reference(positions: &[DomainOffsetPosition]) -> Option<Vec<DomainOffsetPosition>> {
         let mut folded = BTreeMap::new();
         for position in positions {
             let offset = position.offset.checked_sub(1)?;
@@ -2282,7 +2313,7 @@ mod tests {
                         assert_eq!(expected, None);
                         assert!(matches!(
                             report.current_context(),
-                            KafkaTopicIngestorError::UnsupportedDomainOffset { .. }
+                            KafkaTopicIngestorError::OffsetUnderflow { .. }
                         ));
                     }
                 }
@@ -2292,12 +2323,12 @@ mod tests {
     #[test]
     fn kafka_positions_keep_latest_commits_and_earliest_rejections() {
         let positions = vec![
-            KafkaOffsetPosition {
+            DomainOffsetPosition {
                 topic: "events".to_string(),
                 partition: 0,
                 offset: 12,
             },
-            KafkaOffsetPosition {
+            DomainOffsetPosition {
                 topic: "events".to_string(),
                 partition: 0,
                 offset: 15,
@@ -2318,17 +2349,17 @@ mod tests {
         assignment.add_partition("audit", 1);
         let assigned = AssignedPartitions::of_topic("events", &assignment);
 
-        let assigned_start = KafkaOffsetPosition {
+        let assigned_start = DomainOffsetPosition {
             topic: "events".to_string(),
             partition: 2,
             offset: 7,
         };
-        let moved_start = KafkaOffsetPosition {
+        let moved_start = DomainOffsetPosition {
             topic: "events".to_string(),
             partition: 1,
             offset: 7,
         };
-        let other_topic_start = KafkaOffsetPosition {
+        let other_topic_start = DomainOffsetPosition {
             topic: "audit".to_string(),
             partition: 1,
             offset: 7,

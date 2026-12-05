@@ -93,6 +93,7 @@ shuttle = [
 # Test-only feature used by the standard test recipes for fault injection, random multinode
 # scheduling, and lower intentionally expensive password hashing parameters.
 testing = [
+  "dep:nervix-connector-fake",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",
@@ -151,7 +152,7 @@ multer = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-backup = { workspace = true }
 nervix-bounded-write = { workspace = true }
-nervix-branch-instances = { workspace = true }
+nervix-branches = { workspace = true }
 nervix-checkpoint-replication = { workspace = true }
 nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
@@ -182,6 +183,7 @@ nervix-crypto-policy = { workspace = true }
 nervix-dataflow-graph = { workspace = true }
 nervix-deadlock = { workspace = true, optional = true }
 nervix-dns = { workspace = true }
+nervix-duration-interchange = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-expiry-map = { workspace = true }
 nervix-interconnect = { workspace = true }
@@ -348,7 +350,7 @@ members = [
   "crates/backup",
   "crates/benchmark",
   "crates/bounded-write",
-  "crates/branch-instances",
+  "crates/branches",
   "crates/checkpoint-replication",
   "crates/client-core",
   "crates/client-ffi",
@@ -386,6 +388,7 @@ members = [
   "crates/dataflow-graph",
   "crates/deadlock",
   "crates/dns",
+  "crates/duration-interchange",
   "crates/execution",
   "crates/expiry-map",
   "crates/interconnect",
@@ -523,7 +526,9 @@ ciborium = "0.2"
 ciborium-ll = "0.2"
 clap = "4.6.0"
 clap_complete = "4.6.0"
-clickhouse = { version = "0.15.0", default-features = true }
+# The maintained fork uploads external tables with a query. Query 07 tracks returning to a
+# released driver once the support lands upstream.
+clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "b31185dfac025735ffc312954b96ed4f421fd7d9", default-features = true }
 combine = { version = "4.6.8", features = ["tokio"] }
 concurrent-queue = "2.5.0"
 console_error_panic_hook = "0.1"
@@ -605,6 +610,10 @@ leptos = { version = "0.8.19", features = ["csr"] }
 # so no ordinary dependency graph contains it.
 libc = "0.2.191"
 loom = "0.7.2"
+# The LZ4 block codec the `clickhouse` driver compresses its insert bodies with, at the driver's own
+# version and features so that naming it builds nothing new. Only the ClickHouse connector's
+# scripted server takes it, to read an insert body as the server does.
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std"] }
 magnus = { version = "0.9.1", default-features = false, features = [
   "rb-sys",
   "io",
@@ -630,7 +639,7 @@ nervix-approx-into = { package = "nervix-approx-into", path = "crates/approx-int
 nervix-arbitrary = { package = "nervix-arbitrary", path = "crates/arbitrary" }
 nervix-backup = { package = "nervix-backup", path = "crates/backup" }
 nervix-bounded-write = { package = "nervix-bounded-write", path = "crates/bounded-write" }
-nervix-branch-instances = { package = "nervix-branch-instances", path = "crates/branch-instances" }
+nervix-branches = { package = "nervix-branches", path = "crates/branches" }
 nervix-checkpoint-replication = { package = "nervix-checkpoint-replication", path = "crates/checkpoint-replication" }
 nervix-client-core = { package = "nervix-client-core", path = "crates/client-core" }
 nervix-client-ffi = { package = "nervix-client-ffi", path = "crates/client-ffi" }
@@ -664,6 +673,7 @@ nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
+nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }
 nervix-expiry-map = { package = "nervix-expiry-map", path = "crates/expiry-map" }
 nervix-interconnect = { package = "nervix-interconnect", path = "crates/interconnect" }
@@ -735,7 +745,9 @@ pyo3-build-config = "0.30"
 # that wait for the broker's answer when a consumer enables ack receipts, and a negative
 # acknowledgement that reports a redelivery request it could not send; received messages retain
 # the broker's optional redelivery count; a complete rustls client configuration taken from the
-# caller, a connection failure returned as it happened, and no credential in a trace.
+# caller, a connection failure returned as it happened, and no credential in a trace; a producer
+# that sends only under a registration its broker took, registers again when its caller asks and
+# ends with its broker's close, and a connection attempt that outlives the caller that started it.
 pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-rustls-client-config", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
@@ -748,7 +760,10 @@ rcgen = { version = "0.13", default-features = false, features = [
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
 # that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop", default-features = false }
+# It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
+# reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
+# producer on its own polling thread, which lets the Kafka emitter's finish park no thread.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
   "bb8",
@@ -826,7 +841,6 @@ testcontainers = { version = "0.27.3", default-features = false, features = [
   "aws-lc-rs",
   "http_wait",
   "reusable-containers",
-  "watchdog",
 ] }
 thiserror = "2"
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
@@ -869,10 +883,12 @@ wasmtime = { version = "49.0.0", default-features = false, features = [
   "async",
   "cranelift",
   "parallel-compilation",
+  "reexport-wasmparser",
   "runtime",
   "std",
   "wat",
 ] }
+wat = "1.263"
 web-sys = "0.3"
 webpki-roots = "1"
 x509-parser = "0.18"
@@ -880,8 +896,27 @@ zeroize = "1.9"
 zeromq = "0.4"
 
 [patch.crates-io]
+# Keep the Iceberg REST catalog's typed status and OAuth error code for connector outcomes.
+iceberg = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
+iceberg-catalog-rest = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
+# rumqttc-v5-next 0.34.0 refuses SUBSCRIBE on a session only the broker remembers. A persistent MQTT
+# ingestor subscribes once at each start on such a session, which may hold no subscription yet, so
+# take the fork's BrokerSessionResumePolicy::AllowBrokerOnlySubscriber. Nervix ingestors publish
+# nothing, so their sessions hold no client packet identifier.
+# Its sibling packages, below, come from the same revision, so the build holds one copy of each.
+mqttbytes-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+# Preserve typed permission failures from S3, GCS and Azure Data Lake on HTTP 401.
+opendal-core = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azdls = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azure-common = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-gcs = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+# The rumqttc packages of the fork named above, at the same revision.
+rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 # Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
-tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "86e4a338006f63f9fdef9f397326155cc5238cc7" }
+tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
@@ -893,6 +928,11 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
 async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+# Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
+# one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
+# one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
+# runs rather than outgrow the message, until a release bounds them.
+chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

@@ -43,7 +43,7 @@ use thiserror::Error;
                   transmitted names decode through it"
     )
 )]
-const MAX_NAME_LEN: usize = 128;
+pub const MAX_NAME_LEN: usize = 128;
 
 /// Why a string is not a name.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

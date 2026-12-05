@@ -61,7 +61,7 @@ pub(super) struct GeneratorTaskSpec {
     pub(super) unit: Unit,
     pub(super) each: nervix_models::DomainClockPeriod,
     pub(super) source_relay: RelayName,
-    pub(super) source_branching: ResolvedBranching,
+    pub(super) source_parametrization: ResolvedParametrization,
     pub(super) context_projection: GeneratorContextProjection,
     pub(super) routes: Vec<GeneratorTaskRouteSpec>,
 }
@@ -74,8 +74,8 @@ impl GeneratorTaskSpec {
     ) -> Self {
         let source_relay = plan.source_relay.clone();
         let source_schema = &plan.source_schema;
-        let source_branching = plan.source_branching.clone();
-        let source_branch_schema = RuntimeVmSchema::from_branching(&source_branching);
+        let source_parametrization = plan.source_parametrization.clone();
+        let source_branch_schema = RuntimeVmSchema::from_parametrization(&source_parametrization);
         let context_projection = GeneratorContextProjection::new(
             &source_relay,
             source_schema.arrow_schema().as_ref(),
@@ -88,7 +88,7 @@ impl GeneratorTaskSpec {
             unit,
             each: plan.each,
             source_relay,
-            source_branching,
+            source_parametrization,
             context_projection,
             routes,
         }
@@ -106,7 +106,8 @@ impl GeneratorTaskSpec {
             domain: domain.clone(),
             generator: plan.name.clone(),
         };
-        let source_branch_schema = RuntimeVmSchema::from_branching(&plan.source_branching);
+        let source_branch_schema =
+            RuntimeVmSchema::from_parametrization(&plan.source_parametrization);
         let mut routes = Vec::with_capacity(plan.routes.len());
         for route in &plan.routes {
             let Some(output_services) = services.get(&route.relay).cloned() else {
@@ -232,7 +233,6 @@ impl GeneratorContextProjection {
 pub(super) struct GeneratorTaskRouteSpec {
     pub(super) relay: RelayName,
     pub(super) flush_policy: FlushPolicy,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) program: CompiledProgramWithMaterializedInterest,
     pub(super) input_projection: GeneratorRouteInputProjection,
     pub(super) output_schema: Arc<CompiledSchema>,
@@ -249,7 +249,6 @@ impl GeneratorTaskRouteSpec {
         Self {
             relay: route.relay.clone(),
             flush_policy: route.flush_policy.clone(),
-            message_error_policy: route.message_error_policy.clone(),
             program,
             input_projection,
             output_schema: route.output_schema.clone(),
@@ -558,18 +557,21 @@ impl Runtime {
         }
     }
 
+    /// Starts the task of one generator unit. It ends when its domain stops or when the returned
+    /// handle stops it, and either way it first finishes the occurrence in hand and flushes what
+    /// its routes buffered.
     pub(in crate::runtime) fn spawn_generator_task(
         &self,
         domain: &DomainName,
         shutdown_tx: &watch::Sender<bool>,
         spec: GeneratorTaskSpec,
-    ) -> error_stack::Result<JoinHandle<()>, GeneratorError> {
+    ) -> error_stack::Result<GeneratorTask, GeneratorError> {
         let GeneratorTaskSpec {
             name,
             unit,
             each,
             source_relay,
-            source_branching,
+            source_parametrization,
             context_projection,
             routes,
         } = spec;
@@ -630,6 +632,8 @@ impl Runtime {
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &name), unit),
         );
         let mut shutdown_rx = shutdown_tx.subscribe();
+        let stop = CancellationToken::new();
+        let task_stop = stop.clone();
         let mut domain_status_rx = self.inner.domain_status_changed.subscribe();
         let mut local_intake_rx = self.inner.local_intake.subscribe();
         let generator_activity = self.generator_activity_tracker(domain);
@@ -644,20 +648,18 @@ impl Runtime {
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
-            let shared_routing = match runtime
-                .wait_for_domain_routing(&task_domain, &source_relay)
-                .await
-            {
-                Ok(routing) => routing,
-                Err(error) => {
-                    task_events.report_error(format!(
-                        "generator '{}' in domain '{}' could not bind its routing snapshot: \
-                         {error:#}",
-                        task_generator.as_str(),
-                        task_domain.as_str(),
-                    ));
-                    return;
-                }
+            // The installation that started this generator publishes its domain's routing once
+            // the whole domain is in place; a stop, or the domain dropping its sender, ends the wait.
+            let mut routing_stop = shutdown_rx.clone();
+            let stopped = async move {
+                routing_stop
+                    .wait_for(|stopped| *stopped)
+                    .await
+                    .discarded("a signalled stop and a dropped domain sender both end the wait");
+            };
+            let Some(shared_routing) = runtime.wait_for_domain_routing(&task_domain, stopped).await
+            else {
+                return;
             };
             let mut routing = DomainRoutingCache::new(shared_routing);
             let mut source_generation = MaterializedGenerationReadCache::default();
@@ -693,9 +695,15 @@ impl Runtime {
                         .await;
                     quiesce_activity.take();
                     activity.set_active(false);
-                    shutdown_rx.wait_for(|stopped| *stopped).await.discarded(
-                        "a signalled stop and a dropped domain sender both end this generator",
-                    );
+                    nervix_primitives::select! {
+                        stopped = shutdown_rx.wait_for(|stopped| *stopped) => {
+                            stopped.discarded(
+                                "a signalled stop and a dropped domain sender both end this \
+                                 generator",
+                            );
+                        }
+                        () = task_stop.cancelled() => {}
+                    }
                     break;
                 }
                 if source_gate.is_closed() {
@@ -719,6 +727,7 @@ impl Runtime {
                                 break;
                             }
                         }
+                        () = task_stop.cancelled() => break,
                     }
                     if quiesce_activity.is_none() {
                         quiesce_activity =
@@ -746,6 +755,7 @@ impl Runtime {
                                 break;
                             }
                         }
+                        () = task_stop.cancelled() => break,
                         changed = domain_status_rx.changed() => {
                             if changed.is_err() {
                                 break;
@@ -795,7 +805,7 @@ impl Runtime {
                         }
                     };
 
-                    // Records arrive with the concrete branch they were materialized in, so
+                    // Records arrive with the branch they were materialized in, so
                     // the generator groups by that typed identity instead of rediscovering it
                     // from the columns.
                     #[cfg_attr(
@@ -827,7 +837,7 @@ impl Runtime {
                             }
                         }
                         for (branch_key, row) in latest_state {
-                            let branch_key = if source_branching.is_unbranched() {
+                            let branch_key = if source_parametrization.is_unparametrized() {
                                 None
                             } else {
                                 branch_key
@@ -1038,8 +1048,9 @@ impl Runtime {
                                                         domain: &task_domain,
                                                         node_kind: ModelKind::Generator,
                                                         node: &ModelName::from(&task_generator),
-                                                        source_route: Some(&route.relay),
-                                                        policy: &route.message_error_policy,
+                                                        arms: Some(ErrorArmsSite::Route(
+                                                            route_index,
+                                                        )),
                                                         message: RelayMessage {
                                                             key: branch_key.clone(),
                                                             record: RuntimeRow::new(
@@ -1156,6 +1167,7 @@ impl Runtime {
                             break;
                         }
                     }
+                    () = task_stop.cancelled() => break,
                     occurrence = logical_occurrence_wake => {
                         match occurrence {
                             Ok(occurrence) => pending_occurrence = Some(occurrence),
@@ -1206,7 +1218,38 @@ impl Runtime {
                 )
                 .await;
         });
-        Ok(task)
+        Ok(GeneratorTask { stop, task })
+    }
+}
+
+/// The running task of one generator unit and its own stop.
+pub(in crate::runtime) struct GeneratorTask {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl GeneratorTask {
+    /// Stops this generator unit and waits until its task has ended, with no limit of its own:
+    /// the task finishes the occurrence in hand and flushes what its routes buffered first.
+    pub(in crate::runtime) async fn stop(self) {
+        let Self { stop, task } = self;
+        stop.cancel();
+        task.join_after_shutdown("generator").await;
+    }
+
+    /// The task alone, for a stop that does not use the unit's own: a domain stop ends it through
+    /// the domain's shutdown signal, and a drop destroys it at once with what it holds.
+    pub(in crate::runtime) fn into_task(self) -> JoinHandle<()> {
+        self.task
+    }
+
+    /// A handle for `task`, which stands for a generator unit's task in tests of what stops it.
+    #[cfg(test)]
+    pub(in crate::runtime) fn standing_for(task: JoinHandle<()>) -> Self {
+        Self {
+            stop: CancellationToken::new(),
+            task,
+        }
     }
 }
 
@@ -1217,7 +1260,7 @@ impl Runtime {
 )]
 mod tests {
     use nervix_models::{
-        CreateSchema, MessageErrorPolicy, ParseAsType, ProcessorOutput, SchemaField, Timestamp,
+        CreateSchema, ErrorArms, ParseAsType, ProcessorOutput, SchemaField, Timestamp,
     };
     use nervix_primitives::sync::StdArc;
     use nonzero_ext::nonzero;
@@ -1235,7 +1278,6 @@ mod tests {
             flush_policy: output
                 .flush_policy
                 .assured("the fixture declares an explicit flush policy"),
-            message_error_policy: output.message_error_policy,
             output_schema: schema,
         }
     }
@@ -1318,8 +1360,8 @@ mod tests {
                 interval: "100ms".to_string(),
                 max_batch_size: "1MiB".to_string(),
             }),
-            message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            error_arms: ErrorArms::NONE,
+            parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());
 
@@ -1443,8 +1485,8 @@ mod tests {
             relay: named("generated_notifications"),
             construction: construction("SET tenant = branch.tenant"),
             flush_policy: Some(FlushPolicy::Immediate),
-            message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            error_arms: ErrorArms::NONE,
+            parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());
 
@@ -1499,7 +1541,7 @@ mod tests {
             name: named("synth_notifications"),
             each: "1s".parse().assured("one second is a valid cadence"),
             source_relay: named("notifications"),
-            source_branching: ResolvedBranching::unbranched(),
+            source_parametrization: ResolvedParametrization::unparametrized(),
             context_projection: GeneratorContextProjection {
                 source_namespace: "relay_state.notifications".to_string(),
                 schema: source_schema.arrow_schema(),

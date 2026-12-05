@@ -10,19 +10,23 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_models::ConnectorKind;
+
 use super::*;
 
 #[derive(Debug, Error)]
 pub(crate) enum StateReplicationError {
-    #[error("Kafka start for ingestor '{ingestor}' in domain '{domain}'{suffix} exceeded its coordination deadline", suffix = .unit.label_suffix())]
-    KafkaStartDeadline {
-        domain: DomainName,
-        ingestor: ModelName,
-        unit: Unit,
-    },
-    #[error("Kafka start for {placement} is paused by ownership capture")]
+    #[error(
+        "{connector} start for {placement} is paused by ownership capture",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaStartFrozen { placement: RuntimeStatePlacement },
-    #[error("failed to coordinate Kafka start for ingestor '{ingestor}' in domain '{domain}'{suffix}", suffix = .unit.label_suffix())]
+    #[error(
+        "failed to coordinate {connector} start for ingestor '{ingestor}' in domain \
+         '{domain}'{suffix}",
+        connector = ConnectorKind::Kafka,
+        suffix = .unit.label_suffix()
+    )]
     KafkaStart {
         domain: DomainName,
         ingestor: ModelName,
@@ -53,23 +57,15 @@ pub(crate) enum StateReplicationError {
         placement: RuntimeStatePlacement,
         failure: nervix_interconnect::RemoteOperationFailure,
     },
-    #[error(
-        "timed out waiting for {required_acks} replica acknowledgements for {placement} at lsm \
-         {lsm}"
-    )]
-    ReplicaQuorum {
-        placement: RuntimeStatePlacement,
-        lsm: u64,
-        required_acks: usize,
-    },
     #[error("failed to persist {placement} at lsm {lsm}")]
     Persist {
         placement: RuntimeStatePlacement,
         lsm: u64,
     },
     #[error(
-        "failed to commit Kafka offset {next_offset} for topic '{topic}' partition {partition} in \
-         {placement}"
+        "failed to commit {connector} offset {next_offset} for topic '{topic}' partition \
+         {partition} in {placement}",
+        connector = ConnectorKind::Kafka
     )]
     CommitKafkaOffset {
         placement: RuntimeStatePlacement,
@@ -82,15 +78,6 @@ pub(crate) enum StateReplicationError {
     #[error("this node no longer holds the lifetime or ownership of {placement}")]
     Superseded { placement: RuntimeStatePlacement },
     #[error(
-        "timed out waiting for replicas {awaiting} to hold {placement} at lsm {lsm} on their \
-         stable storage"
-    )]
-    ReplicaConfirmation {
-        placement: RuntimeStatePlacement,
-        lsm: u64,
-        awaiting: AwaitedReplicas,
-    },
-    #[error(
         "the schedule assigns {assigned} replicas to {placement}, but lsm {lsm} was captured for \
          {required}"
     )]
@@ -100,21 +87,6 @@ pub(crate) enum StateReplicationError {
         required: usize,
         assigned: usize,
     },
-}
-
-/// The replicas a checkpoint was still waiting for, as a diagnostic names them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AwaitedReplicas(pub(crate) BTreeSet<ClusterNodeName>);
-
-impl std::fmt::Display for AwaitedReplicas {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut separator = "";
-        for replica in &self.0 {
-            write!(formatter, "{separator}'{replica}'")?;
-            separator = ", ";
-        }
-        Ok(())
-    }
 }
 
 impl StateReplicationError {
@@ -140,5 +112,59 @@ impl StateReplicationError {
         subject: nervix_interconnect::RemoteOperationSubject,
     ) -> nervix_interconnect::RemoteOperationFailure {
         nervix_interconnect::RemoteOperationFailure::failed(subject, self.to_string())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "tests state replication error rendering")
+)]
+mod tests {
+    use nervix_models::{ModelKind, UnitKind};
+
+    use super::*;
+    use crate::runtime::test_fixtures::{domain, named};
+
+    #[test]
+    fn connector_diagnostics_name_the_replicated_kafka_start_and_offset() {
+        let unit = Unit::try_from(UnitKind::Instance(2)).expect("instance 2 is representable");
+        let placement = RuntimeStatePlacement {
+            domain: domain("shop"),
+            state: RuntimeState::KafkaOffset,
+            kind: ModelKind::Ingestor,
+            identifier: named("source"),
+            unit,
+            branch_key: None,
+        };
+        assert_eq!(
+            StateReplicationError::KafkaStartFrozen {
+                placement: placement.clone(),
+            }
+            .to_string(),
+            format!("KAFKA start for {placement} is paused by ownership capture")
+        );
+        assert_eq!(
+            StateReplicationError::KafkaStart {
+                domain: domain("shop"),
+                ingestor: named("source"),
+                unit,
+            }
+            .to_string(),
+            "failed to coordinate KAFKA start for ingestor 'source' in domain 'shop' instance 2"
+        );
+        let expected = format!(
+            "failed to commit KAFKA offset 14 for topic 'events' partition 0 in {placement}"
+        );
+        assert_eq!(
+            StateReplicationError::CommitKafkaOffset {
+                placement,
+                topic: "events".to_owned(),
+                partition: 0,
+                next_offset: 14,
+            }
+            .to_string(),
+            expected
+        );
     }
 }

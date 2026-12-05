@@ -105,9 +105,10 @@ pub(crate) struct AllowanceHold {
 }
 
 impl AllowanceHold {
-    /// The capacity of the class the share was taken from: no share can be larger.
+    /// The capacity of the class the share was taken from, through every allowance it was itself
+    /// drawn from: no share can be larger.
     fn class_capacity(&self) -> u32 {
-        self._share.capacity
+        self._share.ceiling()
     }
 
     /// Record that `drawn` bytes are drawn now.
@@ -151,6 +152,15 @@ pub struct MemoryBudgetSnapshot {
     /// Charges refused because the request was larger than the whole class, or because the class
     /// was closed. A request that waits for room is not refused and is not counted here.
     pub refused: u64,
+}
+
+impl MemoryBudgetSnapshot {
+    /// The bytes of the class that were free when the snapshot was taken.
+    pub fn available_bytes(&self) -> u64 {
+        self.capacity_bytes
+            .checked_sub(self.reserved_bytes)
+            .assured("a budget's snapshot reserves its capacity less the room it found free")
+    }
 }
 
 impl MemoryBudget {
@@ -246,8 +256,11 @@ impl MemoryBudget {
 
     pub(crate) fn try_reserve(&self, bytes: u64) -> Result<Reservation, Report<AdmissionError>> {
         let requested = self.checked_request(bytes)?;
+        if requested == 0 {
+            return Ok(self.nothing());
+        }
         match StdArc::clone(&self.permits).try_acquire_many_owned(requested) {
-            Ok(permit) => Ok(self.reservation(requested, permit)),
+            Ok(permit) => Ok(self.reservation(requested, Some(permit))),
             // An optional charge that finds no room now refuses nothing the node owes: its owner
             // proceeds without it, so it is not counted as a refusal.
             Err(TryAcquireError::NoPermits) => Err(self.exhausted(bytes, false)),
@@ -273,8 +286,11 @@ impl MemoryBudget {
         waits: Option<&CapacityWaits>,
     ) -> Result<Reservation, Report<AdmissionError>> {
         let requested = self.checked_request(bytes)?;
+        if requested == 0 {
+            return Ok(self.nothing());
+        }
         match StdArc::clone(&self.permits).try_acquire_many_owned(requested) {
-            Ok(permit) => return Ok(self.reservation(requested, permit)),
+            Ok(permit) => return Ok(self.reservation(requested, Some(permit))),
             Err(TryAcquireError::Closed) => {
                 return Err(self.refusal(AdmissionError::BudgetClosed {
                     class: self.class.as_str(),
@@ -297,15 +313,13 @@ impl MemoryBudget {
                 class: self.class.as_str(),
             })
         })?;
-        Ok(self.reservation(requested, permit))
+        Ok(self.reservation(requested, Some(permit)))
     }
 
-    /// A reservation of no bytes, granted at once whatever the class holds.
+    /// A reservation of no bytes, granted at once whatever the class holds: it takes none of the
+    /// class's permits.
     pub(crate) fn nothing(&self) -> Reservation {
-        let permit = StdArc::clone(&self.permits)
-            .try_acquire_many_owned(0)
-            .assured("no permits are always available, and nothing closes a memory budget");
-        self.reservation(0, permit)
+        self.reservation(0, None)
     }
 
     /// Refuse an operation the class could never hold, rather than letting it wait for capacity
@@ -340,7 +354,7 @@ impl MemoryBudget {
         Report::new(error)
     }
 
-    fn reservation(&self, bytes: u32, permit: OwnedSemaphorePermit) -> Reservation {
+    fn reservation(&self, bytes: u32, permit: Option<OwnedSemaphorePermit>) -> Reservation {
         self.granted.fetch_add(1, Ordering::AcqRel);
         if let Some(hold) = &self.allowance {
             hold.drawn(self.drawn());
@@ -367,7 +381,8 @@ pub struct Reservation {
     capacity: u32,
     bytes: u32,
     permits: SemaphoreRef,
-    permit: OwnedSemaphorePermit,
+    /// The permits of the class these bytes took. A charge of no bytes takes none.
+    permit: Option<OwnedSemaphorePermit>,
     allowance: Option<StdArc<AllowanceHold>>,
 }
 
@@ -409,9 +424,11 @@ impl Reservation {
             mut permit,
             allowance,
         } = self;
-        let first_permit = permit
-            .split(first.arch_into())
-            .verified("the requested first part was checked against the reservation");
+        let first_permit = permit.as_mut().map(|permit| {
+            permit
+                .split(first.arch_into())
+                .verified("the requested first part was checked against the reservation")
+        });
         let second = bytes
             .checked_sub(first)
             .verified("the requested first part was checked against the reservation");
@@ -457,10 +474,19 @@ impl Reservation {
                 capacity: self.capacity.into(),
             })
         })?;
-        let Self { permit, .. } = other;
-        self.permit.merge(permit);
+        if let Some(permit) = other.permit {
+            self.take(permit);
+        }
         self.bytes = bytes;
         Ok(self)
+    }
+
+    /// Hold `permit` beside the permits this charge holds already.
+    fn take(&mut self, permit: OwnedSemaphorePermit) {
+        match &mut self.permit {
+            Some(held) => held.merge(permit),
+            None => self.permit = Some(permit),
+        }
     }
 
     /// Charge the class for everything up to `bytes`, so an incremental writer knows it may grow
@@ -469,6 +495,20 @@ impl Reservation {
     /// writer's owner gives back what it holds and waits for that charge, rather than waiting
     /// while holding part of the class.
     pub fn grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
+        self.grow(bytes, true)
+    }
+
+    /// Grow this charge to cover `bytes` when its budget has room for the growth now, as an
+    /// optional extra its operation goes without otherwise. Unlike [`Self::grow_to`], a growth an
+    /// allowance's share has no room for is not recorded on the allowance, so the operation's own
+    /// answer without the extra stands and it does not run again within a larger share.
+    pub fn try_grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
+        self.grow(bytes, false)
+    }
+
+    /// Grow this charge to `bytes`. A growth the operation `required` that its allowance has no
+    /// room for is recorded on the allowance, so its owner runs it again within a larger share.
+    fn grow(&mut self, bytes: u64, required: bool) -> Result<(), Report<AdmissionError>> {
         // A charge drawn from an allowance can grow past the share by a larger share, but none can
         // grow past its class.
         let ceiling = self.ceiling();
@@ -499,7 +539,7 @@ impl Reservation {
         })?;
         match StdArc::clone(&self.permits).try_acquire_many_owned(additional) {
             Ok(extra) => {
-                self.permit.merge(extra);
+                self.take(extra);
                 self.bytes = target;
                 if let Some(hold) = &self.allowance {
                     hold.drawn(self.drawn());
@@ -512,7 +552,9 @@ impl Reservation {
                 let needed = match &self.allowance {
                     Some(hold) => {
                         let needed = hold.needed(self.drawn(), additional.into());
-                        hold.wanted(needed);
+                        if required {
+                            hold.wanted(needed);
+                        }
                         needed
                     }
                     None => target.into(),
@@ -533,7 +575,7 @@ impl Reservation {
     }
 
     /// The most this charge can ever grow to: its class's capacity, even when it was drawn from an
-    /// allowance of that class.
+    /// allowance of that class, or from one within another.
     fn ceiling(&self) -> u32 {
         match &self.allowance {
             Some(hold) => hold.class_capacity(),
@@ -573,7 +615,9 @@ impl Reservation {
             return;
         }
         // Dropping the split permits returns them to the class.
-        if self.permit.split(excess.arch_into()).is_some() {
+        if let Some(permit) = &mut self.permit
+            && permit.split(excess.arch_into()).is_some()
+        {
             self.bytes = target;
         }
     }

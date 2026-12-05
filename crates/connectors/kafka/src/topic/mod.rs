@@ -4,11 +4,13 @@
 //!
 //! - **Owns.** Kafka consumer and producer configuration, ingestor polling and offset handling,
 //!   consumer and producer retirement off the async workers, record and header publication, the
-//!   create time each record carries from its envelope's `TIMESTAMP`, native queue capacity and
+//!   create time each record carries from its envelope's `TIMESTAMP`, read-only destination
+//!   verification, native queue capacity and
 //!   admission backpressure, delivery-report classification, the records the producer holds until
 //!   their delivery reports are served, the delivery bound a confirmed publish gives the producer,
 //!   the purge through which a failed confirmed publish gives up the records the producer still
-//!   holds, and producer queue shutdown.
+//!   holds, the end librdkafka puts to a producer and the producer an emitter opens in its place,
+//!   and producer queue shutdown.
 //! - **Depends on.** The connector contract and its confirmation window, vocabulary values, the
 //!   bounded executor, `error-stack`, Tokio, and `rust-rdkafka`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
@@ -25,6 +27,14 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        reason = "the Kafka topic emitter admits its producer's partition lookups and destruction \
+                  through its node's bounded executor"
+    )
+)]
 
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -32,12 +42,14 @@ pub use rdkafka as testing_rdkafka;
 
 mod delivery;
 mod ingestor;
+mod outcomes;
 mod retirement;
 mod settings;
 use std::{
-    ffi::c_int,
+    convert::Infallible,
     future::Future,
     num::{NonZeroU32, NonZeroU64},
+    ops::Deref,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -48,11 +60,8 @@ use async_trait::async_trait;
 use delivery::{HandedOverRecord, KafkaDeliveryReport, KafkaProducerContext};
 use error_stack::{Report, ResultExt as _};
 pub use ingestor::{
-    KafkaDomainOffsetError, KafkaDomainOffsetHost, KafkaDomainOffsetInitialization,
-    KafkaDomainOffsetResult, KafkaDomainOffsetServices, KafkaDomainOffsetStart, KafkaGroupCommit,
-    KafkaGroupPartitionRead, KafkaOffsetPosition, KafkaTopicIngestor, KafkaTopicIngestorError,
-    KafkaTopicIngestorMessage, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
-    TopicPartitionInspector,
+    KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorError, KafkaTopicIngestorMessage,
+    KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan, TopicPartitionInspector,
 };
 // Criterion measures the per-partition folds an acknowledgement and a rejection run.
 #[cfg(feature = "benchmarks")]
@@ -61,15 +70,21 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     AckConfirmation, BrokerAnswer, BrokerPublishingMode, BrokerVerdict, ConfirmationWindow,
     EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult, EmitterWriteError,
+    EmitterWriteResult, EntityVerification, EntityVerificationError, MissingExternalEntity,
+    PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
-use nervix_execution::{Executor, MemoryClass, StorageClass};
-use nervix_models::{ClientConfigEntry, ConnectorKind, KafkaTopicName, Timestamp};
+use nervix_execution::{Executor, MemoryClass};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, KafkaTopicName,
+    Timestamp,
+};
 use nervix_primitives::{
     sync::oneshot,
     time::{Instant, sleep, timeout_at},
 };
+use outcomes::{emitter_outcome, names_missing_topic};
 use rdkafka::{
     config::ClientConfig,
     error::{KafkaError, RDKafkaErrorCode},
@@ -81,8 +96,11 @@ pub use settings::{
     KafkaDomainAssignmentRetry, KafkaTopicIngestorSettings, KafkaTopicSettingsError,
 };
 use thiserror::Error;
+use tracing::warn;
 
 const KAFKA: &str = "kafka";
+
+const ALLOW_TOPIC_CREATION: &str = "allow.auto.create.topics";
 
 /// The librdkafka property that bounds how long the producer keeps trying to deliver a record it
 /// took, its own retries included, under the one name a Kafka client accepts for it.
@@ -115,18 +133,6 @@ const LONGEST_MESSAGE_TIMEOUT_MILLIS: u32 = i32::MAX.unsigned_abs();
 )]
 const NANOS_PER_MILLI: u32 = 1_000_000;
 
-/// The longest single wait inside librdkafka's flush. A finish waits in such steps until its
-/// deadline.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the connector contract publishes that a Kafka finish waits inside the driver's \
-                  flush in steps of at most a second"
-    )
-)]
-const FLUSH_STEP: Duration = Duration::from_secs(1);
-
 /// The native queue byte limit, expressed by librdkafka in kibibytes.
 const QUEUE_CAPACITY_PROPERTY: &str = "queue.buffering.max.kbytes";
 
@@ -150,7 +156,20 @@ pub struct KafkaTopicEmitterConfig {
 }
 
 /// The librdkafka producer a Kafka emitter publishes through.
-type KafkaProducer = ThreadedProducer<KafkaProducerContext>;
+struct KafkaProducer {
+    native: ThreadedProducer<KafkaProducerContext>,
+    /// Closes once `native` is destroyed, since fields drop in the order they are declared, which
+    /// is what a [`KafkaProducerDestruction`] waits for. Nothing is ever sent through it.
+    _destroyed: oneshot::Sender<Infallible>,
+}
+
+impl Deref for KafkaProducer {
+    type Target = ThreadedProducer<KafkaProducerContext>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.native
+    }
+}
 
 /// Destroying a producer is native work that waits. rust-rdkafka first stops the producer's
 /// polling thread, which finishes its current poll of up to 100 milliseconds and any delivery
@@ -161,26 +180,160 @@ impl NativeClient for KafkaProducer {
     const DESTRUCTION: &'static str = "destroying a retired Kafka producer";
 }
 
-struct KafkaProducerPreparation {
-    config: ClientConfig,
-    executor: nervix_execution::Executor,
-    partitioned: bool,
+/// Resolves once the producer it was created with is destroyed.
+struct KafkaProducerDestruction {
+    destroyed: oneshot::Receiver<Infallible>,
 }
 
-/// Startup configuration shares the producer's slot; no preparation storage remains beside a
-/// live native producer. Its optional partition metadata supplies the space for the cold pointer.
-enum KafkaProducerState {
-    Prepared(Box<KafkaProducerPreparation>),
-    Ready {
-        producer: Retiring<KafkaProducer>,
-        partitioning: Option<Box<KafkaPartitionMetadata>>,
-    },
+impl Future for KafkaProducerDestruction {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        match Pin::new(&mut self.destroyed).poll(context) {
+            Poll::Ready(Ok(never)) => match never {},
+            Poll::Ready(Err(_closed)) => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// A producer, and the wait for its destruction.
+struct CreatedKafkaProducer {
+    producer: Retiring<KafkaProducer>,
+    destruction: KafkaProducerDestruction,
+}
+
+/// What an emitter creates its producers from, and what it knows of the one it has. Publishing
+/// reads hardly any of it, so it stays in one box beside the producer.
+struct KafkaProducerPreparation {
+    config: ClientConfig,
+    executor: Executor,
+    metadata: KafkaTopicMetadata,
+    partition_from_branch: bool,
+    /// The destruction of the producer created last, absent until the first one is. An emitter
+    /// opens a producer only once the one before it is destroyed, so however often its broker ends
+    /// one, it never has two, and the connections of the ended one are closed before the next one's
+    /// open.
+    destruction: Option<KafkaProducerDestruction>,
+    standing: KafkaProducerStanding,
+}
+
+/// How far a `NO ACK` publish trusts the emitter's producer with records it keeps no copy of.
+///
+/// A producer takes a record into its queue before its broker refuses it an id, and gives the
+/// record up once it did. A `NO ACK` publish delivers a record once the producer takes it, so one
+/// that handed everything to each producer it opens would lose everything for as long as the broker
+/// refuses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KafkaProducerStanding {
+    /// Every record is handed over without awaiting its report.
+    Trusted,
+    /// The producer replaced one librdkafka ended, and its broker has not answered a record of it
+    /// yet. A publish hands it one record and keeps it until the broker answers.
+    OnTrial,
+}
+
+/// Why librdkafka ended a producer for good.
+///
+/// Only an idempotent producer is ended: librdkafka ends it when it can no longer promise that the
+/// broker stores each record once and in order, such as when the broker answers a record out of
+/// sequence, or when the broker does not let it write idempotently at all. An ended producer takes
+/// no record any more. librdkafka gives back the records it queued, and answers the ones it sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("librdkafka ended the {KAFKA} producer for good: {code}")]
+struct KafkaProducerEnded {
+    code: RDKafkaErrorCode,
+}
+
+/// The end of a producer, with librdkafka's own account of it.
+struct KafkaProducerEnd {
+    ended: KafkaProducerEnded,
+    reason: String,
+}
+
+impl KafkaProducerEnd {
+    /// How librdkafka ended `producer`, or nothing while it takes records.
+    fn of(producer: &KafkaProducer) -> Option<Self> {
+        let (code, reason) = producer.client().fatal_error()?;
+        Some(Self {
+            ended: KafkaProducerEnded { code },
+            reason,
+        })
+    }
+
+    /// Whether the broker refuses the client, which its operator repairs, rather than one producer
+    /// of it, which another one replaces.
+    fn outcome(&self) -> ConnectorOutcome {
+        match emitter_outcome(Some(self.ended.code)) {
+            ConnectorOutcome::Misconfiguration => ConnectorOutcome::Misconfiguration,
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                ConnectorOutcome::Transient
+            }
+        }
+    }
+
+    /// How the emitter describes the end.
+    fn description(&self) -> String {
+        format!("kafka producer ended for good: {}", self.reason)
+    }
+
+    /// `failure`, the failure of a publish whose producer ended this way, as the emitter reports
+    /// it: under the end, which every record the producer gave back shares, and the code the broker
+    /// ended it with, where one did.
+    fn explain(self, failure: Report<EmitterWriteError>) -> Report<EmitterWriteError> {
+        let failed = match self.outcome() {
+            ConnectorOutcome::Misconfiguration => {
+                EmitterWriteError::Misconfigured { connector: KAFKA }
+            }
+            ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
+                EmitterWriteError::Publish { connector: KAFKA }
+            }
+        };
+        let description = self.description();
+        let code = KafkaTopicEmitter::broker_code_name(self.ended.code);
+        let mut failure = failure.change_context(self.ended).change_context(failed);
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure.attach_printable(description)
+    }
+
+    /// The failure of a resume that cannot replace the producer yet, because the broker has not
+    /// answered `records` of the records it sent.
+    fn unanswered(self, records: u64) -> Report<EmitterLifecycleError> {
+        let failed = match self.outcome() {
+            ConnectorOutcome::Misconfiguration => {
+                EmitterLifecycleError::ResumeMisconfigured { connector: KAFKA }
+            }
+            ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
+                EmitterLifecycleError::Resume { connector: KAFKA }
+            }
+        };
+        let description = format!(
+            "{}; the broker has not answered {records} of the records it sent",
+            self.description()
+        );
+        Report::new(self.ended)
+            .change_context(KafkaProducerUnanswered { records })
+            .change_context(failed)
+            .attach_printable(description)
+    }
+}
+
+/// Why a Kafka emitter keeps a producer librdkafka ended for now: destroying it would give up
+/// records it sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("the ended {KAFKA} producer awaits the answers to {records} records it sent")]
+struct KafkaProducerUnanswered {
+    records: u64,
 }
 
 pub struct KafkaTopicEmitter {
-    /// Shared with the flush a finish runs on the runtime's blocking pool, which keeps the producer
-    /// until librdkafka's flush returns, and whichever lets it go last retires it.
-    producer: KafkaProducerState,
+    /// Absent until the emitter's first resume, and while a resume replaces a producer librdkafka
+    /// ended. Shared with the partition lookups the emitter admits, and whichever lets the producer
+    /// go last retires it.
+    producer: Option<Retiring<KafkaProducer>>,
+    preparation: Box<KafkaProducerPreparation>,
     topic: Box<str>,
     mode: BrokerPublishingMode,
     /// librdkafka's validated payload-byte capacity, resolved once with the producer's config.
@@ -194,32 +347,25 @@ pub struct KafkaTopicEmitter {
     queue_capacity_bytes: NonZeroU64,
 }
 
-/// Only explicit partition routing discovers destination metadata. Ordinary publication keeps
-/// its existing producer, allocation count and fixed footprint.
-struct KafkaPartitionMetadata {
-    executor: Executor,
+/// The bounded metadata lookup used for destination verification and explicit partition routing.
+struct KafkaTopicMetadata {
     timeout: Duration,
 }
 
 #[derive(Debug, Error)]
-enum KafkaPartitionMetadataError {
+enum KafkaTopicMetadataError {
     #[error("{connector} partition metadata admission failed", connector = ConnectorKind::Kafka)]
     Admission,
     #[error("{connector} partition metadata execution failed", connector = ConnectorKind::Kafka)]
     Execution,
-    #[error("{connector} partition metadata exceeded socket.timeout.ms", connector = ConnectorKind::Kafka)]
-    Timeout,
     #[error("{connector} partition metadata was cancelled", connector = ConnectorKind::Kafka)]
     Cancelled,
     #[error("{connector} topic '{topic}' has no usable destination partitions", connector = ConnectorKind::Kafka)]
     Partitions { topic: Box<str> },
 }
 
-impl KafkaPartitionMetadata {
-    fn new(config: &ClientConfig, executor: Executor) -> EmitterStartResult<Self> {
-        let native = config
-            .create_native_config()
-            .map_err(KafkaTopicEmitter::invalid_configuration)?;
+impl KafkaTopicMetadata {
+    fn new(native: &rdkafka::config::NativeClientConfig) -> EmitterStartResult<Self> {
         let value = native
             .get("socket.timeout.ms")
             .map_err(KafkaTopicEmitter::invalid_configuration)?;
@@ -227,22 +373,17 @@ impl KafkaPartitionMetadata {
             .parse::<u32>()
             .assured("librdkafka validates and renders a bounded positive socket timeout");
         Ok(Self {
-            executor,
             timeout: Duration::from_millis(u64::from(milliseconds)),
         })
     }
 
     async fn partition_count(
         &self,
+        executor: &Executor,
         producer: &Retiring<KafkaProducer>,
         topic: &str,
-    ) -> Result<u32, Report<EmitterWriteError>> {
-        let failure = || EmitterWriteError::Publish {
-            connector: ConnectorKind::Kafka.keyword(),
-        };
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .assured("the validated native timeout fits the monotonic clock");
+    ) -> Result<u32, Report<KafkaTopicMetadataError>> {
+        let timeout = self.timeout;
         let producer = producer.clone();
         let topic = topic.to_owned().into_boxed_str();
         let topic_bytes = topic.len();
@@ -250,63 +391,55 @@ impl KafkaPartitionMetadata {
             move |_charge: nervix_execution::Reservation,
                   cancellation: &nervix_execution::Cancellation| {
                 if cancellation.is_cancelled() {
-                    return Err(Report::new(KafkaPartitionMetadataError::Cancelled));
+                    return Err(Report::new(KafkaTopicMetadataError::Cancelled));
                 }
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(|| Report::new(KafkaPartitionMetadataError::Timeout))?;
-                let metadata = producer
-                    .client()
-                    .fetch_metadata(Some(&topic), remaining)
-                    .change_context(KafkaPartitionMetadataError::Partitions {
+                // The broker's own `socket.timeout.ms` bounds the metadata call from when it
+                // starts; the wait for a connector worker before it is this node's backpressure.
+                let metadata = producer.client().fetch_metadata(Some(&topic), timeout);
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(KafkaTopicMetadataError::Cancelled));
+                }
+                let metadata = metadata
+                    .map_err(|source| producer.context().explain_metadata_failure(source))
+                    .change_context_lazy(|| KafkaTopicMetadataError::Partitions {
                         topic: topic.clone(),
                     })?;
-                if cancellation.is_cancelled() {
-                    return Err(Report::new(KafkaPartitionMetadataError::Cancelled));
-                }
+                producer.context().clear_authentication_failure();
                 let topic_metadata = metadata
                     .topics()
                     .iter()
                     .find(|candidate| candidate.name() == topic.as_ref())
                     .ok_or_else(|| {
-                        Report::new(KafkaPartitionMetadataError::Partitions {
+                        Report::new(KafkaTopicMetadataError::Partitions {
                             topic: topic.clone(),
                         })
                     })?;
                 if let Some(error) = topic_metadata.error() {
                     return Err(Report::new(KafkaError::MetadataFetch(error.into()))
-                        .change_context(KafkaPartitionMetadataError::Partitions { topic }));
+                        .change_context(KafkaTopicMetadataError::Partitions { topic }));
                 }
                 let count = u32::try_from(topic_metadata.partitions().len())
                     .assured("native partition counts fit u32");
                 if count == 0 {
-                    return Err(Report::new(KafkaPartitionMetadataError::Partitions {
-                        topic,
-                    }));
+                    return Err(Report::new(KafkaTopicMetadataError::Partitions { topic }));
                 }
                 Ok(count)
             };
         let charge_bytes = std::mem::size_of_val(&operation)
             .checked_add(topic_bytes)
             .assured("the charged job is held in memory");
-        // A full commands class holds the lookup back like a full queue, within the same deadline.
-        let running = async {
-            let charge = self
-                .executor
-                .reserve(MemoryClass::Commands, charge_bytes.arch_into())
-                .await
-                .change_context(KafkaPartitionMetadataError::Admission)?;
-            self.executor
-                .run_storage(StorageClass::Connector, charge, operation)
-                .await
-                .change_context(KafkaPartitionMetadataError::Execution)
-        };
-        timeout_at(deadline, running)
+        // A full commands class holds the lookup back like a full queue: this node's own
+        // backpressure, which the broker's timeout does not count.
+        let charge = executor
+            .reserve(MemoryClass::Commands, charge_bytes.arch_into())
             .await
-            .map_err(|_| Report::new(KafkaPartitionMetadataError::Timeout))
-            .change_context_lazy(failure)?
-            .change_context_lazy(failure)?
-            .change_context_lazy(failure)
+            .change_context(KafkaTopicMetadataError::Admission)?;
+        executor
+            .connector_blocking_permit()
+            .await
+            .run(charge, operation)
+            .await
+            .change_context(KafkaTopicMetadataError::Execution)?
     }
 }
 
@@ -508,13 +641,18 @@ impl KafkaTopicEmitter {
 
     fn prepare(config: KafkaTopicEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
         let producer_config = Self::producer_config(&config.config, config.mode)?;
-        let queue_capacity_bytes = Self::producer_queue_capacity(&producer_config)?;
+        let (queue_capacity_bytes, metadata) = Self::producer_limits(&producer_config)?;
+        let executor = host.executor();
         Ok(Self {
-            producer: KafkaProducerState::Prepared(Box::new(KafkaProducerPreparation {
+            producer: None,
+            preparation: Box::new(KafkaProducerPreparation {
                 config: producer_config,
-                executor: host.executor(),
-                partitioned: config.partition_from_branch,
-            })),
+                executor,
+                metadata,
+                partition_from_branch: config.partition_from_branch,
+                destruction: None,
+                standing: KafkaProducerStanding::Trusted,
+            }),
             topic: config.topic.into_boxed_str(),
             mode: config.mode,
             queue_capacity_bytes,
@@ -524,7 +662,9 @@ impl KafkaTopicEmitter {
     /// Reads the effective native limit, including librdkafka's default, without a second default
     /// table. Native configuration validation has already constrained this field to a positive
     /// C integer before its decimal representation is read.
-    fn producer_queue_capacity(config: &ClientConfig) -> EmitterStartResult<NonZeroU64> {
+    fn producer_limits(
+        config: &ClientConfig,
+    ) -> EmitterStartResult<(NonZeroU64, KafkaTopicMetadata)> {
         let native = config
             .create_native_config()
             .map_err(Self::invalid_configuration)?;
@@ -537,15 +677,59 @@ impl KafkaTopicEmitter {
         let bytes = u64::from(kibibytes)
             .checked_mul(1024)
             .assured("a C-integer kibibyte limit times 1024 fits u64");
-        Ok(NonZeroU64::new(bytes).assured("librdkafka validates a positive queue byte limit"))
+        let capacity =
+            NonZeroU64::new(bytes).assured("librdkafka validates a positive queue byte limit");
+        Ok((capacity, KafkaTopicMetadata::new(&native)?))
     }
 
     fn producer(&self) -> &Retiring<KafkaProducer> {
-        match &self.producer {
-            KafkaProducerState::Prepared(_) => None,
-            KafkaProducerState::Ready { producer, .. } => Some(producer),
+        self.producer
+            .as_ref()
+            .verified("the host resumes the emitter before publishing")
+    }
+
+    async fn destination_partitions(
+        &self,
+        producer: &Retiring<KafkaProducer>,
+    ) -> Result<u32, Report<EntityVerificationError>> {
+        self.preparation
+            .metadata
+            .partition_count(&self.preparation.executor, producer, &self.topic)
+            .await
+            .map_err(|failure| self.explain_topic_lookup(failure))
+    }
+
+    fn explain_topic_lookup(
+        &self,
+        failure: Report<KafkaTopicMetadataError>,
+    ) -> Report<EntityVerificationError> {
+        let code = failure
+            .downcast_ref::<KafkaError>()
+            .and_then(KafkaError::rdkafka_error_code);
+        let name = self.topic.to_string();
+        let context = match emitter_outcome(code) {
+            ConnectorOutcome::Misconfiguration if code.is_some_and(names_missing_topic) => {
+                EntityVerificationError::Missing(MissingExternalEntity {
+                    kind: "topic",
+                    name,
+                })
+            }
+            ConnectorOutcome::Misconfiguration => EntityVerificationError::Refused {
+                kind: "topic",
+                name,
+            },
+            ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
+                EntityVerificationError::Unavailable {
+                    kind: "topic",
+                    name,
+                }
+            }
+        };
+        let failure = failure.change_context(context);
+        match code.and_then(Self::broker_code_name) {
+            Some(external) => failure.attach(external),
+            None => failure,
         }
-        .verified("the host resumes the emitter before publishing")
     }
 
     fn invalid_configuration(error: KafkaError) -> Report<EmitterOpenError> {
@@ -565,11 +749,16 @@ impl KafkaTopicEmitter {
         if bytes <= self.queue_capacity_bytes.get() {
             return None;
         }
-        Some(record.rejected(format!(
-            "{KAFKA} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
-             capacity {} bytes",
-            self.queue_capacity_bytes,
-        )))
+        // The connector measured the payload itself and never handed it over, so no broker
+        // answered it with a code.
+        Some(record.over_destination_limit(
+            format!(
+                "{KAFKA} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
+                 capacity {} bytes",
+                self.queue_capacity_bytes,
+            ),
+            None,
+        ))
     }
 
     /// The configuration of a producer that publishes in `mode` through a client whose entries are
@@ -590,6 +779,7 @@ impl KafkaTopicEmitter {
             config.set(&entry.key, &entry.value);
         }
         config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
+        config.set(ALLOW_TOPIC_CREATION, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);
         };
@@ -614,7 +804,7 @@ impl KafkaTopicEmitter {
     async fn create_producer(
         config: &ClientConfig,
         executor: Executor,
-    ) -> EmitterStartResult<Retiring<KafkaProducer>> {
+    ) -> EmitterStartResult<CreatedKafkaProducer> {
         let retirement = match RetirementCharge::reserve(executor).await {
             Ok(retirement) => retirement,
             Err(refused) => {
@@ -626,7 +816,17 @@ impl KafkaTopicEmitter {
             }
         };
         match config.create_with_context(KafkaProducerContext::new()) {
-            Ok(producer) => Ok(retirement.hold(producer)),
+            Ok(native) => {
+                let (closes_with_the_producer, destroyed) = oneshot::channel();
+                let producer = retirement.hold(KafkaProducer {
+                    native,
+                    _destroyed: closes_with_the_producer,
+                });
+                Ok(CreatedKafkaProducer {
+                    producer,
+                    destruction: KafkaProducerDestruction { destroyed },
+                })
+            }
             Err(error) => {
                 let description = error.to_string();
                 Err(Report::new(error)
@@ -636,13 +836,58 @@ impl KafkaTopicEmitter {
         }
     }
 
+    /// Opens the emitter's producer: its first one, or another in place of one librdkafka ended.
+    ///
+    /// An ended producer answers no record it was not already sending, so it is let go once its
+    /// broker answered those. It is destroyed before the next one is created, which then waits for
+    /// room for its own retirement charge while the emitter holds no other. A resume cancelled
+    /// meanwhile leaves the emitter without a producer, and the one after it goes on from there.
+    async fn open_producer(&mut self) -> EmitterLifecycleResult<EmitterResume> {
+        if let Some(producer) = &self.producer
+            && let Some(end) = KafkaProducerEnd::of(producer)
+        {
+            let unanswered = producer.context().retained_records();
+            if unanswered > 0 {
+                // librdkafka gave back what the producer queued as it ended, and puts the records
+                // of a request that fails later into the queue again, though it never sends them.
+                producer.purge(PurgeConfig::default().queue().non_blocking());
+                return Err(end.unanswered(unanswered));
+            }
+            warn!(
+                topic = %self.topic,
+                code = ?end.ended.code,
+                reason = %end.reason,
+                "librdkafka ended the Kafka producer for good; opening another one"
+            );
+            self.producer = None;
+            self.preparation.standing = KafkaProducerStanding::OnTrial;
+        }
+        if let Some(destruction) = &mut self.preparation.destruction {
+            destruction.await;
+            self.preparation.destruction = None;
+        }
+        let created =
+            Self::create_producer(&self.preparation.config, self.preparation.executor.clone())
+                .await
+                .change_context(EmitterLifecycleError::Resume { connector: KAFKA })?;
+        self.preparation.destruction = Some(created.destruction);
+        self.producer = Some(created.producer);
+        Ok(EmitterResume::Ready)
+    }
+
     /// Publishes `records` without awaiting delivery reports: the producer taking a record into
     /// its queue delivers it.
+    ///
+    /// A producer on trial is handed one record, which the emitter keeps until the broker answers
+    /// it. The answer ends the trial, recorded in `standing`, and the rest follow as usual. A
+    /// producer that ends on trial leaves the record and the rest unresolved, so they reach the
+    /// next one.
     async fn publish_unconfirmed(
         &self,
         producer: &Retiring<KafkaProducer>,
         records: Vec<EmitterRecord>,
         partitions: Option<u32>,
+        standing: &mut KafkaProducerStanding,
     ) -> PerRecordOutcome<EmitterRecordId> {
         let mut outcome = PerRecordOutcome::with_capacity(records.len());
         for record in records {
@@ -654,22 +899,66 @@ impl KafkaTopicEmitter {
             let create_time = match KafkaCreateTime::of(&record) {
                 Ok(create_time) => create_time,
                 Err(refusal) => {
-                    outcome.reject(record.rejected(refusal.to_string()));
+                    outcome.reject(record.unrepresentable(refusal.to_string()));
                     continue;
                 }
             };
-            match self.hand_over(producer, &record, create_time, None, partitions) {
-                Ok(()) => outcome.deliver(record.id),
+            let mut awaited = None;
+            let answer = match *standing {
+                KafkaProducerStanding::Trusted => None,
+                KafkaProducerStanding::OnTrial => {
+                    let (answer, report) = oneshot::channel();
+                    awaited = Some(KafkaAnswer { report });
+                    Some(answer)
+                }
+            };
+            match self.hand_over(producer, &record, create_time, answer, partitions) {
+                Ok(()) => {}
+                // librdkafka refused the record itself as it was handed over, before any broker
+                // saw it, so no broker answered it with a code.
                 Err(error) if Self::is_record_rejection(&error) => {
-                    outcome.reject(record.rejected(format!("kafka rejected record: {error}")));
+                    outcome.reject(Self::handed_over_rejection(&record, &error));
+                    continue;
                 }
                 Err(error) => {
-                    outcome.fail(Self::refused_hand_over(error));
+                    let failure = Self::refused_hand_over(error);
+                    outcome.fail(Self::explained(producer, failure));
+                    return outcome;
+                }
+            }
+            let Some(awaited) = awaited else {
+                outcome.deliver(record.id);
+                continue;
+            };
+            // A lingering producer sends the record at once, since every other one waits for it.
+            let flush = producer.flush_in_background();
+            let answered = awaited.await;
+            drop(flush);
+            match answered {
+                Ok(verdict) => {
+                    *standing = KafkaProducerStanding::Trusted;
+                    verdict.settle(record.id, record.occurred_at, &mut outcome);
+                }
+                Err(failure) => {
+                    outcome.fail(Self::explained(producer, failure));
                     return outcome;
                 }
             }
         }
         outcome
+    }
+
+    /// `failure`, which ended a publish through `producer`, as the emitter reports it: under why
+    /// librdkafka ended the producer, where it did, since every record it was handed failed for
+    /// that.
+    fn explained(
+        producer: &KafkaProducer,
+        failure: Report<EmitterWriteError>,
+    ) -> Report<EmitterWriteError> {
+        match KafkaProducerEnd::of(producer) {
+            Some(end) => end.explain(failure),
+            None => failure,
+        }
     }
 
     /// Publishes `records` and awaits librdkafka's delivery report for each through the
@@ -698,7 +987,7 @@ impl KafkaTopicEmitter {
             let create_time = match KafkaCreateTime::of(&record) {
                 Ok(create_time) => create_time,
                 Err(refusal) => {
-                    window.reject(record.rejected(refusal.to_string()));
+                    window.reject(record.unrepresentable(refusal.to_string()));
                     continue;
                 }
             };
@@ -715,10 +1004,12 @@ impl KafkaTopicEmitter {
             {
                 Ok(answer) => answer,
                 Err(failure) => {
+                    // librdkafka refused the record itself as it was handed over, before any
+                    // broker saw it, so no broker answered it with a code.
                     if let Some(error) = failure.downcast_ref::<KafkaError>()
                         && Self::is_record_rejection(error)
                     {
-                        window.reject(record.rejected(format!("{KAFKA} rejected record: {error}")));
+                        window.reject(Self::handed_over_rejection(&record, error));
                         continue;
                     }
                     return Self::give_up(producer, window, failure).await;
@@ -754,6 +1045,7 @@ impl KafkaTopicEmitter {
         window: ConfirmationWindow<KafkaAnswer>,
         failure: Report<EmitterWriteError>,
     ) -> PerRecordOutcome<EmitterRecordId> {
+        let failure = Self::explained(producer, failure);
         producer.purge(PurgeConfig::default().queue().inflight().non_blocking());
         window.fail_once_given_up(failure).await
     }
@@ -886,15 +1178,29 @@ impl KafkaTopicEmitter {
         match report {
             Ok(KafkaDeliveryReport::Delivered) => Ok(BrokerVerdict::Confirmed),
             Ok(KafkaDeliveryReport::Failed(error)) if Self::is_record_rejection(&error) => {
-                Ok(BrokerVerdict::Rejected {
-                    message: format!("kafka rejected record: {error}"),
+                let message = format!("{error:#}");
+                let external_code = Self::broker_code(&error);
+                Ok(if Self::is_size_rejection(&error) {
+                    BrokerVerdict::OverDestinationLimit {
+                        message,
+                        external_code,
+                    }
+                } else {
+                    BrokerVerdict::Rejected {
+                        message,
+                        external_code,
+                    }
                 })
             }
             Ok(KafkaDeliveryReport::Failed(error)) => {
                 let description = format!("kafka delivery failed: {error}");
-                Err(Report::new(error)
-                    .change_context(EmitterWriteError::Publish { connector: KAFKA })
-                    .attach_printable(description))
+                let code = Self::broker_code(&error);
+                let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
+                let mut failure = Report::new(error).change_context(context);
+                if let Some(code) = code {
+                    failure = failure.attach(code);
+                }
+                Err(failure.attach_printable(description))
             }
             Err(dropped) => Err(Report::new(dropped)
                 .change_context(EmitterWriteError::Publish { connector: KAFKA })
@@ -906,38 +1212,19 @@ impl KafkaTopicEmitter {
     /// that is not the record's own, such as a full producer queue.
     fn refused_hand_over(error: KafkaError) -> Report<EmitterWriteError> {
         let description = format!("kafka producer refused the record: {error}");
+        let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
         Report::new(error)
-            .change_context(EmitterWriteError::Publish { connector: KAFKA })
+            .change_context(context)
             .attach_printable(description)
     }
 
-    /// Sends every record `producer` queues, whatever `linger.ms` says, until each is delivered
-    /// or `deadline` passes.
-    ///
-    /// librdkafka ignores `linger.ms` only while a flush call waits: each broker thread reads that
-    /// state when it next serves its partitions. rust-rdkafka's `Producer::flush` calls librdkafka's
-    /// flush with no wait and polls between calls, so a broker thread that does not serve within
-    /// that instant keeps lingering, and a loaded node reaches the deadline with every record still
-    /// queued. This waits inside librdkafka's flush instead, one step at a time, while the
-    /// producer's polling thread takes the delivery reports that let the flush end.
-    fn flush_until(producer: &KafkaProducer, deadline: Instant) -> Result<(), KafkaError> {
-        loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or(Duration::ZERO);
-            let step = remaining.min(FLUSH_STEP);
-            let step_millis = c_int::try_from(step.as_millis())
-                .assured("a flush step lasts at most FLUSH_STEP, one second of milliseconds");
-            let native = producer.client().native_ptr();
-            // SAFETY: `producer` keeps the librdkafka handle `native` alive for the whole call, and
-            // librdkafka lets any thread flush a producer while its polling thread polls it.
-            let answer = unsafe { rdkafka::bindings::rd_kafka_flush(native, step_millis) };
-            let code = RDKafkaErrorCode::from(answer);
-            if code == RDKafkaErrorCode::NoError {
-                return Ok(());
+    fn unresolved_write(outcome: ConnectorOutcome) -> EmitterWriteError {
+        match outcome {
+            ConnectorOutcome::Misconfiguration => {
+                EmitterWriteError::Misconfigured { connector: KAFKA }
             }
-            if code != RDKafkaErrorCode::OperationTimedOut || remaining.is_zero() {
-                return Err(KafkaError::Flush(code));
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                EmitterWriteError::Publish { connector: KAFKA }
             }
         }
     }
@@ -948,23 +1235,55 @@ impl KafkaTopicEmitter {
     /// this is not librdkafka's own out-queue length, which counts them too.
     fn retained_records(&self) -> u64 {
         match &self.producer {
-            KafkaProducerState::Ready { producer, .. } => producer.context().retained_records(),
-            KafkaProducerState::Prepared(_) => 0,
+            Some(producer) => producer.context().retained_records(),
+            None => 0,
         }
+    }
+
+    /// librdkafka's name for the code a broker answered `error` with, as `error.external_code`
+    /// holds it, such as `MSG_SIZE_TOO_LARGE`. An error librdkafka raised itself names no broker
+    /// answer, so it has none.
+    fn broker_code(error: &KafkaError) -> Option<ExternalErrorCode> {
+        Self::broker_code_name(error.rdkafka_error_code()?)
+    }
+
+    /// librdkafka's name for `code`, where a broker answered with it.
+    fn broker_code_name(code: RDKafkaErrorCode) -> Option<ExternalErrorCode> {
+        if !code.is_broker_error() {
+            return None;
+        }
+        ExternalErrorCode::new(code.name()?)
+    }
+
+    /// The rejection of `record`, which librdkafka refused with `error` as it was handed over,
+    /// before any broker saw it, so no broker answered it with a code: one larger than the
+    /// producer sends is over the destination's limit, and every other one is refused.
+    fn handed_over_rejection(
+        record: &EmitterRecord,
+        error: &KafkaError,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = format!("{error:#}");
+        if Self::is_size_rejection(error) {
+            record.over_destination_limit(message, None)
+        } else {
+            record.rejected(message, None)
+        }
+    }
+
+    /// Whether `error` refuses a record as larger than the topic or the producer takes:
+    /// `message.max.bytes`, which librdkafka checks before it sends and a broker checks again.
+    fn is_size_rejection(error: &KafkaError) -> bool {
+        matches!(
+            error,
+            KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge)
+        )
     }
 
     fn is_record_rejection(error: &KafkaError) -> bool {
         let KafkaError::MessageProduction(code) = error else {
             return false;
         };
-        matches!(
-            code,
-            RDKafkaErrorCode::InvalidMessage
-                | RDKafkaErrorCode::InvalidMessageSize
-                | RDKafkaErrorCode::MessageSizeTooLarge
-                | RDKafkaErrorCode::InvalidTimestamp
-                | RDKafkaErrorCode::InvalidRecord
-        )
+        emitter_outcome(Some(*code)) == ConnectorOutcome::RecordRejection
     }
 }
 
@@ -974,121 +1293,93 @@ impl EmitterLifecycle for KafkaTopicEmitter {
         Self::KIND
     }
 
+    /// A producer librdkafka ended takes no record any more, so the emitter needs another one.
     fn needs_resume(&mut self) -> bool {
-        matches!(self.producer, KafkaProducerState::Prepared(_))
+        match &self.producer {
+            Some(producer) => producer.client().fatal_error().is_some(),
+            None => true,
+        }
     }
 
-    fn resume(
-        &mut self,
-    ) -> nervix_connector::EmitterLifecycleStep<'_, nervix_connector::EmitterResume> {
+    fn resume(&mut self) -> EmitterLifecycleStep<'_, EmitterResume> {
         if !self.needs_resume() {
-            return nervix_connector::EmitterLifecycleStep::ready(Ok(
-                nervix_connector::EmitterResume::Ready,
-            ));
+            return EmitterLifecycleStep::ready(Ok(EmitterResume::Ready));
         }
-        nervix_connector::EmitterLifecycleStep::run(async move {
-            if let KafkaProducerState::Prepared(prepared) = &self.producer {
-                let KafkaProducerPreparation {
-                    config,
-                    executor,
-                    partitioned,
-                } = prepared.as_ref();
-                let partitioning = if *partitioned {
-                    Some(Box::new(
-                        KafkaPartitionMetadata::new(config, executor.clone()).change_context(
-                            nervix_connector::EmitterLifecycleError::Resume { connector: KAFKA },
-                        )?,
-                    ))
-                } else {
-                    None
-                };
-                let producer = Self::create_producer(config, executor.clone())
-                    .await
-                    .change_context(nervix_connector::EmitterLifecycleError::Resume {
-                        connector: KAFKA,
-                    })?;
-                self.producer = KafkaProducerState::Ready {
-                    producer,
-                    partitioning,
-                };
-            }
-            Ok(nervix_connector::EmitterResume::Ready)
-        })
+        EmitterLifecycleStep::run(self.open_producer())
+    }
+
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        Some(Box::pin(async {
+            self.destination_partitions(self.producer()).await.map(drop)
+        }))
     }
 
     /// Flushes the producer's queue, which holds the records a `NO ACK` publish delivered and
     /// librdkafka has not sent yet, and the records of a confirmed publish its caller stopped
-    /// awaiting before it ended. A flush sends them at once, whatever `linger.ms` says.
+    /// awaiting before it ended. The flush sends them at once, whatever `linger.ms` says.
+    ///
+    /// librdkafka sends lingering records at once only while a call to its flush is in progress, and
+    /// that call parks its thread. The producer's own polling thread makes it, in turn with serving
+    /// the delivery reports, so a finish waits for the last report without a thread of its own:
+    /// nothing else on the node delays it, and it delays nothing else. A finish that is dropped ends
+    /// the flush, and the records that remain linger again.
     ///
     /// The outcome counts records alone, each until librdkafka serves its delivery report, and never
     /// the events waiting in the producer's queue beside them.
-    ///
-    /// The flush holds a handle of its own, so a flush that outlives this finish keeps the producer
-    /// until librdkafka's flush returns, and retires it if the emitter is gone by then.
     async fn finish(&mut self, deadline: Instant) -> EmitterFinishResult {
         if self.retained_records() == 0 {
             return Ok(EmitterFinish::NothingHeld);
         }
-        let producer = self.producer().clone();
-        let flushing =
-            nervix_primitives::task::spawn_blocking(move || Self::flush_until(&producer, deadline));
-        let flushed = flushing.await.map_err(|source| {
-            Report::new(source).change_context(EmitterFinishError::Flush { connector: KAFKA })
-        })?;
-        match flushed {
-            Ok(()) => Ok(EmitterFinish::Flushed),
-            Err(error @ KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)) => {
-                let records = self.retained_records();
-                if records == 0 {
-                    // The flush waits until librdkafka holds no message, and librdkafka still holds
-                    // one while the polling thread serves its report, so a flush can give up after
-                    // the last record's report was served. Every record then left the producer.
-                    return Ok(EmitterFinish::Flushed);
-                }
-                Err(
-                    Report::new(error).change_context(EmitterFinishError::Unsent {
-                        connector: KAFKA,
-                        records,
-                    }),
-                )
-            }
-            Err(error) => {
-                Err(Report::new(error)
-                    .change_context(EmitterFinishError::Flush { connector: KAFKA }))
-            }
+        let producer = self.producer();
+        let flush = producer.flush_in_background();
+        let drained = timeout_at(deadline, producer.context().drained()).await;
+        drop(flush);
+        if drained.is_ok() {
+            return Ok(EmitterFinish::Flushed);
         }
+        let records = self.retained_records();
+        if records == 0 {
+            // The last report was served as the deadline passed.
+            return Ok(EmitterFinish::Flushed);
+        }
+        Err(Report::new(EmitterFinishError::Unsent {
+            connector: KAFKA,
+            records,
+        }))
     }
 }
 
 #[async_trait]
 impl RecordEmitter for KafkaTopicEmitter {
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId> {
-        let KafkaProducerState::Ready {
-            producer,
-            partitioning,
-        } = &self.producer
-        else {
+        let Some(producer) = &self.producer else {
             let mut outcome = PerRecordOutcome::with_capacity(records.len());
             outcome.fail(Report::new(EmitterWriteError::NotInitialized {
                 connector: KAFKA,
             }));
             return outcome;
         };
-        let partitions = match partitioning {
-            None => None,
-            Some(metadata) => match metadata.partition_count(producer, &self.topic).await {
+        let partitions = if self.preparation.partition_from_branch {
+            match self.destination_partitions(producer).await {
                 Ok(count) => Some(count),
                 Err(failure) => {
+                    let context = Self::unresolved_write(failure.current_context().outcome());
                     let mut outcome = PerRecordOutcome::with_capacity(records.len());
-                    outcome.fail(failure);
+                    outcome.fail(Self::explained(producer, failure.change_context(context)));
                     return outcome;
                 }
-            },
+            }
+        } else {
+            None
         };
         match self.mode {
             BrokerPublishingMode::NoAck => {
-                self.publish_unconfirmed(producer, records, partitions)
-                    .await
+                let mut standing = self.preparation.standing;
+                let outcome = self
+                    .publish_unconfirmed(producer, records, partitions, &mut standing)
+                    .await;
+                self.preparation.standing = standing;
+                outcome
             }
             BrokerPublishingMode::Ack(settings) => {
                 self.publish_confirmed(producer, records, settings, partitions)
@@ -1119,7 +1410,7 @@ mod tests {
     use nervix_connector::{
         AckConfirmation, BrokerPublishingMode, BrokerVerdict, EmitterOpenError, EmitterWriteError,
     };
-    use nervix_models::ClientConfigEntry;
+    use nervix_models::{ClientConfigEntry, ExternalErrorCode};
     use nervix_primitives::sync::oneshot;
     use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 
@@ -1174,8 +1465,30 @@ mod tests {
         };
         assert_eq!(
             verdict,
+            BrokerVerdict::OverDestinationLimit {
+                message: format!("{error:#}"),
+                external_code: ExternalErrorCode::new("MSG_SIZE_TOO_LARGE"),
+            },
+            "a record larger than the topic takes is over its limit, with librdkafka's name for \
+             the broker's code"
+        );
+    }
+
+    #[test]
+    fn a_delivery_error_about_the_record_other_than_its_size_is_refused() {
+        let error = KafkaError::MessageProduction(RDKafkaErrorCode::InvalidTimestamp);
+
+        let answer =
+            KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+
+        let Ok(verdict) = answer else {
+            panic!("a refused record has an answer, got {answer:?}");
+        };
+        assert_eq!(
+            verdict,
             BrokerVerdict::Rejected {
-                message: format!("kafka rejected record: {error}"),
+                message: format!("{error:#}"),
+                external_code: ExternalErrorCode::new("INVALID_TIMESTAMP"),
             }
         );
     }
@@ -1198,6 +1511,28 @@ mod tests {
         assert_eq!(
             description(&failure),
             Some(format!("kafka delivery failed: {error}"))
+        );
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            None,
+            "an error librdkafka raised itself names no broker answer"
+        );
+    }
+
+    /// A delivery the broker failed with a code of its own keeps librdkafka's name for it, which a
+    /// record the emitter gives up on reports as `error.external_code`.
+    #[test]
+    fn a_delivery_the_broker_failed_keeps_its_code() {
+        let error = KafkaError::MessageProduction(RDKafkaErrorCode::NotEnoughReplicas);
+
+        let answer = KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error)));
+
+        let Err(failure) = answer else {
+            panic!("a record the broker could not replicate has no answer, got {answer:?}");
+        };
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("NOT_ENOUGH_REPLICAS").as_ref()
         );
     }
 
@@ -1415,8 +1750,9 @@ mod tests {
         )
         .assured("NO ACK configuration does not perform a fallible conversion");
         assert_eq!(
-            KafkaTopicEmitter::producer_queue_capacity(&config)
+            KafkaTopicEmitter::producer_limits(&config)
                 .assured("one KiB is within librdkafka's positive C-integer queue range")
+                .0
                 .get(),
             1024
         );
@@ -1427,7 +1763,7 @@ mod tests {
                 BrokerPublishingMode::NoAck,
             )
             .assured("NO ACK configuration does not perform a fallible conversion");
-            let Err(failure) = KafkaTopicEmitter::producer_queue_capacity(&config) else {
+            let Err(failure) = KafkaTopicEmitter::producer_limits(&config) else {
                 panic!("native validation must refuse queue capacity {value}");
             };
             assert_eq!(
@@ -1489,6 +1825,30 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn broker_setup_refusals_do_not_settle_the_record() {
+        for code in [
+            RDKafkaErrorCode::Authentication,
+            RDKafkaErrorCode::SaslAuthenticationFailed,
+            RDKafkaErrorCode::TopicAuthorizationFailed,
+            RDKafkaErrorCode::UnknownTopicOrPartition,
+            RDKafkaErrorCode::UnknownPartition,
+        ] {
+            let error = KafkaError::MessageProduction(code);
+            let answer =
+                KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+            let Err(failure) = answer else {
+                panic!("{code:?} does not give the record a terminal answer");
+            };
+            assert_eq!(
+                failure.current_context().outcome(),
+                nervix_models::ConnectorOutcome::Misconfiguration,
+                "{code:?}",
+            );
+            assert_eq!(failure.downcast_ref::<KafkaError>(), Some(&error));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1523,4 +1883,15 @@ mod retirement_tests;
 mod emitter_retirement_tests;
 
 #[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "producer_end_tests.rs"]
+mod producer_end_tests;
+
+#[cfg(test)]
 mod destination_properties;
+
+#[cfg(test)]
+mod outcome_properties;

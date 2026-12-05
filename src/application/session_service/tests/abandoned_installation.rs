@@ -34,9 +34,9 @@ use crate::application::{
 };
 
 /// The leader's domain drain asks every node for a domain's drain status, and the node's handler
-/// applies the committed runtime state before it answers. When the leader's request deadline
-/// passes, the leader resets the stream and the interconnect server drops the handler wherever it
-/// is. That application can be the one tearing down another domain whose stop has just ended. The
+/// applies the committed runtime state before it answers. When the drain's ceiling passes, or the
+/// connection to the node ends, the leader resets the stream and the interconnect server drops the
+/// handler wherever it is. That application can be the one tearing down another domain whose stop has just ended. The
 /// test drops it at the worst moment it can reach: its teardown is held once the stopped domain's
 /// execution is out of the node and before that execution's tasks end. The test then releases the
 /// hold and lets the node apply the committed state again, as its reconciliation does. The node
@@ -57,9 +57,9 @@ async fn a_teardown_begun_by_a_dropped_interconnect_handler_still_completes_the_
         .test_command(
             test_command_request(
                 "BEGIN; CREATE SCHEMA event ( id I64 ); CREATE RELAY events SCHEMA event \
-                 UNBRANCHED; CREATE RELAY forwarded SCHEMA event UNBRANCHED; CREATE JUNCTION \
-                 forward FROM events UNBRANCHED TO forwarded INHERIT ALL FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG; COMMIT;",
+                 UNPARAMETRIZED; CREATE RELAY forwarded SCHEMA event UNPARAMETRIZED; CREATE \
+                 JUNCTION forward FROM events UNPARAMETRIZED TO forwarded INHERIT ALL FLUSH \
+                 IMMEDIATE; COMMIT;",
                 "default",
             ),
             &mut subscriptions,
@@ -150,7 +150,7 @@ async fn a_teardown_begun_by_a_dropped_interconnect_handler_still_completes_the_
     assert_eq!(ended.status, DomainStatus::Stopped);
     assert_eq!(
         service.inner.runtime.stop_report(&domain, start_version),
-        StopReportAnswer::Reported(Vec::new()),
+        StopReportAnswer::Reported(nervix_models::StopCuts::default()),
         "the teardown the dropped handler began ran whole, so the node reports the stop, which \
          cut nothing"
     );

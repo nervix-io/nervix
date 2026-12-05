@@ -22,7 +22,7 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE WIRE JSON CODEC physical_poll_codec
         FROM WIRE SCHEMA physical_poll_wire
         TO SCHEMA physical_poll_record;
-      CREATE RELAY physical_poll_records SCHEMA physical_poll_record UNBRANCHED;
+      CREATE RELAY physical_poll_records SCHEMA physical_poll_record UNPARAMETRIZED;
       CREATE HTTP CLIENT physical_poll_source
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
@@ -34,9 +34,8 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_poll_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -82,7 +81,7 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO SCHEMA physical_prometheus_sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, due: .metric.due, value, timestamp}';
       CREATE RELAY physical_prometheus_samples
-        SCHEMA physical_prometheus_sample UNBRANCHED;
+        SCHEMA physical_prometheus_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT physical_prometheus_source
         CONFIG {
           'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10000',
@@ -94,9 +93,8 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_prometheus_samples
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
@@ -132,7 +130,7 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE WIRE JSON CODEC physical_timeout_codec
         FROM WIRE SCHEMA physical_timeout_wire
         TO SCHEMA physical_timeout_record;
-      CREATE RELAY physical_timeout_records SCHEMA physical_timeout_record UNBRANCHED;
+      CREATE RELAY physical_timeout_records SCHEMA physical_timeout_record UNPARAMETRIZED;
       CREATE HTTP CLIENT physical_timeout_source
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?delay_ms=10000',
@@ -144,9 +142,8 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_timeout_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -213,12 +210,12 @@ Feature: Physical infrastructure deadlines under domain pacing
       );
       CREATE PARAMETRIZER physical_wait_by_tenant SCHEMA physical_wait_tenant TTL 1h;
       CREATE RELAY physical_wait_preferences
-        SCHEMA physical_wait_preference BRANCHED BY physical_wait_by_tenant
+        SCHEMA physical_wait_preference PARAMETRIZED BY physical_wait_by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY physical_wait_pending
-        SCHEMA physical_wait_notification BRANCHED BY physical_wait_by_tenant;
+        SCHEMA physical_wait_notification PARAMETRIZED BY physical_wait_by_tenant;
       CREATE RELAY physical_wait_output
-        SCHEMA physical_wait_notification BRANCHED BY physical_wait_by_tenant;
+        SCHEMA physical_wait_notification PARAMETRIZED BY physical_wait_by_tenant;
       CREATE VHOST edge physical-wait-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT physical_wait_state_endpoint
         ON edge
@@ -232,10 +229,9 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_wait_preferences
           INHERIT ALL
-          BRANCHED BY physical_wait_by_tenant
+          PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR physical_wait_input_ingestor
         FROM physical_wait_input_endpoint MODE NO ACK
@@ -243,21 +239,19 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_wait_pending
           INHERIT ALL
-          BRANCHED BY physical_wait_by_tenant
+          PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR physical_wait_processor FROM physical_wait_pending
         DEDUPLICATE ON input.id
         MAX TIME 1h
-        BRANCHED BY physical_wait_by_tenant
+        PARAMETRIZED BY physical_wait_by_tenant
         USING MATERIALIZED STATE physical_wait_preferences REQUIRED WAIT
         TO physical_wait_output
           INHERIT ALL
           SET source = relay_state.physical_wait_preferences.theme
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION physical_wait_subscription TO physical_wait_output;
       START AT '1990-01-01T00:00:00Z' TIME RATE <rate>;
       """
@@ -321,7 +315,7 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE WIRE JSON CODEC physical_ack_codec
         FROM WIRE SCHEMA physical_ack_wire
         TO SCHEMA physical_ack_record;
-      CREATE RELAY physical_ack_records SCHEMA physical_ack_record UNBRANCHED;
+      CREATE RELAY physical_ack_records SCHEMA physical_ack_record UNPARAMETRIZED;
       CREATE KAFKA CLIENT physical_ack_kafka
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -332,9 +326,8 @@ Feature: Physical infrastructure deadlines under domain pacing
         TIMESTAMP NOW
         TO physical_ack_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER physical_ack_emitter
         FROM physical_ack_records
@@ -343,7 +336,6 @@ Feature: Physical infrastructure deadlines under domain pacing
         ENCODE USING physical_ack_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '1980-01-01T00:00:00Z' TIME RATE <rate>;
       """

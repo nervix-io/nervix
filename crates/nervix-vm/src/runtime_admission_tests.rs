@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use arrow_array::{Int64Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use nervix_execution::{ExecutionConfig, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, CpuSemaphore, ExecutionConfig, WorkerCounts};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{
     StdArc,
@@ -20,8 +20,7 @@ use crate::{
 };
 
 /// Answers `read_header` with the name it was asked for, after announcing each call and, when the
-/// test holds it, waiting for the test to release it. Its policy decides which class the program
-/// runs in.
+/// test holds it, waiting for the test to release it. Its policy decides where the program runs.
 #[derive(Debug)]
 struct ScriptedHeaderInjector {
     policy: FunctionExecutionPolicy,
@@ -173,22 +172,21 @@ fn increment_batch(program: &CompiledProgram, rows: usize) -> TypedBatch {
     .expect("the batch matches the program's input")
 }
 
-/// An executor with one worker and one waiting place per class, so a test can fill a class.
+/// An executor with one worker per class and one permit per semaphore, so a test can keep the
+/// only data-path permit busy.
 fn single_worker_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one,
-            credentials_cpu: one,
             data_cpu: one,
-            extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
-            pending_jobs: nervix_execution::PendingJobCounts::uniform(one),
         },
+        permits: CpuPermitCounts {
+            data_path: one,
+            password: one,
+        },
+        connector_blocking_permits: Some(one),
         ..ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
@@ -201,7 +199,7 @@ async fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[nervix_primitives::test]
-async fn a_small_batch_without_extension_calls_runs_inline() {
+async fn a_small_batch_without_unbounded_calls_runs_inline() {
     let executor = Executor::default();
     let program = increment_program();
     let batch = increment_batch(&program, crate::VmInlineRowLimit::DEFAULT);
@@ -213,7 +211,7 @@ async fn a_small_batch_without_extension_calls_runs_inline() {
 
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.data_cpu.admitted, 0);
-    assert_eq!(snapshot.extension_cpu.admitted, 0);
+    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
 }
 
 #[nervix_primitives::test]
@@ -237,7 +235,7 @@ async fn a_large_batch_runs_on_the_data_workers_under_a_relay_charge_of_its_colu
         .expect("the first call announces itself");
     let running = executor.snapshot();
     assert_eq!(running.data_cpu.running, 1);
-    assert_eq!(running.extension_cpu.admitted, 0);
+    assert_eq!(running.semaphore(CpuSemaphore::DataPath).admitted, 0);
     assert_eq!(running.relay_memory.reserved_bytes, expected_charge);
 
     drop(control.release);
@@ -251,11 +249,11 @@ async fn a_large_batch_runs_on_the_data_workers_under_a_relay_charge_of_its_colu
 }
 
 #[nervix_primitives::test]
-async fn an_extension_call_runs_on_the_extension_workers_whatever_the_batch_size() {
+async fn an_unbounded_call_runs_behind_the_data_path_semaphore_whatever_the_batch_size() {
     let executor = Executor::default();
     let program = two_header_program();
     let batch = header_batch(&program, 1);
-    let (context, control) = scripted_injector(FunctionExecutionPolicy::Extension);
+    let (context, control) = scripted_injector(FunctionExecutionPolicy::Unbounded);
     drop(control.release);
 
     let result = execute_program_with_selection_in_context(&executor, &program, &batch, &context)
@@ -265,19 +263,21 @@ async fn an_extension_call_runs_on_the_extension_workers_whatever_the_batch_size
     assert_eq!(result.batch.row_count(), 1);
     assert_eq!(control.calls.load(Ordering::Acquire), 2);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.extension_cpu.admitted, 1);
-    assert_eq!(snapshot.extension_cpu.completed, 1);
+    let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.completed, 1);
     assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
 
-/// A class holding its whole wait queue is backpressure: a further execution waits for a place,
-/// calls none of its functions while it waits, and runs once one frees.
+/// A semaphore whose only permit is held is backpressure: a further execution waits for the permit,
+/// behind the one that asked before it, calls none of its functions while it waits, and runs once
+/// the permit frees.
 #[nervix_primitives::test]
-async fn a_full_class_holds_the_execution_until_a_place_frees() {
+async fn a_held_data_path_permit_holds_the_execution_until_it_frees() {
     let executor = single_worker_executor();
     let program = two_header_program();
-    let (held_context, mut held) = scripted_injector(FunctionExecutionPolicy::Extension);
+    let (held_context, mut held) = scripted_injector(FunctionExecutionPolicy::Unbounded);
     let holding = nervix_primitives::task::spawn({
         let executor = executor.clone();
         let program = program.clone();
@@ -290,8 +290,8 @@ async fn a_full_class_holds_the_execution_until_a_place_frees() {
     held.entered
         .recv()
         .await
-        .expect("the held execution takes the worker");
-    let (queued_context, queued) = scripted_injector(FunctionExecutionPolicy::Extension);
+        .expect("the held execution takes the permit");
+    let (queued_context, queued) = scripted_injector(FunctionExecutionPolicy::Unbounded);
     drop(queued.release);
     let waiting = nervix_primitives::task::spawn({
         let executor = executor.clone();
@@ -302,9 +302,16 @@ async fn a_full_class_holds_the_execution_until_a_place_frees() {
                 .await
         }
     });
-    until(|| executor.snapshot().extension_cpu.pending == 1).await;
+    until(|| {
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting
+            == 1
+    })
+    .await;
 
-    let (later_context, later_control) = scripted_injector(FunctionExecutionPolicy::Extension);
+    let (later_context, later_control) = scripted_injector(FunctionExecutionPolicy::Unbounded);
     drop(later_control.release);
     let later_batch = header_batch(&program, 1);
     let mut later = Box::pin(execute_program_with_selection_in_context(
@@ -319,10 +326,16 @@ async fn a_full_class_holds_the_execution_until_a_place_frees() {
     .await;
     assert!(
         first_poll.is_pending(),
-        "a class holding its whole wait queue holds the execution instead of refusing it"
+        "a held permit holds the execution instead of refusing it"
     );
     assert_eq!(later_control.calls.load(Ordering::Acquire), 0);
-    assert_eq!(executor.snapshot().extension_cpu.pending, 1);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting,
+        2
+    );
     drop(held.release);
     holding
         .await
@@ -330,11 +343,11 @@ async fn a_full_class_holds_the_execution_until_a_place_frees() {
         .expect("the held program executes");
     waiting
         .await
-        .expect("the queued execution completes")
-        .expect("the queued program executes");
+        .expect("the waiting execution completes")
+        .expect("the waiting program executes");
     later
         .await
-        .expect("the execution that found the class full runs once a place frees");
+        .expect("the execution that found the permit held runs once it is granted the permit");
     assert_eq!(later_control.calls.load(Ordering::Acquire), 2);
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
 }
@@ -344,7 +357,7 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
     let executor = Executor::default();
     let program = two_header_program();
     let batch = header_batch(&program, 1);
-    let (context, mut control) = scripted_injector(FunctionExecutionPolicy::Extension);
+    let (context, mut control) = scripted_injector(FunctionExecutionPolicy::Unbounded);
 
     let execution = nervix_primitives::task::spawn({
         let executor = executor.clone();
@@ -362,12 +375,26 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
         .await
         .expect_err("the aborted execution task does not complete");
     assert!(aborted.is_cancelled());
-    // The worker still runs the first call, and keeps its charge, until the test releases it.
-    assert_eq!(executor.snapshot().extension_cpu.running, 1);
+    // The job still runs the first call, and keeps its permit and charge, until the test releases
+    // it.
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .running,
+        1
+    );
     assert!(executor.snapshot().relay_memory.reserved_bytes > 0);
 
     drop(control.release);
-    until(|| executor.snapshot().extension_cpu.completed == 1).await;
+    until(|| {
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed
+            == 1
+    })
+    .await;
     assert_eq!(
         control.calls.load(Ordering::Acquire),
         1,
@@ -394,6 +421,6 @@ async fn a_lowered_inline_limit_admits_a_single_row_to_data_workers() {
     assert_eq!(result.batch.row_count(), 1);
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.data_cpu.completed, 1);
-    assert_eq!(snapshot.extension_cpu.admitted, 0);
+    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }

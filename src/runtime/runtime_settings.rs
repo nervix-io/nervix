@@ -145,8 +145,6 @@ impl Default for RuntimeSettings {
 pub(crate) struct RuntimeEnvironment {
     /// The node's bounded execution and transient-memory admission.
     pub(crate) executor: Executor,
-    /// The resolved node-local request budget, shared with its transport.
-    pub(crate) interconnect_request_timeout: Duration,
     pub(crate) outward_tls: nervix_tls::OutwardTlsPolicy,
     /// The node's resolver, which connectors resolve host names through.
     pub(crate) dns: Option<DnsResolver>,
@@ -167,8 +165,6 @@ impl RuntimeEnvironment {
     pub(crate) fn transient(executor: Executor) -> Self {
         Self {
             executor,
-            interconnect_request_timeout:
-                <nervix_interconnect::RequestTimeout as SettingDefinition>::default_value(&()),
             outward_tls: nervix_tls::OutwardTlsPolicy::default(),
             dns: None,
             db: None,

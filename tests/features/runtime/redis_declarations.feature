@@ -11,7 +11,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1/2?protocol=resp3',
         'connect_timeout_ms' = '1000',
@@ -24,7 +24,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR intake
         FROM redis_main CHANNEL 'Orders:EU/*' MODE NO ACK
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -39,7 +39,7 @@ Feature: Redis Pub/Sub declarations
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -67,7 +67,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1',
         'idle_timeout_ms' = '30000',
@@ -79,7 +79,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR intake
         FROM redis_main PATTERN 'Orders:[EU]?/*' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -128,7 +128,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1',
         'idle_timeout_ms' = '30000',
@@ -140,7 +140,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main PATTERN '' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -161,7 +161,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1',
         'idle_timeout_ms' = '30000',
@@ -173,7 +173,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main CHANNEL 'Orders' MODE <mode>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -198,7 +198,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1',
         'idle_timeout_ms' = '30000',
@@ -210,8 +210,8 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR refused_read
         FROM redis_main CHANNEL 'Orders' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events SET value = read_header('tenant') UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events SET value = read_header('tenant') UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -224,7 +224,7 @@ Feature: Redis Pub/Sub declarations
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', 'north')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -244,7 +244,7 @@ Feature: Redis Pub/Sub declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1',
         'idle_timeout_ms' = '30000',
@@ -255,7 +255,7 @@ Feature: Redis Pub/Sub declarations
       """
       CREATE REDIS PUBSUB EMITTER refused FROM events TO redis_main CHANNEL 'Orders'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

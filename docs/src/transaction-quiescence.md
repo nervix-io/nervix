@@ -102,7 +102,7 @@ pre-engagement failure.
 | Required level | Typed scope | What it requires before the step's effect |
 | --- | --- | --- |
 | `DYNAMIC` | `NO_PAUSE` | No execution gate or domain drain. Configuration, listener, or activation work may still be required. |
-| `ENTITY_PAUSE` | One named subgraph, its concrete branch coverage, and admission relay gates | Hold new admission at those boundaries and drain the affected work while unrelated graph traffic continues. |
+| `ENTITY_PAUSE` | One named subgraph, its branch coverage, and admission relay gates | Hold new admission at those boundaries and drain the affected work while unrelated graph traffic continues. |
 | `DOMAIN_PAUSE` | The owning domain | Stop domain intake and generators and drain all attached execution work before publication. |
 
 The pause requirement is a typed `NO_PAUSE`, `SUBGRAPH`, or `DOMAIN` value. The displayed level is
@@ -181,6 +181,24 @@ changes only the running task's cadence. A contract-changing replacement or fail
 the same retained-work and rollback boundaries as other emitters: the previous execution remains
 the owner until the change commits, and a canceled attempt cannot resolve a new owner's ACK.
 
+Dropping an entity is `DYNAMIC`, the drop of a relay, a hash map, a source, a processor or an
+emitter included: neither the drop nor the schedule it publishes pauses, drains, flushes or
+rebuilds anything. Every node applying the revision first destroys each entity the revision no
+longer declares, before any other change of that revision runs there: it disconnects the entity
+from the relays it reads, destroys it at once with what it holds, releases the entity's share of
+every held message as done, and records what it discarded for the change's answer (see the drop
+statements in the [Plexus Overview](plexus-overview.md)). A node that
+catches up to a later revision destroys the entity the same way, against what its own execution
+runs. In a run that also pauses an entity or the domain, a dropped entity inside that pause area
+is drained with the pause, as before this change commits, and then destroyed with whatever it
+still holds; a run that only drops entities waits for nothing they hold.
+
+The relay's discard count includes batches in its own buffer, deliveries in transit inside a
+relay, and queued copies it was still holding for consumers removed by the drop. It counts
+individual messages. A message contributes once even when several local queues or several nodes
+held it. A consumer that already took its copy leaves only the work still held by the relay's
+other destinations in that relay count.
+
 The report keeps separate effect sets for configuration creation/change/drop, resource catalog and
 version bindings, ownership moves, activations and deactivations, rebuilds, state resets, force
 flushes, and affected topology. An HTTPS `VHOST` version refresh can therefore
@@ -205,8 +223,8 @@ the domain's committed state, not a step of the same transaction. [Resource Vers
 Bindings](./resource-versions.md#classification-and-state-effects) owns what each pinned resource
 version loads and which rebindings reset state.
 
-An automatic schedule change that moves work away from a node the leader has marked unavailable
-retains its planned and actual impact. Completion waits for the leader's current required runtime
+An automatic schedule change that moves work away from a node the leader has recorded lost retains its
+planned and actual impact. Completion waits for the leader's current required runtime
 participants, including the connected local node, and does not wait for preparation by that
 unavailable node. If the node rejoins, its later catch-up is a separate application of the current
 revision; it does not change the committed step's impact report.
@@ -218,7 +236,7 @@ revision; it does not change the committed step's impact report.
 | On a running graph, change a relay's capacity, then add an optional field to its schema in the same consecutive model run. | Capacity alone is dynamic, but the run changes a schema. Its single step is `DOMAIN_PAUSE`, with both operations attributed to the affected result. |
 | Add an optional schema field, then drop that field in the same model run. | The base and final graph match. The run is a `DYNAMIC` no-op even though the operations keep their individual contributions and ordered reasons. |
 | Change the keys of two deduplicators on independent relay paths in one run. | Both contribute `ENTITY_PAUSE`; the step's subgraph is the union of the two path scopes. If both paths share an admission relay, that gate appears once with both operation numbers. Unrelated paths stay outside the paused subgraph. |
-| Reset one concrete branch of a WASM processor, then change an unrelated deduplicator key across its declared branch. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
+| Reset one branch of a WASM processor, then change an unrelated deduplicator key across its declared branch. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
 
 The qualification scenarios in `tests/features/runtime/plexus_transactions.feature` and the
 planner checks in `src/registry/transaction/tests.rs` exercise the first and second patterns. The
@@ -233,7 +251,7 @@ installs. A transaction view composes steps in order, so an entity created and d
 steps can be transient even if absent from the transaction's final graph.
 
 Nodes have typed model-kind and name identities. Execution nodes additionally state whether their
-coverage is all executions, the unbranched execution, every key of one parametrizer, or
+coverage is all executions, the unparametrized execution, every key of one parametrizer, or
 selected concrete keys. Selected key values are represented by fingerprints; the report does not
 expose raw, potentially sensitive branch fields. Configuration-only nodes have no execution
 coverage. Relations distinguish configuration dependency, dataflow, message-error, correlation-
@@ -269,8 +287,13 @@ it does not promise that no other command will change those inputs after inspect
 
 The captured schedule eligibility records every live voter incarnation and the destination
 candidates after applying termination and consensus cordons. A cordoned voter's terminating
-advertisement changes neither set; its loss or restart changes the live identity set and makes
-the plan stale. The committed topology fence separately rejects changed membership or cordons.
+advertisement changes neither set. A preview is current for all of it. A commit depends on less:
+the incarnation, membership, vote, cordon, loss verdict and committed record of [the nodes its
+changes place units on or move them
+from](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on), and the run of
+each other node that the gate of its ownership handoff holds something on. A restart or a cordon of
+any other node leaves an admitted commit to apply. The frozen plan of each step keeps what the step
+depends on besides what it writes: those runs, and the units its node rules constrain otherwise.
 
 `COMMIT` can name the expected preview. Before engaging a gate or applying an effect, admission
 checks its position and captured inputs. A stale expected preview is refused with both expected
@@ -281,6 +304,12 @@ stores the report, exact execution plan, captured inputs, and domain mutation fe
 the transition to `COMMITTING`. Every step then executes that frozen plan; leader replacement or
 restart does not replan it against later configuration. A conflict discovered after admission is
 reported as a step failure, not a silent widening or substitution of the frozen plan.
+
+A standalone command, one statement outside `BEGIN … COMMIT`, has no reviewed preview. When an
+allowed planning change, such as a committed parameter, a schedule publication or a membership
+change, moves its transaction's preview between its statement's preflight and its commit, the
+command plans its commit again against the inputs that now stand. It answers that plan's outcome,
+its commit or its own refusal, and never a stale preview no one was shown.
 
 ```mermaid
 sequenceDiagram
@@ -375,8 +404,9 @@ paused status and starts fresh planning. It neither claims a transaction's pause
 local alteration guard. A backup's distinct mutation lease and alteration guard keep its cut
 protected. Only a confirmed status change emits `resumed orphaned ALTER pause`.
 
-Completed effects are not repeated. If an owner timed out, inspection can show `UNCERTAIN` rather
-than falsely declaring that no gate engaged. An entity swap that cannot complete on a node never
+Completed effects are not repeated. If an owner had not answered when the gate's ceiling passed, or
+liveness ended it first, inspection can show `UNCERTAIN` rather than falsely declaring that no gate
+engaged. An entity swap that cannot complete on a node never
 widens into a rebuild of the domain: the node puts back the entities it had begun to replace,
 before their gate opens, and keeps running its previous revision. The change answers with that
 node's failure and its reason, the actual history keeps the entity attempt and its release, and the

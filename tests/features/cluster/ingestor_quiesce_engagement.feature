@@ -17,7 +17,7 @@ Feature: Ingestor quiesce engagement during dispatch
       CREATE WIRE JSON CODEC quiesce_event_codec_alt
         FROM WIRE SCHEMA quiesce_event_wire
         TO SCHEMA quiesce_event;
-      CREATE RELAY quiesce_output SCHEMA quiesce_event UNBRANCHED;
+      CREATE RELAY quiesce_output SCHEMA quiesce_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT quiesce_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -26,8 +26,8 @@ Feature: Ingestor quiesce engagement during dispatch
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_quiesce_dispatch_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING quiesce_event_codec
-        TO quiesce_output INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO quiesce_output INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
       """

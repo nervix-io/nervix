@@ -69,7 +69,7 @@ impl UnitPartitionTransition {
         Some(Self {
             parametrizer: transition.parametrizer.clone(),
             epoch: transition.epoch,
-            current: RelayPartitioning::of(node.resolved_branching.as_ref()),
+            current: RelayPartitioning::of(node.resolved_parametrization.as_ref()),
             previous: RelayPartitioning::of_partitions(transition.previous),
             unit,
         })
@@ -635,11 +635,7 @@ impl Runtime {
             self.answer_partition_transition(request).await
         } else {
             dispatcher
-                .request_with_timeout(
-                    &owner,
-                    request,
-                    dispatcher.request_deadline::<PartitionTransitionRequest>(),
-                )
+                .request(&owner, request)
                 .await
                 .change_context_lazy(|| PartitionClaimError::Request {
                     entity: entity.clone(),
@@ -906,7 +902,7 @@ mod tests {
             FieldName::parse("tenant").assured("the test uses a valid field name"),
             RuntimeValue::String(name.to_string()),
         )])
-        .assured("one field forms a concrete branch key")
+        .assured("one field forms a branch key")
     }
 
     #[test]

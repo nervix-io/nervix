@@ -7,9 +7,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CreateEndpoint, CreateLookup, CreateParametrizer, CreatePlacement, CreateRelay,
     CreateSignalingProtocol, CreateVhost, EndpointKind, MaterializedRelayState, ModelName,
-    NodeRuleScope, ParametrizerEviction, ParametrizerPartitions, PlacementPolicy, RelayBranching,
-    RequestedResourceVersion, SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep,
-    SignalingWaitStep, SignalingWireFormat, VhostTlsResource,
+    NodeRuleScope, ParametrizerEviction, ParametrizerPartitions, PlacementPolicy,
+    RelayParametrization, RequestedResourceVersion, SignalingProtobufConfig,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat,
+    VhostTlsResource,
 };
 
 use crate::Arbitrary;
@@ -22,18 +23,18 @@ const ITEMS: usize = 3;
 const ALTER_OPERATION_WORDS: [&str; 6] = ["add", "drop", "alter", "set", "replace", "rename"];
 
 impl Arbitrary<'_> {
-    /// A relay of either branching, with its capacity and optional materialized state.
+    /// A relay of either parametrization, with its capacity and optional materialized state.
     pub fn create_relay(&mut self) -> CreateRelay {
         let name = self.name();
         let schema = self.name();
         let capacity = self.entropy.boundary_biased(1..=u64::MAX);
         let capacity = usize::try_from(capacity).assured("supported targets address 64 bits");
-        let branching = if self.entropy.flag() {
-            RelayBranching::BranchedBy {
+        let parametrization = if self.entropy.flag() {
+            RelayParametrization::ParametrizedBy {
                 parametrizer: self.name(),
             }
         } else {
-            RelayBranching::Unbranched
+            RelayParametrization::Unparametrized
         };
         let materialized_state = if self.entropy.flag() {
             Some(MaterializedRelayState::LastByTimestamp)
@@ -45,12 +46,12 @@ impl Arbitrary<'_> {
             name,
             schema,
             buffer: NonZeroUsize::new(capacity).verified("the range above starts at one"),
-            branching,
+            parametrization,
             materialized_state,
         }
     }
 
-    /// A branch declaration of any partition count, with or without an LRU bound on its live
+    /// A parametrizer declaration of any partition count, with or without an LRU bound on its live
     /// instances.
     pub fn create_parametrizer(&mut self) -> CreateParametrizer {
         let name = self.name();
@@ -59,7 +60,7 @@ impl Arbitrary<'_> {
         let partitions = self.branch_partitions();
         let eviction = if self.entropy.flag() {
             Some(ParametrizerEviction::Lru {
-                max_instances: self.positive_u64(),
+                max_branches: self.positive_u64(),
             })
         } else {
             None
@@ -74,7 +75,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A current branch declaration, including discovered and grouped inheritance.
+    /// A current parametrizer declaration, including discovered and grouped inheritance.
     pub fn branch_partitions(&mut self) -> ParametrizerPartitions {
         match self.entropy.up_to(2) {
             0 => ParametrizerPartitions::Direct(self.branch_partition_count()),

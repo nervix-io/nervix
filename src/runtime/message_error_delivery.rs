@@ -67,14 +67,9 @@ impl MessageErrorDelivery {
             ack.ack_alive();
         }
     }
-
-    fn merged_source_acks(&self) -> AckSet {
-        AckSet::merged(self.source_acks.iter().cloned())
-    }
 }
 
 pub(super) struct MessageErrorRouteRuntime {
-    retired: CancellationToken,
     sender: mpsc::Sender<MessageErrorDelivery>,
     shutdown: watch::Sender<bool>,
     task: nervix_primitives::sync::blocking::Mutex<MessageErrorRouteState>,
@@ -120,7 +115,6 @@ impl MessageErrorRouteRuntime {
         let (sender, input) = mpsc::channel(ERROR_DELIVERY_CAPACITY);
         let (shutdown, shutdown_rx) = watch::channel(false);
         Arc::new(Self {
-            retired: CancellationToken::new(),
             sender,
             shutdown,
             task: nervix_primitives::sync::blocking::Mutex::new(MessageErrorRouteState::Prepared {
@@ -183,7 +177,6 @@ impl MessageErrorRouteRuntime {
         )
     )]
     async fn shutdown(&self) {
-        self.retired.cancel();
         self.shutdown.send_replace(true);
         let state = std::mem::replace(&mut *self.task.lock(), MessageErrorRouteState::Ended);
         if let MessageErrorRouteState::Running(task) = state {
@@ -412,9 +405,9 @@ impl MessageErrorRouteTask {
 
     /// Accepts everything already sent to this route, then releases every buffer.
     ///
-    /// Closing the channel first is what bounds the drain. A node that fails a message afterwards
-    /// sees a stopped route and reports the failure itself, rather than adding to a buffer that
-    /// nothing will publish.
+    /// Closing the channel first is what bounds the drain. A record still waiting for room goes
+    /// back to the row that raised it, which publishes it itself, as a row that fails afterwards
+    /// does, rather than joining a buffer that nothing will publish.
     async fn drain_and_flush(
         &mut self,
         input: &mut mpsc::Receiver<MessageErrorDelivery>,
@@ -444,8 +437,8 @@ impl MessageErrorRouteTask {
     ) {
         let domain_clock = match nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "this task or concrete branch transition attaches its retained domain clock before \
-             executing in the selected lifetime",
+            "this task or branch transition attaches its retained domain clock before executing \
+             in the selected lifetime",
             self.runtime.bind_domain_clock(&self.route.domain)
         ) {
             Ok(clock) => clock,
@@ -554,7 +547,6 @@ impl Runtime {
             return route;
         }
         if let Some(predecessor) = self.inner.message_error_routes.get(&plan.key) {
-            predecessor.retired.cancel();
             predecessor.shutdown.send_replace(true);
         }
         let predecessor = self
@@ -588,7 +580,6 @@ impl Runtime {
             .collect::<Vec<_>>();
         for key in keys {
             if let Some((_, route)) = self.inner.message_error_routes.remove(&key) {
-                route.retired.cancel();
                 route.shutdown.send_replace(true);
                 nervix_primitives::task::spawn(async move {
                     route.shutdown().await;
@@ -597,6 +588,12 @@ impl Runtime {
         }
     }
 
+    /// Hands `delivery` to the worker that buffers the records of `route` until its flush.
+    ///
+    /// A worker ends when a later revision replaces its route or no longer holds it, and publishes
+    /// every record it took. One it did not take comes back and is published at once, as the
+    /// worker's flush would have: the row is already handled by the arm of the revision it failed
+    /// in, and a planned change never refuses it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -605,34 +602,96 @@ impl Runtime {
                       route"
         )
     )]
-    pub(super) async fn enqueue_message_error_delivery(
+    pub(super) async fn buffer_message_error_delivery(
         &self,
-        plan: Arc<BoundMessageErrorRoute>,
+        route: &BoundMessageErrorRoute,
+        worker: &MessageErrorRouteRuntime,
         delivery: MessageErrorDelivery,
     ) -> error_stack::Result<(), MessageErrorHandlingError> {
-        let route = plan.delivery.as_ref().ok_or_else(|| {
-            Report::new(MessageErrorHandlingError::PreparedRouteUnavailable {
-                route: plan.key.clone(),
-            })
-        })?;
-        let source_acks = delivery.merged_source_acks();
-        let admitted = async {
-            nervix_primitives::select! {
-                biased;
-                _ = route.retired.cancelled() => Err(()),
-                sent = route.sender.send(delivery) => sent.map_err(|_| ()),
+        delivery.ack_source_alive();
+        let delivery = match worker.sender.try_send(delivery) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(delivery)) => {
+                // The record waits for room inside its send, so the row's acknowledgements are
+                // renewed through their own handles.
+                let waiting = delivery.source_acks.clone();
+                let taken = route
+                    .target
+                    .services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(waiting.as_slice(), worker.sender.send(delivery))
+                    .await;
+                match taken {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::error::SendError(delivery)) => delivery,
+                }
             }
+            Err(mpsc::error::TrySendError::Closed(delivery)) => delivery,
         };
-        plan.target
-            .services
+        self.publish_message_error_delivery(route, delivery).await
+    }
+
+    /// Publishes `delivery` to its relay now and resolves the rows it handles once the relay
+    /// accepted it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each failed record of an unbuffered route publishes through its prepared \
+                      relay services"
+        )
+    )]
+    pub(super) async fn publish_message_error_delivery(
+        &self,
+        route: &BoundMessageErrorRoute,
+        delivery: MessageErrorDelivery,
+    ) -> error_stack::Result<(), MessageErrorHandlingError> {
+        let services = &route.target.services;
+        let published = services
             .remote_ack_timing
-            .keep_alive_while(&source_acks, admitted)
-            .await
-            .map_err(|()| {
-                Report::new(MessageErrorHandlingError::DeliveryStopped {
-                    route: plan.key.clone(),
-                })
-            })
+            .keep_alive_while_pending(
+                delivery.source_acks.as_slice(),
+                self.ingest_stream_boundary_message(
+                    &route.key.domain,
+                    &route.key.error_relay,
+                    services,
+                    &delivery.batch,
+                ),
+            )
+            .await;
+        if published.is_err() {
+            return Err(Report::new(MessageErrorHandlingError::RelayRejected {
+                domain: route.key.domain.clone(),
+                node: route.key.node.clone(),
+                relay: route.key.error_relay.clone(),
+            }));
+        }
+        for acks in delivery.source_acks {
+            acks.ack_success();
+        }
+        Ok(())
+    }
+
+    /// Ends the error routes of `node` in `domain`, which a drop destroyed, as a domain's
+    /// teardown ends every route of its own.
+    pub(super) async fn stop_message_error_routes_of_node(
+        &self,
+        domain: &DomainName,
+        node: &NodeRef,
+    ) {
+        let mut keys = Vec::new();
+        for entry in self.inner.message_error_routes.iter() {
+            let key = entry.key();
+            if &key.domain == domain && &key.node == node {
+                keys.push(key.clone());
+            }
+        }
+        for key in keys {
+            nervix_primitives::task::consume_budget().await;
+            if let Some((_, route)) = self.inner.message_error_routes.remove(&key) {
+                route.shutdown().await;
+            }
+        }
     }
 
     pub(super) async fn stop_message_error_routes_for_domain(&self, domain: &DomainName) {
@@ -669,7 +728,7 @@ mod tests {
         N::try_from(raw).expect("valid name")
     }
 
-    fn test_delivery() -> (MessageErrorDelivery, AckCompletion) {
+    pub(super) fn test_delivery() -> (MessageErrorDelivery, AckCompletion) {
         let schema = Arc::new(compile_schema(&nervix_models::CreateSchema {
             labels: Default::default(),
             name: named("message_error"),
@@ -687,7 +746,7 @@ mod tests {
         )
     }
 
-    fn test_plan(
+    pub(super) fn test_plan(
         route: MessageErrorRouteKey,
         target: MessageErrorRouteTarget,
         flush_policy: RuntimeFlushPolicy,
@@ -699,7 +758,7 @@ mod tests {
         }));
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let lowered = lower_route_construction(
             &RouteConstruction::default(),
             SemanticScopePolicy::read_write("error_output", "error_output"),
@@ -714,7 +773,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )
@@ -723,14 +782,14 @@ mod tests {
             key: route,
             schema,
             target,
-            branching,
+            parametrization,
             program,
             flush_policy: Some(flush_policy),
             delivery: Some(MessageErrorRouteRuntime::prepare()),
         })
     }
 
-    fn test_task(
+    pub(super) fn test_task(
         flush_policy: RuntimeFlushPolicy,
         fanout: RelayBoundaryFanout,
     ) -> (MessageErrorRouteTask, RelayOwnerTask) {
@@ -746,7 +805,9 @@ mod tests {
             route: MessageErrorRouteKey {
                 domain,
                 node: NodeRef::new(ModelKind::Emitter, named::<ModelName>("notifications")),
-                source_route: None,
+                site: ErrorArmsSite::Emitter,
+                arm: ErrorArmPosition::of_index(0),
+                action: 0,
                 error_relay: named("emitter_errors"),
             },
             target: MessageErrorRouteTarget {
@@ -825,13 +886,15 @@ mod tests {
         selected.insert(task.route.clone(), plan.clone());
         task.runtime
             .retire_unselected_message_error_routes(&task.route.domain, &selected);
-        assert!(worker.retired.is_cancelled());
+        assert!(*worker.shutdown.borrow());
         assert!(task.runtime.inner.message_error_routes.is_empty());
         worker.shutdown().await;
         assert!(matches!(*worker.task.lock(), MessageErrorRouteState::Ended));
         assert!(!worker.activate(task.runtime, &plan));
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner stops");
     }
@@ -894,7 +957,9 @@ mod tests {
         .assured("the route failure is queued before its observation deadline");
         assert_eq!(observed, expected);
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .assured("the relay owner ends after its domain clock is withdrawn");
     }
@@ -941,7 +1006,9 @@ mod tests {
         task.await.expect("message-error task must stop cleanly");
         assert_eq!(completion.wait().await, AckOutcome::Ack);
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
@@ -996,7 +1063,9 @@ mod tests {
         task.await.expect("message-error task must stop cleanly");
         assert_eq!(completion.wait().await, AckOutcome::Ack);
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
@@ -1012,7 +1081,9 @@ mod tests {
         let route = MessageErrorRouteKey {
             domain: domain.clone(),
             node: NodeRef::new(ModelKind::Junction, named::<ModelName>("route_orders")),
-            source_route: None,
+            site: ErrorArmsSite::Route(0),
+            arm: ErrorArmPosition::of_index(0),
+            action: 0,
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
@@ -1063,7 +1134,9 @@ mod tests {
         );
         route_runtime.shutdown().await;
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
@@ -1079,7 +1152,9 @@ mod tests {
         let route = MessageErrorRouteKey {
             domain: domain.clone(),
             node: NodeRef::new(ModelKind::Junction, named::<ModelName>("route_orders")),
-            source_route: Some(named("out")),
+            site: ErrorArmsSite::Route(0),
+            arm: ErrorArmPosition::of_index(0),
+            action: 0,
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
@@ -1104,7 +1179,7 @@ mod tests {
                 RelayRetention::default(),
             )
             .expect("a whole relay schedules its single unit");
-        let mut previous = test_plan(
+        let previous = test_plan(
             route.clone(),
             target.clone(),
             RuntimeFlushPolicy::Each {
@@ -1112,7 +1187,7 @@ mod tests {
                 max_batch_size: u64::MAX,
             },
         );
-        let mut replacement = test_plan(
+        let replacement = test_plan(
             route.clone(),
             target,
             RuntimeFlushPolicy::Immediate {
@@ -1120,21 +1195,15 @@ mod tests {
             },
         );
         let worker = runtime.install_message_error_route(&previous);
-        Arc::get_mut(&mut previous)
-            .assured("the fixture owns its prepared plan")
-            .delivery = Some(worker);
         let (first, first_completion) = test_delivery();
         runtime
-            .enqueue_message_error_delivery(previous, first)
+            .buffer_message_error_delivery(&previous, &worker, first)
             .await
             .expect("the preceding route accepts its error");
         let worker = runtime.install_message_error_route(&replacement);
-        Arc::get_mut(&mut replacement)
-            .assured("the fixture owns its prepared plan")
-            .delivery = Some(worker);
         let (second, second_completion) = test_delivery();
         runtime
-            .enqueue_message_error_delivery(replacement.clone(), second)
+            .buffer_message_error_delivery(&replacement, &worker, second)
             .await
             .expect("the replacement route accepts its error");
 
@@ -1165,7 +1234,9 @@ mod tests {
         drop(installed);
         runtime.stop_message_error_routes_for_domain(&domain).await;
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
@@ -1216,13 +1287,18 @@ mod tests {
         shutdown.send_replace(true);
         task.await.expect("message-error task must stop cleanly");
         owner_task
-            .stop(Duration::from_secs(1))
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
             .await
             .expect("relay owner should stop");
     }
 
+    /// A row that failed under an earlier revision reaches the worker of its route after the next
+    /// revision retired it. Its record is published at once, so the planned change that retired the
+    /// worker neither refuses the row nor loses its record.
     #[nervix_primitives::test]
-    async fn enqueue_reports_when_the_error_route_has_stopped() {
+    async fn a_record_its_retired_worker_does_not_take_is_published_at_once() {
         let runtime = Runtime::default();
         let domain = DomainName::try_from("test").expect("valid domain");
         runtime.sync_domains(&BTreeMap::from([(
@@ -1230,9 +1306,11 @@ mod tests {
             unpaced_domain_state(domain.as_str()),
         )]));
         let route = MessageErrorRouteKey {
-            domain,
+            domain: domain.clone(),
             node: NodeRef::new(ModelKind::Junction, named::<ModelName>("route_orders")),
-            source_route: None,
+            site: ErrorArmsSite::Route(0),
+            arm: ErrorArmPosition::of_index(0),
+            action: 0,
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
@@ -1248,32 +1326,47 @@ mod tests {
                 nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
             )),
         };
-        let mut plan = test_plan(
-            route.clone(),
+        let mut published = target.services.subscription_receiver();
+        let owner_task = runtime
+            .spawn_relay_owner_task(
+                &domain,
+                &route.error_relay,
+                Unit::SINGLE,
+                target.services.clone(),
+                RelayRetention::default(),
+            )
+            .expect("a whole relay schedules its single unit");
+        let plan = test_plan(
+            route,
             target,
-            RuntimeFlushPolicy::Immediate {
-                minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+            RuntimeFlushPolicy::Each {
+                interval: Duration::from_secs(3600),
+                max_batch_size: u64::MAX,
             },
         );
-        let route_runtime = MessageErrorRouteRuntime::new(runtime.clone(), &plan);
-        route_runtime.shutdown().await;
-        Arc::get_mut(&mut plan)
-            .assured("the fixture owns its prepared plan")
-            .delivery = Some(route_runtime.clone());
+        let worker = MessageErrorRouteRuntime::new(runtime.clone(), &plan);
+        worker.shutdown().await;
+        let (delivery, completion) = test_delivery();
+
         runtime
-            .inner
-            .message_error_routes
-            .insert(route.clone(), route_runtime);
-        let (delivery, _) = test_delivery();
-
-        let error = runtime
-            .enqueue_message_error_delivery(plan, delivery)
+            .buffer_message_error_delivery(&plan, &worker, delivery)
             .await
-            .expect_err("a stopped error route must reject new delivery");
+            .expect("a retired worker's record is published");
 
-        assert!(matches!(
-            error.current_context(),
-            MessageErrorHandlingError::DeliveryStopped { route: failed } if failed == &route
-        ));
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+        timeout(Duration::from_secs(2), published.recv())
+            .await
+            .expect("the relay's subscriber sees the record it accepted")
+            .expect("the relay keeps its subscribers");
+        owner_task
+            .stop(crate::runtime::TaskStopWait::Teardown {
+                grace: Duration::from_secs(1),
+            })
+            .await
+            .expect("relay owner should stop");
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "message_error_delivery_shuttle_tests.rs"]
+mod shuttle_tests;

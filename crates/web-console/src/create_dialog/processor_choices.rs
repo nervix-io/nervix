@@ -21,9 +21,11 @@ use nervix_models::{ModelKind, NodeRef, RelayName};
 
 use super::{
     ChoiceControl, ChoiceQuery, CreateSignals,
-    ingestor_route_draft::{InheritDraft, MessageErrorDraft, RouteBranchDraft},
+    ingestor_route_draft::{InheritDraft, RouteParametrizationDraft},
     processor_correlator_draft::{CorrelationSide, TimeoutDraft},
-    processor_draft::{NodeBranchDraft, ProcessorDraft, ProcessorFamily, StatePolicyDraft},
+    processor_draft::{
+        NodeParametrizationDraft, ProcessorDraft, ProcessorFamily, StatePolicyDraft,
+    },
     processor_window_draft::WindowDraft,
 };
 
@@ -88,49 +90,50 @@ impl CreateSignals {
                 );
             }
             ProcessorFamily::Junction => NodeBranchPrerequisites {
-                unselected: "Choose the junction branch before its input relays",
-                unnamed: "Choose the named junction branch before its input relays",
+                unselected: "Choose the junction’s parametrization before its input relays",
+                unnamed: "Choose the junction’s parametrizer before its input relays",
             },
             ProcessorFamily::Deduplicator => NodeBranchPrerequisites {
-                unselected: "Choose the deduplicator branch before its input relays",
-                unnamed: "Choose the named deduplicator branch before its input relays",
+                unselected: "Choose the deduplicator’s parametrization before its input relays",
+                unnamed: "Choose the deduplicator’s parametrizer before its input relays",
             },
             ProcessorFamily::Reorderer => NodeBranchPrerequisites {
-                unselected: "Choose the reorderer branch before its input relays",
-                unnamed: "Choose the named reorderer branch before its input relays",
+                unselected: "Choose the reorderer’s parametrization before its input relays",
+                unnamed: "Choose the reorderer’s parametrizer before its input relays",
             },
             ProcessorFamily::Window => NodeBranchPrerequisites {
-                unselected: "Choose the window processor branch before its input relays",
-                unnamed: "Choose the named window processor branch before its input relays",
+                unselected: "Choose the window processor’s parametrization before its input relays",
+                unnamed: "Choose the window processor’s parametrizer before its input relays",
             },
             ProcessorFamily::Correlator => NodeBranchPrerequisites {
-                unselected: "Choose the correlator branch before its left and right relays",
-                unnamed: "Choose the named correlator branch before its left and right relays",
+                unselected: "Choose the correlator’s parametrization before its left and right \
+                             relays",
+                unnamed: "Choose the correlator’s parametrizer before its left and right relays",
             },
             ProcessorFamily::Inferencer => NodeBranchPrerequisites {
-                unselected: "Choose the inferencer branch before its input relays",
-                unnamed: "Choose the named inferencer branch before its input relays",
+                unselected: "Choose the inferencer’s parametrization before its input relays",
+                unnamed: "Choose the inferencer’s parametrizer before its input relays",
             },
             ProcessorFamily::Wasm => NodeBranchPrerequisites {
-                unselected: "Choose the WASM processor branch before its input relays",
-                unnamed: "Choose the named WASM processor branch before its input relays",
+                unselected: "Choose the WASM processor’s parametrization before its input relays",
+                unnamed: "Choose the WASM processor’s parametrizer before its input relays",
             },
             ProcessorFamily::Generator => {
                 return Err("A generator reads the materialized state of one relay, not inputs");
             }
         };
-        match &draft.branching {
-            NodeBranchDraft::Unselected => Err(prerequisites.unselected),
-            NodeBranchDraft::Unbranched => self.domain_question(
-                ChoiceTarget::IngestUnbranchedRelay,
+        match &draft.parametrization {
+            NodeParametrizationDraft::Unselected => Err(prerequisites.unselected),
+            NodeParametrizationDraft::Unparametrized => self.domain_question(
+                ChoiceTarget::IngestUnparametrizedRelay,
                 "Select a domain before choosing an input relay",
             ),
-            NodeBranchDraft::Branched(_) => {
-                let Some(branch) = draft.branching.current_parametrizer() else {
+            NodeParametrizationDraft::Parametrized(_) => {
+                let Some(branch) = draft.parametrization.current_parametrizer() else {
                     return Err(prerequisites.unnamed);
                 };
                 self.processor_model_question(
-                    ChoiceTarget::IngestBranchedRelay,
+                    ChoiceTarget::IngestParametrizedRelay,
                     NodeRef::new(ModelKind::Parametrizer, branch),
                     "Select a domain before choosing an input relay",
                     20,
@@ -310,7 +313,7 @@ impl CreateSignals {
                 let Some(route) = draft.active_route() else {
                     return Err("Add a route before choosing an output relay");
                 };
-                if draft.family().declares_node_branch() {
+                if draft.family().declares_node_parametrization() {
                     let source = draft.source_relay_or(
                         "Choose an input relay before its output relay",
                         "Choose the materialized relay before its output relay",
@@ -322,20 +325,20 @@ impl CreateSignals {
                         20,
                     );
                 }
-                match &route.branch {
-                    RouteBranchDraft::Unselected => {
-                        Err("Choose the route branch before its output relay")
+                match &route.parametrization {
+                    RouteParametrizationDraft::Unselected => {
+                        Err("Choose the route’s parametrization before its output relay")
                     }
-                    RouteBranchDraft::Unbranched => self.domain_question(
-                        ChoiceTarget::IngestUnbranchedRelay,
+                    RouteParametrizationDraft::Unparametrized => self.domain_question(
+                        ChoiceTarget::IngestUnparametrizedRelay,
                         "Select a domain before choosing an output relay",
                     ),
-                    RouteBranchDraft::Branched { .. } => {
-                        let Some(branch) = route.branch.current_parametrizer() else {
-                            return Err("Choose the named route branch before its output relay");
+                    RouteParametrizationDraft::Parametrized { .. } => {
+                        let Some(branch) = route.parametrization.current_parametrizer() else {
+                            return Err("Choose the route’s parametrizer before its output relay");
                         };
                         self.processor_model_question(
-                            ChoiceTarget::IngestBranchedRelay,
+                            ChoiceTarget::IngestParametrizedRelay,
                             NodeRef::new(ModelKind::Parametrizer, branch),
                             "Select a domain before choosing an output relay",
                             20,
@@ -359,7 +362,7 @@ impl CreateSignals {
                     return Err("Add a route before choosing a field");
                 };
                 let relay = if control == ChoiceControl::ProcessorErrorField {
-                    route.message_error.current_relay()
+                    route.error_arms.current_relay()
                 } else {
                     route.current_relay()
                 };
@@ -376,9 +379,9 @@ impl CreateSignals {
             ChoiceControl::ProcessorBranchField => {
                 let Some(branch) = draft
                     .active_route()
-                    .and_then(|route| route.branch.current_parametrizer())
+                    .and_then(|route| route.parametrization.current_parametrizer())
                 else {
-                    return Err("Choose a named route branch before its key fields");
+                    return Err("Choose a route parametrizer before its key fields");
                 };
                 self.processor_model_question(
                     ChoiceTarget::BranchField,
@@ -428,18 +431,18 @@ impl CreateSignals {
         control: ChoiceControl,
     ) -> Result<ChoiceQuery, &'static str> {
         match control {
-            ChoiceControl::GeneratorRelay => match &draft.branching {
-                NodeBranchDraft::Unselected => {
-                    Err("Choose the generator branch before its materialized relay")
+            ChoiceControl::GeneratorRelay => match &draft.parametrization {
+                NodeParametrizationDraft::Unselected => {
+                    Err("Choose the generator’s parametrization before its materialized relay")
                 }
-                NodeBranchDraft::Unbranched => self.domain_question(
+                NodeParametrizationDraft::Unparametrized => self.domain_question(
                     ChoiceTarget::GeneratorMaterializedRelay,
                     "Select a domain before choosing a materialized relay",
                 ),
-                NodeBranchDraft::Branched(_) => {
-                    let Some(branch) = draft.branching.current_parametrizer() else {
+                NodeParametrizationDraft::Parametrized(_) => {
+                    let Some(branch) = draft.parametrization.current_parametrizer() else {
                         return Err(
-                            "Choose the named generator branch before its materialized relay"
+                            "Choose the generator’s parametrizer before its materialized relay",
                         );
                     };
                     self.processor_model_question(
@@ -515,7 +518,7 @@ impl CreateSignals {
                 )
             }
             ChoiceControl::ProcessorBranchKeyField => {
-                let Some(branch) = draft.branching.current_parametrizer() else {
+                let Some(branch) = draft.parametrization.current_parametrizer() else {
                     return Err("Choose the parametrizer before its key fields");
                 };
                 if !draft.has_output_assignment() {
@@ -560,8 +563,11 @@ impl CreateSignals {
             controls.push(ChoiceControl::ProcessorInputRelay);
         }
         controls.push(ChoiceControl::ProcessorRouteRelay);
-        if draft.family().declares_node_branch()
-            && matches!(draft.branching, NodeBranchDraft::Branched(_))
+        if draft.family().declares_node_parametrization()
+            && matches!(
+                draft.parametrization,
+                NodeParametrizationDraft::Parametrized(_)
+            )
         {
             controls.push(ChoiceControl::ProcessorParametrizer);
         }
@@ -602,7 +608,10 @@ impl CreateSignals {
             controls.push(ChoiceControl::WasmGuestField);
         }
         if draft.family().offers_branch_key_references()
-            && matches!(draft.branching, NodeBranchDraft::Branched(_))
+            && matches!(
+                draft.parametrization,
+                NodeParametrizationDraft::Parametrized(_)
+            )
         {
             controls.push(ChoiceControl::ProcessorBranchKeyField);
         }
@@ -613,12 +622,15 @@ impl CreateSignals {
             ) {
                 controls.push(ChoiceControl::ProcessorInputField);
             }
-            if matches!(route.branch, RouteBranchDraft::Branched { .. }) {
+            if matches!(
+                route.parametrization,
+                RouteParametrizationDraft::Parametrized { .. }
+            ) {
                 controls.push(ChoiceControl::ProcessorRouteParametrizer);
                 controls.push(ChoiceControl::ProcessorBranchField);
             }
             controls.push(ChoiceControl::ProcessorOutputField);
-            if matches!(route.message_error, MessageErrorDraft::SendTo { .. }) {
+            if route.error_arms.active_record().is_some() {
                 controls.push(ChoiceControl::ProcessorErrorRelay);
                 controls.push(ChoiceControl::ProcessorErrorField);
             }

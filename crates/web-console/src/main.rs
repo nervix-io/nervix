@@ -33,19 +33,20 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_client_wire::{
     AttachDisposition, AttachDomainClockRequest, AttachOutcome, AttachTransactionRequest,
-    CancellationStage, ChoiceLookupRequest, ClientMessage, ClientRequest, ClusterObserved,
-    CommandDisposition, CommandOutcome, CommandRequest, DetachDomainClockRequest, Diagnostic,
-    DomainClockAttachDisposition, DomainClockAttachOutcome, DomainClockDetachDisposition,
-    DomainClockDetachOutcome, DomainEntity, DomainInfo, DomainSelection, DomainSnapshotObserved,
-    InspectTransactionRequest, InspectionOutcome, LeaderRedirect, Leadership,
-    MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, ReplyBody, RequestCancelled, RequestId,
-    RowBatchView, RowSchema, SelectDomainRequest, ServerEvent, ServerFrame, ServerMessage,
-    ServerNotice, SessionEndReason, SessionLimits, StatementDisposition, StatementOutcome,
-    SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionEnded,
-    SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal, SubscriptionRows,
-    SubscriptionType, SuggestRequest, Suggestion as WireSuggestion, SuggestionKind,
-    SuggestionStatus, TextEdit, TransferAssembly, TransferError, TransferPart,
-    UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame,
+    BufferedWasmStateRead, CancellationStage, ChoiceLookupRequest, ClientMessage, ClientRequest,
+    ClusterObserved, CommandDisposition, CommandOutcome, CommandRequest, DetachDomainClockRequest,
+    Diagnostic, DomainClockAttachDisposition, DomainClockAttachOutcome,
+    DomainClockDetachDisposition, DomainClockDetachOutcome, DomainEntity, DomainInfo,
+    DomainSelection, DomainSnapshotObserved, InspectTransactionRequest, InspectionOutcome,
+    LeaderRedirect, Leadership, MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, ReplyBody,
+    RequestCancelled, RequestId, RowBatchView, RowSchema, SelectDomainRequest, ServerEvent,
+    ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
+    StatementDisposition, StatementOutcome, SubscribeDisposition, SubscribeOutcome,
+    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened,
+    SubscriptionRefusal, SubscriptionRows, SubscriptionType, SuggestRequest,
+    Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
+    TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
+    VerifiedFrame, WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -56,9 +57,10 @@ use nervix_dataflow_graph::{
 use nervix_models::{
     AdministrativeLabelTarget, CommandExecutionReference, CreateSubscription, DomainName,
     DomainPace, DomainStatus, EntityLabelTarget, IngestorEntityKind, IngestorName, ModelKind,
-    ModelName, RelayName, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
-    ResourceName, ResourceUsage, ResourceVersionDescription, ResourceVersionEntries, Statement,
-    SubscriptionName, Timestamp, TransactionLifecycle, TransactionStatus, expression_to_plexus,
+    ModelName, OperationResolution, RelayName, ResourceDescription, ResourceEntryContent,
+    ResourceManifestEntry, ResourceName, ResourceUsage, ResourceVersionDescription,
+    ResourceVersionEntries, Statement, SubscriptionName, Timestamp, TransactionLifecycle,
+    TransactionStatus, expression_to_plexus,
 };
 use nervix_plexus::client_statement::{
     ClientStatement, parse_client_statement, parse_client_statements, parse_use_domain,
@@ -67,7 +69,7 @@ use nervix_primitives::unmodeled::futures::{AbortHandle, Abortable};
 use nervix_recovery::Discarded as _;
 use nervix_web_console::graph::{
     GraphEdgeId, GraphSearch, LiveGraphLayout, graph_layout_edge, graph_layout_item,
-    layout::{EdgeTravel, GroupRegion, Rect},
+    layout::{GroupRegion, Rect},
     viewport::{Extent, GraphBounds, Viewport},
 };
 use thiserror::Error;
@@ -820,6 +822,8 @@ struct SentRequest {
     /// Absence means the control no longer awaits the result; the enclosing map entry still
     /// owns this sent request's identity and capacity place.
     awaited: Option<IssuedRequest>,
+    /// Whether the terminal already showed that the command waits.
+    wait_shown: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -860,6 +864,21 @@ enum Routed {
     Untracked,
     /// A part of a reply that is still arriving.
     Pending,
+    WasmLine(String),
+}
+
+#[derive(Default)]
+struct ConsoleWasmRead {
+    sequence: WasmStateReadSequence,
+    text: BufferedWasmStateRead,
+    displayed: bool,
+}
+
+impl ConsoleWasmRead {
+    fn finish(self, outcome: &mut CommandOutcome) -> Result<(), Report<WireDecodeError>> {
+        self.sequence.finish(outcome)?;
+        self.text.finish(outcome)
+    }
 }
 
 /// A request and the terminal reply that answers it.
@@ -970,6 +989,7 @@ struct SessionRequests {
     in_flight: BTreeMap<RequestId, SentRequest>,
     /// The replies too large for one frame whose parts are still arriving.
     transfers: BTreeMap<RequestId, TransferAssembly>,
+    wasm_reads: BTreeMap<RequestId, ConsoleWasmRead>,
     /// The latest completion request. An earlier one is no longer awaited, so its stale
     /// suggestions are never shown.
     latest_suggestion: Option<LookupPosition>,
@@ -1001,6 +1021,7 @@ impl SessionRequests {
             replay_waits_for_opening: None,
             in_flight: BTreeMap::new(),
             transfers: BTreeMap::new(),
+            wasm_reads: BTreeMap::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
             leader_confirmed: false,
@@ -1203,6 +1224,7 @@ impl SessionRequests {
             request_id,
             SentRequest {
                 awaited: Some(issued),
+                wait_shown: false,
             },
         );
         message
@@ -1334,17 +1356,91 @@ impl SessionRequests {
     fn route(&mut self, message: ServerMessage) -> Routed {
         match message {
             ServerMessage::Event(event) => Routed::Event(event),
-            ServerMessage::Reply(reply) => match self.answer(reply.request_id) {
-                Some(request) => Routed::Reply(Box::new(AnsweredRequest {
-                    request,
-                    body: reply.body,
-                })),
-                None => Routed::Untracked,
-            },
+            ServerMessage::Reply(reply) => self.route_reply(reply),
             ServerMessage::TransferPart(part) => self.assemble(&part),
             // The console asks for no progress reports, since it never gives up waiting for a
             // reply, so a report answers no request it tracks.
             ServerMessage::Progress(_) => Routed::Untracked,
+        }
+    }
+
+    /// The operations in `domains` that a command of the console's own waits with and that the
+    /// terminal has not shown yet.
+    fn newly_waiting(&mut self, domains: &[DomainInfo]) -> Vec<WaitingOperation> {
+        let mut newly = Vec::new();
+        for sent in self.in_flight.values_mut() {
+            if sent.wait_shown {
+                continue;
+            }
+            let Some(IssuedRequest {
+                request: ConsoleRequest::Command { request, .. },
+                ..
+            }) = &sent.awaited
+            else {
+                continue;
+            };
+            for domain in domains {
+                for waiting in &domain.waiting {
+                    if waiting.id.as_ref() == Some(&request.execution_reference) {
+                        newly.push(waiting.clone());
+                        sent.wait_shown = true;
+                    }
+                }
+            }
+        }
+        newly
+    }
+
+    fn route_reply(&mut self, mut reply: nervix_client_wire::Reply) -> Routed {
+        let request_id = reply.request_id;
+        if matches!(reply.body, ReplyBody::WasmStateRecord(_))
+            && matches!(
+                self.in_flight.get(&request_id),
+                Some(SentRequest {
+                    awaited: Some(IssuedRequest {
+                        request: ConsoleRequest::Command { .. },
+                        ..
+                    }),
+                    ..
+                })
+            )
+            && let ReplyBody::WasmStateRecord(record) = reply.body
+        {
+            return self.route_wasm_record(request_id, *record);
+        }
+        if let Some(read) = self.wasm_reads.remove(&request_id)
+            && let ReplyBody::Command(outcome) = &mut reply.body
+            && let Err(error) = read.finish(outcome)
+        {
+            return Routed::Unreadable(error.change_context(TransferError::InvalidReply));
+        }
+        match self.answer(request_id) {
+            Some(request) => Routed::Reply(Box::new(AnsweredRequest {
+                request,
+                body: reply.body,
+            })),
+            None => Routed::Untracked,
+        }
+    }
+
+    fn route_wasm_record(&mut self, request: RequestId, record: WasmStateRecord) -> Routed {
+        let limits = self
+            .limits
+            .assured("replies follow the verified session opening");
+        let read = self.wasm_reads.entry(request).or_default();
+        match read.sequence.accept(&record, &limits) {
+            Ok(nervix_models::WasmStateInspectionFormat::Jsonl) => {
+                read.displayed = true;
+                Routed::WasmLine(record.json_line())
+            }
+            Ok(nervix_models::WasmStateInspectionFormat::Text) => match read
+                .text
+                .push(record, &limits)
+            {
+                Ok(()) => Routed::Pending,
+                Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
+            },
+            Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
         }
     }
 
@@ -1370,7 +1466,7 @@ impl SessionRequests {
         if !self.in_flight.contains_key(&request_id) {
             return Routed::Untracked;
         }
-        if let Some(SentRequest { awaited: None }) = self.in_flight.get(&request_id) {
+        if let Some(SentRequest { awaited: None, .. }) = self.in_flight.get(&request_id) {
             let end = part
                 .offset()
                 .checked_add(part.chunk().len())
@@ -1402,15 +1498,7 @@ impl SessionRequests {
             .remove(&request_id)
             .verified("the assembly was completed above");
         match assembly.finish() {
-            Ok(reply) => {
-                let request = self
-                    .answer(request_id)
-                    .verified("the request was found in flight above");
-                Routed::Reply(Box::new(AnsweredRequest {
-                    request,
-                    body: reply.body,
-                }))
-            }
+            Ok(reply) => self.route_reply(reply),
             Err(error) => Routed::Unreadable(error),
         }
     }
@@ -1433,6 +1521,13 @@ impl SessionRequests {
         let handoff = self.last_handoff.take();
         let in_flight = std::mem::take(&mut self.in_flight);
         for (request_id, request) in in_flight {
+            if self
+                .wasm_reads
+                .remove(&request_id)
+                .is_some_and(|read| read.displayed)
+            {
+                continue;
+            }
             let Some(issued) = request.awaited else {
                 continue;
             };
@@ -1451,6 +1546,7 @@ impl SessionRequests {
             .retain(|_, request| !request.belongs_to_connection());
         self.connection_held.clear();
         self.transfers.clear();
+        self.wasm_reads.clear();
         self.next_request_id = NonZeroU64::MIN;
         self.latest_suggestion = None;
         self.latest_choices.clear();
@@ -2145,8 +2241,13 @@ fn App() -> impl IntoView {
                 });
                 return;
             }
+            // An operation command is no part of the session's transaction.
+            let ends_operation = matches!(
+                parsed,
+                Some(ClientStatement::Server(Statement::ResolveOperation(_)))
+            );
             let expected_transaction_position = match &transaction {
-                Some(status) if status.lifecycle().is_active() => {
+                Some(status) if status.lifecycle().is_active() && !ends_operation => {
                     Some(status.accepted_operations())
                 }
                 Some(_) | None => None,
@@ -3249,6 +3350,12 @@ fn receive_frame(
             let reason = format!("failed to reassemble a reply: {error:#}");
             signals.interrupt_unreadable_session(&reason)
         }
+        Routed::WasmLine(line) => {
+            signals
+                .terminal_lines
+                .update(|lines| lines.push(TermLine::output(line)));
+            SessionStep::Continue
+        }
         Routed::Untracked | Routed::Pending => SessionStep::Continue,
     }
 }
@@ -3414,6 +3521,16 @@ fn transaction_to_attach(status: Option<&TransactionStatus>) -> Option<String> {
     Some(status.transaction_id().to_string())
 }
 
+/// What the terminal shows when a command it sent begins to wait.
+fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> String {
+    format!(
+        "{} waits since {} under id '{id}': CANCEL '{id}' calls it off, ENFORCE '{id}' forces it \
+         through",
+        waiting.kind.statement(),
+        waiting.since.as_datetime().to_rfc3339()
+    )
+}
+
 /// Applies a message the server sent without a request.
 fn apply_event(
     signals: WebConsoleSignals,
@@ -3459,6 +3576,12 @@ fn apply_event(
             SessionStep::Continue
         }
         ServerEvent::Domains(observed) => {
+            for waiting in requests.newly_waiting(&observed.domains) {
+                if let Some(id) = &waiting.id {
+                    let line = TermLine::info(waiting_line(&waiting, id));
+                    signals.terminal_lines.update(|lines| lines.push(line));
+                }
+            }
             let listed = observed.domains.into_iter().map(DomainView::from).collect();
             apply_domain_list(signals, listed);
             SessionStep::Continue
@@ -4837,6 +4960,76 @@ fn notice_line(notice: ServerNotice) -> TermLine {
     }
 }
 
+/// The controls that end the wait of one operation: the command each sends names the operation by
+/// its id.
+fn resolution_controls(
+    id: CommandExecutionReference,
+    websocket_state: RwSignal<ConsoleConnectionState>,
+    run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let resolve = move |resolution: OperationResolution,
+                        class: &'static str,
+                        label: &'static str,
+                        title: &'static str| {
+        let command = format!("{} '{id}';", resolution.keyword());
+        view! {
+            <button
+                class=class
+                type="button"
+                title=title
+                data-operation=id.as_str().to_string()
+                disabled=move || websocket_state.get() != ConsoleConnectionState::Connected
+                on:click=move |_| run_command(Some(command.clone()))
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        {resolve(
+            OperationResolution::Cancel,
+            "operation-cancel-button",
+            "Cancel",
+            "Call this operation off; nothing is cut",
+        )}
+        {resolve(
+            OperationResolution::Enforce,
+            "operation-enforce-button",
+            "Enforce",
+            "Force this operation through now; unfinished work is cut",
+        )}
+    }
+}
+
+/// The selected domain's waiting operations, each with the controls that end its wait. An operation
+/// no operator requested has no id, so nothing calls it off and it is only shown.
+#[component]
+fn OperationControls(
+    websocket_state: RwSignal<ConsoleConnectionState>,
+    operations: Signal<Vec<WaitingOperation>>,
+    run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    view! {
+        <For
+            each=move || operations.get()
+            key=|waiting| (waiting.id.clone(), waiting.since)
+            children=move |waiting| {
+                let since = waiting.since.as_datetime().to_rfc3339();
+                let statement = waiting.kind.statement();
+                let controls = waiting
+                    .id
+                    .map(|id| resolution_controls(id, websocket_state, run_command));
+                view! {
+                    <span class="operation-wait" title=format!("{statement} waits since {since}")>
+                        <span class="operation-wait-label">{format!("{statement} waits")}</span>
+                        {controls}
+                    </span>
+                }
+            }
+        />
+    }
+}
+
 #[component]
 fn Header(
     active_theme: RwSignal<usize>,
@@ -4966,6 +5159,14 @@ fn Header(
                         </span>
                     </button>
                 </Show>
+                <OperationControls
+                    websocket_state=websocket_state
+                    operations=Signal::derive(move || match selected_domain() {
+                        Some(domain) => domain.waiting,
+                        None => Vec::new(),
+                    })
+                    run_command=run_command
+                />
                 <ClockStatus display=clock_display />
                 <span>{RUNTIME_VERSION_LABEL}</span>
                 <div class="menu-wrap">
@@ -6574,7 +6775,6 @@ fn GraphPanel(
                                             data-kind=kind_label
                                             data-source=id.source.clone()
                                             data-target=id.target.clone()
-                                            data-feedback=edge.feedback_data()
                                             data-input-side=edge.input_side_data()
                                             data-routes=edge.routes.to_string()
                                             data-messages-per-second=move || {
@@ -7707,7 +7907,6 @@ impl GraphView {
             let drawn = GraphViewEdge {
                 points,
                 badge: route.and_then(|route| route.badge),
-                feedback: route.is_some_and(|route| route.travel == EdgeTravel::Return),
                 id: id.clone(),
                 input_side: edge.input_side,
                 routes: edge.routes,
@@ -8522,8 +8721,6 @@ struct GraphViewEdge {
     points: Vec<(i32, i32)>,
     /// Where the rate badge sits, when this edge carries traffic worth reporting.
     badge: Option<Rect>,
-    /// A return path: it travels right to left against the flow.
-    feedback: bool,
 }
 
 impl GraphViewEdge {
@@ -8619,15 +8816,10 @@ impl GraphViewEdge {
         } else {
             String::new()
         };
-        let feedback = if self.feedback { " · return path" } else { "" };
         format!(
-            "{} → {}{side}: {subject}{routes}{feedback}",
+            "{} → {}{side}: {subject}{routes}",
             self.id.source, self.id.target
         )
-    }
-
-    fn feedback_data(&self) -> String {
-        self.feedback.to_string()
     }
 
     fn input_side_data(&self) -> String {
@@ -8685,6 +8877,8 @@ struct DomainView {
     domain: DomainName,
     pace: DomainPace,
     status: DomainStatus,
+    /// The requests for an operation on the domain that still wait.
+    waiting: Vec<WaitingOperation>,
 }
 
 impl DomainView {
@@ -8745,6 +8939,7 @@ impl From<DomainInfo> for DomainView {
             domain: info.domain,
             pace: info.pace,
             status: info.status,
+            waiting: info.waiting,
         }
     }
 }
@@ -13237,7 +13432,6 @@ mod tests {
         };
 
         assert_eq!(edge.input_side_data(), "RIGHT");
-        assert_eq!(edge.feedback_data(), "false");
         assert_eq!(edge.marker(), "url(#graph-arrow)");
         assert_eq!(
             edge.route_summary(),
@@ -13529,6 +13723,7 @@ mod tests {
             domain: domain_name("demo"),
             pace: DomainPace::Unpaced,
             status,
+            waiting: Vec::new(),
         };
         assert_eq!(domain(DomainStatus::Running).lifecycle_label(), "RUNNING");
         assert_eq!(domain(DomainStatus::Paused).lifecycle_label(), "PAUSED");
@@ -13541,6 +13736,7 @@ mod tests {
             domain: domain_name("demo"),
             pace: DomainPace::Unpaced,
             status,
+            waiting: Vec::new(),
         };
         assert_eq!(domain(DomainStatus::Running).state_command(), Some("STOP;"));
         assert_eq!(
@@ -13555,11 +13751,55 @@ mod tests {
     }
 
     #[test]
+    fn a_command_of_the_console_shows_once_that_it_waits() {
+        let mut requests = SessionRequests::new(None);
+        let issued = requests.issue(ConsoleRequest::Command {
+            request: CommandRequest {
+                query: "STOP;".to_string(),
+                domain: Some(domain_name("demo")),
+                execution_reference: command_execution_reference(),
+                expected_transaction_position: None,
+                expected_preview: None,
+            },
+            purpose: CommandPurpose::Repl,
+        });
+        let message = requests.dispatch(issued);
+        let ClientRequest::Command(sent) = message.request else {
+            panic!("a statement is sent as a command");
+        };
+        let listed = |id: Option<CommandExecutionReference>| DomainInfo {
+            domain: domain_name("demo"),
+            status: DomainStatus::Stopping,
+            pace: DomainPace::Unpaced,
+            start_version: 1,
+            waiting: vec![WaitingOperation {
+                id,
+                kind: nervix_models::WaitingOperationKind::Stop,
+                since: Timestamp::from_unix_nanos(0),
+            }],
+        };
+        assert!(
+            requests
+                .newly_waiting(&[listed(None), listed(Some(command_execution_reference()))])
+                .is_empty(),
+            "another session's operation is no command of this console"
+        );
+        let own = [listed(Some(sent.execution_reference.clone()))];
+        let shown = requests.newly_waiting(&own);
+        assert_eq!(shown.len(), 1);
+        let line = waiting_line(&shown[0], &sent.execution_reference);
+        assert!(line.contains(&format!("CANCEL '{}'", sent.execution_reference)));
+        assert!(line.contains(&format!("ENFORCE '{}'", sent.execution_reference)));
+        assert!(requests.newly_waiting(&own).is_empty(), "shown once");
+    }
+
+    #[test]
     fn domain_listing_names_the_pace_and_status_of_each_domain() {
         let unpaced = DomainView {
             domain: domain_name("demo"),
             pace: DomainPace::Unpaced,
             status: DomainStatus::Stopped,
+            waiting: Vec::new(),
         };
         let paced = DomainView {
             domain: domain_name("demo_paced"),
@@ -13570,6 +13810,7 @@ mod tests {
                     .assured("one second is a valid domain clock skew"),
             },
             status: DomainStatus::Running,
+            waiting: Vec::new(),
         };
 
         let lines = domain_list_lines(&[unpaced, paced])
@@ -13767,7 +14008,7 @@ mod tests {
                 nervix_client_wire::ChoiceTarget::Parametrizer
             }
             ChoiceControl::IngestRouteRelay | ChoiceControl::IngestErrorRelay => {
-                nervix_client_wire::ChoiceTarget::IngestUnbranchedRelay
+                nervix_client_wire::ChoiceTarget::IngestUnparametrizedRelay
             }
             ChoiceControl::IngestOutputField | ChoiceControl::IngestErrorField => {
                 nervix_client_wire::ChoiceTarget::RelayField
@@ -13863,6 +14104,8 @@ mod tests {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
     }
 
@@ -14419,7 +14662,6 @@ mod tests {
             branches: branch_statistics(branches),
             points: Vec::new(),
             badge: None,
-            feedback: false,
         }
     }
 

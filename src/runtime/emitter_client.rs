@@ -1,7 +1,7 @@
 //! Arrow output preparation for native client emitters.
 //!
 //! Layer: data plane.
-//! - **Owns.** Packing one source relay and concrete branch at a time into exact-schema Arrow IPC,
+//! - **Owns.** Packing one source relay and branch at a time into exact-schema Arrow IPC,
 //!   retaining prepared bytes and source members, and applying application ACKs or rejections.
 //! - **Depends on.** The emitter host's prepared-payload contract and client delivery owner.
 //! - **Must not know.** Session transport, cluster routing, Plexus text, or an external connector.
@@ -32,7 +32,7 @@ use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
 use uuid::Uuid;
 
 use super::{
-    emitter_record_writes::{PreparedContent, PreparedPayload},
+    internal_batch_payloads::{PreparedContent, PreparedPayload},
     *,
 };
 
@@ -49,7 +49,7 @@ impl PreparedContent for ClientPayload {
         self.payload.body.len()
     }
 
-    fn written(&self, _record: EmitterRecordId, _occurred_at: Timestamp) -> Self::Written {
+    fn written(&self, _index: usize, _occurred_at: Timestamp) -> Self::Written {
         self.payload.clone()
     }
 }
@@ -75,6 +75,7 @@ impl ClientConsumerConnector {
         plan: &ClientConsumerEmitterPlan,
         output_schema: Arc<CompiledSchema>,
         retry: nervix_connector::ParsedRetryPolicy,
+        give_up_after: Option<Duration>,
     ) -> Self {
         let key = DomainNodeRef::node_in(
             context.domain.clone(),
@@ -95,6 +96,7 @@ impl ClientConsumerConnector {
                 ack_timeout: plan.ack_timeout,
                 retry_backoff: retry.backoff,
                 retry_max_backoff: retry.max_backoff,
+                give_up_after,
             },
             context.runtime.executor().clone(),
             context
@@ -163,7 +165,7 @@ impl ClientConsumerConnector {
     }
 
     /// Packs each carrier without crossing its source relay or branch boundary. A candidate that
-    /// exceeds the IPC byte bound is halved; one oversized row follows the message-error policy.
+    /// exceeds the IPC byte bound is halved; one oversized row follows the error arms.
     fn prepare(
         &self,
         context: &EmitterConnectorContext,
@@ -335,28 +337,45 @@ impl EmitterConnector for ClientConsumerConnector {
                 }),
         )
         .await;
+        // A failed delivery names this emitter's connector, as the vocabulary displays it.
+        let connector = self.kind().connector().keyword();
         let mut outcome = PerRecordOutcome::with_capacity(results.len());
+        let mut given_up = Vec::new();
         for (id, occurred_at, result) in results {
             match result {
                 Ok(ClientEmitterResult::Acknowledged) => outcome.deliver(id),
                 Ok(ClientEmitterResult::Rejected(reason)) => {
-                    outcome.reject(RejectedEmitterMember::external(id, occurred_at, reason));
+                    // A consumer refuses a delivery with a reason of its own text and no code.
+                    outcome.reject(RejectedEmitterMember::external(
+                        id,
+                        occurred_at,
+                        reason,
+                        None,
+                    ));
+                }
+                // The delivery owner retries a delivery by itself and measured the emitter's
+                // GIVE UP AFTER from its first failed attempt, so the emitter gives the payload's
+                // batches up rather than retrying it once more.
+                Ok(ClientEmitterResult::GivenUp(latest)) => {
+                    given_up.push(id);
+                    outcome.fail(
+                        Report::new(EmitterWriteError::Publish { connector })
+                            .attach_printable(latest.to_string()),
+                    );
                 }
                 Ok(ClientEmitterResult::Unconsumed) => outcome.fail(
-                    Report::new(EmitterWriteError::Publish {
-                        connector: "client",
-                    })
-                    .attach_printable(
+                    Report::new(EmitterWriteError::Publish { connector }).attach_printable(
                         "no consumer was attached to take the delivery while its domain stopped",
                     ),
                 ),
                 Err(refusal) => outcome.fail(
-                    Report::new(EmitterWriteError::Publish {
-                        connector: "client",
-                    })
-                    .attach_printable(format!("client delivery unavailable: {refusal:?}")),
+                    Report::new(EmitterWriteError::Publish { connector })
+                        .attach_printable(format!("client delivery unavailable: {refusal:?}")),
                 ),
             }
+        }
+        for id in given_up {
+            client_payloads.give_up_written(batches, &write.payloads, id)?;
         }
         client_payloads
             .answers(batches, write.payloads, outcome)?

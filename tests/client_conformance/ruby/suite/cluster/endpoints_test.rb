@@ -229,8 +229,8 @@ module RubySuite
       body = 'FROM SCHEMA suite_row MODE ACK PARALLEL MAX 4 ACK TIMEOUT %s ' \
              'RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND'
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} #{body % '60s'} TIMESTAMP NOW " \
-                'TO watched_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant ' \
-                'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
+                'TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
+                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
       writing = producer(session, ingestor)
       completed("ALTER CLIENT PRODUCER INGESTOR #{ingestor} SET #{body % '30s'};")
       RubySuite.wait_until('the contract alteration did not require reopening') do
@@ -315,8 +315,8 @@ module RubySuite
       body = 'FROM SCHEMA suite_row MODE ACK PARALLEL MAX 4 ACK TIMEOUT %s ' \
              'RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND'
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} #{body % '60s'} TIMESTAMP NOW " \
-                'TO typed_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant ' \
-                'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
+                'TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
+                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
       reading = consumer
       writing = producer(session, ingestor)
       submission = writing.submit(build(writing.schema, 151), cancel: RubySuite.deadline)

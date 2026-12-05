@@ -9,22 +9,9 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{ClientResourceMounts, ResolvedClientConfig, render_client_config_template};
-use nervix_connector_websockets::{CompiledSignalingProtocol, SignalingProtobufDescriptors};
 use nervix_execution::{CpuClass, MemoryClass};
 
 use super::*;
-
-/// What compiling one resource's protobuf sources is charged. The parser's memory is bounded by the
-/// installed sources, which the resource store's limits bound, so the charge only admits the
-/// compilation onto the bulk workers.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "one byte is an admission token for one protobuf compile job"
-    )
-)]
-const PROTOBUF_COMPILE_RESERVATION_BYTES: u64 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(crate) enum RuntimeResourceError {
@@ -306,49 +293,6 @@ impl Runtime {
         .change_context_lazy(build)
     }
 
-    pub(super) async fn compile_signaling_protocol(
-        &self,
-        domain: &DomainName,
-        protocol: &PlannedSignalingProtocol,
-    ) -> error_stack::Result<Arc<CompiledSignalingProtocol>, RuntimeError> {
-        let build = || RuntimeError::build_domain_execution(domain);
-        let descriptors_failed = || ExecutionBuildError::SignalingDescriptors {
-            protocol: protocol.name.clone(),
-        };
-        let descriptors = if let SignalingWireFormat::Protobuf(config) = &protocol.format {
-            let resource = ResourceId::new(
-                domain.clone(),
-                config.resource.clone(),
-                config.resource_version,
-            );
-            let pool = self
-                .compile_protobuf_descriptor_pool(resource, &config.config)
-                .await
-                .change_context_lazy(descriptors_failed)
-                .change_context_lazy(build)?;
-            let send = pool
-                .message(&config.send_message)
-                .change_context_lazy(descriptors_failed)
-                .change_context_lazy(build)?;
-            let wait = pool
-                .message(&config.wait_message)
-                .change_context_lazy(descriptors_failed)
-                .change_context_lazy(build)?;
-            Some(SignalingProtobufDescriptors { send, wait })
-        } else {
-            None
-        };
-
-        CompiledSignalingProtocol::compile_parts(
-            &protocol.name,
-            &protocol.format,
-            &protocol.on_connect,
-            descriptors,
-        )
-        .map(Arc::new)
-        .change_context_lazy(build)
-    }
-
     /// Compiles the descriptors of the one resource version a codec or signaling protocol pins.
     pub(super) async fn compile_protobuf_descriptor_pool(
         &self,
@@ -369,8 +313,10 @@ impl Runtime {
             version: id.version,
         };
         let executor = self.executor();
+        // The parser's memory is bounded by the installed sources, which the resource store's
+        // limits bound, so the compilation takes only the admission token onto the bulk workers.
         let reservation = executor
-            .reserve(MemoryClass::Bulk, PROTOBUF_COMPILE_RESERVATION_BYTES)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context_lazy(not_completed)?;
         let descriptor_id = id.clone();
@@ -409,7 +355,7 @@ impl Runtime {
         self.resolve_client_config_with_template_vars(domain, mount, config, BTreeMap::default())
     }
 
-    pub(crate) fn resolve_client_config_with_instance(
+    fn resolve_client_config_with_instance(
         &self,
         domain: &DomainName,
         mount: Option<&ClientResourceMount>,
@@ -422,6 +368,23 @@ impl Runtime {
             config,
             BTreeMap::from([("instance".to_string(), instance.to_string())]),
         )
+    }
+
+    /// Renders a `connector` client's configuration for the unit that connects as `instance`, which
+    /// the client's templates name where its connector renders it.
+    pub(crate) fn resolve_connector_client_config(
+        &self,
+        domain: &DomainName,
+        connector: nervix_models::ConnectorKind,
+        mount: Option<&ClientResourceMount>,
+        config: &[nervix_models::ClientConfigEntry],
+        instance: u64,
+    ) -> error_stack::Result<ResolvedClientConfig, RuntimeResourceError> {
+        if connector.renders_client_instance() {
+            self.resolve_client_config_with_instance(domain, mount, config, instance)
+        } else {
+            self.resolve_client_config(domain, mount, config)
+        }
     }
 
     pub(super) fn resolve_client_config_with_template_vars(
@@ -586,8 +549,7 @@ mod tests {
 
     use nervix_models::{
         ClientConfigEntry, ClientResourceMount, ClusterNodeName, CodecJaqTransformations,
-        CodecProtobufConfig, DomainName, ParseAsType, ResourceId, SignalingProtobufConfig,
-        SignalingProtocolOnConnect, SignalingStep, Timestamp,
+        CodecProtobufConfig, DomainName, ParseAsType, ResourceId, Timestamp,
     };
     use tempfile::tempdir;
 
@@ -717,7 +679,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn protobuf_descriptor_failures_name_their_codec_or_protocol_beneath_the_domain_build() {
+    async fn protobuf_descriptor_failures_name_their_codec_beneath_the_domain_build() {
         let domain = DomainName::parse("tenant").expect("valid domain");
         let runtime = Runtime::new();
         let codec = PlannedCodec {
@@ -743,70 +705,6 @@ mod tests {
              descriptors of codec 'events_codec': protobuf descriptors for resource \
              'events_proto' in domain 'tenant' require a resource store"
         );
-
-        let protocol = PlannedSignalingProtocol {
-            name: named("handshake"),
-            format: SignalingWireFormat::Protobuf(SignalingProtobufConfig {
-                resource: named("handshake_proto"),
-                resource_version: 1,
-                config: Vec::new(),
-                send_message: "handshake.Send".to_string(),
-                wait_message: "handshake.Wait".to_string(),
-            }),
-            on_connect: SignalingProtocolOnConnect {
-                accept_data: false,
-                steps: Vec::new(),
-                fail_matchers: Vec::new(),
-                timeout: "5s".to_string(),
-            },
-        };
-        let protocol_error = runtime
-            .compile_signaling_protocol(&domain, &protocol)
-            .await
-            .expect_err("a protocol whose descriptors do not load cannot be installed");
-        assert_eq!(
-            format!("{protocol_error:#}"),
-            "failed to build domain execution for 'tenant': failed to load the protobuf \
-             descriptors of signaling protocol 'handshake': protobuf descriptors for resource \
-             'handshake_proto' in domain 'tenant' require a resource store"
-        );
-    }
-
-    #[nervix_primitives::test]
-    async fn signaling_compile_failure_keeps_the_connector_report_at_runtime_startup() {
-        let domain = DomainName::parse("tenant").expect("valid domain");
-        let protocol = PlannedSignalingProtocol {
-            name: named("handshake"),
-            format: SignalingWireFormat::Json,
-            on_connect: SignalingProtocolOnConnect {
-                accept_data: false,
-                steps: vec![SignalingStep::Send(vec![".[".to_string()])],
-                fail_matchers: Vec::new(),
-                timeout: "5s".to_string(),
-            },
-        };
-        let error = Runtime::new()
-            .compile_signaling_protocol(&domain, &protocol)
-            .await
-            .expect_err("a signaling program must compile before installation");
-        let RuntimeError::BuildDomainExecution {
-            domain: error_domain,
-        } = error.current_context()
-        else {
-            panic!("the compiler failure must fail the domain build: {error:?}");
-        };
-        assert_eq!(error_domain, &domain);
-        assert!(error.contains::<nervix_jaq::JaqProgramError>());
-        assert!(matches!(
-            error.downcast_ref::<nervix_connector_websockets::SignalingProtocolCompileError>(),
-            Some(
-                nervix_connector_websockets::SignalingProtocolCompileError::InvalidJaqProgram {
-                    clause: "SEND JAQ",
-                    index: 1,
-                    ..
-                }
-            )
-        ));
     }
 
     #[test]

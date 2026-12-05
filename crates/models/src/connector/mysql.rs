@@ -216,6 +216,12 @@ impl EmitterDeclaration for MySqlTableEmitter {
         }],
         envelope: &[],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "MySQL server error number and SQLSTATE",
+            form: "the error number, then the SQLSTATE in parentheses, as MySQL writes an error",
+            example: "1062 (23000)",
+            outcomes: &[],
+        }),
         bounds: MYSQL_BOUNDS,
     };
 }
@@ -311,7 +317,7 @@ connector_emitters! {
 
 super::publishing::emitter_modes! {
     pub enum MySqlTablePublishingMode {
-        Ack { retry_policy: crate::RetryPolicy } => RequestAck,
+        Ack { retry_policy: crate::EmitterRetryPolicy } => RequestAck,
     }
 }
 

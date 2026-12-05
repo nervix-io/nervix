@@ -910,6 +910,8 @@ pub struct NodeInspectionRow {
     pub voter: bool,
     pub cordoned: bool,
     pub terminating: bool,
+    /// The recorded verdict that the node's recorded run is lost, absent while it is not.
+    pub lost: Option<crate::NodeLoss>,
     pub record: Option<NodeInspectionRecord>,
 }
 

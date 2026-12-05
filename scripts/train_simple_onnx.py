@@ -7,6 +7,7 @@ The per-message model has `features: FLOAT[2] -> score: FLOAT[1]`.
 The alternate per-message model has the same signature and different parameters, so tests can
 tell which of two resource versions produced a score.
 The batch model has `features, mask: FLOAT[batch, 2] -> scores: FLOAT[batch, 2]`.
+The slow model has the per-message signature and keeps one CPU busy for about two seconds a run.
 Its outputs include a batch-wide feature mean so tests can distinguish one
 collected-batch invocation from repeated single-message invocations.
 """
@@ -20,6 +21,7 @@ from pathlib import Path
 
 
 TENSOR_FLOAT = 1
+TENSOR_INT64 = 7
 TENSOR_DOUBLE = 11
 
 
@@ -99,6 +101,19 @@ def tensor_initializer(name: str, dims: list[int], values: list[float]) -> bytes
     out += field_varint(2, TENSOR_FLOAT)
     for value in values:
         out += field_fixed32(4, value)
+    out += field_string(8, name)
+    return bytes(out)
+
+
+def int64_initializer(name: str, dims: list[int], values: list[int]) -> bytes:
+    out = bytearray()
+    for dim in dims:
+        out += field_varint(1, dim)
+    out += field_varint(2, TENSOR_INT64)
+    for value in values:
+        if value < 0:
+            raise ValueError("the generator writes only non-negative INT64 values")
+        out += field_varint(7, value)
     out += field_string(8, name)
     return bytes(out)
 
@@ -254,6 +269,89 @@ def running_sum_graph(*, score_shape_from_features: bool = False) -> bytes:
     return bytes(out)
 
 
+# 256 KiB of F32 state per branch: wide enough that a few branches outgrow a few MiB of memory,
+# well within the one 8 MiB snapshot section a declaration must fit.
+WIDE_STATE_ELEMENTS = 64 * 1024
+
+
+def wide_running_sum_graph() -> bytes:
+    """Carry a wide state, adding one feature to every value by broadcasting it."""
+    out = bytearray()
+    out += message_field(
+        1, node("Add", ["state_in", "features"], ["state_out"], "advance_state")
+    )
+    out += message_field(
+        1,
+        node(
+            "ReduceSum",
+            ["state_out"],
+            ["score"],
+            "score",
+            [attribute_int("keepdims", 1)],
+        ),
+    )
+    out += field_string(2, "nervix_wide_running_sum")
+    out += message_field(11, value_info("features", [1]))
+    out += message_field(11, value_info("state_in", [WIDE_STATE_ELEMENTS]))
+    out += message_field(12, value_info("score", [1]))
+    out += message_field(12, value_info("state_out", [WIDE_STATE_ELEMENTS]))
+    return bytes(out)
+
+
+# The side of the square matrix a slow run multiplies, and how many products it computes. One run
+# keeps one CPU busy for about two seconds, so the runs of several branches overlap long enough to
+# be observed while they run.
+SLOW_MATRIX_SIDE = 1024
+SLOW_PRODUCTS = 128
+
+
+def slow_score_graph() -> bytes:
+    """Spend a fixed amount of CPU on every run, with no weights to store.
+
+    The run spreads the sum of its two features over a square matrix, each entry the sum divided by
+    the side, and multiplies that matrix by itself again and again. Every power keeps each entry at
+    the sum divided by the side, so the score, the sum of the last power's entries, is the side times
+    the features' sum: 1024 for features summing to one, exactly, since every value is a power of
+    two.
+    """
+    out = bytearray()
+    out += message_field(
+        1, node("ReduceSum", ["features"], ["total"], "total", [attribute_int("keepdims", 1)])
+    )
+    out += message_field(1, node("Div", ["total", "side"], ["entry"], "entry"))
+    out += message_field(1, node("Expand", ["entry", "matrix_shape"], ["power_1"], "spread"))
+    for power in range(2, SLOW_PRODUCTS + 2):
+        out += message_field(
+            1,
+            node(
+                "MatMul",
+                [f"power_{power - 1}", "power_1"],
+                [f"power_{power}"],
+                f"multiply_{power}",
+            ),
+        )
+    out += message_field(
+        1,
+        node(
+            "ReduceSum",
+            [f"power_{SLOW_PRODUCTS + 1}"],
+            ["matrix_sum"],
+            "matrix_sum",
+            [attribute_int("keepdims", 1)],
+        ),
+    )
+    out += message_field(1, node("Reshape", ["matrix_sum", "score_shape"], ["score"], "score"))
+    out += field_string(2, "nervix_slow_score")
+    out += message_field(5, tensor_initializer("side", [1], [float(SLOW_MATRIX_SIDE)]))
+    out += message_field(
+        5, int64_initializer("matrix_shape", [2], [SLOW_MATRIX_SIDE, SLOW_MATRIX_SIDE])
+    )
+    out += message_field(5, int64_initializer("score_shape", [1], [1]))
+    out += message_field(11, value_info("features", [2]))
+    out += message_field(12, value_info("score", [1]))
+    return bytes(out)
+
+
 def model_proto(graph: bytes) -> bytes:
     opset_import = field_string(1, "") + field_varint(2, 13)
     return (
@@ -311,6 +409,16 @@ def main() -> None:
         default="tests/fixtures/onnx/checked_running_sum.onnx",
         help="path to write the running-sum model that can refuse one row's score shape",
     )
+    parser.add_argument(
+        "--wide-running-sum-output",
+        default="tests/fixtures/onnx/wide_running_sum.onnx",
+        help="path to write the running-sum model whose state is 256 KiB wide",
+    )
+    parser.add_argument(
+        "--slow-score-output",
+        default="tests/fixtures/onnx/slow_score.onnx",
+        help="path to write the per-message model whose every run keeps one CPU busy",
+    )
     args = parser.parse_args()
 
     weights, bias = train_linear_regressor()
@@ -349,6 +457,12 @@ def main() -> None:
     checked_running_sum_output = Path(args.checked_running_sum_output)
     checked_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
     checked_running_sum_output.write_bytes(model_proto(running_sum_graph(score_shape_from_features=True)))
+    wide_running_sum_output = Path(args.wide_running_sum_output)
+    wide_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
+    wide_running_sum_output.write_bytes(model_proto(wide_running_sum_graph()))
+    slow_score_output = Path(args.slow_score_output)
+    slow_score_output.parent.mkdir(parents=True, exist_ok=True)
+    slow_score_output.write_bytes(model_proto(slow_score_graph()))
     print(f"wrote {output} weights={weights!r} bias={bias!r}")
     print(
         f"wrote {alternate_output} weights={ALTERNATE_WEIGHTS!r} bias={ALTERNATE_BIAS!r}"
@@ -360,6 +474,8 @@ def main() -> None:
     print(f"wrote {scalar_output}")
     print(f"wrote {running_sum_output}")
     print(f"wrote {checked_running_sum_output}")
+    print(f"wrote {wide_running_sum_output}")
+    print(f"wrote {slow_score_output}")
 
 
 if __name__ == "__main__":

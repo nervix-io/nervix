@@ -21,8 +21,8 @@ use thiserror::Error;
 
 use crate::{
     AckWindow, BatchUnavailability, ClientName, CodecName, EmitterBatchLegality, EmitterEntity,
-    EmitterName, ErrorPolicies, FlushPolicy, InputCollectPolicy, ProcessorInputWhere,
-    ProcessorInputs, RelayName, RetryPolicy,
+    EmitterName, EmitterRetryPolicy, ErrorArms, FlushPolicy, GeneralErrorPolicy,
+    InputCollectPolicy, ProcessorInputWhere, ProcessorInputs, RelayName,
 };
 
 #[derive(
@@ -45,7 +45,9 @@ pub struct CreateEmitter {
     /// message. A emitter whose [`EmitterEntity::batch_legality`] requires it never omits it.
     pub batch: Option<crate::EmitterBatchPolicy>,
     pub flush_policy: FlushPolicy,
-    pub error_policies: ErrorPolicies,
+    /// What the emitter does with the errors of its rows, tried in the order it writes them.
+    pub error_arms: ErrorArms,
+    pub general_error_policy: GeneralErrorPolicy,
     #[serde(default)]
     pub mode: AckMode,
     #[serde(default)]
@@ -187,6 +189,10 @@ impl CreateEmitter {
                 .construction
                 .apply_alteration(alteration)
                 .change_context(AlterEmitterError::Construction),
+            AlterEmitterOperation::AlterErrorArms { alteration } => self
+                .error_arms
+                .apply_alteration(alteration)
+                .change_context(AlterEmitterError::ErrorArms),
             AlterEmitterOperation::SetCollect { policy } => {
                 self.from.collect_policy = Some(policy.clone());
                 Ok(())
@@ -209,7 +215,7 @@ impl CreateEmitter {
                 Ok(())
             }
             AlterEmitterOperation::SetGeneralError { policy } => {
-                self.error_policies.general = policy.clone();
+                self.general_error_policy = policy.clone();
                 Ok(())
             }
             AlterEmitterOperation::SetInstances { instances } => self.set_instances(*instances),
@@ -438,6 +444,11 @@ pub enum AlterEmitterOperation {
     Construction {
         alteration: crate::ConstructionAlteration,
     },
+    /// `ADD ON …`, `DROP ON ERROR …`, `REPLACE ON ERROR …` or `SET ON …`: one change to the
+    /// emitter's error arms where they stand.
+    AlterErrorArms {
+        alteration: crate::ErrorArmsAlteration,
+    },
     SetCollect {
         policy: InputCollectPolicy,
     },
@@ -488,7 +499,10 @@ pub enum AlterEmitterError {
     CannotDropLastInput,
     #[error("emitter encoding is not configured")]
     EncodeNotConfigured,
-    #[error("CLIENT CONSUMER emitters do not name an external client")]
+    #[error(
+        "{kind} emitters do not name an external client",
+        kind = <crate::ClientConsumerEmitter as crate::EmitterEntityModel>::KIND
+    )]
     ClientUnsupported,
     #[error("{entity} emitters select an absent body with SET TO ... WITHOUT BODY")]
     BodySelectionRequired { entity: crate::EmitterEntityKind },
@@ -503,6 +517,8 @@ pub enum AlterEmitterError {
     ConflictAction { entity: crate::EmitterEntityKind },
     #[error("the emitter's construction cannot take this alteration")]
     Construction,
+    #[error("the emitter's error arms cannot take this alteration")]
+    ErrorArms,
     #[error(transparent)]
     Batch(EmitterBatchContractError),
     #[error("the emitter's envelope cannot take this alteration")]
@@ -549,23 +565,23 @@ pub enum EmitterPublishing<'a> {
     ClientAck {
         window: &'a AckWindow,
         ack_timeout: &'a str,
-        retry_policy: &'a RetryPolicy,
+        retry_policy: &'a EmitterRetryPolicy,
     },
     NoAck {
-        retry_policy: &'a RetryPolicy,
+        retry_policy: &'a EmitterRetryPolicy,
     },
     BrokerAck {
         window: &'a AckWindow,
         ack_timeout: &'a str,
-        retry_policy: &'a RetryPolicy,
+        retry_policy: &'a EmitterRetryPolicy,
     },
     RequestAck {
-        retry_policy: &'a RetryPolicy,
+        retry_policy: &'a EmitterRetryPolicy,
     },
 }
 
 impl<'a> EmitterPublishing<'a> {
-    pub fn retry_policy(self) -> &'a RetryPolicy {
+    pub fn retry_policy(self) -> &'a EmitterRetryPolicy {
         match self {
             Self::ClientAck { retry_policy, .. }
             | Self::NoAck { retry_policy }

@@ -289,7 +289,13 @@ archive; see [Restore Streams](#restore-streams).
   `RequestProgress` reply completes nothing and MUST NOT be taken as the request's terminal reply or
   as the protocol violation of C-11: the client restarts its wait for the request at each report.
   A report for a request no longer waiting, which can arrive after the request's terminal reply,
-  MUST be ignored.
+  MUST be ignored. A report's `waiting` operation, when present, names what the request's command
+  waits with. A client SHOULD show its id once, with `CANCEL '<id>'` and `ENFORCE '<id>'` as the ways
+  to end it, and MAY offer both. It sends either as an ordinary command under a new execution
+  reference, alone in its source and without a transaction position, and MUST NOT hold it back until
+  the waiting command answers: the server serves it beside the ordered lane. The waiting command's
+  own outcome still decides what became of it. A `CancelRequest` (C-9) ends only the wait and leaves
+  the operation as it is.
 
 ## Structured Choice Lookups
 
@@ -303,9 +309,9 @@ archive; see [Restore Streams](#restore-streams).
   domain and MUST match the selected connector and entity; the `HTTP ENDPOINT` and
   `WEBSOCKETS ENDPOINT` targets return endpoints of that `TYPE`, and the others return clients of
   the pair's connector. The ingestor codec target carries a
-  domain and returns only decoding codecs. Its unbranched relay target carries a domain, while its
-  branched relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
-  error relays use the unbranched target. A branch-field lookup carries a domain followed by a
+  domain and returns only decoding codecs. Its unparametrized relay target carries a domain, while its
+  parametrized relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
+  error relays use the unparametrized target. A branch-field lookup carries a domain followed by a
   parametrizer `Model` reference. Decoded and relay output fields
   use the codec-field and relay-field targets above. Processor compatible-input, input-branch
   output, and materialized-relay targets each carry a domain followed by the first input relay's
@@ -314,8 +320,8 @@ archive; see [Restore Streams](#restore-streams).
   uses the ingestor relay target for its selected branch; a reingestor's first input uses the
   ordinary relay target. Reingestor routes that construct a different branch use the ingestor
   relay and branch-field targets. A generator's materialized-relay target carries a domain alone
-  for an unbranched generator, or a domain followed by its parametrizer `Model` reference, and returns
-  only relays with materialized state on exactly that branch declaration; the generator's routes
+  for an unparametrized generator, or a domain followed by its parametrizer `Model` reference, and returns
+  only relays with materialized state on exactly that parametrization; the generator's routes
   then use the input-branch target with that relay as the first input. A placement-member
   target carries a domain and returns exactly the runtime nodes a placement rule accepts as
   `FROM` or `TO` members. An emitter-reference
@@ -327,7 +333,7 @@ archive; see [Restore Streams](#restore-streams).
   followed by the first input relay and requires its exact named schema while allowing different
   input branches. Emitter materialized-state
   and error-relay targets carry a domain followed by every selected input relay, in input order;
-  candidates must match every input's exact branch declaration, and materialized candidates must
+  candidates must match every input's exact parametrization, and materialized candidates must
   declare materialized state. Schema-field targets carry a domain followed by the output schema.
 - **Q-2.** A client MUST use the returned `ChoiceValue`, rather than its presentation label, for
   selection. For completed resource versions it MUST handle `ResourceVersionNumber` and
@@ -584,15 +590,16 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
 
 ## Reading Rows
 
-The reply that opens a subscription carries a `RowSchema`: the relay's fields in declared order,
-each with its name, type, nullability, and sensitivity, and, exactly when the relay is branched, its
-parametrizer with the branch key fields. Every later batch is positional against that schema.
+The reply that opens a subscription carries a `RowSchema`. It lists the relay's fields in declared
+order, with each field's name, type, nullability and sensitivity. A parametrized relay also has a
+`RowParametrization` in the schema's `branch` field. That table names the parametrizer and lists the
+fields of the branch key in key order. Every later batch is positional against the schema.
 
 - **R-1.** A client MUST read a `RowBatch` only against the schema of the generation its frame
   names.
 - **R-2.** Before it exposes any value of a batch, a client MUST check the batch against that
   schema, and MUST treat a batch that does not conform as a protocol violation:
-  - a batch of a branched relay carries a `branch_key`, and a batch of an unbranched relay carries
+  - a batch of a parametrized relay carries a `branch_key`, and a batch of an unparametrized relay carries
     none;
   - a row holds exactly one cell per schema field, and a branch key exactly one cell per key field,
     in declared order;
@@ -629,17 +636,18 @@ The conformance report carries values chosen to break careless readers: every in
 extremes, 64-bit values on both sides of JavaScript's safe-integer boundary, an absent and a
 present-zero optional value, text with multi-byte characters and an embedded NUL, bytes that are not
 UTF-8, empty text and bytes, `-0.0`, the smallest subnormal and the largest finite floats by their
-bits, the extreme `DATETIME` nanoseconds, and a redacted field. The corpus adds lists, a NaN with a
-payload, infinity, and nullable and sensitive branch key fields.
+bits, the extreme `DATETIME` and `DURATION` nanoseconds, and a redacted field. The corpus adds
+lists, a NaN with a payload, infinity, and nullable and sensitive branch key fields.
 
 | Runtime | Pitfall | Required handling |
 | --- | --- | --- |
 | JavaScript and TypeScript | A `Number` holds 53 bits of integer precision. | Read `U64`, `I64`, `DATETIME`, `DURATION`, request identities, generations, and counts as `BigInt`. |
 | JavaScript and TypeScript | JavaScriptCore, which Bun runs on, canonicalizes a NaN it materializes as a `Number`; V8 keeps the payload. | Read a float's bits from the buffer as an unsigned integer when the bits matter, instead of calling the generated `value()` accessor. |
 | JavaScript and TypeScript | `Date` has millisecond precision and a narrower range than the protocol's nanoseconds. | Keep a `DATETIME` as a `BigInt` of nanoseconds. |
-| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, unsigned offsets and durations use the same bit-preserving rule. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
+| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, and unsigned offsets and waits use the same bit-preserving rule, while a `DATETIME` or a `DURATION` is a signed `long`. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
 | C and C++ | Strings may contain NUL, and the binding never terminates them. | Use the length every accessor returns; never treat a value as a C string. |
 | Python | A `memoryview` borrows memory it does not own. | Keep the object that owns the buffer alive for as long as the view is used. |
+| Python | `datetime.timedelta` holds whole microseconds. | Keep a `DURATION` as an `int` of nanoseconds. |
 | Every runtime | A borrowed value reads the frame it was verified in. | Keep the frame alive, and unchanged, while any borrowed value is used, and copy what must outlive it. |
 
 ## Domain Clock Attachment
@@ -804,7 +812,9 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   server retains that bounded result.
 - **E-5.** A retry or timeout can deliver the same stable identity and IPC bytes with a new
   reference, possibly to a different worker. The client MUST design its application side effects
-  for this duplicate window. There is no durable consumer cursor. An owner or session loss ends
+  for this duplicate window. Under the emitter's `GIVE UP AFTER`, the server offers a delivery no
+  more once the limit has passed since its first retry, timeout or lost attempt, and fails its rows
+  on the server without a frame to any client. There is no durable consumer cursor. An owner or session loss ends
   the attachment. A client retaining a desired consumer MAY reopen it on the current or a new
   exchange only after the `START` generation, endpoint contract, fields, window, timeouts, grant
   and batch limits
@@ -945,7 +955,9 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
     completed outcome reports `Running` at the archived generation after all state is published;
     the default reports `Stopped`. Clients MUST also decode the required `start_version` in each
     `DomainInfo` from domain lists and domain-change events, and MUST reject missing required
-    generation or status fields rather than supply a default.
+    generation or status fields rather than supply a default. Each `DomainInfo` also carries the
+    required list of waiting operations; a client MUST accept an entry without an id and offer no
+    command for it.
 - **W-5.** When a call fails in transport, or a frame or the reply does not arrive in time, the
   restore's outcome is uncertain. The same holds when the reply fails W-3 validation; an invalid
   reply cannot establish that the restore changed nothing. A client MUST stream the whole archive
@@ -1183,10 +1195,10 @@ it. A CPython host follows these rules instead:
   and `uncertainty` raise `TypeMismatchError` otherwise.
 - **N-5.** A host that exchanges Arrow data through the PyCapsule interface MUST give a submission
   the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list element. The package refuses anything
-  else with `InvalidArgumentError` before it sends a batch. A rows event's Arrow export marks every
-  sensitive field nullable and reads a withheld value as a null; a host MUST read `states` to tell a
-  withheld value from a null.
+  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list
+  element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
+  rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
+  null; a host MUST read `states` to tell a withheld value from a null.
 
 The [Python Client Library](client-library-python.md) shows these rules with examples from the
 package's pytest suite.
@@ -1307,6 +1319,7 @@ beside the probes and the representation properties.
 | C-8 | `A malformed request is refused with a typed rejection and the session keeps serving` in `session_protocol.feature`; `a_rejected_request_surfaces_as_a_typed_error` |
 | C-9, C-10 | `A long command leaves the session responsive and a waiter cancelled before admission admits nothing` and `Cancelling a durably admitted command ends only the wait for it` in `session_protocol.feature`; `Ctrl-C cancels a CLI command the leader has not admitted`, `A CLI command cancelled after admission is uncertain until its execution reference recovers it` and `The CLI REPL survives a cancelled and an uncertain command, and running the uncertain one again recovers it` in `cli_session.feature`; `cancelling_a_command_releases_its_pending_reply`, `a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect`, `a_command_cancelled_after_admission_is_uncertain_under_its_reference`, `a_command_that_finished_before_its_cancellation_returns_its_outcome`, `a_call_cancelled_between_attempts_sends_nothing_more` and `a_cancellation_the_ended_session_cannot_send_leaves_the_command_uncertain` in `nervix-client-core` |
 | C-11 | `a_request_is_answered_by_its_outcome_a_rejection_or_a_cancellation_that_can_reach_it` in `nervix-client-wire`; `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain`, `a_read_answered_by_a_command_outcome_is_interrupted_without_adopting_it`, `a_reply_of_another_kind_ends_the_exchange_before_the_reader_follows_it`, `a_reply_no_request_waits_for_is_still_followed_whatever_its_kind` and `a_rejection_answers_any_request_and_a_cancellation_only_one_it_can_reach` in `nervix-client-core`; `a_reply_answers_a_console_request_only_when_the_contract_says_its_kind_does`, `a_reply_of_another_kind_preserves_the_whole_command_and_issue_order`, `a_visual_create_answered_with_a_reply_of_another_kind_keeps_waiting_for_its_own_outcome` and `a_reply_of_another_kind_to_a_superseded_lookup_is_discarded_without_ending_the_session` in `nervix-web-console`; `A native command recovers its own execution after a reply of another kind on <cluster_size> nodes` in `client_wire_failures.feature`, `The CLI recovers its own execution after a reply of another kind on <cluster_size> nodes` in `cli_session.feature`, and `A REPL command answered with a reply of another kind recovers its own execution on <cluster_size> nodes` and `A visual Create answered with a reply of another kind recovers its own execution on <cluster_size> nodes` in the web console's `reply_kind.feature` |
+| C-12 | `a_command_the_server_keeps_reporting_outlives_its_request_and_call_timeouts` and `a_waiting_commands_operation_is_heard_and_ended_by_the_same_client` in `nervix-client-core`; `a_progress_report_decodes_as_progress_and_never_as_a_reply` in `nervix-client-wire`; `The CLI REPL prints a waiting STOP's id, and Ctrl-C calls it off` in `operations.feature` |
 | Q-1, Q-2 | `configured_choices` unit tests for exact wire-schema, resource, version, VHOST, signaling, and dependency choices; `typed_choices_and_lookup_states_round_trip` in `nervix-client-wire`; `A resource-backed codec selects a completed version and file explicitly` and `A codec can choose a wire schema staged earlier in its transaction` in `visual_create_codec.feature`; `WebSocket client and endpoint select an existing signaling protocol` in `visual_create_client_endpoint.feature`; Go and Node.js corpus probes in `client_conformance.feature` |
 | L-1 to L-3 | `use_domain_is_served_by_the_client`, `list_domains_is_served_from_a_domain_list_request`, `execute_rejects_mixed_client_local_multi_statement_request`, `execute_rejects_client_local_command_during_transaction`, and `a_create_subscription_statement_is_sent_as_a_subscribe_request`; `Implicit multi-command requests are rejected` in `plexus_transactions.feature` |
 | E-1 to E-5 | In `client_wire_failures.feature`: `A command lost after durable admission is recovered by its request identity`, `A reclaimed command identity stays expired after a durable restart`, `A race across leaders recovers a typed execution reference conflict`, `A command identity outside its retry window starts no effect`, `A full command history refuses new identities and keeps every retained result`, `Concurrent exact BEGIN retries join one durable execution`, and `Reusing a durable transaction identity with different content fails semantically`; `A native command recovers its own execution after a foreign command reply on <cluster_size> nodes` in `client_wire_failures.feature` and `The CLI recovers its own execution after a foreign command reply on <cluster_size> nodes` in `cli_session.feature`; `Web console refuses a command outcome that names another execution and recovers its own` in `plexus_repl.feature`; `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `a_repl_command_answered_with_another_execution_is_repeated_under_its_own_reference` and `a_visual_create_answered_with_another_execution_keeps_waiting_for_its_own_outcome` in the console |
@@ -1497,8 +1510,8 @@ continue recovery; this response establishes neither success nor failure of that
 ### Password Credential Work
 
 Password authentication continues to use the existing Basic credentials and session identity.
-The server verifies bounded PBKDF2-HMAC-SHA-512 credentials through its isolated credentials
-worker. A successful Exchange or WebSocket establishes the user once for that session; commands
+The server verifies bounded PBKDF2-HMAC-SHA-512 credentials behind its own password semaphore.
+A successful Exchange or WebSocket establishes the user once for that session; commands
 and events reuse that identity. HTTP authentication probes deliberately verify the credentials
 they present. An unjudged attempt remains retryable through UNAVAILABLE or HTTP 503; a wrong
 password remains refused. Clients never receive a stored credential, salt or digest.
@@ -1523,7 +1536,9 @@ host guides demonstrate their ownership and committed/staged accessors.
 
 Clients MUST preserve the typed `CommandOutcome.node_inspection` independently of the command's
 display message. A successful `SHOW NODES` can contain an empty vector. Keep the node names
-in order, the four membership flags and the optional committed record per node. For a record,
+in order, the four membership flags, the optional loss verdict and the optional committed record per
+node. For a verdict, retain its full-width incarnation and term and its exact time. A row without one
+is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
 retain its full-width revision, optional CPU count and byte limit, typed detection values and
 reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from
 the envelope. The command's selected format only governs how it is displayed.
@@ -1534,18 +1549,42 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading Drop And Stop Reports
+
+Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
+independently of the command's display message, and MUST NOT parse the message to reconstruct
+either. [Drop And Stop Reports](client-session-protocol.md#drop-and-stop-reports) says which commands
+carry one. Absence is not an empty report: a drop report is absent when the command dropped no entity
+that runs on nodes, while one that lists an entity with nothing discarded says the drop discarded
+nothing.
+
+For a drop report, keep every entity with its kind and name, every discarded kind with its full-width
+count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
+request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
+nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
+An entity and a kind have at most one cut on a node. Show each cut with the name of its kind: the
+first kinds of [`StopCutKind`](client-session-protocol.md#drop-and-stop-reports) are states of
+motion whose counts overlap, so a client MUST NOT add the counts of different kinds together.
+
+A retry under the same execution reference returns the report of the recorded outcome. The native
+bindings expose both as views that outlive the outcome, with the same enumeration values in every
+host.
+
 ## Reading Typed Materialized State
 
-Clients MUST retain `CommandOutcome.state` independently of the command message and preserve its
+Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
+Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
+`CommandOutcome.state` independently of the command message and preserve its
 Page-or-Rejected distinction, complete counts, unit identities, owners/replicas, captured origins,
 section schemas, watermark positions, row frames and continuation. A refused inspection has an
 unsuccessful command disposition while retaining its typed reason. Clients MUST NOT derive success
 from the presence of `state` or parse text to reconstruct rows.
 
 Clients MUST preserve the inspection entity's typed scope. `DomainNodeInspectionEntity` contains
-a domain and node reference; `ClusterLicenseInspectionEntity` contains neither. Native host
-domain/name accessors return absent values for a cluster-license observation, and its entity kind
-is `LICENSE`. The page and Row-section contract is shared by both scopes. Licensing's
+a domain and node reference; `ClusterLicenseInspectionEntity` and
+`ClusterOperationsInspectionEntity` contain neither. Native host domain/name accessors return absent
+values for both, and their entity kinds are `LICENSE` and `OPERATIONS`. The page and Row-section
+contract is shared by every scope. Licensing's
 `capabilities` and `transitions` sections use that generic contract for capability states and
 committed grants; preserve their complete schemas and typed rows, including datetime precision and
 all original/target values. Their rows contribute to the page and unit counts. Native and console warnings render the same licensing transition
@@ -1553,8 +1592,9 @@ codes and parameters supplied by the server.
 
 Embedded `NXRB` frames use the existing verified Row/Cell representation and the session transfer
 bound. A retained frame MUST keep its backing bytes alive after its containing outcome is released.
-Clients MUST preserve full integer widths, float bits, datetime values, bytes, nested lists, null
-and redaction. Watermark column identities are their declared positions, never guessed names.
+Clients MUST preserve full integer widths, float bits, datetime and duration values, bytes, nested
+lists, null and redaction. Watermark column identities are their declared positions, never guessed
+names.
 
 Resume the opaque continuation with the same domain, inspected entity and selector. On `StaleContinuation`,
 start a new read; do not combine it with rows from the abandoned sequence. Complete counts describe
@@ -1565,8 +1605,14 @@ retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#i
 for section meanings and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
-A `SHOW WASM PROCESSOR ... STATE` page carries typed WASM tables instead of row sections. Clients
-MUST decode the page's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
+A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
+command outcome. Clients MUST keep the request open through those records and apply them in order.
+Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
+record arrives. A completed read supplies complete counts and may be folded into the typed page.
+On an interruption, keep the records the reader received. Once a streaming caller has received a
+record, it uses the continuation to resume rather than automatically replaying the command.
+
+Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
 generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
 returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state
@@ -1576,7 +1622,7 @@ sensitive: clients MUST present every guest section field as withheld and MUST N
 Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
 entries than the complete count, a description beside no checkpoint, a guest section field that is
 not sensitive, and undeclared enum values or union members, as for every other table. An
-absent fingerprint is the unbranched execution, never an empty or zero fingerprint. Resume a WASM
+absent fingerprint is the unparametrized execution, never an empty or zero fingerprint. Resume a WASM
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 

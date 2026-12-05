@@ -14,7 +14,7 @@ use std::{process::Stdio, time::Duration};
 
 use cucumber::{then, when};
 use meticulous::ResultExt as _;
-use nervix_execution::{CpuClass, WorkerClassName};
+use nervix_execution::CpuClass;
 use nervix_primitives::time::{sleep, timeout};
 
 use crate::{
@@ -34,10 +34,7 @@ async fn save_data_executions(world: &mut ScenarioWorld, node: String) {
         .read_observability_metric(
             &node,
             "nervix_execution_jobs_completed_total",
-            &[format!(
-                "class=\"{}\"",
-                WorkerClassName::Cpu(CpuClass::Data).as_str()
-            )],
+            &[format!("class=\"{}\"", CpuClass::Data.as_str())],
         )
         .await
         .assured("the running node exposes data-worker completions");
@@ -59,10 +56,7 @@ async fn data_executions_increase(world: &mut ScenarioWorld, node: String) {
                 .read_observability_metric(
                     &node,
                     "nervix_execution_jobs_completed_total",
-                    &[format!(
-                        "class=\"{}\"",
-                        WorkerClassName::Cpu(CpuClass::Data).as_str()
-                    )],
+                    &[format!("class=\"{}\"", CpuClass::Data.as_str())],
                 )
                 .await
                 .assured("the running node exposes data-worker completions");
@@ -126,6 +120,20 @@ async fn repl_with_capabilities(world: &mut ScenarioWorld, node: String) {
             "64",
             "--notice-bytes",
             "524288",
+            "--call-queue-capacity",
+            "512",
+            "--header-list-bytes",
+            "32768",
+            "--send-buffer-bytes",
+            "524288",
+            "--max-error-reset-streams",
+            "512",
+            "--remembered-reset-streams",
+            "100",
+            "--reset-stream-duration",
+            "2s",
+            "--connection-attempt-delay",
+            "250ms",
         ],
     )
     .assured("the CLI starts on its terminal");

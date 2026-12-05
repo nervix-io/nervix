@@ -751,37 +751,37 @@ pub struct MaterializedStateDependency {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum OutputBranch {
-    BranchedBy {
+pub enum RouteParametrization {
+    ParametrizedBy {
         parametrizer: ParametrizerName,
         assignments: Vec<Assignment>,
     },
-    Unbranched,
+    Unparametrized,
 }
 
-impl OutputBranch {
+impl RouteParametrization {
     /// The branch this route constructs from fields. Empty assignments preserve its input key.
     pub fn constructed_parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy {
+            Self::ParametrizedBy {
                 parametrizer,
                 assignments,
             } if !assignments.is_empty() => Some(parametrizer),
-            Self::BranchedBy { .. } | Self::Unbranched => None,
+            Self::ParametrizedBy { .. } | Self::Unparametrized => None,
         }
     }
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy { parametrizer, .. } => Some(parametrizer),
-            Self::Unbranched => None,
+            Self::ParametrizedBy { parametrizer, .. } => Some(parametrizer),
+            Self::Unparametrized => None,
         }
     }
 
     pub fn assignments(&self) -> &[Assignment] {
         match self {
-            Self::BranchedBy { assignments, .. } => assignments,
-            Self::Unbranched => &[],
+            Self::ParametrizedBy { assignments, .. } => assignments,
+            Self::Unparametrized => &[],
         }
     }
 }

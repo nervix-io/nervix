@@ -1765,7 +1765,7 @@ mod tests {
             ),
             (
                 ImpactRole::Gate {
-                    branches: ConcreteBranchCoverage::Unbranched,
+                    branches: ConcreteBranchCoverage::Unparametrized,
                     engagement: Engagement::Planned,
                 },
                 "GATE",

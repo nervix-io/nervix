@@ -75,22 +75,24 @@ pub use nervix_client_wire::{
     StatementDisposition, StatementOutcome, SubscriptionDeliveryLost, SubscriptionEnded,
     SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal, SubscriptionRows,
     SubscriptionRowsSkipped, SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause,
-    UploadFailure,
+    UploadFailure, WaitingOperation,
 };
 pub use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientAttachmentId, ClientBatchDefect, ClientConsumerLimits, ClientEndpointContract,
     ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientSubmissionRefusal, CommandExecutionReference,
+    ClientProducerRefusal, ClientSubmissionRefusal, CommandExecutionReference, DiscardedWorkKind,
     DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, DomainName, EmitterName, ExistingUserPolicy, ImpactPlanningBasis,
-    IngestorName, NodeInspection, NodeInspectionRecord, NodeInspectionRow, PacedDomainClock,
-    ResourceUploadIdentity, Restore, RestoreArchive, RestoreMode, RestoreReport, RestoreScope,
-    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
-    SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport, TransactionInspection,
-    TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    DomainClockTickObservation, DomainName, DomainStopReport, DropReport, EmitterName,
+    ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeInspection, NodeInspectionRecord,
+    NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
+    RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome,
+    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind,
+    StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior,
+    Timestamp, TransactionImpactReport, TransactionInspection, TransactionLifecycle,
+    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
+    TransactionPreviewIdentity, TransactionStatus,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{

@@ -10,8 +10,10 @@ use openraft::storage::{RaftSnapshotBuilder as _, RaftStateMachine as _};
 
 use super::{Harness, TestResult};
 use crate::{
-    ConsensusCommand, LicensingMode, durable_batch::DurableBatch,
-    licensing::verification_tests::SignedFixture, storage::KEY_LICENSING,
+    ConsensusCommand, LicensingCommandOutcome, LicensingMode,
+    durable_batch::DurableBatch,
+    licensing::verification_tests::{SignedFixture, activation_commands},
+    storage::KEY_LICENSING,
 };
 
 #[nervix_primitives::test]
@@ -33,15 +35,13 @@ async fn signed_activation_survives_reopen_snapshot_installation_and_semantic_da
         .await?;
     let received = fixture.received(&fixture.decision, &[]);
     let binding = fixture.binding(&received);
-    source
-        .apply(
-            2,
-            ConsensusCommand::ActivateLicense {
-                binding: Box::new(binding.clone()),
-                decision: Box::new(received),
-            },
-        )
-        .await?;
+    let [admit, activate] = activation_commands(0, binding.clone(), received);
+    let ConsensusCommand::ActivateLicense { reference } = &activate else {
+        unreachable!("the fixture supplies the admitted activation command");
+    };
+    let reference = reference.clone();
+    source.apply(2, admit).await?;
+    source.apply(3, activate).await?;
     let committed = source
         .store
         .inner
@@ -50,6 +50,14 @@ async fn signed_activation_survives_reopen_snapshot_installation_and_semantic_da
         .clone()
         .verified("activation committed");
     source = source.reopen().await?;
+    assert_eq!(
+        source
+            .store
+            .inner
+            .state()
+            .licensing_command_outcome(&reference),
+        Some(LicensingCommandOutcome::Applied)
+    );
     assert_eq!(
         source.store.inner.state().licensing.as_ref(),
         Some(&committed)
@@ -76,6 +84,14 @@ async fn signed_activation_survives_reopen_snapshot_installation_and_semantic_da
         .install_snapshot(&snapshot.meta, staged)
         .await?;
     target = target.reopen().await?;
+    assert_eq!(
+        target
+            .store
+            .inner
+            .state()
+            .licensing_command_outcome(&reference),
+        Some(LicensingCommandOutcome::Applied)
+    );
     assert_eq!(
         target.store.inner.state().licensing.as_ref(),
         Some(&committed)

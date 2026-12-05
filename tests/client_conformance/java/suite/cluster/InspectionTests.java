@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static io.nervix.client.suite.support.Cluster.*;
 import io.nervix.client.Nervix;
 import io.nervix.client.suite.support.Cluster;
+import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,7 @@ public final class InspectionTests {
             try (nodes) {
                 assertEquals(List.of("node-1"), nodes.names());
                 assertTrue(nodes.json().contains("\"architecture\":"));
+                assertTrue(nodes.json().contains("\"lost\":null"));
             }
             // ANCHOR_END: node_inspection
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
@@ -37,10 +39,10 @@ public final class InspectionTests {
         String relay = cluster.unique("inspected"), ingestor = cluster.unique("inspect_in");
         var session = cluster.connect();
         try {
-            completed(session, "CREATE RELAY " + relay + " SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+            completed(session, "CREATE RELAY " + relay + " SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
             try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
                     var batch = build(schema, 71); var cancel = deadline()) {
                 long submission = writing.submit(batch, cancel);
@@ -54,11 +56,23 @@ public final class InspectionTests {
                 assertNotNull(licenseInspection);
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
-                assertNull(licenseInspection.rejection()); assertEquals(2, licenseInspection.counts().rows());
+                assertNull(licenseInspection.rejection()); assertEquals(3, licenseInspection.counts().rows());
+                var facts = new HashMap<String, Nervix.FieldType>();
+                try (var licenseUnit = licenseInspection.units().getFirst()) {
+                    for (var licenseSection : licenseUnit.sections()) {
+                        try (licenseSection; var columns = licenseSection.schema()) {
+                            for (var field : columns.fields(Nervix.Part.ROWS)) facts.put(field.name(), field.type());
+                        }
+                    }
+                }
+                assertEquals(Nervix.FieldType.STRING, facts.get("policy"));
+                assertEquals(Nervix.FieldType.DATETIME, facts.get("licensing_time"));
+                assertEquals(Nervix.FieldType.U64, facts.get("cluster_key_generation"));
+                assertEquals(Nervix.FieldType.BOOL, facts.get("acknowledged"));
             }
             Nervix.Inspection inspection;
             try (var cancel = deadline(); var outcome = session.command(
-                    "SHOW RELAY " + relay + " MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", cancel)) {
+                    "SHOW RELAY " + relay + " MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", cancel)) {
                 inspection = outcome.stateInspection();
             }
             assertNotNull(inspection);

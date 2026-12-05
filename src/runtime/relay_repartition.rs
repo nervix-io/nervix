@@ -33,7 +33,7 @@ use nervix_primitives::sync::Arc;
 
 use super::{
     ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayPartitioning,
-    RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError,
+    RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError, TaskStopWait,
     domain_rebuild::branch_relays_from_plans,
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
@@ -124,7 +124,7 @@ impl Runtime {
                 return Ok(BTreeSet::new());
             };
             for relay in revision.activation.relays.values() {
-                let desired = RelayPartitioning::of(Some(&relay.branching));
+                let desired = RelayPartitioning::of(Some(&relay.parametrization));
                 let Some(services) = execution.relay_services.get(&relay.name) else {
                     continue;
                 };
@@ -161,7 +161,11 @@ impl Runtime {
             let mut drain_failure = None;
             for (unit, task) in owner_tasks {
                 nervix_primitives::task::consume_budget().await;
-                let stopped = task.stop(self.branch_task_stop_timeout()).await;
+                let stopped = task
+                    .stop(TaskStopWait::UntilStopped {
+                        report_after: self.branch_task_stop_timeout(),
+                    })
+                    .await;
                 journal.step(step).record_owner_stopped(unit);
                 if let Err(error) = stopped
                     && drain_failure.is_none()
@@ -190,10 +194,13 @@ impl Runtime {
                 domain,
                 &relay.name,
                 relay.capacity,
-                RelaySubscriptionDefinition::new(relay.schema.clone(), relay.branching.clone()),
+                RelaySubscriptionDefinition::new(
+                    relay.schema.clone(),
+                    relay.parametrization.clone(),
+                ),
             ))
             .await;
-            let partitioning = RelayPartitioning::of(Some(&relay.branching));
+            let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let branch_relay = branch_relays.contains(&relay.name);
             let presences = self
                 .relay_branch_presences(domain, &relay.name, partitioning, |unit| {
@@ -217,8 +224,8 @@ impl Runtime {
                     .relay_services
                     .insert(relay.name.clone(), services.clone());
                 execution
-                    .relay_branchings
-                    .insert(relay.name.clone(), relay.branching.clone());
+                    .relay_parametrizations
+                    .insert(relay.name.clone(), relay.parametrization.clone());
             }
             let local_units = match local_node_id {
                 Some(local) => node.units_executing_on(local),

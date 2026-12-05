@@ -195,7 +195,10 @@ fn restored_work_placements(world: &ScenarioWorld) -> BTreeSet<String> {
         .assured("cluster status is read before inspecting restored placements");
     let mut placements = BTreeSet::new();
     for placement in scheduled_placements_for_domain(status, &world.domain) {
-        let (owner, mut replicas) = scheduled_node_placement_from_status(
+        let ScheduledPlacement {
+            owner,
+            mut replicas,
+        } = ScheduledPlacement::from_status(
             status,
             &world.domain,
             &placement.kind,
@@ -203,6 +206,8 @@ fn restored_work_placements(world: &ScenarioWorld) -> BTreeSet<String> {
         )
         .assured("each scheduled entry has its public placement");
         replicas.sort_unstable();
+        // The fingerprint writes a unit no node owns the way the status does.
+        let owner = owner.unwrap_or("-");
         placements.insert(format!(
             "kind={} name={} owner={} replicas={}",
             placement.kind,
@@ -2302,21 +2307,32 @@ fn when_restore_step_pause_is_released(world: &mut ScenarioWorld, node: String) 
         .release_restore_step_pause(&node_name(&pause.node), &pause.step);
 }
 
+/// How many deduplicator or window states a restore converts before the one a step names by its
+/// place.
+fn states_converted_before(place: &str) -> usize {
+    match place {
+        "first" => 0,
+        "second" => 1,
+        _ => panic!("a restore pauses before its first or second state, not its '{place}'"),
+    }
+}
+
 #[given(
-    expr = "restoring domain {string} pauses before it converts its first deduplicator or window \
+    expr = "restoring domain {string} pauses before it converts its {word} deduplicator or window \
             state"
 )]
-fn given_restore_conversion_pauses(world: &mut ScenarioWorld, domain: String) {
-    world
-        .fault_injection
-        .pause_restore_branch_state_conversion(scenario_domain(world, &domain));
+fn given_restore_conversion_pauses(world: &mut ScenarioWorld, domain: String, place: String) {
+    world.fault_injection.pause_restore_branch_state_conversion(
+        scenario_domain(world, &domain),
+        states_converted_before(&place),
+    );
 }
 
 #[then(
-    expr = "the restore of domain {string} pauses before it converts its first deduplicator or \
+    expr = "the restore of domain {string} pauses before it converts its {word} deduplicator or \
             window state"
 )]
-async fn then_restore_conversion_pauses(world: &mut ScenarioWorld, domain: String) {
+async fn then_restore_conversion_pauses(world: &mut ScenarioWorld, domain: String, place: String) {
     let domain = scenario_domain(world, &domain);
     nervix_primitives::time::timeout(
         RESTORE_PAUSE_TIMEOUT,
@@ -2326,7 +2342,7 @@ async fn then_restore_conversion_pauses(world: &mut ScenarioWorld, domain: Strin
     )
     .await
     .unwrap_or_else(|_| {
-        panic!("the restore of '{domain}' did not reach its first deduplicator or window state")
+        panic!("the restore of '{domain}' did not reach its {place} deduplicator or window state")
     });
 }
 

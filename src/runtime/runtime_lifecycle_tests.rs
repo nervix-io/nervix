@@ -55,7 +55,7 @@ fn idle_execution(domain: &DomainName) -> DomainExecution {
         shutdown,
         routing: DomainRouting::new(DomainRoutingSnapshot::default()),
 
-        branched_entrypoints: HashMap::default(),
+        parametrized_entrypoints: HashMap::default(),
         endpoint_routes: HashMap::default(),
         node_tasks: HashMap::default(),
         emitter_tasks: HashMap::default(),
@@ -103,8 +103,10 @@ fn deadline_reporting_emitter(
     });
     ScheduledEmitterTask {
         commands,
+        flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal,
         task,
+        discard: super::emitter_supervision::emitter_discard_channel().0,
     }
 }
 
@@ -172,7 +174,7 @@ async fn generators_that_outlast_their_stop_grace_share_one_grace() {
         let generator = named::<GeneratorName>(&format!("produce_{index}"));
         execution.generator_tasks.insert(
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
-            unresponsive_task(),
+            GeneratorTask::standing_for(unresponsive_task()),
         );
     }
 
@@ -195,7 +197,10 @@ async fn reingestor_tasks_that_outlast_their_stop_grace_share_one_grace() {
         let reingestor = named::<ReingestorName>(&format!("reroute_{index}"));
         execution.reingestor_tasks.insert(
             NodeRef::new(ModelKind::Reingestor, &reingestor),
-            vec![unresponsive_task(), unresponsive_task()],
+            vec![
+                ReingestorTask::standing_for(unresponsive_task()),
+                ReingestorTask::standing_for(unresponsive_task()),
+            ],
         );
     }
 
@@ -216,12 +221,12 @@ async fn task_kinds_stop_in_turn_so_each_kind_keeps_its_own_grace() {
     let generator = named::<GeneratorName>("produce");
     execution.generator_tasks.insert(
         NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
-        unresponsive_task(),
+        GeneratorTask::standing_for(unresponsive_task()),
     );
     let reingestor = named::<ReingestorName>("reroute");
     execution.reingestor_tasks.insert(
         NodeRef::new(ModelKind::Reingestor, &reingestor),
-        vec![unresponsive_task()],
+        vec![ReingestorTask::standing_for(unresponsive_task())],
     );
 
     let elapsed = stop_duration(&runtime, &domain, execution).await;
@@ -245,12 +250,12 @@ async fn tasks_that_stop_at_once_cost_no_grace() {
         let mut stopped = stopped.clone();
         execution.generator_tasks.insert(
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
-            nervix_primitives::task::spawn(async move {
+            GeneratorTask::standing_for(nervix_primitives::task::spawn(async move {
                 stopped
                     .wait_for(|stopped| *stopped)
                     .await
                     .expect("the domain signals its stop before it drops the sender");
-            }),
+            })),
         );
     }
 
@@ -389,12 +394,86 @@ async fn end_branch_at_its_grace(window: &PublishedWindow) {
     drop(snapshot_task);
     let executor = window.runtime.executor().clone();
     timeout(REACHED_WITHIN, async {
-        while executor.snapshot().bulk_cpu.pending == 0 {
+        while executor.snapshot().bulk_cpu.waiting == 0 {
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
     .expect("the snapshot task's write waits for a bulk worker");
+}
+
+/// A step of a stopping runtime reads as what the stop waits for, as the shutdown chapter lists it.
+#[test]
+fn every_step_of_a_stopping_runtime_names_what_it_waits_for() {
+    let domain = DomainName::try_from("held").expect("an identifier-shaped domain name");
+    let read_as = [
+        (RuntimeStopStep::NotStopping, "not stopping"),
+        (
+            RuntimeStopStep::ClientIngestorEndpoints,
+            "ending the client ingestor endpoints",
+        ),
+        (
+            RuntimeStopStep::Ingestors {
+                domain: domain.clone(),
+            },
+            "stopping the ingestors of domain 'held'",
+        ),
+        (
+            RuntimeStopStep::Execution { domain },
+            "stopping the execution of domain 'held'",
+        ),
+        (
+            RuntimeStopStep::SnapshotWrites,
+            "writing the last snapshots",
+        ),
+        (RuntimeStopStep::EntityGates, "ending the entity gates"),
+        (
+            RuntimeStopStep::RemoteAcknowledgementWatchers,
+            "ending the remote acknowledgement watchers",
+        ),
+        (
+            RuntimeStopStep::CheckpointAnnouncements,
+            "ending the checkpoint announcements",
+        ),
+        (
+            RuntimeStopStep::BlockingCleanups,
+            "finishing blocking cleanups",
+        ),
+        (RuntimeStopStep::Stopped, "stopped"),
+    ];
+    for (step, text) in read_as {
+        assert_eq!(step.to_string(), text);
+    }
+}
+
+#[nervix_primitives::test]
+async fn terminal_teardown_waits_for_registered_blocking_cleanup() {
+    let runtime = Runtime::default();
+    let cleanup = runtime.executor().defer_blocking_cleanup();
+    let mut steps = runtime.stop_steps();
+    let stopping = nervix_primitives::task::spawn(async move { runtime.shutdown().await });
+
+    timeout(
+        REACHED_WITHIN,
+        steps.wait_for(|step| *step == RuntimeStopStep::BlockingCleanups),
+    )
+    .await
+    .expect("the runtime reaches blocking cleanup")
+    .expect("the stop steps stay available");
+    assert!(!stopping.is_finished());
+
+    let (finish, finished) = oneshot::channel();
+    cleanup.spawn(move |_| async move {
+        finished.await.expect("the test releases cleanup");
+    });
+    assert!(!stopping.is_finished());
+    finish.send(()).expect("cleanup is waiting");
+
+    timeout(REACHED_WITHIN, stopping)
+        .await
+        .expect("the runtime stops once cleanup ends")
+        .expect("the stopping task does not panic");
+    assert_eq!(*steps.borrow(), RuntimeStopStep::Stopped);
 }
 
 /// A window branch whose task was ended at its stop grace leaves its snapshot task writing what
@@ -420,6 +499,11 @@ async fn a_stopping_runtime_waits_for_the_snapshot_of_a_branch_whose_task_is_gon
         !stopping.is_finished(),
         "the runtime stopped while a snapshot task still held its storage"
     );
+    assert_eq!(
+        *runtime.stop_steps().borrow(),
+        RuntimeStopStep::SnapshotWrites,
+        "a stopping runtime says which step holds it up"
+    );
     assert_eq!(window.persisted_revision(), None);
 
     drop(holders);
@@ -427,6 +511,7 @@ async fn a_stopping_runtime_waits_for_the_snapshot_of_a_branch_whose_task_is_gon
         .await
         .expect("the runtime stops once the snapshot is written")
         .expect("the stopping task does not panic");
+    assert_eq!(*runtime.stop_steps().borrow(), RuntimeStopStep::Stopped);
     assert_eq!(
         window.persisted_revision(),
         Some(1),

@@ -34,8 +34,8 @@ use crate::{
     ConsumerId, DetachDomainClockRequest, Diagnostic, EmitterBatchDecision, EncodedFrame,
     InspectTransactionRequest, LeaderRedirect, NodeEndpoints, OpenEmitterRequest,
     OpenIngestorRequest, OutcomeOrigin, ProducerCreditId, ProducerCreditRequest, ProducerId,
-    ReadEmitterBatchRequest, RowBranch, RowSchema, SelectDomainRequest, ServerFrame, SessionLimits,
-    SettleEmitterBatchRequest, SourceSpan, StatementDisposition, StatementOutcome,
+    ReadEmitterBatchRequest, RowParametrization, RowSchema, SelectDomainRequest, ServerFrame,
+    SessionLimits, SettleEmitterBatchRequest, SourceSpan, StatementDisposition, StatementOutcome,
     SubmitBatchRequest, SubscribeRequest, SubscriptionHandle, SubscriptionRowsEncoder,
     SubscriptionType, SuggestRequest, UnsubscribeRequest, WireEncodeError,
 };
@@ -89,7 +89,8 @@ pub(crate) fn diagnostics() -> Vec<Diagnostic> {
 pub(crate) fn client_messages() -> Vec<ClientMessage> {
     let requests = vec![
         ClientRequest::Command(CommandRequest {
-            query: "CREATE SCHEMA orders ( id U64 ); CREATE RELAY orders SCHEMA orders UNBRANCHED;"
+            query: "CREATE SCHEMA orders ( id U64 ); CREATE RELAY orders SCHEMA orders \
+                    UNPARAMETRIZED;"
                 .to_string(),
             domain: Some(name("tenant")),
             execution_reference: reference("0192d4e4-7b36-7c3e.9f00_5b2d8c3a1e44"),
@@ -229,7 +230,7 @@ pub(crate) fn client_messages() -> Vec<ClientMessage> {
         ClientRequest::CloseEmitter(CloseEmitterRequest {
             consumer: ConsumerId::opened_by(request(22)),
         }),
-        // A restoration on a new session, expecting the branched schema its generation announced.
+        // A restoration on a new session, expecting the parametrized schema its generation announced.
         ClientRequest::Subscribe(SubscribeRequest {
             domain: name("tenant"),
             statement: "CREATE SUBSCRIPTION live FROM orders;".to_string(),
@@ -385,6 +386,8 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
         resource: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 
@@ -482,7 +485,7 @@ fn full_effects() -> ImpactEffects {
     let relay = node(ModelKind::Relay, "events");
     let junction = node(ModelKind::Junction, "normalize");
     let relay_execution =
-        ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unbranched);
+        ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unparametrized);
     let junction_execution = ImpactNodeCoverage::execution(
         junction.clone(),
         ConcreteBranchCoverage::AllOfParametrizer {
@@ -642,7 +645,7 @@ fn full_effects() -> ImpactEffects {
 fn subgraph_pause() -> PauseRequirement {
     let relay_execution = ImpactNodeCoverage::execution(
         node(ModelKind::Relay, "events"),
-        ConcreteBranchCoverage::Unbranched,
+        ConcreteBranchCoverage::Unparametrized,
     );
     PauseRequirement::Subgraph {
         scope: QuiesceSubgraph::new(
@@ -885,7 +888,7 @@ pub(crate) fn impact_report() -> TransactionImpactReport {
     .assured("the sample numbers its operations consecutively and partitions them into steps")
 }
 
-/// A schema whose fields hold every type, nullability and sensitivity, on a branched relay.
+/// A schema whose fields hold every type, nullability and sensitivity, on a parametrized relay.
 pub(crate) fn row_schema() -> RowSchema {
     let field = |raw: &str, ty: ParseAsType| SchemaField {
         name: name(raw),
@@ -935,7 +938,7 @@ pub(crate) fn row_schema() -> RowSchema {
             field("wait", ParseAsType::Duration),
         ],
         branch: Some(
-            RowBranch::new(
+            RowParametrization::new(
                 name("tenants"),
                 vec![
                     field("tenant", ParseAsType::String),
@@ -1040,7 +1043,7 @@ fn write_maximum_row(cells: &mut CellWriter<'_, 'static>) -> Result<(), Report<W
 
 /// A batch of [`row_schema`] rows on the `acme` branch.
 pub(crate) fn rows_frame(limits: &SessionLimits) -> EncodedFrame<ServerFrame> {
-    let mut batch = SubscriptionRowsEncoder::branched(subscription(), limits, write_branch_key)
+    let mut batch = SubscriptionRowsEncoder::parametrized(subscription(), limits, write_branch_key)
         .assured("the sample branch key fits the limits");
     batch
         .push_row(write_minimum_row)

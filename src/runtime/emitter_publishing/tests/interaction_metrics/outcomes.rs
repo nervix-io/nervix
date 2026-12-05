@@ -10,6 +10,7 @@
 
 use nervix_connector::{EmitterFinishError, EmitterLifecycleError, EmitterResume};
 use nervix_connector_fake::{FakeEmitter, PublishAnswer, Records};
+use nervix_models::ExternalErrorCode;
 
 use super::*;
 use crate::runtime::emitter_retry::{EmitterRetryDeferral, EmitterRetrySchedule};
@@ -50,7 +51,8 @@ async fn emitter_outcomes_count_every_typed_finish_and_its_exact_deadline() {
     assert_eq!(observations.lock().finishes, [deadline; 4]);
     let mut unavailable = EmitterConnectorState::Unavailable {
         reason: "not acquired".to_owned(),
-        retry_open: false,
+        external_code: None,
+        retry_open: None,
     };
     assert!(matches!(
         unavailable.finish_transport(&context, deadline).await,
@@ -102,6 +104,57 @@ async fn emitter_outcomes_count_failed_and_recovered_acquisitions_on_the_same_in
             nervix_connector_fake::EmitterLifecycleOperation::Resume,
         ]
     );
+}
+
+/// A record given up while the outside system refuses the connector names that refusal, so its
+/// code lasts for as long as the refused acquisition is what keeps the emitter from publishing.
+#[nervix_primitives::test]
+async fn emitter_outcomes_keep_the_code_of_a_refused_acquisition_until_one_succeeds() {
+    let context = emitter_context();
+    let code = ExternalErrorCode::new("ProducerBusy").assured("the fixture's code is not empty");
+    let mut driver = FakeEmitter::<Records>::new([]);
+    driver.resume_results.extend([
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })
+        .attach(code.clone())),
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })),
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })
+        .attach(code.clone())),
+        Ok(EmitterResume::Ready),
+    ]);
+    let mut connector = encoded_driver(driver);
+    let EmitterConnectorState::Open(open) = &mut connector else {
+        panic!("fixture owns its driver");
+    };
+    open.lifecycle = crate::runtime::emitter_lifecycle::EmitterLifecycleState::new(false);
+    assert_eq!(connector.unavailable_code(), None);
+    for expected in [Some(code.clone()), None, Some(code)] {
+        assert!(connector.resume_transport(&context).await.is_err());
+        assert_eq!(connector.unavailable_code(), expected);
+    }
+    connector
+        .resume_transport(&context)
+        .await
+        .assured("retained driver recovers");
+    assert_eq!(connector.unavailable_code(), None);
+}
+
+#[test]
+fn emitter_outcomes_keep_the_code_of_a_connector_that_could_not_open() {
+    let code = ExternalErrorCode::new("NOAUTH").assured("the fixture's code is not empty");
+    for expected in [Some(code), None] {
+        let connector = EmitterConnectorState::Unavailable {
+            reason: "refused".to_owned(),
+            external_code: expected.clone(),
+            retry_open: None,
+        };
+        assert_eq!(connector.unavailable_code(), expected);
+    }
 }
 
 #[nervix_primitives::test]
@@ -160,11 +213,13 @@ async fn emitter_outcomes_retry_only_unresolved_members_and_leave_a_fresh_publis
     let mut backoff = RuntimeReconnectBackoff::default();
     let (_shutdown, mut shutdown_rx) = watch::channel(false);
     let (_stop, mut stop_rx) = watch::channel(None);
+    let mut give_up = EmitterGiveUp::new(None);
     let mut control = EmitterPublishControl {
         fault_injection: &faults,
         shutdown_rx: &mut shutdown_rx,
         stop_rx: &mut stop_rx,
         backoff: &mut backoff,
+        give_up: &mut give_up,
     };
     assert!(
         connector
@@ -249,11 +304,13 @@ async fn emitter_outcomes_count_the_first_drain_attempt_of_an_already_pending_re
     let mut backoff = RuntimeReconnectBackoff::default();
     let (_shutdown, mut shutdown_rx) = watch::channel(false);
     let (_stop, mut stop_rx) = watch::channel(None);
+    let mut give_up = EmitterGiveUp::new(None);
     let mut control = EmitterPublishControl {
         fault_injection: &faults,
         shutdown_rx: &mut shutdown_rx,
         stop_rx: &mut stop_rx,
         backoff: &mut backoff,
+        give_up: &mut give_up,
     };
     let failure = connector
         .flush_buffer(
@@ -275,6 +332,9 @@ async fn emitter_outcomes_count_the_first_drain_attempt_of_an_already_pending_re
             acks: EmitterAcknowledgements::default(),
             waiting_for_stall_clear: false,
             reason: Some("destination refused the first attempt"),
+            kind: EmitterRetryKind::Infrastructure,
+            give_up_at: None,
+            hint: None,
         },
     );
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -319,6 +379,7 @@ async fn emitter_outcomes_classify_member_and_prepare_refusals_without_error_tex
         position(0),
         at,
         "refused".to_owned(),
+        None,
     ));
     answers.reject(RejectedEmitterMember::oversize(
         position(1),
@@ -422,6 +483,9 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
                 acks: EmitterAcknowledgements::default(),
                 waiting_for_stall_clear: false,
                 reason: Some("retry"),
+                kind: EmitterRetryKind::Infrastructure,
+                give_up_at: None,
+                hint: None,
             },
         );
     }
@@ -433,6 +497,9 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
             acks: EmitterAcknowledgements::default(),
             waiting_for_stall_clear: false,
             reason: Some("outside the monotonic range"),
+            kind: EmitterRetryKind::Infrastructure,
+            give_up_at: None,
+            hint: None,
         },
     );
     let metrics = DestinationProbe { context: &context };

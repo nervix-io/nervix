@@ -432,7 +432,11 @@ async fn a_stopping_node_asks_again_after_an_unanswered_drain_and_stops_once_no_
     } = build_test_service(true).await;
     let local_node = service.inner.consensus.local_node_id().clone();
     let leader = node_named("node-elsewhere");
-    service.inner.interconnect.shutdown().await;
+    service
+        .inner
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
     let logs = CapturedLogs::default();
     let guard = tracing::subscriber::set_default(logs.subscriber());
 
@@ -510,7 +514,9 @@ fn a_leader_that_left_while_asked_is_departed_and_logged_once() {
 fn a_drain_plans_again_after_an_eligibility_change_at_most_once_per_member() {
     let domain = || "orders".parse().assured("the test names a valid domain");
     let eligibility = Report::new(SchedulePlanningStale::Eligibility { domain: domain() });
-    let schedule = Report::new(SchedulePlanningStale::Schedule { domain: domain() });
+    let schedule = Report::new(SchedulePlanningStale::Read(
+        nervix_consensus::DomainReadConflict::Schedule(domain()),
+    ));
     let mut replans = DrainEligibilityReplans::for_members(2);
 
     // Only a change of the eligible nodes is planned again; any other staleness fails the move.

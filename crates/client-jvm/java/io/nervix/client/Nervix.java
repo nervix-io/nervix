@@ -84,6 +84,38 @@ public final class Nervix {
         public int code() { return code; }
         static EventKind of(int code) { return decode(values(), code); }
     }
+    /** What a dropped entity held when its nodes destroyed it, by kind. */
+    public enum DiscardedWorkKind implements Coded {
+        UNDELIVERED_RECORDS(1), HELD_ROWS(2), WINDOW_ROWS(3), WAITING_RECORDS(4), WAITING_MESSAGES(5), RETAINED_PAYLOADS(6), RELAY_MESSAGES(7), UNPROCESSED_MESSAGES(8);
+        private final int code;
+        DiscardedWorkKind(int code) { this.code = code; }
+        public int code() { return code; }
+        static DiscardedWorkKind of(int code) { return decode(values(), code); }
+    }
+    /** How a stop ended: every message in motion finished, or a request ended the domain's tasks first. */
+    public enum StopEnding implements Coded {
+        COMPLETED(1), ENFORCED_BY_OPERATOR(2), ENFORCED_BY_LICENSING(3);
+        private final int code;
+        StopEnding(int code) { this.code = code; }
+        public int code() { return code; }
+        static StopEnding of(int code) { return decode(values(), code); }
+    }
+    /** What a stop's teardown cut, by kind. */
+    public enum StopCutKind implements Coded {
+        NODE_WORK_IN_MOTION(1), RELAY_BATCHES_IN_MOTION(2), RELAY_ADMITTING(3), EMITTER_RECORDS_IN_MOTION(4), PUBLISH_ON_THE_WIRE(5), WINDOW_ACKNOWLEDGEMENTS(6), REORDERER_ROWS(7), CORRELATOR_RECORDS(8), REQUIRED_WAIT_MESSAGES(9), EMITTER_UNDELIVERED(10), BRANCH_LIMIT_ENTRY(11), RELAY_BATCHES(12), NODE_BATCHES(13), INGESTOR_PAUSE_BUFFER(14);
+        private final int code;
+        StopCutKind(int code) { this.code = code; }
+        public int code() { return code; }
+        static StopCutKind of(int code) { return decode(values(), code); }
+    }
+    /** Why a stop's teardown cut what an entity held. */
+    public enum StopCutReason implements Coded {
+        ENFORCEMENT(1), NOT_SAVED_YET(2), SESSION_ENDED(3);
+        private final int code;
+        StopCutReason(int code) { this.code = code; }
+        public int code() { return code; }
+        static StopCutReason of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
         UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9);
@@ -464,6 +496,91 @@ public final class Nervix {
     public record Diagnostic(String message, long[] span) {}
     public record Backup(long bytes, byte[] digest) {}
     public record Restore(boolean dryRun, long domains, long resourceVersions, long models, boolean failed) {}
+    /**
+     * What the nodes discarded for the entities a command dropped: a DROP, or the COMMIT of a
+     * transaction that dropped them. Counts retain unsigned bits.
+     *
+     * @param entities each dropped entity that runs on nodes
+     * @param unreported the nodes whose discards are not known, in name order
+     */
+    public record DropReport(List<DroppedEntity> entities, List<String> unreported) {
+        DropReport(Object[] fields) {
+            this(dropped((Object[]) fields[0]), values((Object[]) fields[1], String.class));
+        }
+        private static List<DroppedEntity> dropped(Object[] entities) {
+            return Arrays.stream(entities).map(entity -> new DroppedEntity((Object[]) entity)).toList();
+        }
+    }
+    /**
+     * One dropped entity.
+     *
+     * @param kind the entity's kind as Plexus names it, such as WINDOW PROCESSOR
+     * @param name the entity's name
+     * @param discarded the work discarded for it, by kind; empty when nothing was discarded
+     */
+    public record DroppedEntity(String kind, String name, Map<DiscardedWorkKind, Long> discarded) {
+        DroppedEntity(Object[] fields) {
+            this((String) fields[0], (String) fields[1], discarded((long[]) fields[2]));
+        }
+        private static Map<DiscardedWorkKind, Long> discarded(long[] numbers) {
+            var discarded = new java.util.EnumMap<DiscardedWorkKind, Long>(DiscardedWorkKind.class);
+            for (int index = 0; index < numbers.length; index += 2) {
+                discarded.put(DiscardedWorkKind.of(Math.toIntExact(numbers[index])), numbers[index + 1]);
+            }
+            return java.util.Collections.unmodifiableMap(discarded);
+        }
+    }
+    /**
+     * How a stop ended and what its teardown cut.
+     *
+     * @param domain the domain that stopped
+     * @param ending how the stop ended
+     * @param enforcingRequest the execution reference of the operator's request that enforced the
+     *     stop, or null when the stop completed or the licensing stop enforced it
+     * @param nodes every node that ran the domain, in name order
+     */
+    public record StopReport(String domain, StopEnding ending, String enforcingRequest, List<StopNode> nodes) {
+        StopReport(Object[] fields) {
+            this((String) fields[0], StopEnding.of(Math.toIntExact(((long[]) fields[1])[0])), (String) fields[2], nodes((Object[]) fields[3]));
+        }
+        private static List<StopNode> nodes(Object[] nodes) {
+            return Arrays.stream(nodes).map(node -> new StopNode((Object[]) node)).toList();
+        }
+    }
+    /**
+     * One node that ran a stopped domain.
+     *
+     * @param node the node's name
+     * @param cuts what its teardown cut, empty when it cut nothing, or null when the node left or
+     *     restarted before its report was collected
+     */
+    public record StopNode(String node, List<StopCut> cuts) {
+        StopNode(Object[] fields) {
+            this((String) fields[0], fields[1] == null ? null : cuts((Object[]) fields[1]));
+        }
+        private static List<StopCut> cuts(Object[] cuts) {
+            return Arrays.stream(cuts).map(cut -> new StopCut((Object[]) cut)).toList();
+        }
+    }
+    /**
+     * One cut of one entity's work on one node. A node has at most one cut of an entity for each kind,
+     * and the counts of the states of motion overlap, so counts of different kinds do not add up. The
+     * count retains unsigned bits.
+     *
+     * @param entityKind the entity's kind as Plexus names it, such as WINDOW PROCESSOR
+     * @param entity the entity's name
+     * @param kind what was cut
+     * @param reason why it was cut
+     * @param items how many rows, records, messages, batches, steps, publishes or payloads were cut
+     */
+    public record StopCut(String entityKind, String entity, StopCutKind kind, StopCutReason reason, long items) {
+        StopCut(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2]);
+        }
+        private StopCut(String entityKind, String entity, long[] numbers) {
+            this(entityKind, entity, StopCutKind.of(Math.toIntExact(numbers[0])), StopCutReason.of(Math.toIntExact(numbers[1])), numbers[2]);
+        }
+    }
     public record PacedClock(long generation, long periodNanos, long skewNanos, long logicalOrigin, long utcAnchor, double rate) {}
     public record Tick(long generation, long id, long logicalBoundary, long authorityUtc, long servingLogical) {}
     public record AdmissionWindow(long earliestCenter, long latestCenter) {}
@@ -598,6 +715,20 @@ public final class Nervix {
         public ConnectOptions streamWindowBytes(long bytes) { write(p -> Native.optionsWindow(p, 1, bytes)); return this; }
         /** Bytes of all calls on one connection the node may send before the session reads them; 5 MiB by default. */
         public ConnectOptions connectionWindowBytes(long bytes) { write(p -> Native.optionsWindow(p, 2, bytes)); return this; }
+        /** Calls that wait for a connection while it is opened before the next caller waits; 1,024 by default. */
+        public ConnectOptions callQueueCapacity(long calls) { write(p -> Native.optionsLimit(p, 1, calls)); return this; }
+        /** Largest header list accepted from the node on one call, each field counted as its name and value plus 32 bytes; 16 KiB by default. */
+        public ConnectOptions headerListBytes(long bytes) { write(p -> Native.optionsLimit(p, 2, bytes)); return this; }
+        /** Request bytes one call queues for the connection before it waits for the node to read; 1 MiB by default. */
+        public ConnectOptions sendBufferBytes(long bytes) { write(p -> Native.optionsLimit(p, 3, bytes)); return this; }
+        /** Calls reset for the node's protocol errors before the connection is ended; 1,024 by default. */
+        public ConnectOptions maxErrorResetStreams(long streams) { write(p -> Native.optionsLimit(p, 4, streams)); return this; }
+        /** Cancelled calls remembered at once, so that frames the node sent for them are ignored; 50 by default. */
+        public ConnectOptions rememberedResetStreams(long streams) { write(p -> Native.optionsLimit(p, 5, streams)); return this; }
+        /** Seconds each cancelled call is remembered; 1 by default. */
+        public ConnectOptions resetStreamDuration(double seconds) { write(p -> Native.optionsTimeout(p, 7, seconds)); return this; }
+        /** Seconds a connection attempt to an address of one family runs before an address of the other family is tried too; 0.3 by default, 0.01 through 2 (RFC 8305). */
+        public ConnectOptions connectionAttemptDelay(double seconds) { write(p -> Native.optionsTimeout(p, 8, seconds)); return this; }
     }
     public static final class Fields extends Handle {
         public Fields() { super(Native.fieldsNew()); }
@@ -707,6 +838,14 @@ public final class Nervix {
         public Schema schema() { return read(p -> { long handle = Native.outcomeSchema(p); return handle == 0 ? null : new Schema(handle); }); }
         public Backup backup() { return read(p -> (Backup) Native.outcomeBackup(p)); }
         public Restore restore() { return read(p -> (Restore) Native.outcomeRestore(p)); }
+        /** What the nodes discarded for the entities this command dropped, or null when it dropped none. */
+        public DropReport dropReport() {
+            return read(p -> { Object[] fields = Native.outcomeDropReport(p); return fields == null ? null : new DropReport(fields); });
+        }
+        /** How the stop this command requested ended and what it cut, or null for another command. */
+        public StopReport stopReport() {
+            return read(p -> { Object[] fields = Native.outcomeStopReport(p); return fields == null ? null : new StopReport(fields); });
+        }
         public EntityLabelsInspection entityLabels() {
             return read(p -> { long handle = Native.outcomeEntityLabels(p); return handle == 0 ? null : new EntityLabelsInspection(handle); });
         }

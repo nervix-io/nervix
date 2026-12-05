@@ -15,6 +15,20 @@ use crate::{Arbitrary, Domain, route::RouteShape};
 const ITEMS: usize = 3;
 
 impl Arbitrary<'_> {
+    /// An emitter's retry policy: the shared pacing, and a `GIVE UP AFTER` limit or none.
+    pub fn emitter_retry_policy(&mut self) -> EmitterRetryPolicy {
+        let pacing = self.retry_policy();
+        let give_up_after = if self.entropy.flag() {
+            Some(self.duration())
+        } else {
+            None
+        };
+        EmitterRetryPolicy {
+            pacing,
+            give_up_after,
+        }
+    }
+
     /// A case-preserving catalog namespace, including multiple levels and the length boundary.
     pub fn iceberg_namespace(&mut self) -> IcebergNamespace {
         let text = self.entropy.pick([
@@ -70,7 +84,8 @@ impl Arbitrary<'_> {
             connector: Box::new(connector),
             batch,
             flush_policy: self.flush_policy(),
-            error_policies: self.error_policies(),
+            error_arms: self.error_arms(),
+            general_error_policy: self.general_error_policy(),
             mode: self.ack_mode(),
             construction: self.route_construction(construction_shape),
             materialized_state: self.materialized_state(),
@@ -185,7 +200,9 @@ impl Arbitrary<'_> {
         EmitterBody::Values
     }
 
-    pub(crate) fn batch_policy(&mut self) -> EmitterBatchPolicy {
+    /// An emitter's `BATCH` policy: a message limit biased to its bounds and a size limit in any
+    /// unit.
+    pub fn batch_policy(&mut self) -> EmitterBatchPolicy {
         let messages = self
             .entropy
             .boundary_biased(1..=u64::from(BatchMessageLimit::MAX));
@@ -487,11 +504,11 @@ impl Arbitrary<'_> {
     }
 
     /// At least `minimum` columns written from expressions, in written order.
-    fn value_mappings(&mut self, minimum: usize) -> Vec<ClickHouseValueMapping> {
+    fn value_mappings(&mut self, minimum: usize) -> Vec<EmitterValueMapping> {
         let count = self.bounded_count(minimum);
         let mut mappings = Vec::with_capacity(count);
         for _ in 0..count {
-            mappings.push(ClickHouseValueMapping {
+            mappings.push(EmitterValueMapping {
                 column: self.string(),
                 expression: self.expression(),
             });
@@ -501,11 +518,11 @@ impl Arbitrary<'_> {
 
     /// OpenTelemetry resource attributes, whose values are constant for the whole stream and so
     /// are written as literals.
-    fn literal_mappings(&mut self) -> Vec<ClickHouseValueMapping> {
+    fn literal_mappings(&mut self) -> Vec<EmitterValueMapping> {
         let count = self.entropy.count(ITEMS);
         let mut mappings = Vec::with_capacity(count);
         for _ in 0..count {
-            mappings.push(ClickHouseValueMapping {
+            mappings.push(EmitterValueMapping {
                 column: self.string(),
                 expression: Expression::Literal(self.literal()),
             });
@@ -525,10 +542,7 @@ impl Arbitrary<'_> {
     /// A MongoDB conflict action. MongoDB identifies a conflicting document by fields the emitter
     /// writes, so a target names only columns the VALUES map declares, and an update leaves at
     /// least one mapped column outside the target to write.
-    fn mongodb_conflict_action(
-        &mut self,
-        values: &[ClickHouseValueMapping],
-    ) -> MongoDbConflictAction {
+    fn mongodb_conflict_action(&mut self, values: &[EmitterValueMapping]) -> MongoDbConflictAction {
         let mut seen = BTreeSet::new();
         let mut columns = Vec::new();
         for mapping in values {
@@ -577,7 +591,7 @@ impl Arbitrary<'_> {
     /// The vocabulary holds any target.
     fn postgres_conflict_action(
         &mut self,
-        values: &[ClickHouseValueMapping],
+        values: &[EmitterValueMapping],
     ) -> PostgresConflictAction {
         match self.entropy.byte() % 3 {
             0 => PostgresConflictAction::None,
@@ -639,26 +653,26 @@ macro_rules! publication_generators {
     };
 }
 publication_generators! {
-    client_consumer_publication(arbitrary) -> ClientConsumerPublishingMode = [ClientConsumerPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    http_request_publication(arbitrary) -> HttpRequestPublishingMode = [HttpRequestPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    kafka_topic_publication(arbitrary) -> KafkaTopicPublishingMode = [KafkaTopicPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }, KafkaTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    pulsar_topic_publication(arbitrary) -> PulsarTopicPublishingMode = [PulsarTopicPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }, PulsarTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    rabbitmq_queue_publication(arbitrary) -> RabbitMqQueuePublishingMode = [RabbitMqQueuePublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }, RabbitMqQueuePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    rabbitmq_exchange_publication(arbitrary) -> RabbitMqExchangePublishingMode = [RabbitMqExchangePublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }, RabbitMqExchangePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    redis_pubsub_publication(arbitrary) -> RedisPubSubPublishingMode = [RedisPubSubPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }];
-    mqtt_topic_publication(arbitrary) -> MqttTopicPublishingMode = [MqttTopicPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }, MqttTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    nats_subject_publication(arbitrary) -> NatsSubjectPublishingMode = [NatsSubjectPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }];
-    nats_stream_publication(arbitrary) -> NatsStreamPublishingMode = [NatsStreamPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.retry_policy() }];
-    zeromq_push_publication(arbitrary) -> ZeroMqPushPublishingMode = [ZeroMqPushPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }];
-    sqs_queue_publication(arbitrary) -> SqsQueuePublishingMode = [SqsQueuePublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    sentry_event_publication(arbitrary) -> SentryEventPublishingMode = [SentryEventPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    syslog_collector_publication(arbitrary) -> SyslogCollectorPublishingMode = [SyslogCollectorPublishingMode::NoAck { retry_policy: arbitrary.retry_policy() }];
-    otel_logs_publication(arbitrary) -> OtelLogsPublishingMode = [OtelLogsPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    otel_traces_publication(arbitrary) -> OtelTracesPublishingMode = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    postgres_table_publication(arbitrary) -> PostgresTablePublishingMode = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    mysql_table_publication(arbitrary) -> MySqlTablePublishingMode = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
-    iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.retry_policy() }];
+    client_consumer_publication(arbitrary) -> ClientConsumerPublishingMode = [ClientConsumerPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    http_request_publication(arbitrary) -> HttpRequestPublishingMode = [HttpRequestPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    kafka_topic_publication(arbitrary) -> KafkaTopicPublishingMode = [KafkaTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, KafkaTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    pulsar_topic_publication(arbitrary) -> PulsarTopicPublishingMode = [PulsarTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, PulsarTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    rabbitmq_queue_publication(arbitrary) -> RabbitMqQueuePublishingMode = [RabbitMqQueuePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqQueuePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    rabbitmq_exchange_publication(arbitrary) -> RabbitMqExchangePublishingMode = [RabbitMqExchangePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqExchangePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    redis_pubsub_publication(arbitrary) -> RedisPubSubPublishingMode = [RedisPubSubPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    mqtt_topic_publication(arbitrary) -> MqttTopicPublishingMode = [MqttTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, MqttTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    nats_subject_publication(arbitrary) -> NatsSubjectPublishingMode = [NatsSubjectPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    nats_stream_publication(arbitrary) -> NatsStreamPublishingMode = [NatsStreamPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    zeromq_push_publication(arbitrary) -> ZeroMqPushPublishingMode = [ZeroMqPushPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    sqs_queue_publication(arbitrary) -> SqsQueuePublishingMode = [SqsQueuePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    sentry_event_publication(arbitrary) -> SentryEventPublishingMode = [SentryEventPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    syslog_collector_publication(arbitrary) -> SyslogCollectorPublishingMode = [SyslogCollectorPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_logs_publication(arbitrary) -> OtelLogsPublishingMode = [OtelLogsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_traces_publication(arbitrary) -> OtelTracesPublishingMode = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    postgres_table_publication(arbitrary) -> PostgresTablePublishingMode = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    mysql_table_publication(arbitrary) -> MySqlTablePublishingMode = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
 }

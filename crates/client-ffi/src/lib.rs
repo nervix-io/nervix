@@ -28,6 +28,7 @@ mod batch;
 mod batch_builder;
 mod cancel;
 mod clock_event;
+mod command_reports;
 mod connect_options;
 mod consumer;
 mod delivery;
@@ -64,8 +65,9 @@ pub use clock_event::{
 };
 pub use connect_options::{
     ConnectionOptions, nx_connect_options_add_seed, nx_connect_options_basic_auth,
-    nx_connect_options_ca_certificate, nx_connect_options_free, nx_connect_options_new,
-    nx_connect_options_timeout, nx_connect_options_tls_requirement, nx_connect_options_window,
+    nx_connect_options_ca_certificate, nx_connect_options_free, nx_connect_options_limit,
+    nx_connect_options_new, nx_connect_options_timeout, nx_connect_options_tls_requirement,
+    nx_connect_options_window,
 };
 pub use consumer::{
     nx_consumer_close, nx_consumer_contract, nx_consumer_free, nx_consumer_generation,
@@ -141,10 +143,14 @@ pub use suggestions::{
 #[cfg(test)]
 mod tests;
 
+pub use command_reports::*;
 pub use entity_labels::*;
 pub use inspection::{
     nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
     nx_inspection_schema, nx_outcome_inspection,
 };
-pub use nervix_client_host::{EntityLabelViewKind, EntityLabelsInspection, Inspection};
+pub use nervix_client_host::{
+    DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
+    StopCutKind, StopCutReason, StopEnding, StopReport,
+};
 pub use node_inspection::*;

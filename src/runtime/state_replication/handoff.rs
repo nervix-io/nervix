@@ -192,14 +192,16 @@ impl ActivatedRuntimeStateHandoff {
 
 impl Runtime {
     /// Reconciles destination preparations against one applied schedule under the current leader
-    /// process. An exact committed transition always wins. An uncommitted preparation remains only
-    /// while the same coordinator process and both participant processes are still present and its
-    /// exact gate is held.
+    /// process. An exact committed transition always wins. An uncommitted preparation remains while
+    /// its move can still be committed: the leader process that prepared it still reconciles, and
+    /// the domain's committed Models and the moved unit are still the base it was planned against,
+    /// with that unit still on its source. A participant's restart and the end of the hold do not end it,
+    /// because neither stops that leader from committing the move, and the coordinator discards
+    /// the preparations of a move it does not commit itself.
     pub(crate) fn reconcile_prepared_ownership_handoffs(
         &self,
         authority: &CoordinationIdentity,
         revision_plan: &PlannedClusterRevision,
-        node_incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> OwnershipHandoffResult<usize> {
         let preparations = self
             .inner
@@ -209,21 +211,20 @@ impl Runtime {
             .collect::<Vec<_>>();
         let mut discarded = 0_usize;
         for (entity, prepared) in preparations {
-            let committed_or_active =
+            let committed_or_pending =
                 if let Some(change) = revision_plan.domains.get(&entity.entity.domain) {
-                    let schedule_fingerprint = change.revision.ownership_handoff_fingerprint;
+                    let moved = NodeUnitRef::new(entity.entity.node.clone(), entity.unit);
+                    let committed_target = change.revision.ownership_target(&moved);
                     let scheduled = change.revision.nodes.get(&entity.entity.node);
                     let committed = scheduled.is_some_and(|scheduled| {
-                        prepared.belongs_to_committed_transition(scheduled, schedule_fingerprint)
+                        prepared.belongs_to_committed_transition(scheduled, committed_target)
                     });
                     if committed {
                         true
                     } else {
-                        let source_incarnation = node_incarnations.get(&prepared.source);
-                        let destination_incarnation = node_incarnations.get(&prepared.destination);
-                        let participants_match = source_incarnation
-                            == Some(&prepared.source_incarnation)
-                            && destination_incarnation == Some(&prepared.destination_incarnation);
+                        let same_leader = prepared.coordination.same_process_as(authority);
+                        let base_is_committed = prepared.base_schedule_fingerprint
+                            == change.revision.ownership_base(&moved);
                         let source_still_owns_entity = if let Some(node) = scheduled
                             && let Some(unit) = node.units.get(&entity.unit)
                         {
@@ -238,21 +239,12 @@ impl Runtime {
                                     })
                             })
                         };
-                        prepared.coordination.same_process_as(authority)
-                            && participants_match
-                            && prepared.base_schedule_fingerprint == schedule_fingerprint
-                            && source_still_owns_entity
-                            && self.entity_gate_operation_owns_unit(
-                                &prepared.coordination,
-                                &entity.entity.domain,
-                                &NodeUnitRef::new(entity.entity.node.clone(), entity.unit),
-                                EntityGatePurpose::OwnershipHandoff,
-                            )
+                        same_leader && base_is_committed && source_still_owns_entity
                     }
                 } else {
                     false
                 };
-            if committed_or_active {
+            if committed_or_pending {
                 continue;
             }
             self.discard_prepared_ownership_handoff_state(

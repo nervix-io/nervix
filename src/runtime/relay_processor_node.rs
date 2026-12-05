@@ -1,4 +1,4 @@
-//! Execution of one processor in a concrete branch and execution unit.
+//! Execution of one processor in a branch and execution unit.
 //!
 //! Layer: data plane.
 //! - **Owns.** Applying a prepared processor program to branch-local input and output.
@@ -6,6 +6,7 @@
 //! - **Must not know.** Plexus parsing, semantic Models or cluster scheduling policy.
 
 use error_stack::{Report, ResultExt as _};
+use nervix_models::DiscardedWorkKind;
 
 use super::*;
 
@@ -37,8 +38,12 @@ pub(super) enum RelayProcessorError {
     KeyInput { projection: KeyProjectionKind },
     #[error("failed to evaluate the {} expressions", .projection.clause())]
     EvaluateKey { projection: KeyProjectionKind },
+    #[error("failed to address the rows whose {} key failed", .projection.clause())]
+    KeyFailureRows { projection: KeyProjectionKind },
     #[error("failed to build the deduplicated output batch")]
     DeduplicatedBatch,
+    #[error("failed to build the batch of the rows the reorderer holds")]
+    HeldBatch,
     #[error("failed to decode the input batch into messages")]
     DecodeInput,
     #[error("{buffers} output buffers do not match {routes} output routes")]
@@ -48,6 +53,83 @@ pub(super) enum RelayProcessorError {
 struct ProcessorInputExpressionContext<'a> {
     materialized_state: &'a HashMap<String, RuntimeValue>,
     execution_now: Timestamp,
+}
+
+/// A row of a batch whose key part could not be computed, and the error it raised.
+struct FailedKeyRow {
+    row: usize,
+    error: RaisedMessageError,
+}
+
+/// The deduplicator or reorderer whose key failed for some rows of a batch, as it names itself on
+/// their errors, and the relay state the key read.
+struct KeyFailureContext<'a> {
+    node_kind: ModelKind,
+    processor: &'a ModelName,
+    general_error_policy: &'a GeneralErrorPolicy,
+    projection: KeyProjectionKind,
+    materialized_state: &'a HashMap<String, RuntimeValue>,
+    execution_now: Timestamp,
+}
+
+/// Refuses every row of `batch` whose key could not be computed, with the error it raised, before
+/// the rest of the batch goes on. Each such row leaves the batch with its acknowledgements and is
+/// offered to no arm, as a failing `FILTER WHERE` is: it is reported as `LOG` reports it, counted,
+/// and not acknowledged. Its message carries the row as `input` and the relay state the key read.
+///
+/// Returns whether the rest of the batch goes on. A row that cannot be addressed fails the whole
+/// batch through the node's general error policy, before any acknowledgement left it.
+async fn refuse_failed_keys(
+    branch: &BranchRuntime,
+    context: KeyFailureContext<'_>,
+    batch: &mut RelayRecordBatch,
+    failed: Vec<FailedKeyRow>,
+) -> bool {
+    if failed.is_empty() {
+        return true;
+    }
+    let mut rows = Vec::with_capacity(failed.len());
+    for failure in &failed {
+        rows.push(failure.row);
+    }
+    let messages = match batch.take_messages(&rows) {
+        Ok(messages) => messages,
+        Err(error) => {
+            branch.runtime.handle_internal_processor_error_for_acks(
+                &branch.domain,
+                context.node_kind,
+                context.processor,
+                context.general_error_policy,
+                batch.acks.iter(),
+                &error.change_context(RelayProcessorError::KeyFailureRows {
+                    projection: context.projection,
+                }),
+            );
+            return false;
+        }
+    };
+    let materialized_state = relay_state_snapshot_from_side_inputs(context.materialized_state);
+    let mut errors = Vec::with_capacity(messages.len());
+    for (failure, message) in failed.into_iter().zip(messages) {
+        errors.push(planned_message_error(
+            message,
+            failure.error,
+            None,
+            materialized_state.clone(),
+            context.execution_now,
+        ));
+    }
+    branch
+        .runtime
+        .handle_planned_message_errors(
+            branch.routing_snapshot.as_deref(),
+            &branch.domain,
+            NodeRef::new(context.node_kind, context.processor.clone()),
+            None,
+            errors,
+        )
+        .await;
+    true
 }
 
 impl RelayProcessorNode {
@@ -157,7 +239,7 @@ impl RelayProcessorNode {
         self.compiled_from_where = template.compiled_from_where;
         self.filter_where = template.filter_where;
         self.compiled_filter_where = template.compiled_filter_where;
-        self.error_policies = template.error_policies;
+        self.general_error_policy = template.general_error_policy;
         Ok(())
     }
 
@@ -211,7 +293,7 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     acks.iter(),
                     &error.change_context(RelayProcessorError::ConcatenateInput {
                         relay: incoming_relay.clone(),
@@ -264,7 +346,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             [&acks],
                             &error.change_context(RelayProcessorError::InspectCollectedInput {
                                 relay: relay.clone(),
@@ -316,6 +398,76 @@ impl RelayProcessorNode {
                     ack.no_ack(reason.to_string());
                 }
             }
+        }
+    }
+
+    /// Releases as done every message this branch's processor holds, as the drop that destroys
+    /// the processor does, and counts what it released by kind: collected input and output
+    /// waiting in a route's buffer, `REQUIRED WAIT` messages, rows resting in a window, rows a
+    /// reorderer holds, records a correlator holds and messages a WASM guest holds.
+    pub(super) fn release_held_work_as_done(
+        &mut self,
+        released: &mut entity_drop::DiscardedWorkCounts,
+    ) {
+        for collector in self.input_collectors.values_mut() {
+            for batch in collector.take_pending() {
+                released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
+            }
+        }
+        for pending in std::mem::take(&mut self.pending_materialized) {
+            let ParkedMaterializedBatch {
+                batch,
+                required_wait,
+                ..
+            } = pending.into_parked();
+            // A parked share becomes active again before it is acknowledged.
+            drop(required_wait);
+            released.release_batch(DiscardedWorkKind::WaitingMessages, batch);
+        }
+        for route in &mut self.operation.output_routes_mut().routes {
+            route.clear_flush_timer();
+            for batch in std::mem::take(&mut route.pending) {
+                released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
+            }
+        }
+        match &mut self.operation {
+            RelayProcessorOperationNode::WindowProcessor { state, .. } => {
+                let rows = state.release_retained_as_done();
+                released.add(DiscardedWorkKind::WindowRows, rows);
+            }
+            RelayProcessorOperationNode::Reorderer { output_buffers, .. } => {
+                for buffer in output_buffers.iter_mut() {
+                    for acks in buffer.acks() {
+                        acks.ack_success();
+                    }
+                    released.add(DiscardedWorkKind::HeldRows, buffer.held_rows());
+                    buffer.clear();
+                }
+            }
+            RelayProcessorOperationNode::Correlator { state, .. } => {
+                for pending in std::mem::take(&mut state.pending_left) {
+                    pending.message.acks.ack_success();
+                    released.add(DiscardedWorkKind::WaitingRecords, 1);
+                }
+                for pending in std::mem::take(&mut state.pending_right) {
+                    pending.message.acks.ack_success();
+                    released.add(DiscardedWorkKind::WaitingRecords, 1);
+                }
+            }
+            RelayProcessorOperationNode::WasmProcessor {
+                ack_map, pending, ..
+            } => {
+                for (_, held) in ack_map.drain() {
+                    held.acks.ack_success();
+                    released.add(DiscardedWorkKind::UnprocessedMessages, 1);
+                }
+                for batch in std::mem::take(pending) {
+                    released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
+                }
+            }
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. } => {}
         }
     }
 
@@ -388,7 +540,7 @@ impl RelayProcessorNode {
                 &branch.domain,
                 self.kind,
                 &self.processor,
-                &self.error_policies,
+                &self.general_error_policy,
                 batch.acks.iter(),
                 &Report::new(RelayProcessorError::MissingInputFilter { filter: kind }),
             );
@@ -415,7 +567,7 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     failure.acks.iter(),
                     &failure.error,
                 );
@@ -427,9 +579,8 @@ impl RelayProcessorNode {
             .handle_planned_message_errors(
                 branch.routing_snapshot.as_deref(),
                 &branch.domain,
-                self.kind,
-                &self.processor,
-                &self.error_policies,
+                NodeRef::new(self.kind, self.processor.clone()),
+                None,
                 plan.message_errors,
             )
             .await;
@@ -489,7 +640,7 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.error_policies,
+                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -505,7 +656,7 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.error_policies,
+                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error.change_context(RelayProcessorError::ExecutionTime),
                     );
@@ -558,7 +709,7 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.error_policies,
+                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -592,7 +743,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Deduplicator,
@@ -621,7 +772,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -652,7 +803,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -662,36 +813,67 @@ impl RelayProcessorNode {
                         }
                     };
 
-                    let mut dedup_keys = Vec::new();
-                    let mut forwarded_rows = Vec::new();
-                    for (row, acks) in batch.acks.iter().enumerate() {
+                    let mut batch = batch;
+                    let row_count = batch.acks.len();
+                    let mut keys = Vec::with_capacity(row_count);
+                    let mut failed = Vec::new();
+                    for row in 0..row_count {
                         trace!(
                             processor = self.processor.as_str(),
                             operator = "deduplicator",
-                            "branched relay operator received message"
+                            "parametrized relay operator received message"
                         );
+                        match row_key(
+                            &key_result.batch,
+                            key_program.key_column_offset,
+                            key_program.key_count,
+                            row,
+                        ) {
+                            RowKey::Parts(parts) => {
+                                keys.push(AdmittedKey::Computed(DeduplicatorKey::new(parts)));
+                            }
+                            RowKey::Failed(side_error) => {
+                                keys.push(AdmittedKey::Failed);
+                                failed.push(FailedKeyRow {
+                                    row,
+                                    error: key_program.part_errors.raise(side_error, execution_now),
+                                });
+                            }
+                        }
+                    }
+                    let refused = refuse_failed_keys(
+                        branch,
+                        KeyFailureContext {
+                            node_kind: self.kind,
+                            processor: &self.processor,
+                            general_error_policy: &self.general_error_policy,
+                            projection: KeyProjectionKind::Deduplicator,
+                            materialized_state: &materialized_values,
+                            execution_now,
+                        },
+                        &mut batch,
+                        failed,
+                    )
+                    .await;
+                    if !refused {
+                        return;
+                    }
 
-                        let dedup_key = DeduplicatorKey::new(
-                            (0..key_program.key_count)
-                                .map(|index| {
-                                    reorder_key_part(
-                                        key_result
-                                            .batch
-                                            .column(key_program.key_column_offset + index),
-                                        row,
-                                    )
-                                })
-                                .collect(),
-                        );
-                        if keyspace.reserve_new_key(dedup_key.clone(), execution_now, *max_time) {
-                            dedup_keys.push(dedup_key);
-                            forwarded_rows.push(row);
-                        } else {
-                            debug!(
-                                deduplicator = self.processor.as_str(),
-                                "branched deduplicator dropped duplicate message"
-                            );
-                            acks.ack_success();
+                    let admission = keyspace.admit(keys, execution_now, *max_time);
+                    let mut forwarded_rows = Vec::new();
+                    for (row, (admitted, acks)) in
+                        admission.rows.iter().zip(batch.acks.iter()).enumerate()
+                    {
+                        match admitted {
+                            RowAdmission::Forward => forwarded_rows.push(row),
+                            RowAdmission::Repeat => {
+                                debug!(
+                                    deduplicator = self.processor.as_str(),
+                                    "parametrized deduplicator dropped duplicate message"
+                                );
+                                acks.ack_success();
+                            }
+                            RowAdmission::Failed => {}
                         }
                     }
 
@@ -706,7 +888,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 failure.preserved.iter(),
                                 &failure
                                     .error
@@ -722,7 +904,7 @@ impl RelayProcessorNode {
                             node_kind: self.kind,
                             entity_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                             materialized_state: ProcessorMaterializedState::Admitted(
                                 &materialized_values,
                             ),
@@ -733,7 +915,7 @@ impl RelayProcessorNode {
                     )
                     .await
                     else {
-                        keyspace.remove_reserved_keys(&dedup_keys);
+                        keyspace.remove_reserved_keys(&admission.reserved);
                         return;
                     };
 
@@ -762,7 +944,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -804,7 +986,6 @@ impl RelayProcessorNode {
                                             node: &self.processor,
                                             execution_now,
                                         },
-                                        &self.error_policies,
                                         message,
                                         MessageErrorFailure::new(
                                             None,
@@ -839,7 +1020,6 @@ impl RelayProcessorNode {
                                     node: &self.processor,
                                     execution_now,
                                 },
-                                &self.error_policies,
                                 message,
                                 MessageErrorFailure::new(
                                     None,
@@ -888,7 +1068,6 @@ impl RelayProcessorNode {
                                             node: &self.processor,
                                             execution_now,
                                         },
-                                        &self.error_policies,
                                         admission.message,
                                         // The row is fine, but the window's retention bound
                                         // cannot hold it.
@@ -918,7 +1097,7 @@ impl RelayProcessorNode {
                             WindowFlushContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                error_policies: &self.error_policies,
+                                general_error_policy: &self.general_error_policy,
                                 branch,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
@@ -954,7 +1133,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Reorderer,
@@ -983,7 +1162,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1017,7 +1196,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1031,7 +1210,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::OutputBufferCount {
                                 buffers: output_buffers.len(),
@@ -1040,17 +1219,27 @@ impl RelayProcessorNode {
                         );
                         return;
                     }
+                    let mut batch = batch;
                     let row_count = batch.batch.batch().num_rows();
                     let mut row_ordering = Vec::with_capacity(row_count);
+                    let mut held_rows = Vec::with_capacity(row_count);
+                    let mut failed = Vec::new();
                     for row in 0..row_count {
-                        let key = (0..program.key_count)
-                            .map(|index| {
-                                reorder_key_part(
-                                    key_result.batch.column(program.key_column_offset + index),
+                        let key = match row_key(
+                            &key_result.batch,
+                            program.key_column_offset,
+                            program.key_count,
+                            row,
+                        ) {
+                            RowKey::Parts(parts) => parts,
+                            RowKey::Failed(side_error) => {
+                                failed.push(FailedKeyRow {
                                     row,
-                                )
-                            })
-                            .collect::<Vec<_>>();
+                                    error: program.part_errors.raise(side_error, execution_now),
+                                });
+                                continue;
+                            }
+                        };
                         let sequence = *arrival_sequence;
                         *arrival_sequence = arrival_sequence
                             .checked_add(1)
@@ -1059,6 +1248,42 @@ impl RelayProcessorNode {
                             key,
                             arrival_sequence: sequence,
                         });
+                        held_rows.push(row);
+                    }
+                    if !failed.is_empty() {
+                        let refused = refuse_failed_keys(
+                            branch,
+                            KeyFailureContext {
+                                node_kind: self.kind,
+                                processor: &self.processor,
+                                general_error_policy: &self.general_error_policy,
+                                projection: KeyProjectionKind::Reorderer,
+                                materialized_state: &materialized_values,
+                                execution_now,
+                            },
+                            &mut batch,
+                            failed,
+                        )
+                        .await;
+                        if !refused || held_rows.is_empty() {
+                            return;
+                        }
+                        // The rows the reorderer holds are the batch without the refused ones, in
+                        // the order of their keys above.
+                        batch = match batch.take(&held_rows) {
+                            Ok(held) => held,
+                            Err(failure) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    &self.general_error_policy,
+                                    failure.preserved.iter(),
+                                    &failure.error.change_context(RelayProcessorError::HeldBatch),
+                                );
+                                return;
+                            }
+                        };
                     }
                     let row_ordering = Arc::new(row_ordering);
                     let domain_clock = branch.domain_clock.clone();
@@ -1069,7 +1294,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RouteOutputError::BufferClock),
                             );
@@ -1094,7 +1319,7 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.error_policies,
+                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &Report::new(RouteOutputError::MissingFlushPolicy {
                                         relay: output.relay.clone(),
@@ -1107,7 +1332,7 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.error_policies,
+                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::StartFlushDeadline {
                                         relay: output.relay.clone(),
@@ -1124,7 +1349,7 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                error_policies: &self.error_policies,
+                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now,
@@ -1156,7 +1381,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::UnexpectedRelay {
                                 relay: incoming_relay.clone(),
@@ -1169,7 +1394,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::MissingMatchProgram),
                         );
@@ -1184,7 +1409,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -1229,14 +1454,15 @@ impl RelayProcessorNode {
                             Ok(Some(pair)) => correlations.push(pair),
                             Ok(None) => {}
                             Err(failure) => {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    &self.error_policies,
-                                    failure.acks.iter(),
-                                    &failure.error,
-                                );
+                                failure
+                                    .report(CorrelatorComparisonContext {
+                                        branch: &*branch,
+                                        node_kind: self.kind,
+                                        processor: &self.processor,
+                                        general_error_policy: &self.general_error_policy,
+                                        execution_now,
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -1251,7 +1477,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1272,7 +1498,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1290,7 +1516,7 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.error_policies,
+                                &self.general_error_policy,
                                 correlations.iter().flat_map(|(left, right)| {
                                     [&left.message.acks, &right.message.acks]
                                 }),
@@ -1299,13 +1525,12 @@ impl RelayProcessorNode {
                             return;
                         }
                     };
+                    // A pair's acknowledgement is the two records' own shares, which its routes
+                    // resolve: nothing else holds them once the pair is made.
                     let mut pair_acks = correlations
-                        .iter()
+                        .into_iter()
                         .map(|(left, right)| {
-                            AckSet::merged([
-                                left.message.acks.attached(),
-                                right.message.acks.attached(),
-                            ])
+                            AckSet::merged([left.message.acks, right.message.acks])
                         })
                         .collect::<Vec<_>>();
                     for (output_index, output_program) in output_programs.into_iter().enumerate() {
@@ -1339,17 +1564,13 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.error_policies,
+                                    &self.general_error_policy,
                                     failure.acks.iter(),
                                     &failure.error,
                                 );
                                 continue;
                             }
                         };
-                        let policy = output_routes.routes[output_index]
-                            .message_error_policy
-                            .clone();
-                        let output_relay = output_routes.routes[output_index].relay.clone();
                         let mut messages = Vec::new();
                         for outcome in outcomes {
                             nervix_primitives::task::consume_budget().await;
@@ -1364,8 +1585,7 @@ impl RelayProcessorNode {
                                             domain: &branch.domain,
                                             node_kind: self.kind,
                                             node: &self.processor,
-                                            source_route: Some(&output_relay),
-                                            policy: &policy,
+                                            arms: Some(ErrorArmsSite::Route(output_index)),
                                             message: error.message,
                                             error: error.error,
                                             partial_output: error.partial_output,
@@ -1385,7 +1605,7 @@ impl RelayProcessorNode {
                                         branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        error_policies: &self.error_policies,
+                                        general_error_policy: &self.general_error_policy,
                                         output_routes,
                                     },
                                     output_index,
@@ -1402,7 +1622,7 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             materialized_values: &materialized_values,
                             execution_now,
@@ -1423,7 +1643,7 @@ impl RelayProcessorNode {
                     inferencer_admission::InferencerAdmission {
                         branch,
                         processor: &self.processor,
-                        error_policies: &self.error_policies,
+                        general_error_policy: &self.general_error_policy,
                         output_routes,
                         resource,
                         resource_version: *resource_version,
@@ -1458,7 +1678,7 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                             input_relays: &self.input_relays,
                             output_routes,
                             resource,
@@ -1496,7 +1716,7 @@ impl RelayProcessorNode {
                     node_kind: self.kind,
                     entity_kind: self.kind,
                     processor: &self.processor,
-                    error_policies: &self.error_policies,
+                    general_error_policy: &self.general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         &self.materialized_state,
                     ),
@@ -1525,7 +1745,7 @@ impl RelayProcessorNode {
                         WindowFlushContext {
                             node_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                             branch,
                             output_routes,
                             materialized_state: &self.materialized_state,
@@ -1577,7 +1797,7 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.error_policies,
+                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::InspectFlushDeadline {
                                         relay: output_routes.routes[output_index].relay.clone(),
@@ -1597,7 +1817,7 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                error_policies: &self.error_policies,
+                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now: now,
@@ -1649,7 +1869,7 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                error_policies: &self.error_policies,
+                                general_error_policy: &self.general_error_policy,
                                 execution_now: now,
                             },
                             &action,
@@ -1734,7 +1954,7 @@ impl RelayProcessorNode {
                                         branch: &mut *branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        error_policies: &self.error_policies,
+                                        general_error_policy: &self.general_error_policy,
                                         output_routes: &mut *output_routes,
                                         input_schema: &schemas.input,
                                         output_schemas: &schemas.outputs,
@@ -1759,7 +1979,7 @@ impl RelayProcessorNode {
                                         &branch.domain,
                                         self.kind,
                                         &self.processor,
-                                        &self.error_policies,
+                                        &self.general_error_policy,
                                         holds.acks(),
                                         &error,
                                     );
@@ -1771,7 +1991,7 @@ impl RelayProcessorNode {
                                     domain: &branch.domain,
                                     node_kind: self.kind,
                                     processor: &self.processor,
-                                    error_policies: &self.error_policies,
+                                    general_error_policy: &self.general_error_policy,
                                 };
                                 reporting.fail_callback(error, instance, ack_map, &mut holds);
                             }
@@ -1781,7 +2001,7 @@ impl RelayProcessorNode {
                             domain: &branch.domain,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                         };
                         reporting
                             .complete_callback(
@@ -1807,7 +2027,7 @@ impl RelayProcessorNode {
         Box::pin(async move {
             let node_kind = self.kind;
             let processor = &self.processor;
-            let error_policies = &self.error_policies;
+            let general_error_policy = &self.general_error_policy;
             let materialized_state = &self.materialized_state;
             flush_all_processor_outputs(
                 ProcessorOutputDispatchContext {
@@ -1815,7 +2035,7 @@ impl RelayProcessorNode {
                     node_kind,
                     entity_kind: node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         materialized_state,
                     ),
@@ -1902,7 +2122,7 @@ impl RelayProcessorNode {
                             branch: &mut *branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            error_policies: &self.error_policies,
+                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             input_schema: &schemas.input,
                             output_schemas: &schemas.outputs,
@@ -1927,7 +2147,7 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.error_policies,
+                            &self.general_error_policy,
                             holds.acks(),
                             &error,
                         );
@@ -1939,7 +2159,7 @@ impl RelayProcessorNode {
                         domain: &branch.domain,
                         node_kind: self.kind,
                         processor: &self.processor,
-                        error_policies: &self.error_policies,
+                        general_error_policy: &self.general_error_policy,
                     };
                     reporting.fail_callback(error, instance, ack_map, &mut holds);
                 }
@@ -1949,7 +2169,7 @@ impl RelayProcessorNode {
                 domain: &branch.domain,
                 node_kind: self.kind,
                 processor: &self.processor,
-                error_policies: &self.error_policies,
+                general_error_policy: &self.general_error_policy,
             };
             reporting
                 .complete_callback(
@@ -1990,7 +2210,7 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.error_policies,
+                        &self.general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error,
                     );
@@ -2182,528 +2402,5 @@ impl RelayProcessorNode {
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
-    use std::time::Duration;
-
-    use nervix_models::{
-        CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, ParseAsType,
-    };
-    use nervix_primitives::sync::broadcast;
-
-    use super::*;
-    use crate::{
-        runtime::RuntimeEvent,
-        runtime_ack::{AckOutcome, AckSet},
-        runtime_schema::{RuntimeValue, test_runtime_row},
-    };
-
-    /// A branch of the test domain whose one processor, `node`, reads relay `incoming` as a test
-    /// shapes it, with the runtime's events subscribed before the branch runs anything.
-    struct OneProcessorBranch {
-        runtime: Runtime,
-        domain: DomainName,
-        branch: BranchRuntime,
-        events: broadcast::Receiver<RuntimeEvent>,
-    }
-
-    impl OneProcessorBranch {
-        async fn new(shape: impl FnOnce(&mut RelayProcessorTemplate)) -> Self {
-            Self::with_runtime(Runtime::default(), shape).await
-        }
-
-        async fn with_runtime(
-            runtime: Runtime,
-            shape: impl FnOnce(&mut RelayProcessorTemplate),
-        ) -> Self {
-            let domain = domain("default");
-            install_unpaced_test_domain(&runtime, &domain);
-            let node = named::<ModelName>("node");
-            let mut template = junction_branch_template(node.as_str(), "incoming");
-            let processor = template
-                .processors
-                .get_mut(&node)
-                .assured("the fixture declares its one processor");
-            shape(processor);
-            if processor.kind == ModelKind::Deduplicator {
-                publish_state_identity(
-                    &runtime,
-                    &domain,
-                    processor.kind,
-                    processor.processor.clone(),
-                );
-            }
-            let mut branch = template
-                .instantiate(
-                    &runtime,
-                    &domain,
-                    None,
-                    1,
-                    &RetainedStateOpening::OnNodeExecutor,
-                )
-                .await
-                .assured("the branch instantiates on the test domain")
-                .into_inner();
-            branch
-                .refresh_domain_routing()
-                .assured("the test domain publishes its routing");
-            let events = runtime.subscribe_events();
-            Self {
-                runtime,
-                domain,
-                branch,
-                events,
-            }
-        }
-
-        /// Publishes `schemas` as the relay schemas of the test domain's routing.
-        fn route_schemas(&self, schemas: Vec<(&str, Arc<CompiledSchema>)>) {
-            let routing = self
-                .runtime
-                .inner
-                .domain_routings
-                .get(&self.domain)
-                .assured("the test domain publishes its routing")
-                .clone();
-            let relay_schemas = schemas
-                .into_iter()
-                .map(|(relay, schema)| (named::<RelayName>(relay), schema))
-                .collect();
-            routing.store(StdArc::new(DomainRoutingSnapshot {
-                relay_schemas,
-                ..DomainRoutingSnapshot::default()
-            }));
-        }
-
-        /// Stops the generation of the domain clock the branch was bound to.
-        fn stop_clock(&self) {
-            self.runtime
-                .domain_clock_lifecycle(&self.domain)
-                .assured("the test domain installs its clock")
-                .stop(0);
-        }
-
-        async fn hand(&mut self, batch: RelayRecordBatch) {
-            self.branch
-                .execute_processor_input(&named("node"), &named("incoming"), batch)
-                .await;
-        }
-
-        async fn reported(&mut self) -> String {
-            let RuntimeEvent::Error(message) = self
-                .events
-                .recv()
-                .await
-                .assured("the processor reports the failure to the node's observers");
-            message.message
-        }
-    }
-
-    fn value_batch(acks: AckSet) -> RelayRecordBatch {
-        RelayRecordBatch::single(
-            test_schema(&[("value", ParseAsType::I64)]),
-            None,
-            test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
-            acks,
-        )
-        .assured("one test row forms a relay batch")
-    }
-
-    #[nervix_primitives::test]
-    async fn accepted_work_deduplicator_retains_keys_without_reporting_worker_pressure() {
-        let executor = single_worker_executor();
-        let runtime = Runtime::with_environment(
-            RuntimeEnvironment::transient(executor.clone()),
-            RuntimeSettings::default(),
-        )
-        .assured("the test executor is valid");
-        let mut node = OneProcessorBranch::with_runtime(runtime, |processor| {
-            processor.kind = ModelKind::Deduplicator;
-            let keys = vec![expression("input.value")];
-            let program = compile_deduplicator_key_program(
-                &named("node"),
-                &[named("incoming")],
-                &keys,
-                test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
-                None,
-                offloaded_vm_settings(),
-            )
-            .assured("the deduplicator key compiles");
-            processor.operation = RelayProcessorOperationTemplate::Deduplicator {
-                output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-                deduplicate_on: keys,
-                max_time: Duration::from_secs(60),
-                compiled_key_program: Some(program),
-            };
-        })
-        .await;
-        let (acks, completed) = AckSet::root();
-        accepted_work_after_cpu_room(
-            &executor,
-            nervix_execution::CpuClass::Data,
-            node.hand(accepted_large_value_batch(acks)),
-        )
-        .await;
-        assert_no_runtime_events(&mut node.events).await;
-        assert_eq!(
-            nervix_primitives::time::timeout(Duration::from_secs(5), completed.wait())
-                .await
-                .assured("the input finishes after admission"),
-            AckOutcome::Ack
-        );
-        let processor = node
-            .branch
-            .processors
-            .get_mut(&named::<ModelName>("node"))
-            .assured("the branch still owns its processor");
-        let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut processor.operation
-        else {
-            panic!("the fixture installs a deduplicator");
-        };
-        assert!(
-            !keyspace.reserve_new_key(
-                DeduplicatorKey::new(vec![ReorderKeyPart::Int64(1)]),
-                node.branch
-                    .domain_clock
-                    .snapshot()
-                    .assured("the domain is running")
-                    .now(),
-                Duration::from_secs(60)
-            )
-        );
-    }
-
-    fn text_batch(acks: AckSet) -> RelayRecordBatch {
-        RelayRecordBatch::single(
-            test_schema(&[("value", ParseAsType::String)]),
-            None,
-            test_runtime_row([("value".to_string(), RuntimeValue::String("one".to_string()))]),
-            acks,
-        )
-        .assured("one test row forms a relay batch")
-    }
-
-    /// Hands one batch to a branch whose one processor `shape` configures, and returns the runtime
-    /// event the processor reported together with the outcome of the batch's acknowledgements.
-    async fn report_of_one_batch(
-        shape: impl FnOnce(&mut RelayProcessorTemplate),
-    ) -> (String, AckOutcome) {
-        let mut node = OneProcessorBranch::new(shape).await;
-        let (acks, completion) = AckSet::root();
-        node.hand(value_batch(acks)).await;
-        (node.reported().await, completion.wait().await)
-    }
-
-    /// A route that passes its input unchanged to `relay`, without a program or a flush policy.
-    fn pass_through_route(relay: &str) -> RelayProcessorOutputTemplate {
-        RelayProcessorOutputTemplate {
-            output_relay: named(relay),
-            construction: nervix_models::RouteConstruction::default(),
-            flush_policy: None,
-            message_error_policy: MessageErrorPolicy::Log,
-            compiled_program: None,
-        }
-    }
-
-    fn junction_to(relay: &str) -> RelayProcessorOperationTemplate {
-        RelayProcessorOperationTemplate::Junction {
-            output_routes: RelayProcessorOutputsTemplate {
-                routes: vec![pass_through_route(relay)],
-            },
-        }
-    }
-
-    fn correlator(left: &str, right: &str) -> RelayProcessorOperationTemplate {
-        RelayProcessorOperationTemplate::Correlator {
-            output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-            left_relays: vec![named(left)],
-            right_relays: vec![named(right)],
-            correlate_where: expression("left.value = right.value"),
-            match_policy: CorrelatorMatchPolicy::Latest,
-            max_time: Duration::from_secs(60),
-            timeout_policy: CorrelationTimeoutPolicy {
-                left: CorrelationTimeoutAction::Drop,
-                right: CorrelationTimeoutAction::Drop,
-            },
-            compiled_where_program: None,
-            compiled_output_programs: Vec::new(),
-        }
-    }
-
-    #[nervix_primitives::test]
-    async fn an_input_filter_without_its_program_fails_the_batch_as_an_internal_error() {
-        let (message, outcome) = report_of_one_batch(|processor| {
-            processor
-                .from_where
-                .insert(named("incoming"), expression("input.value > 0"));
-        })
-        .await;
-
-        let expected = "junction 'node' internal error in domain 'default': the FROM WHERE \
-                        program is not prepared";
-        assert_eq!(message, expected);
-        assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_reorderer_without_its_by_program_fails_the_batch_as_an_internal_error() {
-        let (message, outcome) = report_of_one_batch(|processor| {
-            processor.kind = ModelKind::Reorderer;
-            processor.operation = RelayProcessorOperationTemplate::Reorderer {
-                output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-                order_by: Vec::new(),
-                max_time: Duration::from_secs(60),
-                compiled_program: None,
-            };
-        })
-        .await;
-
-        let expected =
-            "reorderer 'node' internal error in domain 'default': the BY program is not prepared";
-        assert_eq!(message, expected);
-        assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_correlator_input_from_neither_side_fails_the_batch_as_an_internal_error() {
-        let (message, outcome) = report_of_one_batch(|processor| {
-            processor.kind = ModelKind::Correlator;
-            processor.operation = correlator("left_profiles", "right_profiles");
-        })
-        .await;
-
-        let expected = "correlator 'node' internal error in domain 'default': received input from \
-                        relay 'incoming', which is on neither of its sides";
-        assert_eq!(message, expected);
-        assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_correlator_without_its_match_program_fails_the_batch_as_an_internal_error() {
-        let (message, outcome) = report_of_one_batch(|processor| {
-            processor.kind = ModelKind::Correlator;
-            processor.operation = correlator("incoming", "right_profiles");
-        })
-        .await;
-
-        let expected = "correlator 'node' internal error in domain 'default': the CORRELATE WHERE \
-                        program is not prepared";
-        assert_eq!(message, expected);
-        assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_processor_whose_domain_clock_stopped_fails_the_batch_as_an_internal_error() {
-        let mut node = OneProcessorBranch::new(|_| {}).await;
-        node.stop_clock();
-        let (acks, completion) = AckSet::root();
-
-        node.hand(value_batch(acks)).await;
-
-        let expected = "junction 'node' internal error in domain 'default': could not read the \
-                        domain execution time: domain 'default' clock generation 0 is stopped";
-        assert_eq!(node.reported().await, expected);
-        assert_eq!(
-            completion.wait().await,
-            AckOutcome::NoAck(expected.to_string())
-        );
-    }
-
-    #[nervix_primitives::test]
-    async fn a_route_to_a_relay_without_a_schema_fails_the_batch_as_an_internal_error() {
-        let (message, outcome) = report_of_one_batch(|processor| {
-            processor.operation = junction_to("outgoing");
-        })
-        .await;
-
-        let expected = "junction 'node' internal error in domain 'default': stream 'outgoing' \
-                        schema is not instantiated in domain 'default'";
-        assert_eq!(message, expected);
-        assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_route_whose_relay_needs_a_field_the_input_lacks_fails_the_batch() {
-        let mut node = OneProcessorBranch::new(|processor| {
-            processor.operation = junction_to("outgoing");
-        })
-        .await;
-        node.route_schemas(vec![(
-            "outgoing",
-            test_schema(&[("value", ParseAsType::I64), ("note", ParseAsType::String)]),
-        )]);
-        let (acks, completion) = AckSet::root();
-
-        node.hand(value_batch(acks)).await;
-
-        let message = node.reported().await;
-        assert!(
-            message.starts_with(
-                "junction 'node' internal error in domain 'default': failed to project output \
-                 relay 'outgoing': "
-            ),
-            "{message}"
-        );
-        assert_eq!(completion.wait().await, AckOutcome::NoAck(message));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_route_its_branch_cannot_deliver_to_fails_the_batch_as_an_internal_error() {
-        let mut node = OneProcessorBranch::new(|processor| {
-            processor.operation = junction_to("outgoing");
-        })
-        .await;
-        node.route_schemas(vec![(
-            "outgoing",
-            test_schema(&[("value", ParseAsType::I64)]),
-        )]);
-        let (acks, completion) = AckSet::root();
-
-        node.hand(value_batch(acks)).await;
-
-        let expected = "junction 'node' internal error in domain 'default': failed to forward \
-                        output to relay 'outgoing'";
-        assert_eq!(node.reported().await, expected);
-        assert_eq!(
-            completion.wait().await,
-            AckOutcome::NoAck(expected.to_string())
-        );
-    }
-
-    #[nervix_primitives::test]
-    async fn collected_input_that_does_not_concatenate_fails_as_one_internal_error() {
-        let mut node = OneProcessorBranch::new(|processor| {
-            processor.input_collect_policies.insert(
-                named("incoming"),
-                RuntimeInputCollectPolicy {
-                    interval: Duration::from_secs(60),
-                    max_batch_size: None,
-                },
-            );
-        })
-        .await;
-        let (first, first_completion) = AckSet::root();
-        let (second, second_completion) = AckSet::root();
-        node.hand(value_batch(first)).await;
-        node.hand(text_batch(second)).await;
-
-        node.branch
-            .flush_processor_collected_inputs(&named("node"))
-            .await;
-
-        let message = node.reported().await;
-        assert!(
-            message.starts_with(
-                "junction 'node' internal error in domain 'default': failed to concatenate \
-                 collected input from relay 'incoming': "
-            ),
-            "{message}"
-        );
-        assert_eq!(
-            first_completion.wait().await,
-            AckOutcome::NoAck(message.clone())
-        );
-        assert_eq!(second_completion.wait().await, AckOutcome::NoAck(message));
-    }
-
-    /// A correlator shaped as the registry plans one: its timeout relays are not among its
-    /// routes, which name only the relays its matched records are constructed for.
-    fn correlator_with_timeout_relays(
-        processor: &mut RelayProcessorTemplate,
-        timeout_policy: CorrelationTimeoutPolicy,
-    ) {
-        let value_schema = test_schema(&[("value", ParseAsType::I64)]);
-        let where_program = compile_correlator_where_program(
-            &named("node"),
-            &expression("left.value = right.value"),
-            &[named("incoming")],
-            value_schema.arrow_schema(),
-            &[named("right_profiles")],
-            value_schema.arrow_schema(),
-            runtime_udf_compile_options(
-                None,
-                VmCompileOptions {
-                    settings: nervix_vm::VmSettings::default(),
-                    ..VmCompileOptions::default()
-                },
-            ),
-        )
-        .assured("the fixture's CORRELATE WHERE compiles");
-        processor.kind = ModelKind::Correlator;
-        processor.operation = RelayProcessorOperationTemplate::Correlator {
-            output_routes: RelayProcessorOutputsTemplate {
-                routes: vec![pass_through_route("paired")],
-            },
-            left_relays: vec![named("incoming")],
-            right_relays: vec![named("right_profiles")],
-            correlate_where: expression("left.value = right.value"),
-            match_policy: CorrelatorMatchPolicy::Latest,
-            max_time: Duration::ZERO,
-            timeout_policy,
-            compiled_where_program: Some(where_program),
-            compiled_output_programs: vec![None],
-        };
-    }
-
-    #[nervix_primitives::test]
-    async fn a_correlator_branch_resolves_sent_metrics_for_its_timeout_relays_beside_its_routes() {
-        let node = OneProcessorBranch::new(|processor| {
-            correlator_with_timeout_relays(
-                processor,
-                CorrelationTimeoutPolicy {
-                    left: CorrelationTimeoutAction::SendTo {
-                        relay: named("expired"),
-                    },
-                    right: CorrelationTimeoutAction::SendTo {
-                        relay: named("unclaimed"),
-                    },
-                },
-            );
-        })
-        .await;
-
-        let outputs = node
-            .branch
-            .metrics
-            .processor_outputs
-            .get(&named::<ModelName>("node"))
-            .assured("the branch resolves output metrics for its one processor");
-        let mut relays = outputs.keys().map(RelayName::as_str).collect::<Vec<_>>();
-        relays.sort_unstable();
-        assert_eq!(relays, ["expired", "paired", "unclaimed"]);
-    }
-
-    #[nervix_primitives::test]
-    async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_error() {
-        let value_schema = test_schema(&[("value", ParseAsType::I64)]);
-        let mut node = OneProcessorBranch::new(|processor| {
-            correlator_with_timeout_relays(
-                processor,
-                CorrelationTimeoutPolicy {
-                    left: CorrelationTimeoutAction::SendTo {
-                        relay: named("expired"),
-                    },
-                    right: CorrelationTimeoutAction::Drop,
-                },
-            );
-        })
-        .await;
-        node.route_schemas(vec![("expired", value_schema)]);
-        let (acks, completion) = AckSet::root();
-        node.hand(value_batch(acks)).await;
-        let snapshot = node
-            .branch
-            .domain_clock
-            .snapshot()
-            .assured("the test domain's clock is running");
-
-        node.branch.tick(&snapshot).await;
-
-        let expected = "correlator 'node' internal error in domain 'default': failed to forward \
-                        the timeout message to relay 'expired'";
-        assert_eq!(node.reported().await, expected);
-        assert_eq!(
-            completion.wait().await,
-            AckOutcome::NoAck(expected.to_string())
-        );
-    }
-}
+#[path = "relay_processor_node_tests.rs"]
+mod tests;

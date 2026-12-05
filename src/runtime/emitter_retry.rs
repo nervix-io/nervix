@@ -16,11 +16,12 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{
-    EmitterRecordAcknowledgements, EmitterRetryDelay,
+    BackoffHint, EmitterRecordAcknowledgements,
     physical_time::{PhysicalDeadline, PhysicalDeadlineCapability},
 };
+use nervix_models::ExternalErrorCode;
 
-use super::*;
+use super::{internal_batch::GiveUpClock, *};
 
 /// Why an emitter's acknowledgement beat always fits the monotonic clock.
 const ACK_ALIVE_BEAT_FITS: &str = "the installed alive interval is a validated cluster parameter \
@@ -98,6 +99,13 @@ pub(super) struct EmitterRetryDeferral<'a> {
     pub(super) acks: EmitterAcknowledgements,
     pub(super) waiting_for_stall_clear: bool,
     pub(super) reason: Option<&'a str>,
+    /// What the operator is told the emitter retries: an outage, a commit or a misconfiguration.
+    pub(super) kind: EmitterRetryKind,
+    /// When the emitter gives up the oldest unit it retries, which the operator is told too.
+    pub(super) give_up_at: Option<PhysicalDeadline>,
+    /// The outside system's back-off hint the wait honours, which the operator is told with its
+    /// source.
+    pub(super) hint: Option<BackoffHint>,
 }
 
 #[derive(Default)]
@@ -297,12 +305,15 @@ impl EmitterRetrySchedule {
             acks,
             waiting_for_stall_clear,
             reason,
+            kind,
+            give_up_at,
+            hint,
         } = deferral;
         match self.schedule(wait, acks, waiting_for_stall_clear) {
             Ok(()) => {
                 context.interactions.record_retry(cause, wait);
                 if let Some(reason) = reason {
-                    context.record_retry(reason, wait, EmitterRetryKind::Infrastructure);
+                    context.record_retry(reason, wait, kind, give_up_at, hint);
                 }
             }
             Err(error) => {
@@ -319,15 +330,189 @@ impl EmitterRetrySchedule {
     }
 }
 
-/// How long the emitter asked this emitter to wait, which bounds its next attempt from below.
+/// An emitter's `GIVE UP AFTER`: how long it keeps retrying a unit of work its destination did not
+/// take, why its latest attempt failed, and the work it gave up during a publish call, which the
+/// emitter task delivers once the call returns.
 ///
-/// A delay whose end the monotonic clock cannot represent asks for an attempt that could never be
+/// The limit is measured on the physical clock from the first failed attempt that held a unit,
+/// across reconnects. Only a failure to reach or use the destination starts it: an encoding the
+/// node's bounded execution could not take yet judged nothing about the destination. Each buffered
+/// batch keeps its own clock in the buffer, and the rows a connector staged for its commit keep
+/// theirs with the connector state.
+pub(super) struct EmitterGiveUp {
+    limit: Option<Duration>,
+    last_failure: Option<EmitterGiveUpCause>,
+    given_up: Vec<EmitterPublishBatch>,
+    given_up_staged: Vec<EmitterRecordAcknowledgements>,
+}
+
+/// Why the emitter's latest attempt failed, as the message errors of the rows it gives up name it.
+#[derive(Debug, Clone)]
+struct EmitterGiveUpCause {
+    reason: String,
+    external_code: Option<ExternalErrorCode>,
+}
+
+impl EmitterGiveUpCause {
+    /// The cause `error` names: its rendered chain, and the outside system's own code when the
+    /// connector attached one to the failure.
+    fn of(error: &Report<EmitterRuntimeError>) -> Self {
+        Self {
+            reason: emitter_error_message(error),
+            external_code: emitter_external_code(error),
+        }
+    }
+}
+
+/// The outside system's own code, when the connector attached one to the failure.
+pub(super) fn emitter_external_code(
+    error: &Report<EmitterRuntimeError>,
+) -> Option<ExternalErrorCode> {
+    for frame in error.frames() {
+        if let Some(code) = frame.downcast_ref::<ExternalErrorCode>() {
+            return Some(code.clone());
+        }
+    }
+    None
+}
+
+/// Everything an emitter gave up at once, and what the failure of each of its rows says.
+pub(super) struct GivenUpWork {
+    /// The buffered batches whose unresolved rows fail, each with an `unavailable` error.
+    pub(super) batches: Vec<EmitterPublishBatch>,
+    /// The acknowledgements of the rows a connector staged for a commit the emitter gave up. The
+    /// host no longer holds those rows, so the commit's failure names no row of them.
+    pub(super) staged: Vec<EmitterRecordAcknowledgements>,
+    /// The message every failure of this work carries.
+    pub(super) message: String,
+    /// The outside system's code for the latest failed attempt, when its connector gave one.
+    pub(super) external_code: Option<ExternalErrorCode>,
+}
+
+impl EmitterGiveUp {
+    pub(super) fn new(limit: Option<Duration>) -> Self {
+        Self {
+            limit,
+            last_failure: None,
+            given_up: Vec::new(),
+            given_up_staged: Vec::new(),
+        }
+    }
+
+    /// The clock an attempt failing now starts: the limit from now, or a clock that never ends when
+    /// the limit reaches past every instant the monotonic clock reports. Absent without a limit.
+    pub(super) fn started_clock(&self) -> Option<GiveUpClock> {
+        self.limit.map(GiveUpClock::started)
+    }
+
+    /// Records an attempt that failed while `buffer` held its batches: their clocks start unless
+    /// an earlier failed attempt already started them.
+    pub(super) fn record_failure(
+        &mut self,
+        buffer: &mut EmitterBatchBuffer,
+        error: &Report<EmitterRuntimeError>,
+    ) {
+        if !error.current_context().fails_the_destination() {
+            return;
+        }
+        self.last_failure = Some(EmitterGiveUpCause::of(error));
+        if let Some(clock) = self.started_clock() {
+            buffer.start_give_up_clocks(clock);
+        }
+    }
+
+    /// Records a commit of staged rows the destination failed, which its connector state's own
+    /// clock counts.
+    pub(super) fn record_commit_failure(&mut self, error: &Report<EmitterRuntimeError>) {
+        self.last_failure = Some(EmitterGiveUpCause::of(error));
+    }
+
+    /// Records that the emitter holds `buffer`'s batches because it has no connector to publish
+    /// them through, for `reason`, with the outside system's `external_code` for it where it gave
+    /// one. Not reaching the destination fails every batch it holds.
+    pub(super) fn record_unavailable(
+        &mut self,
+        buffer: &mut EmitterBatchBuffer,
+        reason: &str,
+        external_code: Option<ExternalErrorCode>,
+    ) {
+        self.last_failure = Some(EmitterGiveUpCause {
+            reason: reason.to_owned(),
+            external_code,
+        });
+        if let Some(clock) = self.started_clock() {
+            buffer.start_give_up_clocks(clock);
+        }
+    }
+
+    /// Moves every batch `buffer` has retried for as long as the limit allows into the work this
+    /// emitter gave up.
+    pub(super) async fn collect(&mut self, buffer: &mut EmitterBatchBuffer) {
+        if self.limit.is_none() {
+            return;
+        }
+        let given_up = buffer.take_given_up(GiveUpClock::now()).await;
+        self.given_up.extend(given_up);
+    }
+
+    /// Records the acknowledgements of the staged rows a connector dropped because the emitter gave
+    /// their commit up.
+    pub(super) fn collect_staged(&mut self, acks: Option<EmitterRecordAcknowledgements>) {
+        if let Some(acks) = acks {
+            self.given_up_staged.push(acks);
+        }
+    }
+
+    /// The physical deadline at which `buffer` gives its next batch up.
+    pub(super) fn next_deadline(&self, buffer: &EmitterBatchBuffer) -> Option<PhysicalDeadline> {
+        match self.limit {
+            Some(_) => buffer.next_give_up(),
+            None => None,
+        }
+    }
+
+    /// Takes everything this emitter gave up since it was last asked, absent when it gave nothing
+    /// up.
+    pub(super) fn take_given_up(&mut self) -> Option<GivenUpWork> {
+        if self.given_up.is_empty() && self.given_up_staged.is_empty() {
+            return None;
+        }
+        let limit = self
+            .limit
+            .verified("only an emitter that declares GIVE UP AFTER gives work up");
+        let cause = self.last_failure.clone().verified(
+            "a give-up clock starts only once a failed attempt or a missing connector recorded \
+             its cause",
+        );
+        Some(GivenUpWork {
+            batches: std::mem::take(&mut self.given_up),
+            staged: std::mem::take(&mut self.given_up_staged),
+            message: format!(
+                "gave up after {} of retries: {}",
+                humantime::format_duration(limit),
+                cause.reason
+            ),
+            external_code: cause.external_code,
+        })
+    }
+}
+
+/// How long the connector asked its host to wait before resuming the emitter's transport again,
+/// as `EmitterResume::Waiting` states it. It is the connector's own lifecycle wait, never an outside
+/// system's back-off hint, so the retry policy's `MAX` does not bound it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EmitterResumeWait(pub(super) Duration);
+
+/// How long the connector asked to wait before it resumes the transport, which bounds the next
+/// attempt from below.
+///
+/// A wait whose end the monotonic clock cannot represent asks for an attempt that could never be
 /// scheduled, so it contributes nothing and the declared backoff alone decides the wait.
-pub(super) fn emitter_minimum_retry_delay(error: &Report<EmitterRuntimeError>) -> Duration {
-    let Some(attachment) = error.downcast_ref::<EmitterRetryDelay>() else {
+pub(super) fn emitter_resume_wait(error: &Report<EmitterRuntimeError>) -> Duration {
+    let Some(wait) = error.downcast_ref::<EmitterResumeWait>() else {
         return Duration::ZERO;
     };
-    let delay = attachment.0;
+    let delay = wait.0;
     if PhysicalDeadlineCapability::operational()
         .after(delay)
         .is_err()
@@ -337,14 +522,49 @@ pub(super) fn emitter_minimum_retry_delay(error: &Report<EmitterRuntimeError>) -
     delay
 }
 
-pub(super) fn emitter_retry_delay(
+/// The wait before an emitter's next attempt, and the outside system's back-off hint it honours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EmitterRetryWait {
+    pub(super) wait: Duration,
+    pub(super) hint: Option<BackoffHint>,
+}
+
+/// A misconfiguration waits the maximum from the first failed attempt. A transient failure uses
+/// the declared backoff's next step, extended to
+/// the connector's resume wait and to the honoured back-off hint, the hint only up to the retry
+/// policy's `MAX`. The declared step itself never exceeds `MAX`, so a hint can lengthen a wait to
+/// `MAX` and no further.
+pub(super) fn emitter_retry_wait(
     backoff: &mut RuntimeReconnectBackoff,
     error: &Report<EmitterRuntimeError>,
-) -> Duration {
-    backoff
-        .take_next_delay()
-        .max(emitter_minimum_retry_delay(error))
+) -> EmitterRetryWait {
+    let misconfigured = error.current_context().is_misconfiguration();
+    let declared = reconnect_backoff::connector_retry_delay(
+        misconfigured,
+        backoff.take_next_delay(),
+        backoff.max_delay(),
+    );
+    if misconfigured {
+        return EmitterRetryWait {
+            wait: declared,
+            hint: None,
+        };
+    }
+    let resume = emitter_resume_wait(error);
+    let hint = error.downcast_ref::<BackoffHint>().copied();
+    let hinted = match hint {
+        Some(hint) => hint.delay().min(backoff.max_delay()),
+        None => Duration::ZERO,
+    };
+    EmitterRetryWait {
+        wait: declared.max(resume).max(hinted),
+        hint,
+    }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "emitter_retry_shuttle_tests.rs"]
+mod shuttle_tests;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -352,13 +572,283 @@ pub(super) fn emitter_retry_delay(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterWriteError, ParsedRetryPolicy};
+    use nervix_connector::{EmitterRecordId, EmitterWriteError, ParsedRetryPolicy, RecordEnvelope};
 
     use super::*;
     use crate::runtime::{
+        emitter_buffer::EmitterPublication,
+        emitter_envelope::BatchEnvelope,
         emitter_publishing::emitter_publish_failure,
+        emitter_record_writes::EncodedPayload,
+        internal_batch_payloads::PreparedPayload,
         test_fixtures::{emitter_context, input_batch, input_batch_with},
     };
+
+    /// A buffer holding `batches` one-row batches, as an emitter's buffer holds what it received.
+    fn give_up_buffer(batches: usize) -> EmitterBatchBuffer {
+        let mut buffer = EmitterBatchBuffer::default();
+        buffer.set_flush_policy(RuntimeFlushPolicy::Immediate {
+            minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+        });
+        for _ in 0..batches {
+            buffer
+                .retain_without_cadence(one_row_batch())
+                .assured("the test buffer has a flush policy");
+        }
+        buffer
+    }
+
+    fn one_row_batch() -> EmitterPublishBatch {
+        EmitterPublishBatch::from_batch(input_batch(), Timestamp::from_unix_nanos(0))
+    }
+
+    /// An attempt the destination failed, as a connector's failed publish reaches the emitter task.
+    fn destination_failure() -> Report<EmitterRuntimeError> {
+        Report::new(EmitterRuntimeError::PublishBatch)
+            .attach_printable("HTTP request returned status 503 Service Unavailable")
+    }
+
+    /// A payload carrying the first row of each batch `batches` names.
+    fn payload_over(batches: &[usize]) -> PreparedPayload<EncodedPayload> {
+        let mut members = Vec::with_capacity(batches.len());
+        for batch_index in batches {
+            members.push(nervix_connector::EmitterRecordPosition {
+                batch_index: *batch_index,
+                row_index: 0,
+            });
+        }
+        PreparedPayload {
+            members,
+            occurred_at: Timestamp::from_unix_nanos(0),
+            content: EncodedPayload {
+                envelope: BatchEnvelope {
+                    destination: None,
+                    headers: EmitterHeaders::Text(Vec::new()),
+                    message_group: None,
+                    clauses: Some(Arc::new(RecordEnvelope::default())),
+                },
+                payload: b"[1,1]".to_vec(),
+            },
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_zero_limit_gives_up_every_held_batch_at_the_first_failed_attempt() {
+        let mut buffer = give_up_buffer(2);
+        let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+
+        let given_up = give_up
+            .take_given_up()
+            .assured("both batches were held when the attempt failed with no time to retry");
+        assert_eq!(given_up.batches.len(), 2);
+        assert!(given_up.staged.is_empty());
+        assert!(buffer.is_empty(), "every given-up batch leaves the buffer");
+        assert_eq!(
+            given_up.message,
+            "gave up after 0s of retries: HTTP request returned status 503 Service Unavailable"
+        );
+        assert!(
+            give_up.take_given_up().is_none(),
+            "given-up work is handed over once"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_without_a_limit_never_gives_a_batch_up() {
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(None);
+
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+
+        assert!(give_up.take_given_up().is_none());
+        assert_eq!(buffer.pending().len(), 1);
+        assert!(give_up.next_deadline(&buffer).is_none());
+    }
+
+    #[nervix_primitives::test]
+    async fn an_encoding_the_node_refused_starts_no_clock() {
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+
+        give_up.record_failure(
+            &mut buffer,
+            &Report::new(EmitterRuntimeError::EncodingRefused),
+        );
+        give_up.collect(&mut buffer).await;
+
+        assert!(
+            give_up.take_given_up().is_none(),
+            "a refusal of the node's own bounded execution judged nothing about the destination"
+        );
+        assert_eq!(buffer.pending().len(), 1);
+        assert!(buffer.next_give_up().is_none());
+    }
+
+    /// A batch received after an earlier attempt failed starts its clock at the first failed
+    /// attempt that holds it, so each batch gives up its own limit after its own first failure.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn each_held_batch_gives_up_its_limit_after_its_own_first_failed_attempt() {
+        let limit = Duration::from_secs(10);
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(limit));
+        give_up.record_failure(&mut buffer, &destination_failure());
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        buffer
+            .retain_without_cadence(one_row_batch())
+            .assured("the test buffer has a flush policy");
+        give_up.record_failure(&mut buffer, &destination_failure());
+
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        give_up.collect(&mut buffer).await;
+        let first = give_up
+            .take_given_up()
+            .assured("the first batch has been retried for its whole limit");
+        assert_eq!(first.batches.len(), 1);
+        assert_eq!(
+            buffer.pending().len(),
+            1,
+            "the later batch keeps the clock its own first failed attempt started"
+        );
+        assert!(give_up.next_deadline(&buffer).is_some());
+
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        give_up.collect(&mut buffer).await;
+        let second = give_up
+            .take_given_up()
+            .assured("the later batch has now been retried for its whole limit");
+        assert_eq!(second.batches.len(), 1);
+        assert!(buffer.is_empty());
+    }
+
+    /// A payload the emitter already wrote is retried whole, so a batch whose rows it carries
+    /// leaves the buffer with the batch whose limit passed first, though its own clock still runs.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_shared_retained_payload_gives_up_every_batch_it_carries_together() {
+        let limit = Duration::from_secs(10);
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(limit));
+        give_up.record_failure(&mut buffer, &destination_failure());
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        buffer
+            .retain_without_cadence(one_row_batch())
+            .assured("the test buffer has a flush policy");
+        let EmitterPublication {
+            batches, payloads, ..
+        } = buffer.publication_mut();
+        payloads
+            .retain(payload_over(&[0, 1]), batches)
+            .assured("both members are pending rows of the buffered batches");
+        give_up.record_failure(&mut buffer, &destination_failure());
+
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        give_up.collect(&mut buffer).await;
+
+        let given_up = give_up
+            .take_given_up()
+            .assured("the first batch has been retried for its whole limit");
+        assert_eq!(
+            given_up.batches.len(),
+            2,
+            "the batch sharing the retained payload leaves with it"
+        );
+        assert!(buffer.is_empty());
+        assert!(
+            buffer.publication_mut().payloads.is_empty(),
+            "the payload the given-up batches carried is no longer retained"
+        );
+    }
+
+    /// The outside system's code for what keeps the connector from publishing is the code of the
+    /// work given up meanwhile, and a later failure without one leaves none.
+    #[nervix_primitives::test]
+    async fn work_given_up_without_a_connector_names_the_outside_systems_code() {
+        let code =
+            ExternalErrorCode::new("ProducerBusy").assured("the fixture's code is not empty");
+        for external_code in [Some(code), None] {
+            let mut buffer = give_up_buffer(1);
+            let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+
+            give_up.record_unavailable(
+                &mut buffer,
+                "the broker refused the producer",
+                external_code.clone(),
+            );
+            give_up.collect(&mut buffer).await;
+
+            let given_up = give_up
+                .take_given_up()
+                .assured("the batch was held with no time to retry");
+            assert_eq!(given_up.batches.len(), 1);
+            assert_eq!(
+                given_up.message,
+                "gave up after 0s of retries: the broker refused the producer"
+            );
+            assert_eq!(given_up.external_code, external_code);
+        }
+    }
+
+    /// A destination's own delivery owner that gave a payload up after measuring the limit itself
+    /// makes the emitter give up the payload's batches at once, whatever their clocks say.
+    #[nervix_primitives::test]
+    async fn a_batch_its_destination_gave_up_is_given_up_at_once() {
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(Duration::from_secs(3600)));
+        buffer
+            .publication_mut()
+            .batches
+            .first_mut()
+            .assured("the test buffer holds one batch")
+            .give_up_now();
+
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+
+        let given_up = give_up
+            .take_given_up()
+            .assured("the destination already gave the batch up");
+        assert_eq!(given_up.batches.len(), 1);
+        assert_eq!(
+            given_up.message,
+            "gave up after 1h of retries: HTTP request returned status 503 Service Unavailable"
+        );
+    }
+
+    /// A payload the destination's own delivery owner gave up marks every batch it carries, so the
+    /// emitter gives them up at once however long their own clocks still run, and a record the
+    /// write never held names nothing to give up.
+    #[nervix_primitives::test]
+    async fn a_written_payload_its_destination_gave_up_gives_up_every_batch_it_carries() {
+        let mut buffer = give_up_buffer(2);
+        let EmitterPublication {
+            batches, payloads, ..
+        } = buffer.publication_mut();
+        payloads
+            .retain(payload_over(&[0, 1]), batches)
+            .assured("both members are pending rows of the buffered batches");
+        let write = payloads.next_write();
+        let unknown = payloads.give_up_written(batches, &write.payloads, EmitterRecordId::new(1));
+        assert!(
+            unknown.is_err(),
+            "the write held one record, so a second one names nothing"
+        );
+        payloads
+            .give_up_written(batches, &write.payloads, EmitterRecordId::new(0))
+            .assured("the write's one record carries the retained payload");
+        let mut give_up = EmitterGiveUp::new(Some(Duration::from_secs(3600)));
+
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+
+        let given_up = give_up
+            .take_given_up()
+            .assured("the destination gave up the payload both batches share");
+        assert_eq!(given_up.batches.len(), 2);
+        assert!(buffer.is_empty());
+    }
 
     #[nervix_primitives::test]
     async fn buffered_keepalive_preserves_its_beat_and_refreshes_only_surviving_obligations() {
@@ -461,46 +951,88 @@ mod tests {
         assert_eq!(backoff.next_delay(), Duration::from_millis(1));
     }
 
-    #[test]
-    fn emitter_retry_delay_honors_the_server_minimum() {
-        let mut backoff = RuntimeReconnectBackoff::from_policy(
+    fn backoff_with_max(backoff: Duration, max: Duration) -> RuntimeReconnectBackoff {
+        RuntimeReconnectBackoff::from_policy(
             ParsedRetryPolicy {
-                backoff: Duration::from_millis(10),
-                max_backoff: Duration::from_millis(100),
+                backoff,
+                max_backoff: max,
             },
             nervix_connector::RetryBackoffSettings::default(),
-        );
-        let error = emitter_publish_failure(
-            Report::new(EmitterWriteError::Publish { connector: "test" })
-                .attach(EmitterRetryDelay(Duration::from_secs(2))),
-        );
+        )
+    }
 
-        assert_eq!(
-            emitter_retry_delay(&mut backoff, &error),
-            Duration::from_secs(2)
-        );
-        assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+    fn hinted(error: Report<EmitterWriteError>, delay: Duration) -> Report<EmitterRuntimeError> {
+        let hint = BackoffHint::new(delay, nervix_connector::BackoffHintSource::RetryAfter)
+            .assured("the test delay is positive");
+        emitter_publish_failure(error.attach(hint))
     }
 
     #[test]
-    fn a_server_delay_the_monotonic_clock_cannot_represent_leaves_the_declared_backoff() {
-        let mut backoff = RuntimeReconnectBackoff::from_policy(
-            ParsedRetryPolicy {
-                backoff: Duration::from_millis(10),
-                max_backoff: Duration::from_millis(100),
-            },
-            nervix_connector::RetryBackoffSettings::default(),
-        );
-        let error = emitter_publish_failure(
-            Report::new(EmitterWriteError::Publish { connector: "test" })
-                .attach(EmitterRetryDelay(Duration::MAX)),
-        );
+    fn a_back_off_hint_lengthens_the_wait_up_to_the_retry_policys_max() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let publish = || Report::new(EmitterWriteError::Publish { connector: "test" });
 
+        let within =
+            emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_millis(60)));
+        assert_eq!(within.wait, Duration::from_millis(60));
         assert_eq!(
-            emitter_retry_delay(&mut backoff, &error),
-            Duration::from_millis(10)
+            within.hint.map(|hint| hint.delay()),
+            Some(Duration::from_millis(60))
         );
         assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+
+        let beyond = emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_secs(60)));
+        assert_eq!(beyond.wait, Duration::from_millis(100), "MAX caps the hint");
+        assert_eq!(
+            beyond.hint.map(|hint| hint.delay()),
+            Some(Duration::from_secs(60)),
+            "the honoured hint keeps the wait its outside system asked for"
+        );
+
+        let unschedulable = emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::MAX));
+        assert_eq!(unschedulable.wait, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_back_off_hint_never_shortens_the_declared_backoff() {
+        let mut backoff = backoff_with_max(Duration::from_millis(50), Duration::from_millis(100));
+        let error = hinted(
+            Report::new(EmitterWriteError::Publish { connector: "test" }),
+            Duration::from_millis(10),
+        );
+        let wait = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(wait.wait, Duration::from_millis(50));
+        assert!(wait.hint.is_some());
+    }
+
+    #[test]
+    fn a_misconfigured_destination_waits_the_maximum_from_the_first_failure() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let error = hinted(
+            Report::new(EmitterWriteError::Misconfigured { connector: "test" }),
+            Duration::from_millis(60),
+        );
+        assert!(error.current_context().is_misconfiguration());
+        let wait = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(wait.wait, Duration::from_millis(100));
+        assert_eq!(wait.hint, None);
+        let next = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(next, wait);
+    }
+
+    #[test]
+    fn a_connectors_resume_wait_bounds_the_next_attempt_beyond_max() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let waiting = Report::new(EmitterRuntimeError::ConnectorWaiting)
+            .attach(EmitterResumeWait(Duration::from_secs(2)));
+        assert_eq!(emitter_resume_wait(&waiting), Duration::from_secs(2));
+        let wait = emitter_retry_wait(&mut backoff, &waiting);
+        assert_eq!(wait.wait, Duration::from_secs(2));
+        assert_eq!(wait.hint, None);
+
+        let unschedulable = Report::new(EmitterRuntimeError::ConnectorWaiting)
+            .attach(EmitterResumeWait(Duration::MAX));
+        assert_eq!(emitter_resume_wait(&unschedulable), Duration::ZERO);
     }
 
     #[test]

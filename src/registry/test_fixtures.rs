@@ -15,22 +15,22 @@
 use std::{fs, num::NonZeroU64, path::PathBuf};
 
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, BranchSelection,
-    ClientConfigEntry, ClientName, CodecEncoding, CodecEncodingRule, CodecJaqFormat,
-    CodecJaqTransformations, CodecName, CodecProtobufConfig, CodecWireFormat,
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateClientKafka,
-    CreateClientSyslog, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
-    CreateIngestor, CreateJunction, CreateParametrizer, CreatePlacement, CreateReingestor,
-    CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWasmProcessor,
-    CreateWindowProcessor, CreateWireSchema, DeduplicatorName, DomainName, DomainSchedule,
-    EmitterEntity, EmitterName, EndpointName, ErrorPolicies, Expression, FieldName, FieldReference,
-    FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, Inheritance, JsonType,
-    JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName,
-    MaterializedRelayState, Model, ModelIndex, ModelKind, ModelName, NodeRef, OutputBranch,
-    ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
-    ReingestorName, RelayBranching, RelayName, ResolvedBranching, RetryPolicy, ScheduledNode,
-    ScheduledNodes, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
+    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClientConfigEntry, ClientName,
+    CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
+    CodecProtobufConfig, CodecWireFormat, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
+    CorrelatorMatchPolicy, CreateClientKafka, CreateClientSyslog, CreateCodec, CreateCorrelator,
+    CreateDeduplicator, CreateEmitter, CreateIngestor, CreateJunction, CreateParametrizer,
+    CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
+    CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
+    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression, FieldName,
+    FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, Inheritance,
+    JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
+    KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
+    KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind, ModelName,
+    NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName, ParseAsType,
+    PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
+    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
     SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
     WindowProcessorName, WireSchemaField, WireSchemaName,
 };
@@ -64,15 +64,16 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     })
 }
 
-/// Schedules `models` unplaced, resolving each relay's branch declaration against the branch and
+/// Schedules `models` unplaced, resolving each relay's parametrization against the branch and
 /// schema Models among them as registry validation would.
-pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledNodes {
+/// The domain `sales` of `models`, its units placed on no node.
+pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDomain {
     let index = models.iter().cloned().collect::<ModelIndex>();
-    let mut nodes = ScheduledNodes::default();
+    let mut nodes = Vec::new();
     for model in models {
-        let branching = if let Model::Relay(relay) = &model {
-            let resolved = match relay.branching.parametrizer() {
-                None => ResolvedBranching::unbranched(),
+        let parametrization = if let Model::Relay(relay) = &model {
+            let resolved = match relay.parametrization.parametrizer() {
+                None => ResolvedParametrization::unparametrized(),
                 Some(branch_name) => {
                     let branch = index
                         .configured::<CreateParametrizer>(branch_name)
@@ -80,7 +81,7 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledNod
                     let schema = index
                         .configured::<CreateSchema>(&branch.schema)
                         .expect("the fixture declares every branch schema");
-                    ResolvedBranching::branched(
+                    ResolvedParametrization::parametrized(
                         branch_name.clone(),
                         schema.clone(),
                         nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -91,24 +92,27 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledNod
         } else {
             None
         };
-        let node = ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
-            .with_resolved_branching(branching);
-        nodes.insert(node.identity(), node);
+        let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(parametrization);
+        nodes.push(node);
     }
-    nodes
+    ScheduledDomain::new(named("sales"), nodes, Vec::new())
 }
 
 /// Plans the ingestors and reingestors of `models` as the installed schedule would.
 pub(in crate::registry) fn planned_entrypoints(
     models: Vec<Model>,
 ) -> error_stack::Result<EntrypointPlans, EntrypointPlanError> {
-    let domain = named::<DomainName>("sales");
-    let nodes = unplaced_schedule(models);
-    let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = unplaced_schedule(models);
+    let activation = DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
         .expect("the fixture surfaces resolve");
     EntrypointPlans::from_scheduled_nodes(
-        &domain,
-        &nodes,
+        &schedule.domain,
+        &schedule.nodes,
+        &placement,
         &activation,
         &nervix_models::PartitionTopology::default(),
         &std::collections::BTreeMap::new(),
@@ -139,8 +143,8 @@ pub(in crate::registry) fn parametrizer_name_for_relay(relay: &str) -> Parametri
     named(&format!("by_{relay}"))
 }
 
-pub(in crate::registry) fn branched_by(relay: &str, fields: &[&str]) -> OutputBranch {
-    OutputBranch::BranchedBy {
+pub(in crate::registry) fn parametrized_by(relay: &str, fields: &[&str]) -> RouteParametrization {
+    RouteParametrization::ParametrizedBy {
         parametrizer: parametrizer_name_for_relay(relay),
         assignments: fields
             .iter()
@@ -157,15 +161,15 @@ pub(in crate::registry) fn branched_by(relay: &str, fields: &[&str]) -> OutputBr
 
 pub(in crate::registry) fn with_output_branch(
     mut outputs: ProcessorOutputs,
-    branch: OutputBranch,
+    branch: RouteParametrization,
 ) -> ProcessorOutputs {
     for output in &mut outputs.routes {
-        output.branch = Some(branch.clone());
+        output.parametrization = Some(branch.clone());
     }
     outputs
 }
 
-pub(in crate::registry) fn with_processor_branching(mut model: Model) -> Model {
+pub(in crate::registry) fn with_processor_parametrization(mut model: Model) -> Model {
     match &mut model {
         Model::Deduplicator(processor) => {
             let branch = processor
@@ -173,8 +177,8 @@ pub(in crate::registry) fn with_processor_branching(mut model: Model) -> Model {
                 .relays()
                 .first()
                 .expect("processor helper requires at least one input");
-            processor.branched_by =
-                BranchSelection::branched_by(parametrizer_name_for_relay(branch.as_str()));
+            processor.parametrized_by =
+                NodeParametrization::parametrized_by(parametrizer_name_for_relay(branch.as_str()));
         }
         Model::Correlator(processor) => {
             let branch = processor
@@ -182,8 +186,8 @@ pub(in crate::registry) fn with_processor_branching(mut model: Model) -> Model {
                 .relays()
                 .first()
                 .expect("processor helper requires at least one input");
-            processor.branched_by =
-                BranchSelection::branched_by(parametrizer_name_for_relay(branch.as_str()));
+            processor.parametrized_by =
+                NodeParametrization::parametrized_by(parametrizer_name_for_relay(branch.as_str()));
         }
         Model::Junction(processor) => {
             let branch = processor
@@ -191,8 +195,8 @@ pub(in crate::registry) fn with_processor_branching(mut model: Model) -> Model {
                 .relays()
                 .first()
                 .expect("processor helper requires at least one input");
-            processor.branched_by =
-                BranchSelection::branched_by(parametrizer_name_for_relay(branch.as_str()));
+            processor.parametrized_by =
+                NodeParametrization::parametrized_by(parametrizer_name_for_relay(branch.as_str()));
         }
         Model::WindowProcessor(processor) => {
             let branch = processor
@@ -200,8 +204,8 @@ pub(in crate::registry) fn with_processor_branching(mut model: Model) -> Model {
                 .relays()
                 .first()
                 .expect("processor helper requires at least one input");
-            processor.branched_by =
-                BranchSelection::branched_by(parametrizer_name_for_relay(branch.as_str()));
+            processor.parametrized_by =
+                NodeParametrization::parametrized_by(parametrizer_name_for_relay(branch.as_str()));
         }
         _ => panic!("model is not a branch-preserving processor"),
     }
@@ -215,7 +219,7 @@ pub(in crate::registry) fn with_inherit_all(mut outputs: ProcessorOutputs) -> Pr
     outputs
 }
 
-pub(in crate::registry) fn unbranched_transforming_outputs(relay: &str) -> ProcessorOutputs {
+pub(in crate::registry) fn unparametrized_transforming_outputs(relay: &str) -> ProcessorOutputs {
     with_output_branch(
         with_inherit_all(ProcessorOutputs::single(named(relay))).with_flush_policy(
             FlushPolicy::Each {
@@ -223,7 +227,7 @@ pub(in crate::registry) fn unbranched_transforming_outputs(relay: &str) -> Proce
                 max_batch_size: "1MiB".to_string(),
             },
         ),
-        OutputBranch::Unbranched,
+        RouteParametrization::Unparametrized,
     )
 }
 
@@ -502,7 +506,7 @@ pub(in crate::registry) fn ingestor(name: &str, into: &str, codec: &str, client:
     Model::Ingestor(ingestor_statement(name, into, codec, client, &[]))
 }
 
-pub(in crate::registry) fn unbranched_ingestor(
+pub(in crate::registry) fn unparametrized_ingestor(
     name: &str,
     into: &str,
     codec: &str,
@@ -522,7 +526,7 @@ pub(in crate::registry) fn ingestor_with_params(
 }
 
 /// A Kafka ingestor writing to `into`, whose route constructs a branch key from `branch_fields`
-/// or leaves unbranched when there are none.
+/// or leaves unparametrized when there are none.
 pub(in crate::registry) fn ingestor_statement(
     name: &str,
     into: &str,
@@ -531,9 +535,9 @@ pub(in crate::registry) fn ingestor_statement(
     branch_fields: &[&str],
 ) -> CreateIngestor {
     let branch = if branch_fields.is_empty() {
-        OutputBranch::Unbranched
+        RouteParametrization::Unparametrized
     } else {
-        branched_by(into, branch_fields)
+        parametrized_by(into, branch_fields)
     };
     CreateIngestor {
         labels: Default::default(),
@@ -581,28 +585,29 @@ pub(in crate::registry) fn relay(name: &str, schema: &str) -> Model {
         name: RelayName::parse(name).expect("valid identifier"),
         schema: SchemaName::parse(schema).expect("valid identifier"),
         buffer: nonzero!(1usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     })
 }
 
-pub(in crate::registry) fn relay_branched_by(name: &str, schema: &str, branch: &str) -> Model {
+pub(in crate::registry) fn relay_parametrized_by(name: &str, schema: &str, branch: &str) -> Model {
     let Model::Relay(mut relay) = relay(name, schema) else {
         unreachable!("relay helper must build a relay model")
     };
-    relay.branching = RelayBranching::branched_by(named(branch));
+    relay.parametrization = RelayParametrization::parametrized_by(named(branch));
     Model::Relay(relay)
 }
 
-pub(in crate::registry) fn relay_branched_by_relay_branch(name: &str, schema: &str) -> Model {
+pub(in crate::registry) fn relay_parametrized_by_relay_branch(name: &str, schema: &str) -> Model {
     let Model::Relay(mut relay) = relay(name, schema) else {
         unreachable!("relay helper must build a relay model")
     };
-    relay.branching = RelayBranching::branched_by(parametrizer_name_for_relay(name));
+    relay.parametrization =
+        RelayParametrization::parametrized_by(parametrizer_name_for_relay(name));
     Model::Relay(relay)
 }
 
-pub(in crate::registry) fn relay_branched_like(
+pub(in crate::registry) fn relay_parametrized_like(
     name: &str,
     schema: &str,
     source_relay: &str,
@@ -610,7 +615,8 @@ pub(in crate::registry) fn relay_branched_like(
     let Model::Relay(mut relay) = relay(name, schema) else {
         unreachable!("relay helper must build a relay model")
     };
-    relay.branching = RelayBranching::branched_by(parametrizer_name_for_relay(source_relay));
+    relay.parametrization =
+        RelayParametrization::parametrized_by(parametrizer_name_for_relay(source_relay));
     Model::Relay(relay)
 }
 
@@ -620,16 +626,16 @@ pub(in crate::registry) fn materialized_relay(name: &str, schema: &str) -> Model
         name: RelayName::parse(name).expect("valid identifier"),
         schema: SchemaName::parse(schema).expect("valid identifier"),
         buffer: nonzero!(1usize),
-        branching: RelayBranching::branched_by(parametrizer_name_for_relay(name)),
+        parametrization: RelayParametrization::parametrized_by(parametrizer_name_for_relay(name)),
         materialized_state: Some(MaterializedRelayState::LastByTimestamp),
     })
 }
 
-pub(in crate::registry) fn explicitly_unbranched_relay(name: &str, schema: &str) -> Model {
+pub(in crate::registry) fn explicitly_unparametrized_relay(name: &str, schema: &str) -> Model {
     let Model::Relay(mut relay) = relay(name, schema) else {
         unreachable!("relay helper must build a relay model")
     };
-    relay.branching = RelayBranching::unbranched();
+    relay.parametrization = RelayParametrization::unparametrized();
     Model::Relay(relay)
 }
 
@@ -655,7 +661,7 @@ pub(in crate::registry) fn wasm_processor(name: &str, from_relay: &str, into_rel
                     .expect("generated route construction must parse");
             outputs
         },
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         resource: named("wasm_filter"),
         resource_version: 1,
         file: "processors/filter_even.wasm".to_string(),
@@ -672,7 +678,7 @@ pub(in crate::registry) fn wasm_processor(name: &str, from_relay: &str, into_rel
     })
 }
 
-pub(in crate::registry) fn wasm_processor_branched_by(
+pub(in crate::registry) fn wasm_processor_parametrized_by(
     name: &str,
     from_relay: &str,
     into_relay: &str,
@@ -681,11 +687,11 @@ pub(in crate::registry) fn wasm_processor_branched_by(
     let Model::WasmProcessor(mut processor) = wasm_processor(name, from_relay, into_relay) else {
         unreachable!("the WASM processor helper must build a WASM processor model")
     };
-    processor.branched_by = BranchSelection::branched_by(named(branch));
+    processor.parametrized_by = NodeParametrization::parametrized_by(named(branch));
     Model::WasmProcessor(processor)
 }
 
-pub(in crate::registry) fn unbranched_correlator(
+pub(in crate::registry) fn unparametrized_correlator(
     name: &str,
     left_relay: &str,
     right_relay: &str,
@@ -705,7 +711,7 @@ pub(in crate::registry) fn unbranched_correlator(
         left: ProcessorInputs::single(named(left_relay)),
         right: ProcessorInputs::single(named(right_relay)),
         output_routes,
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         correlate_where: nervix_plexus::parse_expression("left.value = right.value")
             .expect("correlator expression must parse"),
         match_policy: CorrelatorMatchPolicy::Earliest,
@@ -735,7 +741,9 @@ pub(in crate::registry) fn window_processor(
         name: WindowProcessorName::parse(name).expect("valid identifier"),
         from: ProcessorInputs::single(RelayName::parse(from_relay).expect("valid identifier")),
         output_routes,
-        branched_by: BranchSelection::branched_by(parametrizer_name_for_relay(from_relay)),
+        parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
+            from_relay,
+        )),
         width: WindowBound {
             messages: Some(10),
             duration: None,
@@ -769,7 +777,7 @@ pub(in crate::registry) fn junction(name: &str, from_relays: &[&str], into_relay
             interval: "100ms".to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        branched_by: BranchSelection::branched_by(parametrizer_name_for_relay(
+        parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
             from_relays
                 .first()
                 .expect("junction helper requires at least one input"),
@@ -798,7 +806,9 @@ pub(in crate::registry) fn deduplicator(
             interval: "100ms".to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        branched_by: BranchSelection::branched_by(parametrizer_name_for_relay(from_relay)),
+        parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
+            from_relay,
+        )),
         deduplicate_on: vec![
             nervix_plexus::parse_expression(&field.replace(&format!("{from_relay}."), "input."))
                 .expect("deduplicate expression must parse"),
@@ -820,7 +830,7 @@ pub(in crate::registry) fn reingestor(
 }
 
 /// A reingestor reading `from_relay` into `into_relay`, whose route constructs a branch key from
-/// `params` or leaves unbranched when there are none.
+/// `params` or leaves unparametrized when there are none.
 pub(in crate::registry) fn reingestor_statement(
     name: &str,
     from_relay: &str,
@@ -828,9 +838,9 @@ pub(in crate::registry) fn reingestor_statement(
     params: &[&str],
 ) -> CreateReingestor {
     let branch = if params.is_empty() {
-        OutputBranch::Unbranched
+        RouteParametrization::Unparametrized
     } else {
-        branched_by(into_relay, params)
+        parametrized_by(into_relay, params)
     };
     CreateReingestor {
         labels: Default::default(),
@@ -870,9 +880,12 @@ pub(in crate::registry) fn emitter(
         connector: Box::new(EmitterEntity::Kafka(KafkaEmitter::Topic(
             KafkaTopicEmitter {
                 mode: nervix_models::KafkaTopicPublishingMode::NoAck {
-                    retry_policy: RetryPolicy {
-                        backoff: "250ms".to_string(),
-                        max_backoff: "30s".to_string(),
+                    retry_policy: nervix_models::EmitterRetryPolicy {
+                        pacing: RetryPolicy {
+                            backoff: "250ms".to_string(),
+                            max_backoff: "30s".to_string(),
+                        },
+                        give_up_after: None,
                     },
                 },
                 client: ClientName::parse(client).expect("valid identifier"),
@@ -885,7 +898,8 @@ pub(in crate::registry) fn emitter(
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
 
         construction: nervix_models::RouteConstruction {
             inherit: Some(Inheritance::All),
@@ -919,16 +933,17 @@ pub(in crate::registry) fn signaling_protocol(
     }
 }
 
-pub(in crate::registry) fn scheduled_node<'a>(
-    schedule: &'a DomainSchedule,
+/// Where the units of a node the domain schedules run.
+pub(in crate::registry) fn node_placement<'a>(
+    scheduled: &'a ScheduledDomain,
     kind: ModelKind,
     identifier: &str,
-) -> &'a ScheduledNode {
+) -> &'a NodePlacement {
     let identity = NodeRef::new(kind, named::<ModelName>(identifier));
-    schedule
-        .nodes
-        .get(&identity)
-        .unwrap_or_else(|| panic!("missing scheduled node {kind:?}:{identifier}"))
+    let Some(placed) = scheduled.node(&identity) else {
+        panic!("missing scheduled node {kind:?}:{identifier}");
+    };
+    placed.placement
 }
 
 pub(in crate::registry) fn full_graph_batch() -> Vec<Model> {
@@ -940,8 +955,8 @@ pub(in crate::registry) fn full_graph_batch() -> Vec<Model> {
         codec("event_codec", "event_schema"),
         client_model("broker_in"),
         client_model("broker_out"),
-        relay_branched_by_relay_branch("notifications", "event_schema"),
-        relay_branched_like("p99", "event_schema", "notifications"),
+        relay_parametrized_by_relay_branch("notifications", "event_schema"),
+        relay_parametrized_like("p99", "event_schema", "notifications"),
         ingestor_with_params(
             "ing",
             "notifications",
@@ -1012,6 +1027,21 @@ pub(in crate::registry) fn example_graph_models(
     }
 
     (domain, models)
+}
+
+/// The error arms `text` writes, as a route declares them.
+pub(in crate::registry) fn error_arms(text: &str) -> ErrorArms {
+    let (_, models) = example_graph_models(
+        "error arms",
+        &format!(
+            "CREATE JUNCTION routes FROM input UNPARAMETRIZED TO output INHERIT ALL FLUSH \
+             IMMEDIATE {text};"
+        ),
+    );
+    let [Model::Junction(junction)] = models.as_slice() else {
+        panic!("the error arms are written on one junction");
+    };
+    junction.output_routes.routes[0].error_arms.clone()
 }
 
 /// A parsed fixture model with the resource versions its source names. Registry fixtures build

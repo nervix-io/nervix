@@ -45,7 +45,16 @@ make the session ping its node after that long without hearing from it while a c
 treat the connection as lost when the ping goes unanswered within the timeout; the session then
 reconnects and restores its subscriptions as after any other dropped connection. `streamWindowBytes`
 and `connectionWindowBytes` set how many bytes of one call, and of all calls on a connection
-together, the node may send before the session reads them (2 MiB and 5 MiB by default).
+together, the node may send before the session reads them (2 MiB and 5 MiB by default). The other
+connection limits are also options: `callQueueCapacity`, the calls that queue while a connection is
+opened (1,024); `headerListBytes`, the largest header list the session accepts from the node on one
+call (16 KiB); `sendBufferBytes`, the request bytes one call queues before it waits for the node to
+read (1 MiB); `maxErrorResetStreams`, the calls reset for the node's protocol errors before the
+session ends the connection (1,024); `rememberedResetStreams`, the cancelled calls remembered at
+once so that frames the node had already sent for them are ignored (50); and, in seconds,
+`resetStreamDuration`, how long each is remembered (1), and `connectionAttemptDelay`, how long an
+attempt to one address family of a node's host name runs before the other family is tried too (0.3,
+from 0.01 through 2 as RFC 8305 bounds it).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:seeds}}
@@ -112,11 +121,35 @@ captured policy revision and acceptance limits. Revision values retain all 64 bi
 
 `outcome.nodeInspection()` returns an independently retained `NodeInspection` for either
 presentation of `SHOW NODES`. It returns `null` when the outcome has no node inspection.
-Read `names()` for the ordered matches and `json()` for the full membership and committed
-record data. Close the handle when finished.
+Read `names()` for the ordered matches and `json()` for the full membership, the verdict about a lost
+node and the committed record data. Close the handle when finished.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
+```
+
+### Read Drop And Stop Reports
+
+`outcome.dropReport()` returns a `DropReport` record after a `DROP`, or the `COMMIT` of a transaction,
+that dropped entities that run on nodes, and `null` otherwise. Each `DroppedEntity` has its kind as
+Plexus names it, its name and a `discarded()` map from `DiscardedWorkKind` to the count the nodes
+discarded, which is empty when nothing was. `unreported()` names the nodes whose discards are not
+known. The records are copies, so they outlive the outcome, and their counts keep unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:drop_report}}
+```
+
+`outcome.stopReport()` returns a `StopReport` record after a `STOP` whose stop ended, and `null`
+otherwise. `ending()` is a `StopEnding`, and `enforcingRequest()` is the execution reference of the
+operator's request that enforced the stop. Each `StopNode` has its `cuts()`, or `null` when the node
+did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node
+has at most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}
 ```
 
 ### Inspect Materialized State
@@ -129,7 +162,13 @@ page fields. A refusal has no counts or units; a successful empty page has zero 
 `DESCRIBE LICENSE;` uses this envelope for cluster scope: `entityKind()` is `"LICENSE"`, while
 `domain()` and `entityName()` are `null`. Its unit's `summary`, `capabilities` and `transitions`
 sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. The command also works without selecting a domain.
+capability, and one row per condition under a committed licensing transition. Each fact is a typed
+column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
+lists. The command also works without selecting a domain.
+
+`SHOW OPERATIONS;` uses it too, with `entityKind()` `"OPERATIONS"`: its `operations` section has one row per request that
+still waits and its `waits` section one per entity an operation waits for, as
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
 identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
@@ -172,10 +211,12 @@ row fields and branch-key fields separately, with every list level, nullability 
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:subscribe}}
 ```
 
-Read `nextEvent` with a deadline. `ROWS` carries typed columns, a batch and a frame. States distinguish
-values, nulls and redaction; redacted bytes are not a usable value. Fixed-width bytes use native byte
-order. Strings are UTF-8 and bytes can contain NUL. Read nested columns through `Batch` one level at
-a time, with offsets into the next level.
+Read `nextEvent` with a deadline. `ROWS` carries typed columns, a batch and a frame. States
+distinguish values, nulls and redaction; redacted bytes are not a usable value. Fixed-width bytes
+use native byte order. A `DATETIME` and a `DURATION` are eight bytes each, read as a signed `long`
+of nanoseconds, since the Unix epoch and as a length of time that `java.time.Duration.ofNanos` holds
+exactly. Strings are UTF-8 and bytes can contain NUL. Read nested columns through `Batch` one level
+at a time, with offsets into the next level.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_rows}}
@@ -270,8 +311,8 @@ such as `"evaluation"` or `"refused"`, `errorNodeKind()` the kind of node that p
 `"junction"`, and `errorNode()` that node's name. The three are present together; all three are `null` on every other notice, including
 a runtime failure that is not a classified error of a graph node. Select errors by these fields.
 
-The suite creates a junction whose division always fails. Its route's `ON MESSAGE ERROR LOG`
-publishes each failure as a runtime notice to every session on every node, and also negatively
+The suite creates a junction whose division always fails. Its route writes no error arm, so each
+failure is published as a runtime notice to every session on every node, and also negatively
 acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
 
 ```java
@@ -314,8 +355,10 @@ attachment, ACK window and retry policy. The fields fixture in the suite declare
 ```
 
 Build a batch by copying whole column levels through `BatchBuilder`, or import canonical IPC with
-`Batch.fromIpc`. Submitting a batch returns an identity. `pending()` lists the identities still held
-and includes an outcome once it is known. `submitIpc` submits bytes produced by other Arrow tooling.
+`Batch.fromIpc`. A `DURATION` field is `FieldType.DURATION`, and `BatchBuilder.fixed` takes its
+signed nanoseconds as native-order bytes. Submitting a batch returns an identity. `pending()` lists
+the identities still held and includes an outcome once it is known. `submitIpc` submits bytes
+produced by other Arrow tooling.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:submit}}
@@ -359,8 +402,8 @@ negotiated contract and policy.
 ```
 
 Settle each attempt explicitly. `ack` confirms successful application handling; `retry` requests
-another attempt with the same identity and a new reference; `reject` invokes the emitter's message
-error policy. Closing or collecting a delivery settles nothing.
+another attempt with the same identity and a new reference; `reject` offers its rows to the
+emitter's error arms. Closing or collecting a delivery settles nothing.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:retry}}
@@ -417,7 +460,9 @@ the complete reported cause; do not parse it to choose recovery.
 
 Several Java threads can share a session. No Java monitor is held while a native call waits, so
 another thread can execute a command or trigger its cancellation token. A field builder or batch
-builder is used from one thread at a time. Token deadlines are finite, nonnegative seconds.
+builder is used from one thread at a time. A token's deadline is a number of seconds from one
+millisecond through one day, the deadlines the Rust client accepts; any other is an
+`InvalidArgumentException`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:threads}}
@@ -452,15 +497,16 @@ array-valued components use Java array identity, so compare their contents expli
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:frame_lifetime}}
 ```
 
-Unsigned 64-bit identities, counts, offsets and durations retain their bits in `long`. Use
+Unsigned 64-bit identities, counts, offsets and waits retain their bits in `long`. Use
 `Long.compareUnsigned` and `Long.toUnsignedString`; fixed-width column buffers use native byte order.
 
 ## Arrow Interop
 
-The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema, one batch and
-row count; `ipc` copies a stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an
-optional application dependency and is not required to load the client jar. The suite round-trips
-through the client's own reader without an Arrow Java dependency.
+The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema,
+in which a `DURATION` field is `Duration(Nanosecond)`, one batch and row count; `ipc` copies a
+stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an optional application
+dependency and is not required to load the client jar. The suite round-trips through the client's
+own reader without an Arrow Java dependency.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:arrow_ipc}}

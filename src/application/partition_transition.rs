@@ -28,8 +28,8 @@ use nervix_interconnect::{
     PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
 };
 use nervix_models::{
-    ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName, DomainSchedule, NodeRef,
-    NodeUnitRef, ParametrizerName, PartitionEpochNumber, Unit,
+    ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName, NodeRef, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, ScheduledDomain, Unit,
 };
 use tracing::{debug, info, warn};
 
@@ -66,30 +66,47 @@ pub(in crate::application) struct BranchTransitionHoldings {
 }
 
 impl SessionServiceImpl {
-    /// Reads the holdings of every unit of `branch`'s keyed entities in `schedule`, from the node
+    /// Every unit of the entities of `scheduled` that keep state per key for `parametrizer`.
+    fn keyed_units(
+        scheduled: &ScheduledDomain,
+        parametrizer: &ParametrizerName,
+    ) -> BTreeSet<NodeUnitRef> {
+        let mut units = BTreeSet::new();
+        for placed in scheduled.nodes() {
+            if placed.node.partition_parametrizer() != Some(parametrizer)
+                || !placed.node.keeps_state_per_key()
+            {
+                continue;
+            }
+            for unit in placed.placement.units.keys() {
+                units.insert(NodeUnitRef::new(placed.identity(), *unit));
+            }
+        }
+        units
+    }
+
+    /// Reads the holdings of every unit of `branch`'s keyed entities in `scheduled`, from the node
     /// owning each, and sums them. Every unit must answer for the sum to count.
     pub(in crate::application) async fn branch_transition_holdings(
         &self,
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<BranchTransitionHoldings, TransitionHoldingsError> {
-        let mut expected = BTreeSet::new();
+        let mut expected = Self::keyed_units(scheduled, parametrizer);
         let mut owners = BTreeSet::new();
-        for node in schedule.nodes.values() {
-            if node.partition_parametrizer() != Some(parametrizer) || !node.keeps_state_per_key() {
-                continue;
-            }
-            for (unit, placement) in &node.units {
-                let Some(owner) = placement.primary_node.clone() else {
-                    return Err(Report::new(TransitionHoldingsError::Unowned {
-                        entity: node.identity(),
-                        unit: *unit,
-                    }));
-                };
-                owners.insert(owner);
-                expected.insert(NodeUnitRef::new(node.identity(), *unit));
-            }
+        for unit in &expected {
+            let owner = scheduled
+                .placement
+                .unit(unit)
+                .and_then(|placed| placed.primary_node.clone());
+            let Some(owner) = owner else {
+                return Err(Report::new(TransitionHoldingsError::Unowned {
+                    entity: unit.node.clone(),
+                    unit: unit.unit,
+                }));
+            };
+            owners.insert(owner);
         }
         let local = self.inner.consensus.local_node_id().clone();
         let mut answered = Vec::new();
@@ -97,7 +114,7 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             if owner == local {
                 answered.extend(self.inner.runtime.partition_transition_holdings(
-                    &schedule.domain,
+                    scheduled.domain(),
                     parametrizer,
                     epoch,
                 ));
@@ -109,7 +126,7 @@ impl SessionServiceImpl {
                 .request(
                     &owner,
                     PartitionTransitionRequest::Holdings {
-                        domain: schedule.domain.clone(),
+                        domain: scheduled.domain().clone(),
                         parametrizer: parametrizer.clone(),
                         epoch,
                     },
@@ -158,7 +175,8 @@ impl SessionServiceImpl {
 impl SessionServiceImpl {
     /// `DESCRIBE PARAMETRIZER`: the branch's declaration, the partition epoch it executes in and, while
     /// keys placed under its previous count may lie outside their partition, that count and how
-    /// far moving them has come.
+    /// far moving them has come. Its last line holds the parametrizer's labels, as every Model
+    /// description shows its entity's.
     pub(in crate::application) async fn describe_branch(
         &self,
         domain: &DomainName,
@@ -186,16 +204,17 @@ impl SessionServiceImpl {
             }
         };
         let schedule = self.inner.consensus.current_schedule().await;
-        let domain_schedule = schedule.domain(domain);
+        let scheduled = schedule.domain(domain);
+        let domain_schedule = scheduled.map(|scheduled| &scheduled.schedule);
         let mut lines = vec![
             format!("parametrizer: {}", declaration.name.as_str()),
             format!("schema: {}", declaration.schema.as_str()),
             format!("ttl: {}", declaration.ttl),
         ];
-        if let Some(nervix_models::ParametrizerEviction::Lru { max_instances }) =
+        if let Some(nervix_models::ParametrizerEviction::Lru { max_branches }) =
             &declaration.eviction
         {
-            lines.push(format!("max instances: {max_instances}"));
+            lines.push(format!("max branches: {max_branches}"));
         }
         if declaration.partitions.is_inherited() {
             lines.push(format!("partition declaration: {}", declaration.partitions));
@@ -223,30 +242,37 @@ impl SessionServiceImpl {
         } else {
             lines.push(format!("partitions: {}", declaration.partitions));
         }
-        let Some(domain_schedule) = domain_schedule else {
-            lines.push(format!("partition epoch: {}", PartitionEpochNumber::FIRST));
-            return command_ok(lines.join("\n"));
-        };
-        let epoch = domain_schedule.partition_epoch_of(&describe.parametrizer);
-        lines.push(format!("partition epoch: {epoch}"));
-        if let Some(transition) = domain_schedule.partition_transition_of(&describe.parametrizer) {
-            lines.push(format!(
-                "previous partitions: {}",
-                transition.previous.count()
-            ));
-            match self
-                .branch_transition_holdings(domain_schedule, &describe.parametrizer, epoch)
-                .await
-            {
-                Ok(holdings) => {
-                    lines.push(format!("keys pending: {}", holdings.pending));
-                    lines.push(format!("keys claimed: {}", holdings.claimed));
-                }
-                Err(error) => {
-                    lines.push(format!("keys pending: unavailable ({error:#})"));
+        match scheduled {
+            None => {
+                lines.push(format!("partition epoch: {}", PartitionEpochNumber::FIRST));
+            }
+            Some(scheduled) => {
+                let domain_schedule = &scheduled.schedule;
+                let epoch = domain_schedule.partition_epoch_of(&describe.parametrizer);
+                lines.push(format!("partition epoch: {epoch}"));
+                if let Some(transition) =
+                    domain_schedule.partition_transition_of(&describe.parametrizer)
+                {
+                    lines.push(format!(
+                        "previous partitions: {}",
+                        transition.previous.count()
+                    ));
+                    match self
+                        .branch_transition_holdings(scheduled, &describe.parametrizer, epoch)
+                        .await
+                    {
+                        Ok(holdings) => {
+                            lines.push(format!("keys pending: {}", holdings.pending));
+                            lines.push(format!("keys claimed: {}", holdings.claimed));
+                        }
+                        Err(error) => {
+                            lines.push(format!("keys pending: unavailable ({error:#})"));
+                        }
+                    }
                 }
             }
         }
+        super::describe_output::append_entity_label_lines(&mut lines, &declaration.labels);
         command_ok(lines.join("\n"))
     }
 }
@@ -320,17 +346,17 @@ impl SessionServiceImpl {
                 committing.insert(transaction.domain);
             }
         }
-        for (domain, schedule) in &input.runtime_state().schedule.domains {
+        for (domain, scheduled) in &input.runtime_state().schedule.domains {
             if committing.contains(domain) || self.inner.runtime.domain_alter_is_active(domain) {
                 continue;
             }
-            for (branch, epoch) in &schedule.partition_epochs {
+            for (branch, epoch) in &scheduled.schedule.partition_epochs {
                 nervix_primitives::task::consume_budget().await;
                 if epoch.transition.is_none() {
                     continue;
                 }
                 let holdings = match self
-                    .branch_transition_holdings(schedule, branch, epoch.number)
+                    .branch_transition_holdings(scheduled, branch, epoch.number)
                     .await
                 {
                     Ok(holdings) => holdings,
@@ -347,14 +373,19 @@ impl SessionServiceImpl {
                 if holdings.pending != 0 {
                     continue;
                 }
-                let Some(inputs) = input.planning_inputs(domain).cloned() else {
+                let Some(inputs) = input.planning_inputs(domain) else {
                     continue;
                 };
-                let retired = schedule.with_partition_transition_retired(branch);
+                // Every unit's owner answered that it holds no key outside its partition. Where the
+                // units are and which runs own them is part of that answer.
+                let answered = inputs.answered_by(Self::keyed_units(scheduled, branch));
+                let retired = scheduled.with_partition_transition_retired(branch);
+                let planned = inputs.placement_change(Some(&retired));
+                let change = inputs.depending_on(planned, &answered);
                 match self
                     .inner
                     .consensus
-                    .apply_automatic_domain_schedule(input.fence(), inputs, Some(retired))
+                    .apply_automatic_domain_schedule(input.fence(), change)
                     .await
                 {
                     Ok(()) => info!(

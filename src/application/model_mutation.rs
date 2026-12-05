@@ -16,20 +16,21 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    ConsensusError, DomainMutationLease, DomainPlanningInputs, ReplicatedTransaction,
+    ConsensusError, DomainMutationLease, DomainPlanningInputs, LeaderTenure, ReplicatedTransaction,
     TransactionStepEffect,
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    DomainName, DomainSchedule, DomainStatus, ExecutionStepImpactReport, ImpactDiagnosticKind,
-    ModelKind, ModelName, OperationImpactReason, OperationImpactReport, PauseRequirement,
-    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, Statement, TransactionOperation,
-    TransactionOperationNumber,
+    CanonicalPlexusError, ChangeDependencies, DomainName, DomainStatus, DropReport,
+    ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
+    OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
+    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use tracing::{error, info, warn};
@@ -39,9 +40,13 @@ use super::{
     cluster_status::render_cluster_status,
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     completion::CompletionError,
+    describe_output::append_metrics_lines,
     domain_lifecycle::DomainAlterError,
+    entity_drop::dropped_entity_text,
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
-    ownership_handoff::{mark_complete_ownership_transitions, planned_ownership_moves},
+    ownership_handoff::{
+        PlannedMoveCommit, mark_complete_ownership_transitions, planned_ownership_moves,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
     session_service::{SessionServiceImpl, create_registry_error_response, find_identifier_span},
@@ -55,10 +60,11 @@ use crate::registry::{EntityGatePlan, RegistryError, RegistryMutation, ScheduleD
 
 struct TransactionModelDecision {
     planned: crate::registry::PlannedMutations,
-    expected_schedule: Option<DomainSchedule>,
-    schedule: Option<DomainSchedule>,
+    expected_schedule: Option<ScheduledDomain>,
+    schedule: Option<ScheduledDomain>,
     classified_level: QuiesceLevel,
     planned_relocations: usize,
+    depends_on: ChangeDependencies,
     model_gate: EntityGatePlan,
     ownership_gate: EntityGatePlan,
 }
@@ -76,6 +82,8 @@ struct AppliedModelMutation {
     index: usize,
     model: ModelName,
     message: AppliedModelMutationMessage,
+    /// The entity a `DROP` statement removed, whose answer reports what was discarded.
+    dropped: Option<NodeRef>,
 }
 
 enum AppliedModelMutationMessage {
@@ -104,6 +112,17 @@ pub(in crate::application) fn command_ok(message: String) -> CommandResult {
         },
         message,
     )
+}
+
+/// The answer to a `DESCRIBE`: the entity's description, then what its nodes report of it.
+pub(in crate::application) fn command_described(
+    description: error_stack::Result<String, CanonicalPlexusError>,
+    reported: Vec<String>,
+) -> CommandResult {
+    match description {
+        Ok(description) => command_ok(append_metrics_lines(description, reported)),
+        Err(error) => command_error(format!("{error:#}")),
+    }
 }
 
 pub(in crate::application) fn command_ok_already_existed(message: String) -> CommandResult {
@@ -155,11 +174,28 @@ pub(in crate::application) fn command_batch_result(
         }
     };
     let message = command_results_message(&previous_results);
+    let drop_report = CommandResult::statement_drops(&previous_results);
     CommandResult {
         diagnostics,
         statements: previous_results,
         transaction,
+        drop_report,
         ..CommandResult::new(disposition, message)
+    }
+}
+
+/// The result of a multi-statement command whose statements all completed.
+pub(in crate::application) fn completed_batch_result(
+    statements: Vec<CommandResult>,
+    transaction: Option<TransactionStatus>,
+) -> CommandResult {
+    let message = command_results_message(&statements);
+    let drop_report = CommandResult::statement_drops(&statements);
+    CommandResult {
+        statements,
+        transaction,
+        drop_report,
+        ..command_ok(message)
     }
 }
 
@@ -226,6 +262,9 @@ struct ModelMutationOutcome<'a> {
     planned_relocations: usize,
     /// The resolved `VERSION LATEST` messages of the applied batch.
     latest_resolutions: &'a [String],
+    /// What the nodes discarded for each entity the batch dropped. An entity a later statement of
+    /// the batch created again was not dropped, and has no report.
+    drops: Option<&'a DropReport>,
 }
 
 fn model_mutation_success_result(
@@ -237,7 +276,10 @@ fn model_mutation_success_result(
         classified_level,
         planned_relocations,
         latest_resolutions,
+        drops,
     } = outcome;
+    // Each dropped entity is reported by the first statement that drops it.
+    let mut drops = drops.cloned();
     let mut results = existing_results.to_vec();
     let mut first_applied = true;
     for mutation in applied {
@@ -276,7 +318,21 @@ fn model_mutation_success_result(
             }
             first_applied = false;
         }
-        results[mutation.index] = Some(command_ok(message));
+        let mut drop_report = None;
+        if let (Some(drops), Some(entity)) = (&mut drops, &mutation.dropped)
+            && let Some(discarded) = drops.entities.remove(entity)
+        {
+            let report = DropReport {
+                entities: BTreeMap::from([(entity.clone(), discarded)]),
+                unreported: drops.unreported.clone(),
+            };
+            append_command_output(&mut message, &dropped_entity_text(&report, entity));
+            drop_report = Some(Box::new(report));
+        }
+        results[mutation.index] = Some(CommandResult {
+            drop_report,
+            ..command_ok(message)
+        });
     }
     let results = results
         .into_iter()
@@ -293,11 +349,7 @@ fn model_mutation_success_result(
             .next()
             .verified("the length check observed the only model mutation result");
     }
-    let message = command_results_message(&results);
-    CommandResult {
-        statements: results,
-        ..command_ok(message)
-    }
+    completed_batch_result(results, None)
 }
 
 fn resource_usage_kind(kind: ModelKind) -> &'static str {
@@ -486,6 +538,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::Labels { entity, mutation });
                 }
@@ -528,6 +581,7 @@ impl SessionServiceImpl {
                         index,
                         model: model_id.clone(),
                         message: String::new().into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::Create(model));
                 }
@@ -542,6 +596,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterSchema(alter));
                 }
@@ -556,6 +611,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterWireJsonSchema(alter));
                 }
@@ -570,6 +626,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterWireCborSchema(alter));
                 }
@@ -584,6 +641,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterWireAvroSchema(alter));
                 }
@@ -598,6 +656,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterRelay(alter));
                 }
@@ -612,6 +671,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterParametrizer(alter));
                 }
@@ -626,6 +686,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterJunction(alter));
                 }
@@ -640,6 +701,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterDeduplicator(alter));
                 }
@@ -654,6 +716,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterReorderer(alter));
                 }
@@ -668,6 +731,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterEmitter(alter));
                 }
@@ -682,6 +746,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterIngestor(alter));
                 }
@@ -696,8 +761,23 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterReingestor(alter));
+                }
+                Statement::AlterClient(alter) => {
+                    applied.push(AppliedModelMutation {
+                        index,
+                        model: ModelName::from(&alter.client),
+                        message: format!(
+                            "altered client '{}' in domain '{}'",
+                            alter.client.as_str(),
+                            domain.as_str()
+                        )
+                        .into(),
+                        dropped: None,
+                    });
+                    mutations.push(RegistryMutation::AlterClient(alter));
                 }
                 Statement::AlterGenerator(alter) => {
                     let model_id = alter.generator.clone();
@@ -710,6 +790,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterGenerator(alter));
                 }
@@ -724,6 +805,7 @@ impl SessionServiceImpl {
                             domain.as_str(),
                         )
                         .into(),
+                        dropped: None,
                     });
                     mutations.push(RegistryMutation::AlterPlacement(alter));
                 }
@@ -738,6 +820,7 @@ impl SessionServiceImpl {
                             domain.as_str()
                         )
                         .into(),
+                        dropped: Some(NodeRef::new(drop.kind, model_id.clone())),
                     });
                     mutations.push(RegistryMutation::Drop(drop));
                 }
@@ -765,6 +848,7 @@ impl SessionServiceImpl {
                                 "a REBIND statement's unified plan carries its rebind operation",
                             ),
                         ),
+                        dropped: None,
                     });
                 }
                 _ => unreachable!("model mutation batch contains a non-mutation statement"),
@@ -827,6 +911,7 @@ impl SessionServiceImpl {
         impact: ExecutionStepImpactReport,
         result: CommandResult,
         effect: TransactionStepEffect,
+        tenure: Option<LeaderTenure>,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         #[cfg(feature = "testing")]
         if let Some(refusal) = self.inner.runtime.take_model_publication_refusal(_domain) {
@@ -834,7 +919,7 @@ impl SessionServiceImpl {
                 .change_context(nervix_consensus::ConsensusTransactionError::Consensus)
                 .change_context(TransactionCommitError::Proposal));
         }
-        self.record_transaction_step(transaction, impact, result, Some(effect))
+        self.record_published_transaction_step(transaction, impact, result, effect, tenure)
             .await
     }
 
@@ -1015,6 +1100,7 @@ impl SessionServiceImpl {
                         schedule: plan.schedule.clone(),
                         classified_level: step.impact.planned().pause.level(),
                         planned_relocations: step.impact.planned().effects.ownership_moves.len(),
+                        depends_on: plan.depends_on.clone(),
                         model_gate: plan.model_gate.clone(),
                         ownership_gate: plan.ownership_gate.clone(),
                     })
@@ -1129,14 +1215,13 @@ impl SessionServiceImpl {
                 );
             }
             // The UDFs compile under the parameter record the batch was planned against.
-            let planning_inputs = match (&transaction_step, &direct_plan) {
-                (Some(step), _) => Some(&step.inputs),
-                (None, Some(plan)) => Some(&plan.inputs),
-                (None, None) => captured_inputs.as_ref(),
+            let planning_parameters = match (&transaction_step, &direct_plan, &captured_inputs) {
+                (Some(step), _, _) => step.change.reads.parameters(),
+                (None, Some(plan), _) => plan.inputs.parameters(),
+                (None, None, Some(inputs)) => inputs.parameters(),
+                (None, None, None) => None,
             };
-            let Some(planning_parameters) =
-                planning_inputs.and_then(DomainPlanningInputs::parameters)
-            else {
+            let Some(planning_parameters) = planning_parameters else {
                 let error = Report::new(
                     crate::registry::TransactionPlanningError::ClusterParametersUnseeded,
                 );
@@ -1184,18 +1269,28 @@ impl SessionServiceImpl {
             }
             let ScheduleTransition {
                 expected_schedule,
-                mut prepared_schedule,
+                prepared_schedule,
                 planned_relocations,
-                mut inputs,
+                mut change,
                 planning,
                 transaction_eligibility,
             } = if let Some(decision) = &transaction_decision {
                 if is_noop {
                     ScheduleTransition::default()
                 } else {
-                    let captured_inputs = match (&transaction_step, &direct_plan) {
-                        (Some(step), _) => Some(step.inputs.clone()),
-                        (None, Some(plan)) => Some(plan.inputs.clone()),
+                    let mut prepared_schedule = decision.schedule.clone();
+                    let change = match (&transaction_step, &direct_plan) {
+                        (Some(step), _) => Some(step.change.clone()),
+                        (None, Some(plan)) => {
+                            if let Some(prepared_schedule) = prepared_schedule.as_mut() {
+                                mark_complete_ownership_transitions(
+                                    decision.expected_schedule.as_ref(),
+                                    prepared_schedule,
+                                );
+                            }
+                            let change = plan.inputs.model_change(prepared_schedule.as_ref());
+                            Some(plan.inputs.depending_on(change, &decision.depends_on))
+                        }
                         (None, None) => None,
                     };
                     let captured_schedule_inputs = match (&transaction_step, &direct_plan) {
@@ -1205,9 +1300,9 @@ impl SessionServiceImpl {
                     };
                     ScheduleTransition {
                         expected_schedule: decision.expected_schedule.clone(),
-                        prepared_schedule: decision.schedule.clone(),
+                        prepared_schedule,
                         planned_relocations: decision.planned_relocations,
-                        inputs: captured_inputs,
+                        change,
                         planning: captured_schedule_inputs,
                         transaction_eligibility: transaction_step
                             .as_ref()
@@ -1226,11 +1321,11 @@ impl SessionServiceImpl {
                         &inputs,
                         &domain,
                         planned.candidate_graph(),
-                        inputs.schedule(),
+                        inputs.scheduled(),
                         restored_partitions,
                     )
                 };
-                let prepared = match prepared {
+                let mut prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         return create_registry_error_response(
@@ -1241,26 +1336,32 @@ impl SessionServiceImpl {
                         );
                     }
                 };
+                if let Some(prepared_schedule) = prepared.schedule.as_mut() {
+                    mark_complete_ownership_transitions(
+                        prepared.inputs.scheduled(),
+                        prepared_schedule,
+                    );
+                }
                 ScheduleTransition {
-                    expected_schedule: prepared.inputs.schedule().cloned(),
+                    expected_schedule: prepared.inputs.scheduled().cloned(),
+                    change: Some(prepared.model_change()),
                     prepared_schedule: prepared.schedule,
                     planned_relocations: prepared.relocations,
-                    inputs: Some(prepared.inputs),
                     planning: Some(prepared.planning),
                     transaction_eligibility: None,
                 }
             } else {
                 ScheduleTransition::default()
             };
-            // The plan captured its inputs before this transaction paused the domain. An adopted
-            // pause is this transaction's own transition, so this step expects the inputs as that
-            // pause left them, and publishes against them.
-            if adopted_domain_pause && let Some(captured) = inputs.take() {
-                inputs = Some(captured.after_domain_pause());
+            // The plan read the domain before this transaction paused it. An adopted pause is this
+            // transaction's own transition, so this step expects the domain as that pause left it,
+            // and publishes against it.
+            if adopted_domain_pause && let Some(change) = change.as_mut() {
+                change.reads = change.reads.clone().after_domain_pause();
             }
             if !is_noop
-                && let Some(inputs) = inputs.as_ref()
-                && let Err(error) = self.validate_domain_planning_inputs(inputs).await
+                && let Some(change) = change.as_ref()
+                && let Err(error) = self.validate_domain_reads(&change.reads)
             {
                 let message = error.to_string();
                 if let Some(step) = transaction_step.as_ref() {
@@ -1269,8 +1370,10 @@ impl SessionServiceImpl {
                 return command_error(message);
             }
             if !is_noop
-                && let Some(planning) = planning.as_ref()
-                && let Err(error) = planning.validate_eligibility(self).await
+                && let (Some(planning), Some(change)) = (planning.as_ref(), change.as_ref())
+                && let Err(error) = planning
+                    .validate_eligibility(self, change.reads.counted_nodes())
+                    .await
             {
                 let message = error.to_string();
                 if let Some(step) = transaction_step.as_ref() {
@@ -1310,11 +1413,6 @@ impl SessionServiceImpl {
                 }
             };
             let requires_domain_pause = classified_level.requires_domain_pause();
-            if transaction_step.is_none()
-                && let Some(prepared_schedule) = prepared_schedule.as_mut()
-            {
-                mark_complete_ownership_transitions(expected_schedule.as_ref(), prepared_schedule);
-            }
             let model_gate = match &transaction_decision {
                 Some(decision) => decision.model_gate.clone(),
                 None if matches!(domain_state.status, DomainStatus::Running)
@@ -1334,7 +1432,9 @@ impl SessionServiceImpl {
                     affected_entities.extend(schedule_gate_entities.iter().cloned());
                     changed_entities.extend(schedule_gate_entities);
                     EntityGatePlan::for_model_change(
-                        expected_schedule.as_ref(),
+                        expected_schedule
+                            .as_ref()
+                            .map(|expected| &expected.schedule),
                         affected_entities,
                         changed_entities,
                     )
@@ -1420,11 +1520,10 @@ impl SessionServiceImpl {
                 return command_error(format!("{error:#}"));
             }
             if !is_noop && requires_domain_pause && !adopted_domain_pause {
-                let paused_inputs = inputs
-                    .take()
-                    .verified("a model plan that pauses its domain carries publication inputs")
-                    .after_domain_pause();
-                inputs = Some(paused_inputs);
+                let change = change
+                    .as_mut()
+                    .verified("a model plan that pauses its domain carries its change");
+                change.reads = change.reads.clone().after_domain_pause();
             }
             if !is_noop && !model_gate.affected_entities().is_empty() {
                 let relays = model_gate.relays();
@@ -1433,7 +1532,10 @@ impl SessionServiceImpl {
                 // place, so what a unit parks moves with them rather than holding the drain.
                 let gate_purpose = match (expected_schedule.as_ref(), prepared_schedule.as_ref()) {
                     (Some(expected), Some(prepared))
-                        if ScheduleDelta::changes_a_partition_count(expected, prepared) =>
+                        if ScheduleDelta::changes_a_partition_count(
+                            &expected.schedule,
+                            &prepared.schedule,
+                        ) =>
                     {
                         EntityGatePurpose::PartitionChange
                     }
@@ -1531,6 +1633,7 @@ impl SessionServiceImpl {
             // The runtime revision whose HTTPS listener installation a direct batch confirms, once
             // its models are committed.
             let mut listener_revision = None;
+            let committed_drops = planned.drops().clone();
             if !is_noop {
                 rollback_plan = Some(planned.clone());
                 let _runtime_changes = match self.inner.registry.commit_planned(planned) {
@@ -1549,9 +1652,9 @@ impl SessionServiceImpl {
                         }
                         if let Some(handoff) = ownership_handoff.take() {
                             Box::pin(self.abort_planned_ownership_handoff(
-                                &domain,
                                 handoff,
                                 transaction_step.as_ref().map(|step| step.actual),
+                                PlannedMoveCommit::NotRecorded,
                             ))
                             .await;
                         }
@@ -1608,13 +1711,15 @@ impl SessionServiceImpl {
                             classified_level,
                             planned_relocations,
                             latest_resolutions: &latest_resolutions,
+                            drops: None,
                         },
                     );
-                    let effect = TransactionStepEffect::ReplaceDomainSchedule {
-                        inputs: Box::new(inputs.clone().verified(
-                            "a transaction model plan carries its captured publication inputs",
-                        )),
-                        schedule: prepared_schedule.clone().map(Box::new),
+                    let effect = TransactionStepEffect::ChangeDomainSchedule {
+                        change: Box::new(
+                            change
+                                .clone()
+                                .verified("a transaction model plan carries its frozen change"),
+                        ),
                     };
                     transaction_step.actual.begin_application(
                         transaction_step
@@ -1633,6 +1738,9 @@ impl SessionServiceImpl {
                                 .apply_to(transaction_step.planned_step.impact.clone()),
                             step_result,
                             effect,
+                            ownership_handoff
+                                .as_ref()
+                                .map(|handoff| handoff.tenure().clone()),
                         ),
                     )
                     .await
@@ -1701,9 +1809,9 @@ impl SessionServiceImpl {
                         Err(error) => {
                             if let Some(handoff) = ownership_handoff.take() {
                                 Box::pin(self.abort_planned_ownership_handoff(
-                                    &domain,
                                     handoff,
                                     Some(transaction_step.actual),
+                                    PlannedMoveCommit::of_failed_transaction_step(&error),
                                 ))
                                 .await;
                             }
@@ -1754,12 +1862,12 @@ impl SessionServiceImpl {
                         }
                     }
                 } else {
-                    let inputs = inputs.clone().verified(
-                        "a non-noop model plan captures authoritative publication inputs",
-                    );
-                    if let Err(error) = Box::pin(self.inner.consensus.replace_domain_schedule(
-                        inputs,
-                        prepared_schedule.clone(),
+                    let change = change
+                        .clone()
+                        .verified("a non-noop model plan captures the change it publishes");
+                    if let Err(error) = Box::pin(self.change_schedule_of_planned_move(
+                        ownership_handoff.as_ref(),
+                        change,
                         domain_mutation.as_ref(),
                     ))
                     .await
@@ -1767,9 +1875,9 @@ impl SessionServiceImpl {
                         let err = ConsensusError::report_message(&error);
                         if let Some(handoff) = ownership_handoff.take() {
                             Box::pin(self.abort_planned_ownership_handoff(
-                                &domain,
                                 handoff,
                                 transaction_step.as_ref().map(|step| step.actual),
+                                PlannedMoveCommit::of_failed_write(&error),
                             ))
                             .await;
                         }
@@ -2062,6 +2170,23 @@ impl SessionServiceImpl {
                     );
                 }
             }
+            // Every node destroyed the entities the batch dropped as it applied the revision the
+            // batch published, so their reports are collected once that revision is applied.
+            let mut dropped = Vec::new();
+            for mutation in &applied {
+                if let Some(entity) = &mutation.dropped
+                    && entity.kind.is_schedulable()
+                    && committed_drops.contains(entity)
+                {
+                    dropped.push(entity.clone());
+                }
+            }
+            let drops = match listener_revision {
+                Some(revision) if !dropped.is_empty() => Some(
+                    Box::pin(self.collect_drop_report(&domain, revision, None, &dropped)).await,
+                ),
+                Some(_) | None => None,
+            };
             completed_result = Some(model_mutation_success_result(
                 &results,
                 &applied,
@@ -2069,6 +2194,7 @@ impl SessionServiceImpl {
                     classified_level,
                     planned_relocations,
                     latest_resolutions: &latest_resolutions,
+                    drops: drops.as_ref(),
                 },
             ));
         }
@@ -2083,6 +2209,7 @@ impl SessionServiceImpl {
                     classified_level: QuiesceLevel::Dynamic,
                     planned_relocations: 0,
                     latest_resolutions: &[],
+                    drops: None,
                 },
             )
         };
@@ -2155,6 +2282,7 @@ impl SessionServiceImpl {
         query: &str,
         request_domain: Option<&DomainName>,
         session: InspectingSession<'_>,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let statement = match client_statement {
             ClientStatement::UseDomain(domain) => {
@@ -2269,6 +2397,10 @@ impl SessionServiceImpl {
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
             ),
+            Statement::ResolveOperation(resolve) => command_error(format!(
+                "{} runs only as an admitted command under its execution reference",
+                resolve.resolution.keyword()
+            )),
             Statement::StopDomain(_) => command_error(
                 "STOP runs only as an admitted command under its execution reference".to_string(),
             ),
@@ -2276,6 +2408,7 @@ impl SessionServiceImpl {
                 "label edits run as admitted commands under their execution reference".to_string(),
             ),
             Statement::Create(_)
+            | Statement::AlterClient(_)
             | Statement::AlterSchema(_)
             | Statement::AlterWireJsonSchema(_)
             | Statement::AlterWireCborSchema(_)
@@ -2512,7 +2645,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.show_wasm_processor_state(domain, show).await
+                self.show_wasm_processor_state(domain, show, output).await
             }
             Statement::ShowUdfs(_) => {
                 let domain = domain
@@ -2557,7 +2690,7 @@ impl SessionServiceImpl {
             }
             Statement::RefreshLicense(_) => match self.refresh_license().await {
                 Ok(()) => command_ok("License refreshed".to_owned()),
-                Err(error) => command_error(format!("{error:#}")),
+                Err(error) => self.licensing_failure_response(query, &error).await,
             },
             Statement::ActivateLicense(_) => {
                 command_error("ACTIVATE LICENSE requires durable command admission".to_owned())
@@ -2583,6 +2716,7 @@ impl SessionServiceImpl {
             Statement::ShowNodes(show) => self.show_nodes(show).await,
             Statement::DescribeLicense(_) => self.describe_license().await,
             Statement::ShowTransactions(_) => self.show_transactions().await,
+            Statement::ShowOperations(_) => self.show_operations().await,
             Statement::DescribeTransaction(describe) => {
                 self.describe_transaction(describe, query, session).await
             }

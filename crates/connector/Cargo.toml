@@ -24,6 +24,7 @@ arrow-array = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 error-stack = { workspace = true }
+httpdate = { workspace = true }
 humantime = { workspace = true }
 meticulous = { workspace = true }
 nervix-crypto = { workspace = true }

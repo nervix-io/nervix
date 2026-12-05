@@ -31,13 +31,13 @@ with a 100 ms tick period and an equal admission skew, and this graph in it:
 | --- | --- |
 | `simulated_readings` | Client ingestor of `reading` with `TIMESTAMP AT occurred_at` |
 | `live_readings` | Client ingestor of the same schema with `TIMESTAMP NOW`, for comparison |
-| `readings` | Relay of `observed_reading`, branched by sensor |
-| `rejected_readings` | Unbranched relay of the rejection notices the ingestors' error routes publish |
+| `readings` | Relay of `observed_reading`, parametrized by sensor |
+| `rejected_readings` | Unparametrized relay of the rejection notices the ingestors' error routes publish |
 | `observed_readings` | Attached client emitter of the constructed readings |
 | `rejection_notices` | Attached client emitter of the rejection notices |
 
 Each ingestor route keeps the reading, adds the domain time it was admitted at, and constructs one
-concrete branch per sensor. A reading the ingestor cannot admit becomes a rejection notice instead
+branch per sensor. A reading the ingestor cannot admit becomes a rejection notice instead
 of an error in a log:
 
 ```plexus
@@ -48,15 +48,15 @@ CREATE CLIENT PRODUCER INGESTOR simulated_readings
     INHERIT ALL
     SET admitted_at = now(),
         timestamp_source = 'at'
-    BRANCHED BY by_sensor SET sensor = message.sensor
+    PARAMETRIZED BY by_sensor SET sensor = message.sensor
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
+    ON ANY ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   ON GENERAL ERROR LOG;
 ```
 
 The output emitter is attached, so a reading's batch completes for its producer only once a
 consumer acknowledged the reading's output. Its batches never mix sensors, because a client batch
-never combines concrete branches:
+never combines branches:
 
 ```plexus
 CREATE CLIENT CONSUMER EMITTER observed_readings
@@ -67,7 +67,6 @@ CREATE CLIENT CONSUMER EMITTER observed_readings
   INHERIT ALL
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -125,7 +124,7 @@ come from `NERVIX_USERNAME` and `NERVIX_PASSWORD` instead.
 | `--timestamps` | `at` | `at` submits to `simulated_readings`, `now` to `live_readings` |
 | `--ingestor`, `--emitter`, `--rejections` | the example's | The endpoints, when a graph names them differently |
 | `--ticks` | `50` | How many tick centers to submit readings for; `0` only replays |
-| `--sensors` | `3` | Sensors reporting at each tick center; each is a concrete branch |
+| `--sensors` | `3` | Sensors reporting at each tick center; each is a branch |
 | `--burst` | `1` | Readings each sensor reports at each tick center |
 | `--invalid-every` | `0` | Stamp the first reading of every Nth tick before the admission window |
 | `--invalid-from-generation` | `1` | Begin deliberately stale readings in this START generation; use `2` to exercise rejection after a restart |
@@ -323,7 +322,7 @@ The clock and the data endpoints recover independently, and neither waits for th
   Clock and credit waits recheck the endpoint every 200ms, so a slow domain rate does not defer
   reopening until the next tick. Suspended admission pauses planning before it creates readings.
   An alteration drains admitted work before it publishes the changed contract. The example keeps
-  its buffered `FLUSH EACH 100ms` branched input route: an intake hold force-flushes partial batches
+  its buffered `FLUSH EACH 100ms` parametrized input route: an intake hold force-flushes partial batches
   through the open shared relay and waits for their ACK roots before the full alteration hold
   closes the relay gates. Admission stays suspended across both holds. An unsuccessful alteration
   keeps the committed contract and requires no reopen.

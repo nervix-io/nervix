@@ -1,0 +1,1 @@
+https-monitoring-example-node2007query(sum(up{job="example"}))

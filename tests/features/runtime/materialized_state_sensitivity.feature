@@ -20,7 +20,7 @@ Feature: Materialized state inspection respects schema sensitivity
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE, zone STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitions>;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge materialized-sensitive-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
@@ -28,8 +28,8 @@ Feature: Materialized state inspection respects schema sensitivity
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant, zone = message.zone
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant, zone = message.zone
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """

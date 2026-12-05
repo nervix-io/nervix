@@ -4,9 +4,10 @@
 //! - **Owns.** Controlled ingestor dispatch and quiesce interleavings for the host loops, the
 //!   interleavings of a stop or a suspension of intake with a broker read that gathers a batch,
 //!   the interleavings of a lost broker connection with the broker loop's acknowledgements and
-//!   rejections, the interleavings of a drain's observation with a batch's confirmation, and the
+//!   rejections, the interleavings of a drain's observation with a batch's confirmation, the
 //!   interleavings of a quiesce change or a stop with the broker loop's hold while its `RATE LIMIT`
-//!   allowance is spent.
+//!   allowance is spent, and the interleavings of quiesce changes and a stop with the waits of the
+//!   broker loop's retry cadence.
 //! - **Depends on.** The production ingestor loops, ingestor contract, quiesce control, the runtime's
 //!   batch acknowledgement and confirmed ACK roots, the gathering doubles of the read tests, the
 //!   connection-bound doubles of the reconnect tests and Shuttle.
@@ -80,10 +81,12 @@ impl ChannelHost {
     }
 }
 
-impl nervix_connector::ConnectorEventProvider for ChannelHost {}
-
 #[async_trait]
-impl IngestorHostServices for ChannelHost {
+impl IngestorLoopServices for ChannelHost {
+    fn connector_host(&self) -> nervix_connector::IngestorHost {
+        nervix_connector_fake::FakeIngestorHost::default().host()
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
@@ -181,7 +184,8 @@ impl IngestorHostServices for ChannelHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("channel ingestor had an unexpected transient error: {reason}");
     }
     fn clear_transient_error(&self) {}
@@ -212,7 +216,7 @@ impl IngestorHostServices for ChannelHost {
 }
 
 #[async_trait]
-impl PacedIngestorHostServices for ChannelHost {
+impl PacedIngestorLoopServices for ChannelHost {
     fn record_poll(&self, _outcome: nervix_connector::IngestorReadOutcome, _elapsed: Duration) {}
 
     /// The channel double takes in a whole poll at once: the checks drive polls of one message.
@@ -243,7 +247,7 @@ impl PacedIngestorHostServices for ChannelHost {
         self.quiesce.should_skip_poll()
     }
 
-    fn record_poll_error(&self, reason: String) {
+    fn record_poll_error(&self, reason: String, _hint: Option<nervix_connector::BackoffHint>) {
         panic!("channel ingestor had an unexpected poll error: {reason}");
     }
 }
@@ -337,10 +341,8 @@ fn engagement_during_dispatch(family: IngestorFamily, cause: IngestorQuiesceCaus
             IngestorFamily::Broker => {
                 nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
                     connector,
-                    IngestorHost::new(host),
+                    IngestorLoopHost::new(host),
                     BrokerIngestorPolicy {
-                        error_retry: nervix_models::DataPlaneSettings::default()
-                            .ingestor_error_retry(),
                         unacknowledged_poll_batch: NonZeroUsize::MIN,
                         acknowledgement: IngestorAckPolicy::None,
                         retry: crate::runtime::reconnect_backoff::reconnect_policy(
@@ -360,11 +362,13 @@ fn engagement_during_dispatch(family: IngestorFamily, cause: IngestorQuiesceCaus
                 },
                 NonZeroUsize::MIN,
                 shutdown_rx,
-                nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+                super::tests::cadence_of(crate::runtime::reconnect_backoff::reconnect_policy(
+                    nervix_models::DataPlaneSettings::default(),
+                )),
             )),
             IngestorFamily::Request => nervix_primitives::task::spawn(run_request_ingestor(
                 connector,
-                IngestorHost::new(host),
+                IngestorLoopHost::new(host),
                 shutdown_rx,
             )),
         };
@@ -472,7 +476,7 @@ fn interrupted_gathering(cause: ReadInterruptionCause) {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
             GatheringIngestor::new(receiver, events.clone(), signals.clone()),
-            IngestorHost::new(RecordingHost::new(events.clone(), control.clone())),
+            IngestorLoopHost::new(RecordingHost::new(events.clone(), control.clone())),
             gathering_policy(3),
             shutdown_rx,
             nervix_connector::RetryBackoffSettings::default(),
@@ -589,7 +593,7 @@ fn spent_allowance_hold(meets: HoldMeets) {
         run_ingestor_instance_with_retry(
             GatheringIngestor::new(receiver, events.clone(), signals.clone())
                 .with_hold_maintenance(maintenance_started),
-            IngestorHost::new(
+            IngestorLoopHost::new(
                 RecordingHost::new(events.clone(), control.clone()).with_allowance(allowance),
             ),
             gathering_policy(1),
@@ -688,7 +692,7 @@ fn lost_connection_during_settlement(losses: usize) {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
             RedeliveringIngestor::new(broker.clone()),
-            IngestorHost::new(RedeliveryHost::new(broker.clone(), false)),
+            IngestorLoopHost::new(RedeliveryHost::new(broker.clone(), false)),
             sequential_policy(PositionClass::BrokerRedelivered),
             shutdown_rx,
             nervix_connector::RetryBackoffSettings::default(),
@@ -752,7 +756,6 @@ struct ConfirmingChannelIngestor {
     progress: StdArc<ConfirmationProgress>,
 }
 
-#[async_trait]
 impl IngestorConnector for ConfirmingChannelIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);
@@ -760,7 +763,8 @@ impl IngestorConnector for ConfirmingChannelIngestor {
     type Plan = ();
 
     async fn open(
-        _plan: &Self::Plan,
+        _plan: Self::Plan,
+        _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
     ) -> nervix_connector::IngestorResult<Self> {
         Err(Report::new(IngestorError::Open {
@@ -776,6 +780,7 @@ impl BrokerIngestorConnector for ConfirmingChannelIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &nervix_connector::IngestorHost,
         _request: IngestorBatchRequest,
         _cancellation: &IngestorReadCancellation,
     ) -> nervix_connector::IngestorResult<IngestorBatch<Self::Message>> {
@@ -822,10 +827,12 @@ struct GraphHost {
     shutdown: watch::Receiver<bool>,
 }
 
-impl nervix_connector::ConnectorEventProvider for GraphHost {}
-
 #[async_trait]
-impl IngestorHostServices for GraphHost {
+impl IngestorLoopServices for GraphHost {
+    fn connector_host(&self) -> nervix_connector::IngestorHost {
+        nervix_connector_fake::FakeIngestorHost::default().host()
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
@@ -888,7 +895,8 @@ impl IngestorHostServices for GraphHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("the check's transport confirms every acknowledgement, but it failed: {reason}");
     }
     fn clear_transient_error(&self) {}
@@ -938,7 +946,6 @@ fn drain_observing_a_confirmation() {
             max_backoff: Duration::from_millis(1),
         };
         let policy = BrokerIngestorPolicy {
-            error_retry: nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
             unacknowledged_poll_batch: NonZeroUsize::MIN,
             acknowledgement: IngestorAckPolicy::Parallel {
                 max_in_flight: NonZeroUsize::new(2).assured("two is a nonzero batch bound"),
@@ -954,7 +961,7 @@ fn drain_observing_a_confirmation() {
                 queue: vec![1, 2],
                 progress: progress.clone(),
             },
-            IngestorHost::new(GraphHost {
+            IngestorLoopHost::new(GraphHost {
                 trackers: trackers.clone(),
                 roots,
                 shutdown: shutdown_rx.clone(),
@@ -1055,10 +1062,12 @@ struct RefusingGraphHost {
     shutdown: watch::Receiver<bool>,
 }
 
-impl nervix_connector::ConnectorEventProvider for RefusingGraphHost {}
-
 #[async_trait]
-impl IngestorHostServices for RefusingGraphHost {
+impl IngestorLoopServices for RefusingGraphHost {
+    fn connector_host(&self) -> nervix_connector::IngestorHost {
+        nervix_connector_fake::FakeIngestorHost::default().host()
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
@@ -1133,7 +1142,8 @@ impl IngestorHostServices for RefusingGraphHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("the check's transport confirms every acknowledgement, but it failed: {reason}");
     }
     fn clear_transient_error(&self) {}
@@ -1183,7 +1193,6 @@ fn drain_observing_a_batch_with_a_refused_payload(queue: &'static [u64]) {
             max_backoff: Duration::from_millis(1),
         };
         let policy = BrokerIngestorPolicy {
-            error_retry: nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
             unacknowledged_poll_batch: NonZeroUsize::MIN,
             acknowledgement: IngestorAckPolicy::Parallel {
                 max_in_flight: NonZeroUsize::new(2).assured("two is a nonzero batch bound"),
@@ -1199,7 +1208,7 @@ fn drain_observing_a_batch_with_a_refused_payload(queue: &'static [u64]) {
                 queue: queue.to_vec(),
                 progress: progress.clone(),
             },
-            IngestorHost::new(RefusingGraphHost {
+            IngestorLoopHost::new(RefusingGraphHost {
                 trackers: trackers.clone(),
                 roots,
                 unresolved: unresolved.clone(),
@@ -1337,9 +1346,8 @@ fn instance_unit_handoff() {
             };
             let task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
                 ChannelIngestor::new(receiver),
-                IngestorHost::new(host),
+                IngestorLoopHost::new(host),
                 BrokerIngestorPolicy {
-                    error_retry: nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
                     unacknowledged_poll_batch: NonZeroUsize::MIN,
                     acknowledgement: IngestorAckPolicy::None,
                     retry: crate::runtime::reconnect_backoff::reconnect_policy(
@@ -1406,4 +1414,179 @@ fn instance_unit_handoff() {
 fn shuttle_an_instance_handoff_leaves_a_sibling_running_and_cannot_release_its_replacement() {
     check_random(instance_unit_handoff, 500);
     check_pct(instance_unit_handoff, 500, 3);
+}
+
+/// A connector that reports its own connection keeps a task beside its reads for as long as its
+/// instance lives. That task waits for the end of the instance its handle hands it while the host
+/// loop reads, takes a message in and meets a stop at any point, and the connector publishes its
+/// status through the same handle meanwhile.
+fn instance_end_beside_a_stopping_loop() {
+    shuttle::future::block_on(async move {
+        let node = nervix_connector_fake::FakeIngestorHost::default();
+        let handle = node.host();
+        let (transport, receiver) = mpsc::channel(1);
+        let mut connector = ChannelIngestor::new(receiver);
+        connector.status_retry = Some(Duration::from_millis(1));
+        let driven = connector.observations.clone();
+        let instance_end = handle.cancellation();
+        let beside_reads = nervix_primitives::task::spawn(async move {
+            instance_end.cancelled().await;
+            // What the loop had done with the connector by the time its instance ended for it.
+            driven.lock().closes
+        });
+        let events = ReadLog::new();
+        let control = Arc::new(HostControl::new());
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+            connector,
+            IngestorLoopHost::new(RecordingHost::new(events.clone(), control.clone()).driving(
+                crate::runtime::ingestors::connector_host::IngestorConnectorHost::new(
+                    handle,
+                    node.instance_end(),
+                ),
+            )),
+            gathering_policy(1),
+            shutdown_rx,
+            nervix_connector::RetryBackoffSettings::default(),
+        ));
+        let deliverer = nervix_primitives::task::spawn(async move {
+            // The ingestor drops its transport once the loop has stopped, which may come first.
+            let sent = transport.send(ChannelMessage::new(1, vec![1])).await;
+            (transport, sent.is_ok())
+        });
+
+        shutdown.send_replace(true);
+        loop_task.await.assured(JOIN);
+        let closes_at_instance_end = beside_reads
+            .await
+            .assured("the connector's own task ends once its instance has ended");
+        let _transport = deliverer
+            .await
+            .assured("the deliverer ends once it sent its message or the ingestor stopped");
+
+        assert_eq!(
+            closes_at_instance_end, 1,
+            "the instance ended for its connector only after the loop had closed the connector"
+        );
+        assert!(
+            node.instance_end().is_cancelled(),
+            "the loop that let its host go ended the instance"
+        );
+        assert_eq!(
+            node.observations().transient_error,
+            None,
+            "the connector withdrew what it published through its handle once it had resumed"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it() {
+    check_random(instance_end_beside_a_stopping_loop, 500);
+    check_pct(instance_end_beside_a_stopping_loop, 500, 3);
+}
+
+/// Quiesce changes at any point of a broker loop whose transport fails at every kind of operation
+/// in turn, and a stop after them when `stops`.
+fn failures_beside_quiesce_changes(stops: bool) {
+    shuttle::future::block_on(async move {
+        let observations = Arc::new(nervix_primitives::sync::blocking::Mutex::new(
+            nervix_connector_fake::IngestorObservations::default(),
+        ));
+        let failed = |error| Err(Report::new(error));
+        let connector_name = "fake";
+        let mut connector = ChannelIngestor::empty(observations.clone());
+        connector.resume_results = [
+            failed(IngestorError::Resume {
+                connector: connector_name,
+            }),
+            failed(IngestorError::Resume {
+                connector: connector_name,
+            }),
+        ]
+        .into();
+        connector.failed_reads_left = 1;
+        connector.resume_required = true;
+        connector
+            .queued()
+            .push_back(ChannelMessage::new(0, vec![0]));
+        connector
+            .queued()
+            .push_back(ChannelMessage::new(1, vec![1]));
+        connector.replay_rejected = true;
+        connector.acknowledge_results = [
+            Err(Report::new(IngestorError::Acknowledge {
+                connector: connector_name,
+            })),
+            Ok(()),
+            Err(Report::new(IngestorError::Acknowledge {
+                connector: connector_name,
+            })),
+        ]
+        .into();
+        let changed = Arc::new(Notify::new());
+        let mut host = super::tests::FakeHost::running(observations.clone());
+        host.quiesce_change = Some(changed.clone());
+        let lifecycle = host.lifecycle.clone();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let mut policy = sequential_policy(PositionClass::Replayable);
+        policy.retry = ParsedRetryPolicy {
+            backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+        };
+        let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+            connector,
+            IngestorLoopHost::new(host),
+            policy,
+            shutdown_rx,
+            nervix_connector::RetryBackoffSettings::default(),
+        ));
+        let disturber = nervix_primitives::task::spawn(async move {
+            for _ in 0..3 {
+                changed.notify_one();
+                nervix_primitives::task::yield_now().await;
+            }
+            if stops {
+                shutdown.send_replace(true);
+            }
+            shutdown
+        });
+        loop_task.await.assured(JOIN);
+        let _shutdown = disturber
+            .await
+            .assured("the disturbing task ends after its last change");
+
+        let mut shown = Vec::new();
+        for (_, wait) in &lifecycle.lock().transport_failures {
+            shown.push(*wait);
+        }
+        let expected = [
+            10, 20, // both failed resumes
+            40, // the failed read
+            40, // the reconnect the next read asked for
+            40, 40, // the first message's failed acknowledgement, and its wait
+            10, 10, // the second's, after the first was accepted
+        ]
+        .map(Duration::from_millis);
+        if stops {
+            assert!(
+                expected.starts_with(&shown),
+                "a stopped loop waited by its policy until it stopped: {shown:?}"
+            );
+        } else {
+            assert_eq!(
+                shown, expected,
+                "no quiesce change restarts, skips or repeats a wait of the cadence"
+            );
+        }
+        assert_eq!(observations.lock().closes, 1);
+    });
+}
+
+#[test]
+fn shuttle_every_failed_attempt_waits_on_the_one_cadence_beside_quiesce_changes_and_a_stop() {
+    for stops in [false, true] {
+        check_random(move || failures_beside_quiesce_changes(stops), 500);
+        check_pct(move || failures_beside_quiesce_changes(stops), 500, 3);
+    }
 }

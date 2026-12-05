@@ -13,7 +13,6 @@
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 
 use super::*;
-use crate::RelayPayloadKind;
 
 struct PeerFixture {
     owner: StdArc<RelayPeerOwner>,
@@ -66,6 +65,66 @@ fn a_continued_channel_on_a_fresh_receiver_is_definitely_unopened() {
     );
 }
 
+/// A run that never opened a channel holds nothing of a delivery that continues it, and no request
+/// that still reaches this run can open the channel at that position. Its answer about the delivery
+/// is therefore final, whether it comes to a query or to a cancellation, and it records nothing, so
+/// the channel stays as unopened as it was. A channel the run opened keeps answering a position it
+/// skipped as unknown, and so does the position that opens a channel.
+#[test]
+fn a_continuation_of_a_channel_this_run_never_opened_is_answered_indeterminate() {
+    let fixture = PeerFixture::new(2);
+    let continued = PeerFixture::attempt(1, 1);
+    assert_eq!(
+        fixture.status(&continued),
+        RelayAdmissionStatus::Indeterminate
+    );
+    assert_eq!(
+        fixture.cancel(&continued),
+        RelayAdmissionStatus::Indeterminate
+    );
+    let unfenced = fixture.owner.control(
+        &continued,
+        default_retention(),
+        RelayControl::Cancel { fence: None },
+    );
+    assert_eq!(
+        unfenced.status,
+        RelayAdmissionStatus::Indeterminate,
+        "the answer needs no fence, so a closed budget does not hold it back"
+    );
+    assert_eq!(
+        fixture.owner.snapshot().watermarks,
+        0,
+        "an answer about a channel the run never opened opens it no further"
+    );
+    assert_eq!(
+        fixture
+            .owner
+            .grant_position(&continued, default_retention()),
+        RelayGrantPosition::Unopened
+    );
+
+    fixture.deliver(2, 0, 1);
+    let skipped = PeerFixture::attempt(2, 2);
+    assert_eq!(fixture.status(&skipped), RelayAdmissionStatus::Unknown);
+    assert_eq!(fixture.cancel(&skipped), RelayAdmissionStatus::Unknown);
+    assert_eq!(
+        fixture.status(&PeerFixture::attempt(3, 0)),
+        RelayAdmissionStatus::Unknown,
+        "the position that opens a channel can still be granted"
+    );
+    assert_eq!(
+        fixture.cancel(&PeerFixture::attempt(3, 0)),
+        RelayAdmissionStatus::Cancelled
+    );
+    assert_eq!(
+        fixture.cancel(&PeerFixture::attempt(3, 1)),
+        RelayAdmissionStatus::Cancelled,
+        "the fence of its opening position opened the channel"
+    );
+    fixture.assert_watermarks_charged();
+}
+
 #[test]
 fn an_admitted_attempt_keeps_its_channel_open_before_its_outcome_returns() {
     let fixture = PeerFixture::new(2);
@@ -92,11 +151,8 @@ fn an_admitted_attempt_keeps_its_channel_open_before_its_outcome_returns() {
 fn short_timing() -> nervix_models::RemoteAckTiming {
     let timing = nervix_models::RemoteAckTiming {
         remote_ack_alive_interval: Duration::from_millis(1),
-        remote_ack_dispatch_timeout: Duration::from_millis(1),
-        remote_ack_silence_timeout: Duration::from_millis(10),
         remote_ack_sweep_interval: Duration::from_millis(1),
         remote_relay_total_timeout: Duration::from_millis(50),
-        remote_relay_instantiation_wait: Duration::from_millis(5),
     };
     timing.validate().assured("the short cohort is coherent");
     timing
@@ -174,11 +230,11 @@ impl PeerFixture {
         let metadata = wire::RelayMetadata {
             ack_timing: timing,
             decoded_bytes: 0,
-            kind: RelayPayloadKind::Routed,
+            route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
             domain: nervix_models::DomainName::parse("test").assured("the fixture domain is valid"),
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unbranched,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: Some(registration),
@@ -228,7 +284,7 @@ impl PeerFixture {
         });
         let grant = RelayGrant {
             expires_at: Instant::now()
-                .checked_add(crate::TransportOptions::default().relay_grant_lifetime())
+                .checked_add(nervix_models::RemoteAckTiming::default().remote_relay_total_timeout)
                 .assured("the fixture grant fits the clock"),
             reservation: self
                 .executor
@@ -766,8 +822,9 @@ fn grant_expiry_and_idle_reconciliation_reclaim_every_protocol_collection() {
     );
     fixture.owner.expire_grant(1, Instant::now());
     assert_eq!(record.status(), RelayAdmissionStatus::Reserved);
+    // A grant lives until its delivery's ceiling passes, unless its body arrives first.
     let expiry = Instant::now()
-        .checked_add(crate::TransportOptions::default().relay_grant_lifetime())
+        .checked_add(nervix_models::RemoteAckTiming::default().remote_relay_total_timeout)
         .assured("the fixture expiry fits");
     fixture.owner.expire_grant(1, expiry);
     assert_eq!(record.status(), RelayAdmissionStatus::Cancelled);
@@ -1195,6 +1252,107 @@ fn shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake() 
         assert_eq!(fixture.items.available_permits(), 1);
         assert_eq!(fixture.terminals.available_permits(), 1);
         assert_eq!(fixture.owner.snapshot().attempts, 0);
+    });
+}
+
+/// How the receiver run a delivery waits for ends.
+#[cfg(feature = "shuttle")]
+#[derive(Clone, Copy)]
+enum RunEnd {
+    /// A connection binds the receiver's next run, as binding a relay owner does.
+    NextRunBound,
+    /// Membership retires the receiver, as retiring departed owners does.
+    ReceiverRetired,
+}
+
+/// A delivery waits for the end of the receiver run that admitted it. Another connection first
+/// binds that same run, as each pooled connection to a peer does, which republishes the peer runs
+/// and wakes the wait without ending its run; then `end` ends the run and republishes them again.
+/// A republication that lands between the waiter's read of the runs and its registration for the
+/// next one must still end the wait: lost, the waiter would wait forever and Shuttle would report
+/// the deadlock. The wait never ends while the run it waits for is still bound.
+#[cfg(feature = "shuttle")]
+fn a_republication_after_a_waiters_read_ends_its_wait(end: RunEnd) {
+    /// The receiver run that admitted the delivery.
+    const ADMITTING_RUN: u64 = 101;
+    /// The receiver's next run, which a later connection binds.
+    const NEXT_RUN: u64 = 202;
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+    shuttle::future::block_on(async move {
+        let receiver = ClusterNodeName::parse("node-b")
+            .assured("the test node name follows the public node-name grammar");
+        let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+        assert!(
+            owner.bind_epoch(ADMITTING_RUN, 1, true),
+            "a new owner accepts its first run"
+        );
+        let mut publication = RelayOwnersPublication::default();
+        publication
+            .owners
+            .insert(receiver.clone(), StdArc::clone(&owner));
+        let owners = Arc::new(ArcSwap::from_pointee(publication));
+        let runs = Arc::new(PeerRuns::default());
+        runs.republish(&owners);
+
+        let waiter = nervix_primitives::task::spawn({
+            let runs = Arc::clone(&runs);
+            let receiver = receiver.clone();
+            async move {
+                runs.ended(&receiver, ADMITTING_RUN).await;
+                assert_ne!(
+                    runs.run(&receiver),
+                    Some(ADMITTING_RUN),
+                    "a wait for a run's end ended while that run was still bound"
+                );
+            }
+        });
+        let transport = nervix_primitives::task::spawn(async move {
+            assert!(
+                owner.bind_epoch(ADMITTING_RUN, 2, true),
+                "a second connection binds the same run"
+            );
+            runs.republish(&owners);
+            match end {
+                RunEnd::NextRunBound => {
+                    assert!(
+                        owner.bind_epoch(NEXT_RUN, 3, true),
+                        "a later binding replaces the run"
+                    );
+                }
+                RunEnd::ReceiverRetired => {
+                    owner.end();
+                    owners.rcu(|current| {
+                        let mut next = RelayOwnersPublication::clone(current);
+                        next.owners.remove(&receiver);
+                        next
+                    });
+                }
+            }
+            runs.republish(&owners);
+        });
+
+        transport.await.assured(MODEL_TASK_JOINS);
+        waiter.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| {
+        a_republication_after_a_waiters_read_ends_its_wait(RunEnd::NextRunBound)
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| {
+        a_republication_after_a_waiters_read_ends_its_wait(RunEnd::ReceiverRetired);
     });
 }
 
@@ -1781,6 +1939,7 @@ impl TurnoverModel {
                 RelayAdmissionStatus::Retired,
                 "a continued channel is answered only as forgotten, at {identity:?}"
             );
+            self.assert_reconciled(identity, timing, RelayAdmissionStatus::Retired);
             self.channels[index].abandoned = true;
             return;
         }
@@ -1798,6 +1957,7 @@ impl TurnoverModel {
                 forgotten,
                 "only a channel the owner forgot is answered as unopened, at {identity:?}"
             );
+            self.assert_reconciled(identity, timing, RelayAdmissionStatus::Indeterminate);
             self.channels[index].abandoned = true;
             return;
         }
@@ -1835,6 +1995,29 @@ impl TurnoverModel {
         model.undecided = true;
         self.undecided
             .push(RetainedTurnoverAttempt { channel, record });
+    }
+
+    /// A query and a cancellation of a continuation the owner refuses for good end at once, with the
+    /// same answer, and record nothing.
+    fn assert_reconciled(
+        &self,
+        identity: TurnoverIdentity,
+        timing: nervix_models::RemoteAckTiming,
+        expected: RelayAdmissionStatus,
+    ) {
+        let attempt = PeerFixture::attempt(identity.channel, identity.sequence);
+        let watermarks = self.fixture.owner.snapshot().watermarks;
+        assert_eq!(
+            self.fixture.status_with_timing(&attempt, timing),
+            expected,
+            "{identity:?} is queried"
+        );
+        assert_eq!(
+            self.fixture.cancel_with_timing(&attempt, timing).status,
+            expected,
+            "{identity:?} is cancelled"
+        );
+        assert_eq!(self.fixture.owner.snapshot().watermarks, watermarks);
     }
 
     /// A delayed or repeated request for an identity the owner registered, carrying the timing its
@@ -1955,44 +2138,12 @@ fn independent_progress_cohorts_retain_their_send_budgets_and_channel_retention(
     let now = Instant::now();
     let (fast_reports, _) = fixture.owner.due_progress(now + Duration::from_millis(2));
     assert_eq!(fast_reports.len(), 1);
-    assert_eq!(
-        fast_reports.values().next().assured("one fast report").1,
-        timing.remote_ack_dispatch_timeout
-    );
     // The fast RPC stays in flight while the other cohort becomes due.
     let (slow_reports, _) = fixture.owner.due_progress(now + Duration::from_millis(101));
     assert_eq!(slow_reports.len(), 1);
-    assert_eq!(
-        slow_reports.values().next().assured("one slow report").1,
-        nervix_models::RemoteAckDispatchTimeout::DEFAULT
-    );
     let _next = fast_record.finish_progress_report(now + Duration::from_millis(101));
     let (again, _) = fixture.owner.due_progress(now + Duration::from_millis(103));
     assert_eq!(again.len(), 1);
     assert_eq!(again.keys().next(), fast_reports.keys().next());
     fixture.owner.end();
-}
-
-#[test]
-fn relay_progress_dispatch_respects_local_and_captured_budgets() {
-    let mut options = crate::TransportOptions::default();
-    let captured = Duration::from_secs(5);
-    assert_eq!(
-        options.relay_progress_send_timeout(captured),
-        Duration::from_secs(1)
-    );
-    assert_eq!(
-        options.relay_progress_send_timeout(Duration::from_millis(100)),
-        Duration::from_millis(100)
-    );
-    options.progress_timeout = Duration::from_millis(200);
-    assert_eq!(
-        options.relay_progress_send_timeout(captured),
-        Duration::from_millis(200)
-    );
-    options.request_timeout = Duration::from_nanos(1);
-    assert_eq!(
-        options.relay_progress_send_timeout(captured),
-        Duration::from_nanos(1)
-    );
 }

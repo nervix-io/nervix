@@ -22,20 +22,17 @@ fn placement() -> StatePlacementEnvelope {
         kind: ModelKind::Ingestor,
         identifier: ModelName::parse("source").expect("the fixture ingestor name is valid"),
         unit: nervix_models::Unit::SINGLE,
-        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
     }
 }
 
 /// Connected transports whose sending side has registered the receiving node as its target.
 async fn connected() -> ConnectedTransports {
     let transports = bound_transports_with_options(TransportOptions::default()).await;
-    transports
-        .transport_a
-        .register_outbound_target(
-            transports.node_b.clone(),
-            NodeEndpoint::new("localhost", transports.transport_b.local_addr().port()),
-        )
-        .expect("authenticated test target should register");
+    transports.transport_a.register_outbound_target(
+        transports.node_b.clone(),
+        NodeEndpoint::new("localhost", transports.transport_b.local_addr().port()),
+    );
     transports
 }
 
@@ -148,8 +145,14 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             )
             .await;
         }
-        transports.transport_a.shutdown().await;
-        transports.transport_b.shutdown().await;
+        transports
+            .transport_a
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
+        transports
+            .transport_b
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
     }
 }
 

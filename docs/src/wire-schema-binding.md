@@ -13,14 +13,17 @@ the evidence that holds all of this, and what adding a wire type or a rule takes
 
 Three rules shape the design. A wire type names a representation its format actually has, never a
 Nervix type, so a wire schema describes the payload rather than copying the internal schema. A wire
-type binds exactly the internal types whose every value its representation carries and returns
+type binds an internal type only through a representation that returns every value it carries
 unchanged: nothing binds through numeric widening, narrowing or an interchange the representation
 does not hold. And every interchange that is not the representation itself, such as a datetime
-written as text or bytes written as base64, is an explicit `ENCODE` rule on the codec, which
-declares the interchange and selects no alternative.
+written as text, bytes written as base64 or a duration written as a number of seconds, is an
+explicit `ENCODE` rule on the codec. A rule may select among the representations its internal type
+declares, and a representation that cannot carry every value refuses the values it cannot carry, or
+rounds them only under a rounding word the rule writes: nothing is changed silently.
 
 [Schemas And Codecs](./schemas-and-codecs.md) owns the statements, their syntax, the public binding
-table and the user-facing fidelity promises; this chapter is the architecture behind them. [Errors
+table and the user-facing fidelity promises, and its [Durations](./schemas-and-codecs.md#durations)
+section the `DURATION` type as a whole; this chapter is the architecture behind them. [Errors
 And Diagnostics](./errors-and-diagnostics.md) owns how codec failures are reported, [Consensus
 Storage And Replication](./consensus-storage-and-replication.md) and [Typed States And Validation
 Boundaries](./typed-states.md) own the stored-shape fences, [Backup And Restore
@@ -35,12 +38,13 @@ transformations whose programs decide the payload's shape.
 | Layer | Owner | What it owns |
 | --- | --- | --- |
 | Vocabulary | `nervix-models`, `schema.rs` | One wire type enum per format: `JsonType`, `CborType` and the recursive `AvroType`, whose `Array` boxes its item type. `WireSchemaStrictness`, and the wire schema Models `CreateWireSchema<T>`, `AlterWireSchema<T>` and `WireSchemaField<T>`, generic over the format's type so a field can only hold a type of its own format. |
-| Vocabulary | `nervix-models`, `statement.rs` and `canonical.rs` | The codec Model `CreateCodec` with its `CodecWireFormat`, the `CodecEncodingRule` list and `CodecEncoding` (`Rfc3339`, `Base64`); `ResolvedCodecWireFormat` and `WireSchemaLookup`, which pair each format with a wire schema of its own kind; the canonical rendering of wire schemas and rules. |
+| Primitives | `nervix-duration-interchange` | A signed count of nanoseconds outside Nervix: ISO 8601 duration text read and written through jiff, the whole and the float count of a unit with its rounding directions, and the exact conversion between nanoseconds and the binary64 float nearest to them in a unit. It names nothing in Nervix. |
+| Vocabulary | `nervix-models`, `statement.rs`, `statement/codec_encoding.rs` and `canonical.rs` | The codec Model `CreateCodec` with its `CodecWireFormat`, the `CodecEncodingRule` list, `CodecEncoding` (`Rfc3339`, `Base64`, `Iso8601`, `Nanos`, and `Micros`, `Millis` and `Seconds` with their optional `DurationRounding`); `ResolvedCodecWireFormat` and `WireSchemaLookup`, which pair each format with a wire schema of its own kind; the canonical rendering of wire schemas and rules. |
 | Language | `nervix-plexus`, `schema` and `codec` | One type parser per format, the wire schema statements each format instantiates from one generic parser, the required `MODE`, and the codec's `ENCODE` clause. Completion reads the same parsers, so a field position suggests exactly its own format's types. |
 | Decisions | Registry validation, `src/registry/validation/wire.rs` | The binding rule: one `WireTypeBinding` implementation per format, the typed `WireBindingRefusal`, the field set and optionality checks, and the checks of every `ENCODE` rule. |
 | Decisions | The activation plan, `src/registry/domain_activation_plan.rs` | `PlannedCodec`, which carries the codec's compiled schema, its rules and the wire schema its format resolved to, so the runtime never looks a wire schema up again. |
 | Engines and infrastructure | The codec engine, `src/runtime_schema.rs` with `runtime_schema/cbor.rs` and `runtime_schema/batch_container.rs` | Compiled codecs; decoding a JSON payload through simd-json's borrowed values, a CBOR payload through `ciborium::Value` and an Avro payload through an Avro datum, each directly into typed Arrow builders; the CBOR and Avro encoders; batch containers; bounded encoding under `MAX SIZE`. It knows no relay, branch, schedule or registry. |
-| Engines and infrastructure | `nervix-columnar-json` | Writing JSON objects straight from typed Arrow columns, which is the `WIRE JSON` encoder. It names no codec or Model. |
+| Engines and infrastructure | `nervix-columnar-json` | Writing JSON objects straight from typed Arrow columns, which is the `WIRE JSON` encoder, a duration column in the form its field's encoding names. It names no codec or Model. |
 | Data plane | Ingest groups and the emitter host | Decoding each payload of a batch into one set of builders, turning a refused payload into a decode rejection, and encoding each record or batch an emitter publishes. |
 | Edges | The web console | The structured editors for the three wire formats and the codec form, which build Models and preview their canonical text. |
 | Edges | The session protocol | The three wire schema kinds among the configured choices a client lists. It carries no wire type. |
@@ -104,32 +108,30 @@ reads for lists.
 | `STRING` | `string` | `text` | `string` |
 | `DATETIME` | `string` under `RFC3339` | `text` under `RFC3339` | `string` under `RFC3339` |
 | `BYTES` | `string` under `BASE64` | `bytes`, no rule | `bytes`, no rule; `string` under `BASE64` |
-| `DURATION` | none | none | none |
+| `DURATION` | `string` under `ISO8601`; `integer` or `number` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `text` under `ISO8601`; `integer` or `float` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `string` under `ISO8601`; `long` or `double` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | `ARRAY` and `VEC`, any nesting | `array` | `array` | `array<item>` nested exactly as deep, with `item` binding the innermost element by this table |
 
 JSON and CBOR `integer` bind every integer width, and the decoder checks each value against the
 internal type's range. AVRO binds no narrow or unsigned integer: `int` is exactly `I32` and `long`
 exactly `I64`, because binding a narrower type would be the numeric widening the exact-type
 invariant forbids, and the decoder refuses those internal types even if a Model reached it. Every
-row of the table is the only representation of its internal type in its format, except that AVRO
-carries `BYTES` either natively or as base64 text, so for every format but AVRO the internal type
-alone identifies the pair.
+row of the table but `DURATION`'s is the only representation of its internal type in its format,
+except that AVRO carries `BYTES` either natively or as base64 text. A `DURATION` is a signed 64-bit
+count of nanoseconds, so it binds the text type of each format under `ISO8601` and the integer and
+the float type under a unit rule, and in AVRO only the 64-bit ones, `long` and `double`: `int` and
+`float` would narrow it.
 
 Validation reports a refusal as `RegistryError::IncompatibleSchema`, naming the codec and the
 field, with one of four typed reasons:
 
 - `Type`: the wire type holds another kind of value than the internal type.
 - `Depth`: an AVRO array nests to another depth than the internal `ARRAY` and `VEC` levels.
-- `EncodingRequired`: the innermost internal values travel as text only under a rule the codec does
-  not declare for the field.
+- `EncodingRequired`: the innermost internal values travel in the wire type only under a rule, or
+  one of the rules, the codec does not declare for the field: `json field 'wait' needs ENCODE wait
+  AS ISO8601 for its DURATION value`, `json field 'wait' needs ENCODE wait AS NANOS, MICROS,
+  MILLIS or SECONDS for its DURATION value`. A bare JSON or CBOR `array` takes any duration rule
+  for its elements.
 - `EncodingRefused`: the codec declares a text rule for bytes the wire type carries natively.
-
-No format binds `DURATION`, so no codec carries one: a codec whose internal schema holds a
-`DURATION` field, or an `ARRAY` or `VEC` whose innermost element is a `DURATION`, is refused before
-its wire fields are compared, with `RegistryError::CodecDurationField` naming the codec and the
-first such field, `codec 'timed_codec' in domain 'd' cannot carry DURATION field 'wait': no codec
-reads or writes a DURATION`. The refusal covers every codec family, the JAQ-native and protobuf
-codecs included, whose programs would otherwise decide what reaches the field.
 
 A missing field, unequal optionality and unequal field sets are refusals of the same error. A
 codec's format looks its wire schema up through `WireSchemaLookup`, whose one method per format
@@ -138,17 +140,23 @@ a definition of another kind; a reference the kind does not hold is `MissingRefe
 
 ## Encoding Rules
 
-`ENCODE <field> AS RFC3339|BASE64`, with further rules after commas, follows a codec's `TO SCHEMA`
-clause. Its rules name internal schema fields, and validation refuses, as the codec's
-`RegistryError::InvalidModel`, a rule naming no field of the schema, a second rule for one field,
-and a rule whose field's innermost element is not the rule's type: `DATETIME` for `RFC3339`,
-`BYTES` for `BASE64`. A `SYSLOG` codec takes no rule.
+`ENCODE <field> AS <rule>`, with further rules after commas, follows a codec's `TO SCHEMA` clause.
+A rule is `RFC3339`, `BASE64`, `ISO8601`, `NANOS`, or `MICROS`, `MILLIS` or `SECONDS` followed by
+an optional rounding word, `ROUND`, `CEIL` or `FLOOR`; `ISO8601` and `NANOS` carry every value
+exactly, so the grammar takes no rounding word after them. Its rules name internal schema fields,
+and validation refuses, as the codec's `RegistryError::InvalidModel`, a rule naming no field of the
+schema, a second rule for one field, and a rule whose field's innermost element is not the rule's
+type: `DATETIME` for `RFC3339`, `BYTES` for `BASE64`, `DURATION` for the other five. A `SYSLOG`
+codec takes no rule.
 
-A rule declares the interchange the representation already fixes. For every pair the table binds
-there is exactly one representation, and validation requires the rule exactly where that
-representation is text and refuses it where the format carries the value natively. The engine
-therefore never selects behavior from a rule: it reads the validated pair of wire type and internal
-type, and the decoder and encoder of a format never read or write a Nervix type name in a payload.
+For a `DATETIME` or `BYTES` a rule declares the interchange the representation already fixes: every
+pair the table binds has exactly one representation, and validation requires the rule exactly where
+that representation is text and refuses it where the format carries the value natively, so the
+engine reads only the validated pair of wire type and internal type. A `DURATION` has several
+representations, and its rule selects one: validation requires `ISO8601` on a text wire type and a
+unit rule on an integer or float wire type, and the engine also reads the unit and the rounding word
+from the rule. The decoder and encoder of a format never read or write a Nervix type name in a
+payload.
 
 - `RFC3339` reads any RFC 3339 offset into the same instant and keeps nanoseconds. A value chrono
   cannot parse or represent as a nanosecond timestamp is a decode error. The encoders write UTC
@@ -156,12 +164,40 @@ type, and the decoder and encoder of a format never read or write a Nervix type 
 - `BASE64` is RFC 4648's standard alphabet with padding. The decoder validates the complete text
   before it decodes, so malformed, unpadded or noncanonical text is a decode error, and streams
   validated chunks into the binary builder without an intermediate copy of the value.
+- `ISO8601` reads jiff's Temporal ISO 8601 duration grammar whole: an optional `+` or `-`, `P`, date
+  units, then `T` and time units, a fraction of up to nine digits after a `.` or a `,` on the last
+  unit, and designators in either case, so `P1DT2H`, `PT1M30.5S`, `-PT5S` and `pt1h0,5s` all read.
+  A day is exactly 24 hours. Years, months and weeks have no fixed length, so text that counts any
+  of them refuses the payload with the unit named, while `P0Y1D`, which counts none, is one day.
+  Text jiff does not read refuses the payload too, a count past what jiff holds for its unit, such
+  as 20,000 years, included, and so does a value outside the 64-bit nanosecond range. The encoders
+  write one canonical form, jiff's printing of a signed duration: hours as the largest unit,
+  uppercase designators, a leading `-` below zero and only the fraction digits the value needs, such
+  as `PT26H3M4.5S`, `-PT24H0.5S` and `PT0S`. It counts hours rather than days because ISO 8601's day
+  is a nominal calendar day, so a reader never has to guess whether a `P1D` means 24 hours.
+- `NANOS`, `MICROS`, `MILLIS` and `SECONDS` write a duration as a number of their unit. An integer
+  wire type holds a whole number of the unit: a value that is not one fails its row, unless the rule
+  writes `ROUND`, to the nearest and halfway away from zero as `duration_round` rounds, `CEIL`, up,
+  or `FLOOR`, down. A float wire type holds the binary64 float nearest to the value in the unit,
+  written only when it reads back as exactly the same nanoseconds: `100ms` under `SECONDS` is `0.1`
+  and `1ns` is `0.000000001`, while a `NANOS` value a float cannot keep, from about 104 days, fails
+  its row. With a rounding word the float holds the rounded whole number, such as `2.0`, and fails
+  the row only when no float holds that number. Reading converts a number exactly: an integer names
+  that many units, and a float names the whole number of nanoseconds nearest to it, accepted when the
+  float nearest to those nanoseconds is the float itself. A value outside the 64-bit nanosecond
+  range, a float that is not finite and a float finer than a nanosecond, such as `0.0000000001`
+  under `SECONDS`, refuse the payload. A rounding word has no effect on reading.
 - A rule on a list field governs the innermost scalar elements at every depth, and only them.
 
+`nervix-duration-interchange` owns both readings and every writing, worked out exactly on the
+float's bits and in 128-bit integers, so no float operation rounds on the way. Those integers stay
+exact because every unit is below 2^30 nanoseconds: a unit times a 53-bit significand fits 83 bits,
+and a dividend scaled to 127 bits keeps at least 98 bits of quotient.
+
 A JAQ-native or protobuf codec is a transformation: its programs read and write the row's JSON
-view, in which a `DATETIME` is always RFC 3339 text and `BYTES` always padded base64 text. The
-grammar accepts `ENCODE` rules on these codecs and validation checks them against their fields as
-above, but no rule changes that view.
+view, in which a `DATETIME` is always RFC 3339 text, `BYTES` always padded base64 text and a
+`DURATION` always ISO 8601 text in the canonical form. The grammar accepts `ENCODE` rules on these
+codecs and validation checks them against their fields as above, but no rule changes that view.
 
 ## Arrays And Element Binding
 
@@ -169,7 +205,11 @@ JSON and CBOR do not type the items of an array, so their wire type is the bare 
 an `ARRAY` or `VEC` of any nesting. Each element binds the way a scalar field of the innermost
 element type would bind in that format: a `DATETIME` element needs the field's `RFC3339` rule in
 both formats, and a `BYTES` element needs `BASE64` in JSON and travels as a native byte string,
-under no rule, in CBOR.
+under no rule, in CBOR. A `DURATION` element takes any of the duration rules. Under `ISO8601` each
+element is text. Under a unit rule the array still states no number type, so the codec reads each
+element from the number it holds, an integer exactly and a float as a float field reads it, and
+writes each element in the form that fits it: a whole number of the unit, after the rule's rounding
+word, as an integer, and any other value as the float that reads back as the same nanoseconds.
 
 An Avro array schema always names its items, so an AVRO array is `array<item>`, nested as deep as
 the internal list. The item is any AVRO type, an array included, and is always declared. The
@@ -260,6 +300,10 @@ promise, which [Value Fidelity](./schemas-and-codecs.md#value-fidelity) states f
   that binds its one internal element type.
 - A datetime travels as RFC 3339 text in UTC, so text written with another offset reads as the same
   instant and is written back in UTC.
+- A duration travels exactly. ISO 8601 text and a `NANOS` integer carry every value, any spelling
+  of the same ISO 8601 duration reads as one value and is written back in the canonical form, and a
+  coarser unit or a float carries the values it writes, refusing the rest, or rounding them only
+  under the rule's rounding word.
 
 ## Stored Shapes And Canonical Text
 
@@ -271,22 +315,24 @@ Models changes the archived layout, so it changes both fences in the same change
 in another shape then fails to load with `RegistryError::InvalidModelArchive` or as invalid
 consensus record storage and is recreated; nothing reinterprets the discriminants of an earlier
 shape ([Typed States And Validation Boundaries](./typed-states.md),
-[Consensus Storage And Replication](./consensus-storage-and-replication.md)). The same change
+[Consensus Storage And Replication](./consensus-storage-and-replication.md)). Nodes exchange the
+statements a transaction keeps in that archived layout, so the change takes a fresh interconnect
+`WIRE_CONTRACT` fingerprint as well
+([Wire Contract And Payloads](./interconnect.md#wire-contract-and-payloads)). The same change
 advances the domain version of every registered Bolero target whose generated values hold the
 changed type.
 
 A backup archive carries Models as canonical Plexus text, not as stored archives: wire schemas in
-each format's current vocabulary and codecs with their explicit `RFC3339` and `BASE64` rules. A
-restore parses that text through the current language and validates it through the current
-registry, so a vocabulary change needs no archive change, and text that cannot form a current Model
-fails restore preparation ([Records Mirror The
+each format's current vocabulary and codecs with their explicit encoding rules, rounding words
+included. A restore parses that text through the current language and validates it through the
+current registry, so a vocabulary change needs no archive change, and text that cannot form a
+current Model fails restore preparation ([Records Mirror The
 Contract](./backup-and-restore-architecture.md#records-mirror-the-contract)).
 
 ## Failure Semantics
 
-**At validation.** A codec whose internal schema holds a `DURATION` is refused with
-`RegistryError::CodecDurationField`, a codec whose wire schema cannot carry its internal schema
-with `RegistryError::IncompatibleSchema`, and a codec whose rules are wrong with
+**At validation.** A codec whose wire schema cannot carry its internal schema is refused with
+`RegistryError::IncompatibleSchema`, and a codec whose rules are wrong with
 `RegistryError::InvalidModel`, each naming the codec and the field. The refusal fails the whole
 candidate graph of the transaction, so no partial definition is committed.
 
@@ -299,15 +345,21 @@ and the field when one is at fault: the format's parse failure (`JsonDecode`, `C
 stay the typed causes: a `FieldDecodeError` for a required null, a value whose kind differs from its
 JSON or CBOR wire type, a CBOR tag, a non-text CBOR key and a repeated CBOR key, and a
 `RuntimeSchemaError` for a value that does not fit its internal type, an integer outside its range
-included, with the value's kind and its location down to the list element, and the length, base64
-or datetime cause where one applies. The row a failed payload
+included, with the value's kind and its location down to the list element, and the length, base64,
+datetime or duration cause where one applies. A duration's cause is the typed refusal of
+`nervix-duration-interchange`: the ISO 8601 calendar unit, unreadable text, a number outside the
+64-bit nanosecond range, a float that is not finite or one that names no whole number of
+nanoseconds. The row a failed payload
 started is closed and dropped, so the batch is left exactly as it was. The host turns the refusal
 into a decode rejection under the ingestor's general error policy, and no diagnostic carries a
 payload value ([Decode Rejections](./errors-and-diagnostics.md#decode-rejections)).
 
 **At encoding.** `CodecError::EncodeField` names the codec and the field, with a `FieldEncodeError`
-beneath it for a required null, a null list element or a value the declared AVRO type cannot carry,
-or the writer's own failure beneath `ColumnarJsonEncode`, `CborEncode` or `AvroEncode`. The emitter
+beneath it for a required null, a null list element, a value the declared AVRO type cannot carry or
+a duration its rule cannot write, or the writer's own failure beneath `ColumnarJsonEncode`,
+`CborEncode` or `AvroEncode`. A duration its rule cannot write is one that is not a whole number of
+the unit under a rule without a rounding word, or one no float holds as a number of the unit that
+reads back as the same nanoseconds; it fails only its own row. The emitter
 keeps the report beneath the record it rejects or the encoding it could not start
 ([Codecs And Ingress](./errors-and-diagnostics.md#codecs-and-ingress)).
 
@@ -321,27 +373,33 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | `tests/features/runtime/cbor_wire_schema.feature` | A CBOR byte string crosses the graph without a text interchange. |
 | `tests/features/runtime/bytes_functions.feature` | `BASE64` ingestion and emission through JSON and AVRO strings. |
 | `tests/features/runtime/schema_type_strictness.feature` | A datetime in a JSON string requires `RFC3339`. |
+| `tests/features/runtime/duration_codecs.feature` | Every duration rule through JSON, CBOR and AVRO in both directions, scalar fields and lists, the rounding table row by row, a refused row reaching its emitter's error route with error code `codec`, a JSON refusal inside a list naming its field and row, decode refusals, the JAQ view's ISO 8601 text and every creation-time refusal, on one and three nodes. |
 | `tests/features/runtime/emitter_batch_containers.feature` | Each format's batch container and its read back. |
-| `tests/features/web-console/visual_create_schema.feature` and `visual_create_codec.feature` | Each format's editor and the codec form's rules, through the canonical command. |
-| Bolero `codec-schemaful-rows` | Every row a generated codec of an accepted shape encodes decodes back to the exact schema and values, whatever order the wire schema lists its fields in. |
+| `tests/features/web-console/visual_create_schema.feature` and `visual_create_codec.feature` | Each format's editor and the codec form's rules, a coarse duration unit's rounding word among them, through the canonical command. |
+| Bolero `codec-schemaful-rows` | Every row a generated codec of an accepted shape encodes decodes back to the exact schema and values, durations under `ISO8601` and `NANOS` included, whatever order the wire schema lists its fields in. |
+| Bolero `codec-duration-rules` | Every duration rule, rounding word and wire type it binds carries each value through each format as its form writes it, or refuses the row or payload with the conversion's typed reason. |
+| Bolero `duration-interchange-counts`, `duration-interchange-whole-counts`, `duration-interchange-floats`, `duration-interchange-iso8601` and `duration-interchange-iso8601-text` | Every conversion of `nervix-duration-interchange` against an independent reference: 128-bit integer rounding, correctly rounded decimal parsing and exact decimal printing of floats, and a separate reading of the ISO 8601 grammar. |
 | Bolero `codec-schemaful-payload-groups` | Damaged payloads in a group are accepted or refused exactly as alone, with a typed failure of their own bytes. |
-| Bolero `codec-json-non-finite-floats`, `codec-bounded-encodings`, `emitter-batch-packing`, `columnar-json-rows` | The JSON projection of non-finite floats, exact bounded encodings and containers, packed batches, and the JSON writer against an independent rendering. |
+| Bolero `codec-json-non-finite-floats`, `codec-bounded-encodings`, `emitter-batch-packing`, `columnar-json-rows` | The JSON projection of non-finite floats, exact bounded encodings and containers, packed batches, and the JSON writer against an independent rendering, durations in every form, alone and inside lists, included. |
 | Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `registry-archived-models`, `registry-stored-models` and its corruption target, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
 
 The generators live in `crates/arbitrary/src/schema.rs`, which draws every current wire type of
-each format, AVRO arrays to a bounded depth, and in `src/runtime_schema/codec_properties.rs`, which
-builds codecs of the shapes the registry accepts. The codec paths are pure per-payload functions
-with no synchronization, sockets or tracked locks, so Shuttle, Loom, Turmoil and Deloxide evidence
-does not apply to them.
+each format, AVRO arrays to a bounded depth, in `crates/arbitrary/src/codec.rs`, which draws every
+encoding rule with each rounding word, and in `src/runtime_schema/codec_properties.rs` and
+`duration_codec_properties.rs`, which build codecs of the shapes the registry accepts. The codec
+paths are pure per-payload functions with no synchronization, sockets or tracked locks, so Shuttle,
+Loom, Turmoil and Deloxide evidence does not apply to them.
 
 ## Adding A Wire Type Or An Encoding Rule
 
 1. Name a representation the format has, and at least one internal type whose every value it
    carries exactly. A type no internal type binds is not declared.
 2. Add the variant to the format's enum in `crates/models/src/schema.rs`, or to `CodecEncoding`, and
-   to the canonical renderer; change `MODEL_ARCHIVE_HEADER` and the consensus keyspace namespace in
-   the same change, and advance the domain version of every Bolero target whose values hold it,
-   with the register and its pins.
+   to the canonical renderer; change `MODEL_ARCHIVE_HEADER`, the consensus keyspace namespace (its
+   [stored-shape
+   marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)) and
+   the interconnect's `WIRE_CONTRACT` fingerprint in the same change, and advance the domain version
+   of every Bolero target whose values hold it, with the register and its pins.
 3. Add it to that format's type parser only, as a case-insensitive token of the shared lexer, with
    positive, negative and completion-context tests beside the grammar and a passing
    `just plexus-completion-walk`.

@@ -464,25 +464,25 @@ pub(super) fn ParametrizerEditor(
                 } />
         </label>
         <label class="create-check">
-            <input class="create-limit-instances" type="checkbox"
-                prop:checked=move || signals.structured.get().parametrizer.limit_instances
+            <input class="create-limit-branches" type="checkbox"
+                prop:checked=move || signals.structured.get().parametrizer.limit_branches
                 disabled=move || signals.progress.get().is_pending()
                 on:change=move |event| {
                     let checked = event_target_checked(&event);
-                    signals.structured.update(|drafts| drafts.parametrizer.limit_instances = checked);
+                    signals.structured.update(|drafts| drafts.parametrizer.limit_branches = checked);
                     signals.edit();
                 } />
-            <span>"Maximum instances with LRU eviction"</span>
+            <span>"Maximum branches with LRU eviction"</span>
         </label>
-        <Show when=move || signals.structured.get().parametrizer.limit_instances fallback=|| ()>
+        <Show when=move || signals.structured.get().parametrizer.limit_branches fallback=|| ()>
             <label class="create-field">
-                <span>"Maximum instances"</span>
-                <input class="create-max-instances" type="number" min="1"
-                    prop:value=move || signals.structured.get().parametrizer.max_instances
+                <span>"Maximum branches"</span>
+                <input class="create-max-branches" type="number" min="1"
+                    prop:value=move || signals.structured.get().parametrizer.max_branches
                     disabled=move || signals.progress.get().is_pending()
                     on:input=move |event| {
                         let max = event_target_value(&event);
-                        signals.structured.update(|drafts| drafts.parametrizer.max_instances = max);
+                        signals.structured.update(|drafts| drafts.parametrizer.max_branches = max);
                         signals.edit();
                     } />
             </label>

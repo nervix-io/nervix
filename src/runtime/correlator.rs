@@ -56,10 +56,10 @@ pub(super) enum CorrelatorError {
     MatchInput { side: CorrelatorSide },
     #[error("failed to project the CORRELATE WHERE input batch")]
     ProjectMatchInput,
-    #[error("failed to evaluate CORRELATE WHERE")]
-    EvaluateMatch,
     #[error("CORRELATE WHERE selected row {row} outside its {candidates} candidate pairs")]
     MatchRowOutOfRange { row: usize, candidates: usize },
+    #[error("CORRELATE WHERE answered {answers} times for {candidates} candidate pairs")]
+    MatchAnswerCount { answers: usize, candidates: usize },
     #[error("{programs} output programs do not match {routes} output routes")]
     OutputProgramCount { programs: usize, routes: usize },
     #[error("an output program is not prepared")]
@@ -91,6 +91,92 @@ pub(super) enum CorrelatorError {
 pub(super) struct CorrelatorFailure {
     pub(super) error: Report<CorrelatorError>,
     pub(super) acks: Vec<AckSet>,
+}
+
+/// Why a record that arrived could not be compared with the records waiting on the other side.
+#[derive(Debug)]
+pub(super) enum CorrelatorComparisonCause {
+    /// `CORRELATE WHERE` could not be computed for the arriving record, as a whole or against one
+    /// of the waiting records: an `EVALUATION` error of that record, of the operation `correlate`.
+    Evaluation(RaisedMessageError),
+    /// The comparison's input could not be built or its answer read, which is Nervix breaking its
+    /// own contract.
+    Internal(Report<CorrelatorError>),
+}
+
+/// A record that arrived and whose comparison could not be computed. It fails alone and pairs with
+/// no record, not even one its comparison matched: every record waiting on the other side stays
+/// where it was, with its acknowledgement and its `MAX TIME`.
+#[derive(Debug)]
+pub(super) struct CorrelatorComparisonFailure {
+    pub(super) incoming: CorrelatorPendingMessage,
+    pub(super) cause: CorrelatorComparisonCause,
+}
+
+/// What became of a record that arrived on one side: the pair it makes with a waiting record, left
+/// first, nothing while it waits for its partner, or its failure.
+pub(super) type CorrelatorArrivalOutcome = Result<
+    Option<(CorrelatorPendingMessage, CorrelatorPendingMessage)>,
+    Box<CorrelatorComparisonFailure>,
+>;
+
+/// The correlator whose comparison failed and the branch it compared in, which its report names.
+pub(super) struct CorrelatorComparisonContext<'a> {
+    pub(super) branch: &'a BranchRuntime,
+    pub(super) node_kind: ModelKind,
+    pub(super) processor: &'a ModelName,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
+    pub(super) execution_now: Timestamp,
+}
+
+impl CorrelatorComparisonFailure {
+    /// Reports the arriving record's failure and resolves its acknowledgement, and only its own.
+    ///
+    /// The failure comes before any route, so it belongs to no list of arms: an `EVALUATION` error
+    /// is counted, reported and not acknowledged, with the record and the materialized state it
+    /// arrived with, and an internal failure goes to the node's report of its internal errors.
+    pub(super) async fn report(self, context: CorrelatorComparisonContext<'_>) {
+        let CorrelatorComparisonContext {
+            branch,
+            node_kind,
+            processor,
+            general_error_policy,
+            execution_now,
+        } = context;
+        let Self { incoming, cause } = self;
+        match cause {
+            CorrelatorComparisonCause::Evaluation(error) => {
+                let materialized_state = incoming.materialized_state.as_ref().clone();
+                let planned = planned_message_error(
+                    incoming.message,
+                    error,
+                    None,
+                    materialized_state,
+                    execution_now,
+                );
+                branch
+                    .runtime
+                    .handle_planned_message_errors(
+                        branch.routing_snapshot.as_deref(),
+                        &branch.domain,
+                        NodeRef::new(node_kind, processor.clone()),
+                        None,
+                        vec![planned],
+                    )
+                    .await;
+            }
+            CorrelatorComparisonCause::Internal(error) => {
+                branch.runtime.handle_internal_processor_error_for_acks(
+                    &branch.domain,
+                    node_kind,
+                    processor,
+                    general_error_policy,
+                    std::iter::once(&incoming.message.acks),
+                    &error,
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn compile_correlator_where_program(
@@ -131,9 +217,37 @@ pub(super) fn compile_correlator_where_program(
     .change_context_lazy(|| ProcessorCompileError::CorrelateWhereCompile {
         processor: processor.clone(),
     })?;
+    let mut fields = Vec::new();
+    if let Some(filter) = &parsed.inner.filter {
+        collect_expression_field_paths(filter, &mut fields);
+    }
     Ok(CompiledCorrelatorWhereProgram {
+        processor: processor.clone(),
         program: Arc::new(program),
+        fields: SortedSet::from_unsorted(fields),
     })
+}
+
+impl CompiledCorrelatorWhereProgram {
+    /// The `EVALUATION` error of a record whose comparison could not be computed for `failure`,
+    /// naming the fields `CORRELATE WHERE` reads.
+    fn comparison_error(
+        &self,
+        execution_now: Timestamp,
+        failure: impl std::fmt::Display,
+    ) -> RaisedMessageError {
+        raised_message_error(
+            execution_now,
+            MessageErrorClass::EVALUATION,
+            format!(
+                "correlator '{}' CORRELATE WHERE {failure}",
+                self.processor.as_str()
+            ),
+            MessageErrorOperation::Correlate,
+            None,
+            self.fields.iter().cloned(),
+        )
+    }
 }
 
 pub(super) struct CorrelatorOutputCompileContext<'a> {
@@ -195,7 +309,7 @@ impl CorrelatorOutputCompileContext<'_> {
                 &original_parsed,
                 &local_namespaces,
                 self.runtime.available_materialized_streams,
-                self.runtime.current_branching,
+                self.runtime.current_parametrization,
             )
             .change_context_lazy(invalid_output)?;
         bindings.extend(materialized_bindings);
@@ -465,6 +579,74 @@ pub(super) fn store_correlator_unmatched_incoming(
     }
 }
 
+impl CorrelatorBranchState {
+    /// Settles what becomes of `incoming`, which arrived on `incoming_side`, once its comparison
+    /// with `candidates` is known: every record that waited on the other side, taken out of this
+    /// state in the order it waited, one answer each.
+    ///
+    /// A comparison that matched some candidates pairs `incoming` with the earliest or the latest
+    /// of them, as `match_policy` says, and acknowledges every other match, which nothing else will
+    /// pair. One that matched none leaves `incoming` waiting for its partner. One that could not be
+    /// computed fails `incoming` alone: every candidate goes back where it waited, and none pairs,
+    /// not even one the comparison matched.
+    pub(super) fn settle_comparison(
+        &mut self,
+        incoming_side: CorrelatorSide,
+        match_policy: CorrelatorMatchPolicy,
+        incoming: CorrelatorPendingMessage,
+        candidates: Vec<CorrelatorPendingMessage>,
+        comparison: Result<BooleanBuffer, CorrelatorComparisonCause>,
+    ) -> CorrelatorArrivalOutcome {
+        let matched = match comparison {
+            Ok(matched) if matched.len() == candidates.len() => matched,
+            Ok(matched) => {
+                let cause = CorrelatorComparisonCause::Internal(Report::new(
+                    CorrelatorError::MatchAnswerCount {
+                        answers: matched.len(),
+                        candidates: candidates.len(),
+                    },
+                ));
+                restore_correlator_opposite_pending(self, incoming_side, candidates);
+                return Err(Box::new(CorrelatorComparisonFailure { incoming, cause }));
+            }
+            Err(cause) => {
+                restore_correlator_opposite_pending(self, incoming_side, candidates);
+                return Err(Box::new(CorrelatorComparisonFailure { incoming, cause }));
+            }
+        };
+
+        let mut matching = Vec::new();
+        let mut remaining = Vec::new();
+        for (pending, matched) in candidates.into_iter().zip(matched.iter()) {
+            if matched {
+                matching.push(pending);
+            } else {
+                remaining.push(pending);
+            }
+        }
+
+        if matching.is_empty() {
+            store_correlator_unmatched_incoming(self, incoming_side, incoming, remaining);
+            return Ok(None);
+        }
+
+        let selected_index = match match_policy {
+            CorrelatorMatchPolicy::Earliest => 0,
+            CorrelatorMatchPolicy::Latest => matching.len() - 1,
+        };
+        let selected = matching.remove(selected_index);
+        for duplicate in matching {
+            duplicate.message.acks.ack_success();
+        }
+        restore_correlator_opposite_pending(self, incoming_side, remaining);
+
+        Ok(Some(match incoming_side {
+            CorrelatorSide::Left => (incoming, selected),
+            CorrelatorSide::Right => (selected, incoming),
+        }))
+    }
+}
+
 pub(super) async fn correlate_incoming_message(
     run: ProgramRun<'_>,
     program: &CompiledCorrelatorWhereProgram,
@@ -472,55 +654,32 @@ pub(super) async fn correlate_incoming_message(
     match_policy: CorrelatorMatchPolicy,
     state: &mut CorrelatorBranchState,
     incoming: CorrelatorPendingMessage,
-) -> Result<Option<(CorrelatorPendingMessage, CorrelatorPendingMessage)>, CorrelatorFailure> {
-    let opposite_pending = take_correlator_opposite_pending(state, incoming_side);
-    if opposite_pending.is_empty() {
-        store_correlator_unmatched_incoming(state, incoming_side, incoming, opposite_pending);
-        return Ok(None);
-    }
-    let evaluated = run
-        .ack_timing
-        .keep_alive_while_pending(
-            &*state,
-            evaluate_correlator_where_matches(
-                run,
-                program,
-                incoming_side,
-                &incoming,
-                &opposite_pending,
-            ),
-        )
-        .await?;
-
-    let mut matching = Vec::new();
-    let mut remaining = Vec::new();
-    for (pending, matched) in opposite_pending.into_iter().zip(evaluated.iter()) {
-        if matched {
-            matching.push(pending);
-        } else {
-            remaining.push(pending);
-        }
-    }
-
-    if matching.is_empty() {
-        store_correlator_unmatched_incoming(state, incoming_side, incoming, remaining);
-        return Ok(None);
-    }
-
-    let selected_index = match match_policy {
-        CorrelatorMatchPolicy::Earliest => 0,
-        CorrelatorMatchPolicy::Latest => matching.len() - 1,
+) -> CorrelatorArrivalOutcome {
+    let candidates = take_correlator_opposite_pending(state, incoming_side);
+    let comparison = if candidates.is_empty() {
+        // Nothing waits on the other side, so nothing is compared and the record waits.
+        Ok(BooleanBuffer::new_unset(0))
+    } else {
+        run.ack_timing
+            .keep_alive_while_pending(
+                &*state,
+                evaluate_correlator_where_matches(
+                    run,
+                    program,
+                    incoming_side,
+                    &incoming,
+                    &candidates,
+                ),
+            )
+            .await
     };
-    let selected = matching.remove(selected_index);
-    for duplicate in matching {
-        duplicate.message.acks.ack_success();
-    }
-    restore_correlator_opposite_pending(state, incoming_side, remaining);
-
-    Ok(Some(match incoming_side {
-        CorrelatorSide::Left => (incoming, selected),
-        CorrelatorSide::Right => (selected, incoming),
-    }))
+    state.settle_comparison(
+        incoming_side,
+        match_policy,
+        incoming,
+        candidates,
+        comparison,
+    )
 }
 
 #[cfg_attr(
@@ -536,22 +695,12 @@ pub(super) async fn evaluate_correlator_where_matches(
     incoming_side: CorrelatorSide,
     incoming: &CorrelatorPendingMessage,
     candidates: &[CorrelatorPendingMessage],
-) -> Result<BooleanBuffer, CorrelatorFailure> {
+) -> Result<BooleanBuffer, CorrelatorComparisonCause> {
     let ProgramRun {
         executor,
         now: execution_now,
         ack_timing,
     } = run;
-    let failure = |error: Report<CorrelatorError>| CorrelatorFailure {
-        error,
-        acks: vec![AckSet::merged(
-            std::iter::once(incoming.message.acks.attached()).chain(
-                candidates
-                    .iter()
-                    .map(|candidate| candidate.message.acks.attached()),
-            ),
-        )],
-    };
     let incoming_rows =
         std::iter::repeat_n(&incoming.message.record, candidates.len()).collect::<Vec<_>>();
     let candidate_rows = candidates
@@ -567,21 +716,19 @@ pub(super) async fn evaluate_correlator_where_matches(
     };
     let left =
         RuntimeRecordBatch::from_rows(first_left.batch().schema(), left_rows.iter().copied())
-            .map_err(|error| {
-                failure(error.change_context(CorrelatorError::MatchInput {
-                    side: CorrelatorSide::Left,
-                }))
-            })?;
+            .change_context(CorrelatorError::MatchInput {
+                side: CorrelatorSide::Left,
+            })
+            .map_err(CorrelatorComparisonCause::Internal)?;
     let Some(first_right) = right_rows.first() else {
         return Ok(BooleanBuffer::new_unset(0));
     };
     let right =
         RuntimeRecordBatch::from_rows(first_right.batch().schema(), right_rows.iter().copied())
-            .map_err(|error| {
-                failure(error.change_context(CorrelatorError::MatchInput {
-                    side: CorrelatorSide::Right,
-                }))
-            })?;
+            .change_context(CorrelatorError::MatchInput {
+                side: CorrelatorSide::Right,
+            })
+            .map_err(CorrelatorComparisonCause::Internal)?;
     let keys = match incoming_side {
         CorrelatorSide::Left => vec![incoming.message.key.clone(); candidates.len()],
         CorrelatorSide::Right => candidates
@@ -605,10 +752,11 @@ pub(super) async fn evaluate_correlator_where_matches(
         },
         None,
     )
-    .map_err(|error| failure(error.change_context(CorrelatorError::ProjectMatchInput)))?;
+    .change_context(CorrelatorError::ProjectMatchInput)
+    .map_err(CorrelatorComparisonCause::Internal)?;
     #[cfg(test)]
     CORRELATOR_WHERE_VM_EXECUTIONS.with(|executions| executions.set(executions.get() + 1));
-    let result = ack_timing
+    let executed = ack_timing
         .keep_alive_while_pending(
             &incoming.message.acks,
             ack_timing.keep_alive_while_pending(
@@ -624,16 +772,44 @@ pub(super) async fn evaluate_correlator_where_matches(
                 ),
             ),
         )
-        .await
-        .map_err(|error| failure(error.change_context(CorrelatorError::EvaluateMatch)))?;
+        .await;
+    let result = match executed {
+        Ok(result) => result,
+        Err(error) => {
+            return Err(CorrelatorComparisonCause::Evaluation(
+                program.comparison_error(
+                    execution_now,
+                    format_args!("could not be computed: {error:#}"),
+                ),
+            ));
+        }
+    };
+    // The selection keeps every pair whose comparison failed beside those it holds true, each
+    // with the error its row raised. A failed pair fails the arriving record, whatever the
+    // waiting record of that pair holds, so the first one ends the comparison.
     let mut matching = BooleanBufferBuilder::new(candidates.len());
     matching.append_n(candidates.len(), false);
-    for row in result.selected_rows.iter() {
+    for (output_row, row) in result.selected_rows.iter().enumerate() {
         if row >= candidates.len() {
-            return Err(failure(Report::new(CorrelatorError::MatchRowOutOfRange {
-                row,
-                candidates: candidates.len(),
-            })));
+            return Err(CorrelatorComparisonCause::Internal(Report::new(
+                CorrelatorError::MatchRowOutOfRange {
+                    row,
+                    candidates: candidates.len(),
+                },
+            )));
+        }
+        if let Some(side_error) = result.batch.errors().row(output_row).first() {
+            return Err(CorrelatorComparisonCause::Evaluation(
+                program.comparison_error(
+                    execution_now,
+                    format_args!(
+                        "side error {}: {} at {}",
+                        side_error.code().as_str(),
+                        side_error.reason,
+                        side_error.span
+                    ),
+                ),
+            ));
         }
         matching.set_bit(row, true);
     }
@@ -1068,7 +1244,7 @@ pub(super) struct CorrelatorOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
 }
 
@@ -1082,7 +1258,7 @@ pub(super) async fn enqueue_correlator_output(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         output_routes,
     } = context;
     if messages.is_empty() {
@@ -1102,11 +1278,10 @@ pub(super) async fn enqueue_correlator_output(
     let output_schema = match branch.relay_schema(&output_relay) {
         Ok(schema) => schema,
         Err(error) => {
-            let policy = output.message_error_policy.clone();
             for message in messages {
                 branch
                     .runtime
-                    .handle_message_error_with_policy(
+                    .handle_message_error(
                         MessageErrorSourceContext {
                             routing: branch.routing_snapshot.as_deref(),
                             domain: &branch.domain,
@@ -1114,12 +1289,11 @@ pub(super) async fn enqueue_correlator_output(
                             node: processor,
                             execution_now,
                         },
-                        &policy,
                         message,
                         // Its output relay's schema is installed with the correlator, so a missing
                         // one is Nervix breaking its own contract.
                         MessageErrorFailure::new(
-                            Some(&output_relay),
+                            Some(ErrorArmsSite::Route(output_index)),
                             MessageErrorClass::INTERNAL,
                             error.to_string(),
                             MessageErrorOperation::Finalize,
@@ -1137,7 +1311,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 failure.preserved.iter(),
                 &failure.error.change_context(CorrelatorError::OutputBatch),
             );
@@ -1152,7 +1326,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RouteOutputError::BufferClock),
             );
@@ -1171,7 +1345,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 acks.iter(),
                 &error.change_context(RouteOutputError::StartFlushDeadline {
                     relay: output_relay.clone(),
@@ -1195,7 +1369,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 pending_acks.iter(),
                 &error.change_context(RouteOutputError::Concatenate {
                     relay: output_relay.clone(),
@@ -1222,7 +1396,7 @@ pub(super) async fn enqueue_correlator_output(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(RouteOutputError::Forward {
                 relay: output_relay.clone(),
@@ -1235,7 +1409,7 @@ pub(super) struct CorrelatorTimeoutContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1248,7 +1422,7 @@ pub(super) async fn handle_correlator_timeout_action(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         execution_now,
     } = context;
     match action {
@@ -1263,7 +1437,6 @@ pub(super) async fn handle_correlator_timeout_action(
                     ..RouteConstruction::default()
                 },
                 flush_policy: None,
-                message_error_policy: error_policies.message.clone(),
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
@@ -1281,7 +1454,6 @@ pub(super) async fn handle_correlator_timeout_action(
                                 node: processor,
                                 execution_now,
                             },
-                            error_policies,
                             message,
                             MessageErrorFailure::new(
                                 None,
@@ -1294,22 +1466,26 @@ pub(super) async fn handle_correlator_timeout_action(
                     return;
                 }
             };
-            let batch = match RelayRecordBatch::from_messages(output_schema, vec![message]) {
-                Ok(batch) => batch,
-                Err(error) => {
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        node_kind,
-                        processor,
-                        error_policies,
-                        std::iter::empty::<&AckSet>(),
-                        &error.change_context(CorrelatorError::TimeoutBatch {
-                            relay: relay.clone(),
-                        }),
-                    );
-                    return;
-                }
-            };
+            let batch =
+                match build_stream_record_batch_preserving_acks(output_schema, vec![message]) {
+                    Ok(batch) => batch,
+                    Err(failure) => {
+                        // The timed-out record fails explicitly, with its acknowledgement: its relay's
+                        // schema is validated against its side's, so only Nervix breaking its own
+                        // contract leaves the record unable to reach it.
+                        branch.runtime.handle_internal_processor_error_for_acks(
+                            &branch.domain,
+                            node_kind,
+                            processor,
+                            general_error_policy,
+                            failure.preserved.iter(),
+                            &failure.error.change_context(CorrelatorError::TimeoutBatch {
+                                relay: relay.clone(),
+                            }),
+                        );
+                        return;
+                    }
+                };
             if branch
                 .dispatch_output(
                     &output,
@@ -1328,7 +1504,7 @@ pub(super) async fn handle_correlator_timeout_action(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     batch.acks.iter(),
                     &Report::new(CorrelatorError::ForwardTimeout {
                         relay: relay.clone(),
@@ -1346,12 +1522,13 @@ pub(super) async fn handle_correlator_timeout_action(
 )]
 mod tests {
     use ahash::HashMap;
-    use nervix_models::ParseAsType;
-    use nervix_primitives::sync::Arc;
+    use futures_util::FutureExt as _;
+    use nervix_models::{CorrelationTimeoutAction, GeneralErrorPolicy, ParseAsType};
+    use nervix_primitives::sync::{Arc, StdArc};
 
     use super::*;
     use crate::{
-        runtime_ack::{AckOutcome, AckSet},
+        runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
         runtime_schema::{
             RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
         },
@@ -1528,6 +1705,872 @@ mod tests {
         );
     }
 
+    /// `correlate_where` compiled for a left side of `left` fields and a right side of `right`
+    /// fields.
+    fn where_program(
+        correlate_where: &str,
+        left: &[(&str, ParseAsType)],
+        right: &[(&str, ParseAsType)],
+    ) -> CompiledCorrelatorWhereProgram {
+        compile_correlator_where_program(
+            &named("join_payments"),
+            &expression(correlate_where),
+            &[named("orders")],
+            test_schema(left).arrow_schema(),
+            &[named("payments")],
+            test_schema(right).arrow_schema(),
+            runtime_udf_compile_options(
+                None,
+                VmCompileOptions {
+                    settings: offloaded_vm_settings(),
+                    ..VmCompileOptions::default()
+                },
+            ),
+        )
+        .expect("the CORRELATE WHERE should compile")
+    }
+
+    /// A record of `fields` that waits for its partner, with the completion its source observes.
+    fn observed_pending(
+        received_at: Timestamp,
+        fields: Vec<(&str, RuntimeValue)>,
+    ) -> (CorrelatorPendingMessage, AckCompletion) {
+        let (acks, completion) = AckSet::root();
+        let pending = CorrelatorPendingMessage {
+            received_at,
+            message: RelayMessage {
+                key: None,
+                record: test_runtime_row(
+                    fields
+                        .into_iter()
+                        .map(|(field, value)| (field.to_string(), value)),
+                ),
+                acks,
+            },
+            materialized_state: Arc::new(HashMap::default()),
+        };
+        (pending, completion)
+    }
+
+    /// Whether the record behind `completion` has been answered, read without waiting: a record
+    /// that still waits for its partner only reports that it is alive.
+    fn answered(completion: &mut AckCompletion) -> bool {
+        loop {
+            match completion.wait_for_progress().now_or_never() {
+                None => return false,
+                Some(AckProgress::Alive) => {}
+                Some(AckProgress::Complete(_)) => return true,
+            }
+        }
+    }
+
+    /// The `marker` of every record waiting on the left, in the order they wait.
+    fn waiting_left_markers(state: &CorrelatorBranchState) -> Vec<Option<RuntimeValue>> {
+        state
+            .pending_left
+            .iter()
+            .map(|pending| row_value(&pending.message.record, "marker"))
+            .collect()
+    }
+
+    /// What became of an incoming record, in words an assertion compares.
+    fn described(outcome: &CorrelatorArrivalOutcome) -> String {
+        match outcome {
+            Ok(Some((left, _right))) => format!(
+                "matched the waiting record {:?}",
+                row_value(&left.message.record, "marker")
+            ),
+            Ok(None) => "waits for its partner".to_string(),
+            Err(_) => "failed".to_string(),
+        }
+    }
+
+    /// The failure of an arrival whose comparison failed.
+    fn failure_of(outcome: CorrelatorArrivalOutcome) -> CorrelatorComparisonFailure {
+        match outcome {
+            Err(failure) => *failure,
+            Ok(_) => panic!("the arriving record's comparison failed"),
+        }
+    }
+
+    /// The fields the arriving record's `EVALUATION` error of the operation `correlate` names.
+    fn evaluation_fields(cause: &CorrelatorComparisonCause) -> Vec<String> {
+        let CorrelatorComparisonCause::Evaluation(error) = cause else {
+            panic!(
+                "a comparison that cannot be computed is its record's EVALUATION error: {cause:?}"
+            );
+        };
+        assert_eq!(
+            (error.class, error.operation),
+            (
+                MessageErrorClass::EVALUATION,
+                MessageErrorOperation::Correlate
+            ),
+            "a comparison that cannot be computed is its record's EVALUATION error of the \
+             operation correlate"
+        );
+        error
+            .fields
+            .iter()
+            .map(|field| field.as_str().to_string())
+            .collect()
+    }
+
+    /// Whether a comparison reaches the executor's workers, as running a CORRELATE WHERE program
+    /// does, or fails before it needs one.
+    #[derive(Clone, Copy)]
+    enum ComparisonWork {
+        OnWorkers,
+        BeforeWorkers,
+    }
+
+    /// Compares `payment` with three waiting orders through `program`, the earliest match first,
+    /// and returns what became of it with the orders still waiting and their completions.
+    async fn correlate_payment_with_three_orders(
+        program: &CompiledCorrelatorWhereProgram,
+        work: ComparisonWork,
+        orders: [Vec<(&str, RuntimeValue)>; 3],
+        payment: Vec<(&str, RuntimeValue)>,
+    ) -> (
+        CorrelatorArrivalOutcome,
+        CorrelatorBranchState,
+        Vec<AckCompletion>,
+    ) {
+        let now = Timestamp::now();
+        let mut state = CorrelatorBranchState {
+            pending_left: Vec::new(),
+            pending_right: Vec::new(),
+        };
+        let mut completions = Vec::new();
+        for order in orders {
+            let (pending, completion) = observed_pending(now, order);
+            state.pending_left.push(pending);
+            completions.push(completion);
+        }
+        let (incoming, incoming_completion) = observed_pending(now, payment);
+        completions.push(incoming_completion);
+        let executor = single_worker_executor();
+        let ack_timing = SharedRemoteAckTiming::default();
+        let correlation = correlate_incoming_message(
+            ProgramRun {
+                executor: &executor,
+                now,
+                ack_timing: &ack_timing,
+            },
+            program,
+            CorrelatorSide::Right,
+            nervix_models::CorrelatorMatchPolicy::Earliest,
+            &mut state,
+            incoming,
+        );
+        let outcome = match work {
+            ComparisonWork::OnWorkers => {
+                accepted_work_after_cpu_room(
+                    &executor,
+                    nervix_execution::CpuClass::Data,
+                    correlation,
+                )
+                .await
+            }
+            ComparisonWork::BeforeWorkers => correlation.await,
+        };
+        (outcome, state, completions)
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_the_incoming_record_cannot_complete_fails_it_alone_and_keeps_every_waiting_record()
+     {
+        // A payment of divisor zero cannot be compared with any waiting order.
+        let program = where_program(
+            "left.id = right.id / right.divisor",
+            &[("id", ParseAsType::I64), ("marker", ParseAsType::I64)],
+            &[("id", ParseAsType::I64), ("divisor", ParseAsType::I64)],
+        );
+        let order = |id, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            ComparisonWork::OnWorkers,
+            [order(1, 1), order(2, 2), order(1, 3)],
+            vec![
+                ("id", RuntimeValue::I64(1)),
+                ("divisor", RuntimeValue::I64(0)),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison the incoming record cannot complete fails that record alone, and every \
+             waiting record stays, in the order it waits"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
+        let failure = failure_of(outcome);
+        assert_eq!(
+            (
+                row_value(&failure.incoming.message.record, "divisor"),
+                evaluation_fields(&failure.cause),
+            ),
+            (
+                Some(RuntimeValue::I64(0)),
+                vec![
+                    "left.id".to_string(),
+                    "right.divisor".to_string(),
+                    "right.id".to_string()
+                ],
+            ),
+            "the payment fails, naming the fields CORRELATE WHERE reads"
+        );
+        assert!(
+            !answered(&mut completions[3]),
+            "the payment's node reports its failure, which resolves it"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_that_fails_against_one_waiting_record_fails_the_incoming_record_and_keeps_every_waiting_record()
+     {
+        // The second order's zero divisor cannot be compared with any payment; the first order
+        // matches the payment and the third does not.
+        let program = where_program(
+            "left.id / left.divisor = right.id",
+            &[
+                ("id", ParseAsType::I64),
+                ("divisor", ParseAsType::I64),
+                ("marker", ParseAsType::I64),
+            ],
+            &[("id", ParseAsType::I64)],
+        );
+        let order = |id, divisor, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("divisor", RuntimeValue::I64(divisor)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            ComparisonWork::OnWorkers,
+            [order(1, 1, 1), order(5, 0, 2), order(3, 1, 3)],
+            vec![("id", RuntimeValue::I64(1))],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison that fails against one waiting record fails the incoming record, which \
+             emits no pair even with the record it matched, and every waiting record stays"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
+        let failure = failure_of(outcome);
+        assert_eq!(
+            (
+                row_value(&failure.incoming.message.record, "id"),
+                evaluation_fields(&failure.cause),
+            ),
+            (
+                Some(RuntimeValue::I64(1)),
+                vec![
+                    "left.divisor".to_string(),
+                    "left.id".to_string(),
+                    "right.id".to_string()
+                ],
+            ),
+            "the payment fails for the order it cannot be compared with, naming the fields \
+             CORRELATE WHERE reads"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_whose_input_cannot_be_built_fails_the_incoming_record_and_keeps_every_waiting_record()
+     {
+        let program = where_program(
+            "left.id = right.id",
+            &[("id", ParseAsType::I64), ("marker", ParseAsType::I64)],
+            &[("id", ParseAsType::I64)],
+        );
+        let order = |id, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        // The second order carries a field its side's schema lacks, so the orders cannot form the
+        // one batch the comparison runs over.
+        let mut stray = order(2, 2);
+        stray.push(("note", RuntimeValue::String("stray".to_string())));
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            ComparisonWork::BeforeWorkers,
+            [order(1, 1), stray, order(1, 3)],
+            vec![("id", RuntimeValue::I64(1))],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison whose input cannot be built fails the incoming record, and every \
+             waiting record stays, in the order it waits"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
+        let failure = failure_of(outcome);
+        let CorrelatorComparisonCause::Internal(error) = &failure.cause else {
+            panic!(
+                "a comparison whose input cannot be built is Nervix's own failure: {:?}",
+                failure.cause
+            );
+        };
+        assert!(
+            matches!(
+                error.current_context(),
+                CorrelatorError::MatchInput {
+                    side: CorrelatorSide::Left
+                }
+            ),
+            "the waiting orders cannot form the left side's input: {error:?}"
+        );
+    }
+
+    /// A branch of the correlator `join_payments` in the domain `settle`, over `routing`.
+    fn correlator_branch(runtime: &Runtime, routing: DomainRoutingSnapshot) -> BranchRuntime {
+        let domain = domain("settle");
+        let processor = named::<ModelName>("join_payments");
+        let root_relay = named::<RelayName>("orders");
+        let source = runtime
+            .inner
+            .metrics
+            .resolve_node_batch_metrics(NodeBatchMetricsSpec {
+                unit: Unit::SINGLE,
+                domain: &domain,
+                kind: ModelKind::Correlator,
+                node: &processor,
+                relay: &root_relay,
+                physical_node_id: None,
+                direction: "sent",
+                branch: None,
+            });
+        BranchRuntime {
+            key: None,
+            remote_ack_timing: runtime.remote_ack_timing().clone(),
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            routing: None,
+            routing_snapshot: Some(StdArc::new(routing)),
+            domain_clock: test_domain_clock(&domain),
+            owner: NodeUnitRef::new(
+                NodeRef::new(ModelKind::Correlator, processor.clone()),
+                Unit::SINGLE,
+            ),
+            root_relay,
+            general_error_policy: GeneralErrorPolicy::Log,
+            relays: HashMap::default(),
+            materialized_states: HashMap::default(),
+            relay_state_epoch: None,
+            processors: HashMap::default(),
+            metrics: BranchRuntimeMetrics {
+                source_dirty: BranchMetricsMark::default(),
+                processor_dirty: HashMap::default(),
+                source,
+                source_input: None,
+                processor_inputs: HashMap::default(),
+                processor_outputs: HashMap::default(),
+            },
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_failed_comparison_resolves_only_the_arriving_record_by_its_cause() {
+        let runtime = Runtime::default();
+        let branch = correlator_branch(&runtime, DomainRoutingSnapshot::default());
+        let processor = named::<ModelName>("join_payments");
+        let now = Timestamp::now();
+        let program = where_program(
+            "left.id = right.id / right.divisor",
+            &[("id", ParseAsType::I64)],
+            &[("id", ParseAsType::I64), ("divisor", ParseAsType::I64)],
+        );
+        let (evaluation, evaluation_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::I64(1))]);
+        let (internal, internal_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::I64(2))]);
+        let failures = [
+            CorrelatorComparisonFailure {
+                incoming: evaluation,
+                cause: CorrelatorComparisonCause::Evaluation(
+                    program.comparison_error(now, "side error division_by_zero"),
+                ),
+            },
+            CorrelatorComparisonFailure {
+                incoming: internal,
+                cause: CorrelatorComparisonCause::Internal(Report::new(
+                    CorrelatorError::ProjectMatchInput,
+                )),
+            },
+        ];
+
+        for failure in failures {
+            failure
+                .report(CorrelatorComparisonContext {
+                    branch: &branch,
+                    node_kind: ModelKind::Correlator,
+                    processor: &processor,
+                    general_error_policy: &GeneralErrorPolicy::Log,
+                    execution_now: now,
+                })
+                .await;
+        }
+
+        let AckOutcome::NoAck(evaluation_reason) = evaluation_completion.wait().await else {
+            panic!("a record whose comparison cannot be computed is never acknowledged");
+        };
+        let AckOutcome::NoAck(internal_reason) = internal_completion.wait().await else {
+            panic!("a record whose comparison Nervix cannot run is never acknowledged");
+        };
+        assert_eq!(
+            evaluation_reason,
+            "correlator 'join_payments' CORRELATE WHERE side error division_by_zero",
+            "the record is refused with its own EVALUATION error, which no arm handles"
+        );
+        assert!(
+            internal_reason
+                .starts_with("correlator 'join_payments' internal error in domain 'settle'"),
+            "a comparison Nervix cannot run is the correlator's internal error: {internal_reason}"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_timed_out_record_whose_timeout_batch_cannot_be_built_fails_with_an_internal_error() {
+        let runtime = Runtime::default();
+        let processor = named::<ModelName>("join_payments");
+        let unpaid = named::<RelayName>("unpaid_orders");
+        // The timeout relay's schema holds none of the record's fields, so the one-row batch that
+        // would carry the timed-out record there cannot be built.
+        let routing = DomainRoutingSnapshot {
+            relay_schemas: HashMap::from_iter([(
+                unpaid.clone(),
+                test_schema(&[("amount", ParseAsType::I64)]),
+            )]),
+            ..DomainRoutingSnapshot::default()
+        };
+        let mut branch = correlator_branch(&runtime, routing);
+        let (acks, completion) = AckSet::root();
+        let timed_out = RelayMessage {
+            key: None,
+            record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
+            acks,
+        };
+
+        handle_correlator_timeout_action(
+            CorrelatorTimeoutContext {
+                branch: &mut branch,
+                node_kind: ModelKind::Correlator,
+                processor: &processor,
+                general_error_policy: &GeneralErrorPolicy::Log,
+                execution_now: Timestamp::now(),
+            },
+            &CorrelationTimeoutAction::SendTo { relay: unpaid },
+            timed_out,
+        )
+        .await;
+
+        let AckOutcome::NoAck(reason) = completion.wait().await else {
+            panic!("a timed-out record whose timeout batch cannot be built is never acknowledged");
+        };
+        assert!(
+            reason.starts_with("correlator 'join_payments' internal error in domain 'settle'"),
+            "the timed-out record fails with the correlator's internal error instead of being \
+             dropped: {reason}"
+        );
+    }
+
+    /// How the comparison of an arriving record with the records waiting on the other side turns
+    /// out, in an arrival sequence.
+    #[derive(Debug, Clone, Copy)]
+    enum ScriptedComparison {
+        /// Computed: the waiting record at each position matches when its bit is set, the eight
+        /// bits repeating along the waiting records.
+        Computed(u8),
+        /// `CORRELATE WHERE` could not be computed for the arriving record.
+        Evaluation,
+        /// Nervix could not run the comparison.
+        Internal,
+    }
+
+    impl ScriptedComparison {
+        fn of(script: u8, matches: u8) -> Self {
+            match script >> 5 {
+                0 => Self::Evaluation,
+                1 => Self::Internal,
+                _ => Self::Computed(matches),
+            }
+        }
+
+        fn matches(self, position: usize) -> bool {
+            match self {
+                Self::Computed(bits) => bits & (1 << (position % 8)) != 0,
+                Self::Evaluation | Self::Internal => false,
+            }
+        }
+
+        /// The comparison's answer for `candidates` waiting records, of which there is at least
+        /// one: a correlator compares nothing while nothing waits.
+        fn answer(
+            self,
+            candidates: usize,
+            now: Timestamp,
+        ) -> Result<BooleanBuffer, CorrelatorComparisonCause> {
+            match self {
+                Self::Computed(_) => Ok((0..candidates)
+                    .map(|position| self.matches(position))
+                    .collect()),
+                Self::Evaluation => {
+                    Err(CorrelatorComparisonCause::Evaluation(raised_message_error(
+                        now,
+                        MessageErrorClass::EVALUATION,
+                        "scripted".to_string(),
+                        MessageErrorOperation::Correlate,
+                        None,
+                        std::iter::empty(),
+                    )))
+                }
+                Self::Internal => Err(CorrelatorComparisonCause::Internal(Report::new(
+                    CorrelatorError::ProjectMatchInput,
+                ))),
+            }
+        }
+    }
+
+    /// What the reference expects of one arrival.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExpectedArrival {
+        /// A pair of the left and right records, and the other matches it acknowledges.
+        Paired {
+            left: u32,
+            right: u32,
+            acknowledged: Vec<u32>,
+        },
+        Waiting,
+        Failed,
+    }
+
+    /// The reference of a correlator's waiting records: their identities on each side, in the
+    /// order they wait.
+    #[derive(Debug, Default)]
+    struct WaitingReference {
+        left: Vec<u32>,
+        right: Vec<u32>,
+    }
+
+    impl WaitingReference {
+        fn arrive(
+            &mut self,
+            side: CorrelatorSide,
+            policy: CorrelatorMatchPolicy,
+            record: u32,
+            comparison: ScriptedComparison,
+        ) -> ExpectedArrival {
+            let (same, opposite) = match side {
+                CorrelatorSide::Left => (&mut self.left, &mut self.right),
+                CorrelatorSide::Right => (&mut self.right, &mut self.left),
+            };
+            if opposite.is_empty() {
+                same.push(record);
+                return ExpectedArrival::Waiting;
+            }
+            if let ScriptedComparison::Evaluation | ScriptedComparison::Internal = comparison {
+                return ExpectedArrival::Failed;
+            }
+            let mut matched = Vec::new();
+            let mut remaining = Vec::new();
+            for (position, waiting) in opposite.iter().enumerate() {
+                if comparison.matches(position) {
+                    matched.push(*waiting);
+                } else {
+                    remaining.push(*waiting);
+                }
+            }
+            if matched.is_empty() {
+                same.push(record);
+                return ExpectedArrival::Waiting;
+            }
+            let chosen = match policy {
+                CorrelatorMatchPolicy::Earliest => 0,
+                CorrelatorMatchPolicy::Latest => matched.len() - 1,
+            };
+            let partner = matched.remove(chosen);
+            *opposite = remaining;
+            match side {
+                CorrelatorSide::Left => ExpectedArrival::Paired {
+                    left: record,
+                    right: partner,
+                    acknowledged: matched,
+                },
+                CorrelatorSide::Right => ExpectedArrival::Paired {
+                    left: partner,
+                    right: record,
+                    acknowledged: matched,
+                },
+            }
+        }
+    }
+
+    /// The identity a record of the property carries in its `id` field.
+    fn record_identity(pending: &CorrelatorPendingMessage) -> u32 {
+        let Some(RuntimeValue::U32(record)) = row_value(&pending.message.record, "id") else {
+            panic!("every record of the property carries its identity");
+        };
+        record
+    }
+
+    fn waiting_identities(waiting: &[CorrelatorPendingMessage]) -> Vec<u32> {
+        waiting.iter().map(record_identity).collect()
+    }
+
+    /// The outcome a record's source observes, read without waiting.
+    fn observed_outcome(completion: AckCompletion) -> Option<AckOutcome> {
+        completion.wait().now_or_never()
+    }
+
+    #[test]
+    fn bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(256)
+            .for_each(|bytes: &[u8]| {
+                let now = Timestamp::now();
+                let mut state = CorrelatorBranchState {
+                    pending_left: Vec::new(),
+                    pending_right: Vec::new(),
+                };
+                let mut reference = WaitingReference::default();
+                let mut completions = BTreeMap::new();
+                // Two bytes script one arrival; a last odd byte scripts nothing.
+                let (steps, _) = bytes.as_chunks::<2>();
+                for (record, step) in (0_u32..).zip(steps) {
+                    let side = if step[0] & 1 == 0 {
+                        CorrelatorSide::Left
+                    } else {
+                        CorrelatorSide::Right
+                    };
+                    let policy = if step[0] & 2 == 0 {
+                        CorrelatorMatchPolicy::Earliest
+                    } else {
+                        CorrelatorMatchPolicy::Latest
+                    };
+                    let comparison = ScriptedComparison::of(step[0], step[1]);
+                    let (incoming, completion) =
+                        observed_pending(now, vec![("id", RuntimeValue::U32(record))]);
+                    completions.insert(record, completion);
+
+                    let expected = reference.arrive(side, policy, record, comparison);
+                    let candidates = take_correlator_opposite_pending(&mut state, side);
+                    let answer = if candidates.is_empty() {
+                        Ok(BooleanBuffer::new_unset(0))
+                    } else {
+                        comparison.answer(candidates.len(), now)
+                    };
+                    let outcome =
+                        state.settle_comparison(side, policy, incoming, candidates, answer);
+
+                    match (outcome, expected) {
+                        (
+                            Ok(Some((left, right))),
+                            ExpectedArrival::Paired {
+                                left: expected_left,
+                                right: expected_right,
+                                acknowledged,
+                            },
+                        ) => {
+                            assert_eq!(
+                                (record_identity(&left), record_identity(&right)),
+                                (expected_left, expected_right),
+                                "record {record} pairs as its match policy {policy:?} chooses"
+                            );
+                            for paired in [&left, &right] {
+                                let identity = record_identity(paired);
+                                let Some(mut completion) = completions.remove(&identity) else {
+                                    panic!("record {identity} paired once");
+                                };
+                                assert!(
+                                    !answered(&mut completion),
+                                    "a paired record {identity} waits for its pair's output"
+                                );
+                            }
+                            for matched in acknowledged {
+                                let Some(completion) = completions.remove(&matched) else {
+                                    panic!("record {matched} left the waiting records once");
+                                };
+                                assert_eq!(
+                                    observed_outcome(completion),
+                                    Some(AckOutcome::Ack),
+                                    "record {matched}, a match beside the chosen one, is \
+                                     acknowledged"
+                                );
+                            }
+                        }
+                        (Ok(None), ExpectedArrival::Waiting) => {}
+                        (Err(failure), ExpectedArrival::Failed) => {
+                            assert_eq!(
+                                record_identity(&failure.incoming),
+                                record,
+                                "the failure is the arriving record's own"
+                            );
+                            assert!(
+                                matches!(
+                                    (&failure.cause, comparison),
+                                    (
+                                        CorrelatorComparisonCause::Evaluation(_),
+                                        ScriptedComparison::Evaluation
+                                    ) | (
+                                        CorrelatorComparisonCause::Internal(_),
+                                        ScriptedComparison::Internal
+                                    )
+                                ),
+                                "record {record} fails for its comparison's cause: {:?}",
+                                failure.cause
+                            );
+                            let Some(mut completion) = completions.remove(&record) else {
+                                panic!("record {record} arrived once");
+                            };
+                            assert!(
+                                !answered(&mut completion),
+                                "the failed record {record} is resolved by its node's report"
+                            );
+                        }
+                        (outcome, expected) => {
+                            panic!(
+                                "record {record} on {side} under {comparison:?}: expected \
+                                 {expected:?}, settled {}",
+                                described(&outcome)
+                            );
+                        }
+                    }
+
+                    assert_eq!(
+                        (
+                            waiting_identities(&state.pending_left),
+                            waiting_identities(&state.pending_right),
+                        ),
+                        (reference.left.clone(), reference.right.clone()),
+                        "after record {record}, every record waits on its side in its order"
+                    );
+                    for waiting in reference.left.iter().chain(&reference.right) {
+                        let Some(completion) = completions.get_mut(waiting) else {
+                            panic!("waiting record {waiting} has its completion");
+                        };
+                        assert!(
+                            !answered(completion),
+                            "waiting record {waiting} is still waiting for its partner"
+                        );
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn an_answer_that_leaves_waiting_records_unanswered_fails_the_arriving_record_alone() {
+        let now = Timestamp::now();
+        let (first, mut first_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(0))]);
+        let (second, mut second_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(1))]);
+        let (incoming, mut incoming_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(2))]);
+        let mut state = CorrelatorBranchState {
+            pending_left: vec![first, second],
+            pending_right: Vec::new(),
+        };
+        let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
+
+        // One answer for two waiting records, which only Nervix breaking its contract gives.
+        let outcome = state.settle_comparison(
+            CorrelatorSide::Right,
+            CorrelatorMatchPolicy::Earliest,
+            incoming,
+            candidates,
+            Ok(BooleanBuffer::new_set(1)),
+        );
+
+        let failure = failure_of(outcome);
+        let CorrelatorComparisonCause::Internal(error) = &failure.cause else {
+            panic!(
+                "an answer that misses a waiting record is Nervix's own failure: {:?}",
+                failure.cause
+            );
+        };
+        assert!(
+            matches!(
+                error.current_context(),
+                CorrelatorError::MatchAnswerCount {
+                    answers: 1,
+                    candidates: 2
+                }
+            ),
+            "the failure names the answers and the waiting records: {error:?}"
+        );
+        assert_eq!(
+            (
+                record_identity(&failure.incoming),
+                waiting_identities(&state.pending_left)
+            ),
+            (2, vec![0, 1]),
+            "the arriving record fails alone, and both waiting records stay in their order"
+        );
+        for (record, completion) in [
+            (0, &mut first_completion),
+            (1, &mut second_completion),
+            (2, &mut incoming_completion),
+        ] {
+            assert!(
+                !answered(completion),
+                "record {record} is answered only by its pair, its timeout or its node's report"
+            );
+        }
+    }
+
     #[nervix_primitives::test]
     async fn accepted_work_correlator_output_keeps_all_matched_pairs_while_waiting() {
         let left_schema = test_schema(&[("id", ParseAsType::U32)]);
@@ -1537,14 +2580,14 @@ mod tests {
             ("status", ParseAsType::String),
             ("score", ParseAsType::I64),
         ]);
-        let branching = test_branching(&[("tenant", ParseAsType::String)]);
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
         let state_schema = test_schema(&[("status", ParseAsType::String)]);
         let materialized_specs = HashMap::from_iter([(
             named("profiles"),
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                branching.clone(),
+                parametrization.clone(),
             ),
         )]);
         let program = CorrelatorOutputCompileContext {
@@ -1564,7 +2607,7 @@ mod tests {
                 settings: offloaded_vm_settings(),
                 available_materialized_streams: &materialized_specs,
                 available_lookups: &HashMap::default(),
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         }
@@ -1771,7 +2814,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized_streams,
                 available_lookups: &lookups,
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         };
@@ -1801,7 +2844,7 @@ mod tests {
         };
         let fingerprint = |tenant: &str| {
             string_branch_key("tenant", tenant)
-                .assured("a tenant names a concrete branch")
+                .assured("a tenant names a branch")
                 .fingerprint()
         };
         assert_eq!(

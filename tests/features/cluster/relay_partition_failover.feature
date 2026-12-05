@@ -2,7 +2,7 @@
 Feature: Relay partition failover
   Every partition of a relay is its own placement unit with its own owner. When the cluster node
   owning some partitions fails, only those partitions move: the owners of the other partitions keep
-  running, with their concrete branch presence intact, and records keep flowing through every
+  running, with their branch presence intact, and records keep flowing through every
   partition once the failed ones have new owners. With PARTITIONS 4 the keys eta, beta, lambda and
   acme land in partitions 0, 1, 2 and 3.
 
@@ -35,7 +35,7 @@ Feature: Relay partition failover
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -45,10 +45,9 @@ Feature: Relay partition failover
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -150,7 +149,7 @@ Feature: Relay partition failover
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -162,10 +161,9 @@ Feature: Relay partition failover
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

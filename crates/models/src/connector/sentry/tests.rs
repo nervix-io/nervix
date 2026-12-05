@@ -10,7 +10,7 @@
     nervix::layer(harness, reason = "qualifies the Sentry event vocabulary boundary")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::*;
 
@@ -37,14 +37,43 @@ impl SentryEventEmitter {
         Self {
             client: ClientName::parse("sentry").assured("sentry is a valid client identifier"),
             mode: SentryEventPublishingMode::Ack {
-                retry_policy: crate::RetryPolicy {
-                    backoff: "100ms".into(),
-                    max_backoff: "1s".into(),
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "100ms".into(),
+                        max_backoff: "1s".into(),
+                    },
+                    give_up_after: None,
                 },
             },
             platform,
         }
     }
+}
+
+/// Three statuses refuse the event for good, three refuse the project or its key, and a limited rate
+/// passes by itself. The table holds no other status.
+#[test]
+fn the_declared_outcomes_are_the_statuses_that_decide_an_event_or_its_project() {
+    let outcome = |status, outcome| ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(status),
+        outcome,
+    };
+    let declared = SentryEventEmitter::CAPABILITIES
+        .external_code
+        .assured("a SENTRY EVENT emitter declares the statuses Sentry answers with");
+    assert_eq!(declared, SENTRY_EVENT_STATUS_CODES);
+    assert_eq!(
+        declared.outcomes,
+        &[
+            outcome(400, ConnectorOutcome::RecordRejection),
+            outcome(413, ConnectorOutcome::RecordRejection),
+            outcome(422, ConnectorOutcome::RecordRejection),
+            outcome(401, ConnectorOutcome::Misconfiguration),
+            outcome(403, ConnectorOutcome::Misconfiguration),
+            outcome(404, ConnectorOutcome::Misconfiguration),
+            outcome(429, ConnectorOutcome::Transient),
+        ]
+    );
 }
 
 #[test]

@@ -14,17 +14,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -110,17 +110,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
-        WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant
-        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret) ON MESSAGE ERROR LOG;
+        WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret);
       START;
       """
     And http payload is posted to node "node-1" with host "published-window-{{test_id}}.example.com" path "/events"
@@ -215,17 +215,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -248,6 +248,163 @@ Feature: Typed inspection of published deduplicator keys and window state
       state bytes: 0
       """
     And the last processor description matches the last inspected counts
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @published_processor_state_inspection
+  Scenario Outline: A window read the bulk memory cannot hold in one page pages through every retained row
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, message STRING);
+      CREATE SCHEMA summary (samples I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, message string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge paged-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR retained FROM incoming
+        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.message);
+      START;
+      """
+    And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees window "retained" hold 6 rows
+    And the last processor state counts 6 rows in 2 branches
+    # Each retained row carries its 512 KiB message as input and as the COUNT argument, 1 MiB.
+    # Gathering also needs selection indices, metadata columns and run records. A page read
+    # through another node sets aside the body that carries the row. With 5 MiB left on every node,
+    # the owner can fit four rows. A remote read fits one row beside its decoding charge and
+    # continues with the remaining rows on later pages.
+    When bulk memory on every node keeps only "5242880" bytes free
+    Then a client of every node reads window "retained" state at the default limit in more than one page with unchanged complete counts
+    When bulk memory on every node is released
+    Then within "30s" every node reserves only the bulk memory the scenario holds
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @published_processor_state_inspection
+  Scenario Outline: Every node reads a window holding more rows than one snapshot section carries
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, message STRING);
+      CREATE SCHEMA summary (samples I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, message string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge sectioned-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR retained FROM incoming
+        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.message);
+      START;
+      """
+    And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    And http payload for tenant "west" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"
+    # Each retained row carries its 1 MiB message as input and as the COUNT argument, so the rows
+    # section holds about 16 MiB, twice what one snapshot section carries between nodes. Every node
+    # asks the window's owner, so on three nodes at least two of the reads cross the interconnect.
+    Then within "30s" a client of every node sees window "retained" hold 8 rows
+    And a client of every node reads window "retained" state at the default limit with every row once
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @published_processor_state_inspection
+  Scenario Outline: A window read after a restart returns every window of a unit before their next batch
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge sealed-windows-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR retained FROM incoming
+        WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB
+        PARAMETRIZED BY by_tenant
+        TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq);
+      START;
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    Given client "writer" is connected to node "node-1"
+    Then within "30s" client "writer" sees window "retained" hold 3 rows
+    # A restarted owner publishes each window's checkpoint, sealed as it was stored, until the
+    # branch's next batch. A read opens every one of them, and each takes restore metadata of its own
+    # while the read keeps the ones before it open.
+    When the cluster is restarted
+    Then within "60s" a client of every node sees window "retained" hold 3 rows
+    And the last processor state counts 3 rows in 2 branches
 
     Examples:
       | cluster_size |

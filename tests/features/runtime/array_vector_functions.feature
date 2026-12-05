@@ -11,8 +11,8 @@ Feature: Typed array and vector expressions
       CREATE SCHEMA numbers (id STRING, first I64, second I64);
       CREATE SCHEMA result (id STRING, items <items_type>, vec_items <vec_type>, empty_items <vec_type>, item_count I64);
       CREATE JAQ JSON CODEC numbers_codec TO SCHEMA numbers WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY numbers SCHEMA numbers UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY numbers SCHEMA numbers UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       CREATE VHOST edge arrays-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT numbers_ingress ON edge PATH '/numbers';
       CREATE HTTP ENDPOINT INGESTOR numbers_ingestor
@@ -20,21 +20,19 @@ Feature: Typed array and vector expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING numbers_codec
         TO numbers
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION make_arrays
         FROM numbers
-        UNBRANCHED
+        UNPARAMETRIZED
         TO results
           SET id = input.id,
               items = [input.first, input.second],
               vec_items = vec(input.first, input.second),
               empty_items = vec(),
               item_count = count([input.first, input.second])
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """
@@ -76,9 +74,9 @@ Feature: Typed array and vector expressions
       );
       CREATE SCHEMA vector_error (input_id STRING, error_message STRING);
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
-      CREATE RELAY vector_errors SCHEMA vector_error UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
+      CREATE RELAY vector_errors SCHEMA vector_error UNPARAMETRIZED;
       CREATE VHOST edge vectors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/vectors';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
@@ -86,13 +84,12 @@ Feature: Typed array and vector expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION vector_functions
         FROM sources
-        UNBRANCHED
+        UNPARAMETRIZED
         TO results
           SET id = input.id,
               has_needle = contains(input.items, input.needle),
@@ -105,7 +102,7 @@ Feature: Typed array and vector expressions
               product = dot(input.items, input.other),
               separation = distance(input.items, input.other)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO vector_errors
+          ON ANY ERROR SEND TO vector_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION results_subscription TO results;
@@ -154,9 +151,9 @@ Feature: Typed array and vector expressions
       );
       CREATE SCHEMA unsafe_result (id STRING, exposed <array_two>);
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
-      CREATE RELAY unsafe_results SCHEMA unsafe_result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
+      CREATE RELAY unsafe_results SCHEMA unsafe_result UNPARAMETRIZED;
       CREATE VHOST edge fixed-arrays-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/fixed-arrays';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
@@ -164,28 +161,27 @@ Feature: Typed array and vector expressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands fail with "SET field 'exposed' would store sensitive data in a non-sensitive output field"
       """
-      CREATE JUNCTION unsafe_arrays FROM sources UNBRANCHED
+      CREATE JUNCTION unsafe_arrays FROM sources UNPARAMETRIZED
         TO unsafe_results
           SET id = input.id, exposed = [input.secret, input.first]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "requires exact matching element types"
       """
-      CREATE JUNCTION mixed_arrays FROM sources UNBRANCHED
+      CREATE JUNCTION mixed_arrays FROM sources UNPARAMETRIZED
         TO unsafe_results
           SET id = input.id, exposed = [input.first, input.second AS I32]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE JUNCTION fixed_arrays FROM sources UNBRANCHED
+      CREATE JUNCTION fixed_arrays FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,
               pair = [input.first, input.second],
@@ -198,7 +194,7 @@ Feature: Typed array and vector expressions
               product = dot([input.first, input.second], [input.second, input.first]),
               distance_value = distance([input.first, input.second], [input.second, input.first]),
               protected = [input.secret, input.first]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """

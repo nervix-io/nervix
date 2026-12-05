@@ -41,7 +41,7 @@ pub(crate) enum WasmStateResetRuntimeError {
     #[error("processor '{}' is not a WASM processor", .processor.as_str())]
     NotWasmProcessor { processor: ModelName },
     #[error(
-        "WASM processor '{}' reset target does not match its branch declaration",
+        "WASM processor '{}' reset target does not match its parametrization",
         .processor.as_str()
     )]
     InvalidScope { processor: ModelName },
@@ -137,7 +137,7 @@ impl PreparedWasmStateReset {
     }
 }
 
-impl BranchInstanceTemplate {
+impl BranchTemplate {
     /// Instantiate a selected branch without a saved state and capture the state its fresh guest
     /// reports. The returned bytes stay in memory until a new generation has been published; this
     /// method never writes them under the generation it is replacing.
@@ -290,7 +290,7 @@ impl Runtime {
         Ok(node
             .units
             .keys()
-            .filter(|unit| scope.selects_unit(**unit, node.resolved_branching.as_ref()))
+            .filter(|unit| scope.selects_unit(**unit, node.resolved_parametrization.as_ref()))
             .filter(|unit| Self::scheduled_unit_executes_locally(node, **unit, local))
             .map(|unit| {
                 match execution
@@ -321,7 +321,9 @@ impl Runtime {
                     .units
                     .keys()
                     .copied()
-                    .filter(|unit| scope.selects_unit(*unit, node.resolved_branching.as_ref()))
+                    .filter(|unit| {
+                        scope.selects_unit(*unit, node.resolved_parametrization.as_ref())
+                    })
                     .collect::<Vec<_>>(),
                 None => Vec::new(),
             },
@@ -469,15 +471,12 @@ impl Runtime {
             .wasm_checkpoint_boundary(&state)
             .change_context_lazy(failed)?;
         let captured = state.capture(bytes, boundary);
-        let deadline = Instant::now()
-            .checked_add(self.inner.data_plane.wasm_checkpoint_timeout())
-            .assured("the configured WASM checkpoint deadline stays within Instant");
         let durable = self
-            .persist_wasm_checkpoint(&state, captured, deadline)
+            .persist_wasm_checkpoint(&state, captured)
             .await
             .change_context_lazy(failed)?;
         let completed = self
-            .confirm_wasm_checkpoint(&state, durable, deadline)
+            .confirm_wasm_checkpoint(&state, durable)
             .await
             .change_context_lazy(failed)?;
         state.commit(completed);

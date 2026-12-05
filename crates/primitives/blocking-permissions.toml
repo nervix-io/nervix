@@ -5,9 +5,9 @@
 # `unmodeled::thread::Builder`.
 #
 # A node runs its variable-size encoding, decoding, validation, hashing, compilation and synchronous
-# filesystem or database work through `nervix-execution`, which admits it into a CPU or storage
-# class, charges its memory and cancels it between bounded units; the executor's worker pools are
-# the only built-in owner of the pool, for the storage jobs they admit, and nothing owns
+# filesystem or database work through `nervix-execution`, which charges its memory and cancels it
+# between bounded units. Only the executor's blocking dispatch owns the pool by default. It also
+# dispatches CPU jobs and ordered consensus writes on reserved native threads. Nothing owns
 # `block_in_place` by default. A permission names a file whose work stays outside the executor, the
 # blocking items its owner names by their paths below `nervix_primitives`, the owner, why that owner
 # cannot be admitted, and what bounds the work instead. A file whose owners block in different ways
@@ -24,6 +24,13 @@ items = ["thread::scope"]
 owner = "The audit's bounded Git blame and line-history reads."
 path = "tools/nervix-lint/ratchet/src/audit/git.rs"
 reason = "The command-line audit is outside every node and its executor. Scoped workers preserve the existing eight-read concurrency and keep pipe reads draining while Git produces output; no worker outlives the audit read group."
+
+[[permission]]
+bound = "One thread waits for the test to start timing, waits 50 milliseconds, releases one blocking call and joins before the test ends."
+items = ["thread::spawn"]
+owner = "The standalone executor's paused-clock regression."
+path = "crates/execution/src/tests/blocking_clock.rs"
+reason = "The release comes from a thread outside the submitting runtime, so the test exercises how the runtime accounts for the executor's blocking call."
 
 [[permission]]
 bound = "Three modeled contenders per Shuttle execution, each completing two synchronous keyed transactions and joined before the execution ends."
@@ -49,8 +56,8 @@ reason = "These threads drive the production slot owner inside Shuttle's schedul
 [[permission]]
 bound = "Two contender threads register one peer each, synchronize with the test through a three-party barrier, and are joined before both fixture transports shut down."
 items = ["thread::spawn"]
-owner = "The ordinary transport registration-limit regression."
-path = "crates/interconnect/src/tests/lease.rs"
+owner = "The ordinary racing target registration regression."
+path = "crates/interconnect/src/connection/target_table_tests.rs"
 reason = "The test races synchronous public target registration from external threads with an entered ordinary runtime; it is a harness, not a node's accepted work."
 
 [[permission]]
@@ -80,13 +87,6 @@ items = ["task::spawn_blocking"]
 owner = "The resolver's configuration load in nervix-dns."
 path = "crates/dns/src/lib.rs"
 reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight loads it through the same call."
-
-[[permission]]
-bound = "The flush returns by the physical deadline the host hands the emitter's finish."
-items = ["task::spawn_blocking"]
-owner = "The Kafka emitter's final producer-queue drain."
-path = "crates/connectors/kafka/src/topic/mod.rs"
-reason = "librdkafka's flush parks its calling thread until the broker answers. It waits on the network and computes nothing, so it would hold a CPU or storage worker idle for the whole drain."
 
 [[permission]]
 bound = "One rename of the archive the client already wrote and synchronized."
@@ -380,6 +380,13 @@ bound = "Each test or model creates its fixed finite participants for one case a
 items = ["thread::spawn"]
 owner = "Kafka offset commit-barrier Shuttle checks."
 path = "src/runtime/kafka_offset_state.rs"
+reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
+bound = "Each model creates one finite participant beside its own thread for one case and joins it before it returns; the registered runner bounds exploration."
+items = ["thread::spawn"]
+owner = "Unit offset originator Shuttle checks."
+path = "src/runtime/kafka_offset_state/unit_originator.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]

@@ -18,20 +18,20 @@ use ahash::{HashMap, HashSet};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CreateParametrizer, ErrorPolicies, FlushPolicy, GeneralErrorPolicy, InferencerExecutionMode,
-    InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorPolicy, Model, ModelKind,
-    ModelName, NodeRef, ParametrizerName, ProcessorInputWhere, ProcessorInputs,
+    CreateParametrizer, FlushPolicy, GeneralErrorPolicy, InferencerExecutionMode,
+    InferencerTensorDeclaration, InferencerTensorMapping, Model, ModelKind, ModelName, NodeRef,
+    ParametrizerName, ProcessorInputWhere, ProcessorInputs,
     ProcessorOutput as ModelProcessorOutput, ProcessorOutputs as ModelProcessorOutputs, RelayName,
-    ResolvedBranching, ResourceName, ScheduledNodes, SchemaFingerprint, WindowBound,
+    ResolvedParametrization, ResourceName, ScheduledNodes, SchemaFingerprint, WindowBound,
 };
 use nervix_primitives::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BranchedProcessorNodeSpec {
-    pub(crate) spec: BranchedProcessorSpec,
+pub(crate) struct ParametrizedProcessorNodeSpec {
+    pub(crate) spec: ParametrizedProcessorSpec,
     pub(crate) parametrizer: Option<ParametrizerName>,
     pub(crate) branch_ttl: Option<String>,
-    pub(crate) branch_max_instances: Option<NonZeroU64>,
+    pub(crate) branch_max_branches: Option<NonZeroU64>,
     pub(crate) binding: ProcessorPlanBinding,
 }
 
@@ -40,30 +40,30 @@ pub(crate) struct BranchedProcessorNodeSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProcessorPlanBinding {
     schema_fingerprint: Option<SchemaFingerprint>,
-    resolved_branching: Option<ResolvedBranching>,
+    resolved_parametrization: Option<ResolvedParametrization>,
 }
 
-impl BranchedProcessorNodeSpec {
+impl ParametrizedProcessorNodeSpec {
     /// Whether an already prepared plan represents this exact installed node revision.
     pub(crate) fn reuses_prepared_revision(
         &self,
-        previous: Option<&BranchedProcessorNodeSpec>,
+        previous: Option<&ParametrizedProcessorNodeSpec>,
     ) -> bool {
         previous == Some(self)
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BranchedNodeSpecs {
-    pub(crate) processors: Vec<Arc<BranchedProcessorNodeSpec>>,
+pub(crate) struct ParametrizedNodeSpecs {
+    pub(crate) processors: Vec<Arc<ParametrizedProcessorNodeSpec>>,
 }
 
-impl BranchedNodeSpecs {
+impl ParametrizedNodeSpecs {
     pub(crate) fn processor(
         &self,
         kind: ModelKind,
         identifier: &ModelName,
-    ) -> Option<&Arc<BranchedProcessorNodeSpec>> {
+    ) -> Option<&Arc<ParametrizedProcessorNodeSpec>> {
         self.processors
             .iter()
             .find(|node| node.spec.kind == kind && &node.spec.processor == identifier)
@@ -71,39 +71,39 @@ impl BranchedNodeSpecs {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BranchedProcessorSpec {
+pub(crate) struct ParametrizedProcessorSpec {
     pub(crate) kind: ModelKind,
     pub(crate) processor: ModelName,
     pub(crate) input_relays: Vec<RelayName>,
     pub(crate) input_collect_policies: HashMap<RelayName, nervix_models::InputCollectPolicy>,
     pub(crate) mode: AckMode,
-    pub(crate) error_policies: ErrorPolicies,
+    pub(crate) general_error_policy: GeneralErrorPolicy,
     pub(crate) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(crate) filter_where: Option<nervix_models::Expression>,
     pub(crate) materialized_state: Vec<nervix_models::MaterializedStateDependency>,
-    pub(crate) operation: BranchedProcessorOperationSpec,
+    pub(crate) operation: ParametrizedProcessorOperationSpec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum BranchedProcessorOperationSpec {
+pub(crate) enum ParametrizedProcessorOperationSpec {
     Deduplicator {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         deduplicate_on: Vec<nervix_models::Expression>,
         max_time: String,
     },
     WindowProcessor {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         width: WindowBound,
         step: WindowBound,
         state_limit: nervix_models::WindowStateLimit,
     },
     Reorderer {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         order_by: Vec<nervix_models::Expression>,
         max_time: String,
     },
     Correlator {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
         correlate_where: nervix_models::Expression,
@@ -112,10 +112,10 @@ pub(crate) enum BranchedProcessorOperationSpec {
         timeout_policy: CorrelationTimeoutPolicy,
     },
     Junction {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
     },
     Inferencer {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         resource: ResourceName,
         resource_version: u64,
         file: String,
@@ -130,7 +130,7 @@ pub(crate) enum BranchedProcessorOperationSpec {
         mode: InferencerExecutionMode,
     },
     WasmProcessor {
-        output_routes: BranchedProcessorOutputsSpec,
+        output_routes: ParametrizedProcessorOutputsSpec,
         resource: ResourceName,
         resource_version: u64,
         file: String,
@@ -223,37 +223,36 @@ impl InferencerStatePlan {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BranchedProcessorOutputsSpec {
-    pub(crate) routes: Vec<BranchedProcessorOutputSpec>,
+pub(crate) struct ParametrizedProcessorOutputsSpec {
+    pub(crate) routes: Vec<ParametrizedProcessorOutputSpec>,
 }
 
-impl BranchedProcessorOutputsSpec {
-    pub(crate) fn outputs(&self) -> impl Iterator<Item = &BranchedProcessorOutputSpec> {
+impl ParametrizedProcessorOutputsSpec {
+    pub(crate) fn outputs(&self) -> impl Iterator<Item = &ParametrizedProcessorOutputSpec> {
         self.routes.iter()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BranchedProcessorOutputSpec {
+pub(crate) struct ParametrizedProcessorOutputSpec {
     pub(crate) relay: RelayName,
     pub(crate) construction: nervix_models::RouteConstruction,
     pub(crate) flush_policy: Option<FlushPolicy>,
-    pub(crate) message_error_policy: MessageErrorPolicy,
 }
 
-impl BranchedProcessorSpec {
+impl ParametrizedProcessorSpec {
     pub(crate) fn output_relays(&self) -> HashSet<RelayName> {
         let mut relays = HashSet::default();
         match &self.operation {
-            BranchedProcessorOperationSpec::Deduplicator { output_routes, .. }
-            | BranchedProcessorOperationSpec::Reorderer { output_routes, .. }
-            | BranchedProcessorOperationSpec::WindowProcessor { output_routes, .. }
-            | BranchedProcessorOperationSpec::Junction { output_routes, .. }
-            | BranchedProcessorOperationSpec::Inferencer { output_routes, .. }
-            | BranchedProcessorOperationSpec::WasmProcessor { output_routes, .. } => {
+            ParametrizedProcessorOperationSpec::Deduplicator { output_routes, .. }
+            | ParametrizedProcessorOperationSpec::Reorderer { output_routes, .. }
+            | ParametrizedProcessorOperationSpec::WindowProcessor { output_routes, .. }
+            | ParametrizedProcessorOperationSpec::Junction { output_routes, .. }
+            | ParametrizedProcessorOperationSpec::Inferencer { output_routes, .. }
+            | ParametrizedProcessorOperationSpec::WasmProcessor { output_routes, .. } => {
                 relays.extend(output_routes.outputs().map(|output| output.relay.clone()));
             }
-            BranchedProcessorOperationSpec::Correlator {
+            ParametrizedProcessorOperationSpec::Correlator {
                 output_routes,
                 timeout_policy,
                 ..
@@ -290,25 +289,17 @@ fn branch_declarations<'a>(
     parametrizers
 }
 
-fn internal_processor_error_policies(general: GeneralErrorPolicy) -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Log,
-        general,
-    }
-}
-
-fn branched_output(output: &ModelProcessorOutput) -> BranchedProcessorOutputSpec {
-    BranchedProcessorOutputSpec {
+fn parametrized_output(output: &ModelProcessorOutput) -> ParametrizedProcessorOutputSpec {
+    ParametrizedProcessorOutputSpec {
         relay: output.relay.clone(),
         construction: output.construction.clone(),
         flush_policy: output.flush_policy.clone(),
-        message_error_policy: output.message_error_policy.clone(),
     }
 }
 
-fn branched_outputs(outputs: &ModelProcessorOutputs) -> BranchedProcessorOutputsSpec {
-    BranchedProcessorOutputsSpec {
-        routes: outputs.routes.iter().map(branched_output).collect(),
+fn parametrized_outputs(outputs: &ModelProcessorOutputs) -> ParametrizedProcessorOutputsSpec {
+    ParametrizedProcessorOutputsSpec {
+        routes: outputs.routes.iter().map(parametrized_output).collect(),
     }
 }
 
@@ -349,7 +340,7 @@ fn processor_input_collect_policies(
 struct BranchPolicy {
     parametrizer: Option<ParametrizerName>,
     ttl: Option<String>,
-    max_instances: Option<NonZeroU64>,
+    max_branches: Option<NonZeroU64>,
 }
 
 fn branch_policy(
@@ -360,7 +351,7 @@ fn branch_policy(
         return BranchPolicy {
             parametrizer: None,
             ttl: None,
-            max_instances: None,
+            max_branches: None,
         };
     };
     let branch = branches.get(branch_ref).verified(
@@ -369,24 +360,24 @@ fn branch_policy(
     BranchPolicy {
         parametrizer: Some(branch_ref.clone()),
         ttl: Some(branch.ttl.clone()),
-        max_instances: branch
+        max_branches: branch
             .eviction
             .as_ref()
-            .map(|eviction| eviction.max_instances()),
+            .map(|eviction| eviction.max_branches()),
     }
 }
 
 fn processor_node_spec(
-    spec: BranchedProcessorSpec,
-    branched_by: &nervix_models::BranchSelection,
+    spec: ParametrizedProcessorSpec,
+    parametrized_by: &nervix_models::NodeParametrization,
     branches: &HashMap<ParametrizerName, CreateParametrizer>,
-) -> BranchedProcessorNodeSpec {
-    let policy = branch_policy(branched_by.parametrizer(), branches);
-    BranchedProcessorNodeSpec {
+) -> ParametrizedProcessorNodeSpec {
+    let policy = branch_policy(parametrized_by.parametrizer(), branches);
+    ParametrizedProcessorNodeSpec {
         spec,
         parametrizer: policy.parametrizer,
         branch_ttl: policy.ttl,
-        branch_max_instances: policy.max_instances,
+        branch_max_branches: policy.max_branches,
         binding: ProcessorPlanBinding::default(),
     }
 }
@@ -398,10 +389,10 @@ pub(crate) struct PlannedModel {
     pub(crate) model: Model,
 }
 
-pub(crate) fn branched_node_specs_from_scheduled_nodes(
+pub(crate) fn parametrized_node_specs_from_scheduled_nodes(
     nodes: &ScheduledNodes,
-) -> BranchedNodeSpecs {
-    let mut specs = branched_node_specs_from_models(nodes.values().map(|node| PlannedModel {
+) -> ParametrizedNodeSpecs {
+    let mut specs = parametrized_node_specs_from_models(nodes.values().map(|node| PlannedModel {
         kind: node.kind(),
         identifier: node.identifier.clone(),
         model: (*node.config).clone(),
@@ -414,15 +405,15 @@ pub(crate) fn branched_node_specs_from_scheduled_nodes(
         );
         processor.binding = ProcessorPlanBinding {
             schema_fingerprint: Some(scheduled.schema_fingerprint),
-            resolved_branching: scheduled.resolved_branching.clone(),
+            resolved_parametrization: scheduled.resolved_parametrization.clone(),
         };
     }
     specs
 }
 
-pub(crate) fn branched_node_specs_from_models(
+pub(crate) fn parametrized_node_specs_from_models(
     nodes: impl Iterator<Item = PlannedModel>,
-) -> BranchedNodeSpecs {
+) -> ParametrizedNodeSpecs {
     let nodes = nodes.collect::<Vec<_>>();
     let branches = branch_declarations(nodes.iter().map(|planned| &planned.model));
     let mut processors = Vec::new();
@@ -438,25 +429,25 @@ pub(crate) fn branched_node_specs_from_models(
                 if deduplicator.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: deduplicator.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&deduplicator.from),
                     mode: deduplicator.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&deduplicator.from),
                     filter_where: deduplicator.filter_where.clone(),
                     materialized_state: deduplicator.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::Deduplicator {
-                        output_routes: branched_outputs(&deduplicator.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::Deduplicator {
+                        output_routes: parametrized_outputs(&deduplicator.output_routes),
                         deduplicate_on: deduplicator.deduplicate_on.clone(),
                         max_time: deduplicator.max_time.clone(),
                     },
                 };
                 processors.push(processor_node_spec(
                     spec,
-                    &deduplicator.branched_by,
+                    &deduplicator.parametrized_by,
                     &branches,
                 ));
             }
@@ -464,23 +455,27 @@ pub(crate) fn branched_node_specs_from_models(
                 if reorderer.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: reorderer.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&reorderer.from),
                     mode: reorderer.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&reorderer.from),
                     filter_where: reorderer.filter_where.clone(),
                     materialized_state: reorderer.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::Reorderer {
-                        output_routes: branched_outputs(&reorderer.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::Reorderer {
+                        output_routes: parametrized_outputs(&reorderer.output_routes),
                         order_by: reorderer.order_by.clone(),
                         max_time: reorderer.max_time.clone(),
                     },
                 };
-                processors.push(processor_node_spec(spec, &reorderer.branched_by, &branches));
+                processors.push(processor_node_spec(
+                    spec,
+                    &reorderer.parametrized_by,
+                    &branches,
+                ));
             }
             Model::Correlator(correlator) => {
                 let mut input_relays = Vec::with_capacity(
@@ -492,18 +487,18 @@ pub(crate) fn branched_node_specs_from_models(
                 from_where.extend(processor_input_where_by_inputs(&correlator.right));
                 let mut input_collect_policies = processor_input_collect_policies(&correlator.left);
                 input_collect_policies.extend(processor_input_collect_policies(&correlator.right));
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays,
                     input_collect_policies,
                     mode: correlator.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where,
                     filter_where: correlator.filter_where.clone(),
                     materialized_state: correlator.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::Correlator {
-                        output_routes: branched_outputs(&correlator.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::Correlator {
+                        output_routes: parametrized_outputs(&correlator.output_routes),
                         left_relays: correlator.left.relays().to_vec(),
                         right_relays: correlator.right.relays().to_vec(),
                         correlate_where: correlator.correlate_where.clone(),
@@ -514,7 +509,7 @@ pub(crate) fn branched_node_specs_from_models(
                 };
                 processors.push(processor_node_spec(
                     spec,
-                    &correlator.branched_by,
+                    &correlator.parametrized_by,
                     &branches,
                 ));
             }
@@ -522,7 +517,7 @@ pub(crate) fn branched_node_specs_from_models(
                 if window_processor.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: window_processor.from.relays().to_vec(),
@@ -530,12 +525,12 @@ pub(crate) fn branched_node_specs_from_models(
                         &window_processor.from,
                     ),
                     mode: window_processor.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&window_processor.from),
                     filter_where: window_processor.filter_where.clone(),
                     materialized_state: window_processor.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::WindowProcessor {
-                        output_routes: branched_outputs(&window_processor.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::WindowProcessor {
+                        output_routes: parametrized_outputs(&window_processor.output_routes),
                         width: window_processor.width.clone(),
                         step: window_processor.step.clone(),
                         state_limit: window_processor.state_limit,
@@ -543,7 +538,7 @@ pub(crate) fn branched_node_specs_from_models(
                 };
                 processors.push(processor_node_spec(
                     spec,
-                    &window_processor.branched_by,
+                    &window_processor.parametrized_by,
                     &branches,
                 ));
             }
@@ -551,38 +546,42 @@ pub(crate) fn branched_node_specs_from_models(
                 if junction.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: junction.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&junction.from),
                     mode: junction.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&junction.from),
                     filter_where: junction.filter_where.clone(),
                     materialized_state: junction.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::Junction {
-                        output_routes: branched_outputs(&junction.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::Junction {
+                        output_routes: parametrized_outputs(&junction.output_routes),
                     },
                 };
-                processors.push(processor_node_spec(spec, &junction.branched_by, &branches));
+                processors.push(processor_node_spec(
+                    spec,
+                    &junction.parametrized_by,
+                    &branches,
+                ));
             }
             Model::Inferencer(inferencer) => {
                 if inferencer.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: inferencer.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&inferencer.from),
                     mode: inferencer.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&inferencer.from),
                     filter_where: inferencer.filter_where.clone(),
                     materialized_state: inferencer.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::Inferencer {
-                        output_routes: branched_outputs(&inferencer.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::Inferencer {
+                        output_routes: parametrized_outputs(&inferencer.output_routes),
                         resource: inferencer.resource.clone(),
                         resource_version: inferencer.resource_version,
                         file: inferencer.file.clone(),
@@ -598,7 +597,7 @@ pub(crate) fn branched_node_specs_from_models(
                 };
                 processors.push(processor_node_spec(
                     spec,
-                    &inferencer.branched_by,
+                    &inferencer.parametrized_by,
                     &branches,
                 ));
             }
@@ -606,20 +605,18 @@ pub(crate) fn branched_node_specs_from_models(
                 if processor.from.first().is_none() {
                     continue;
                 }
-                let spec = BranchedProcessorSpec {
+                let spec = ParametrizedProcessorSpec {
                     kind,
                     processor: identifier,
                     input_relays: processor.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&processor.from),
                     mode: processor.mode,
-                    error_policies: internal_processor_error_policies(
-                        processor.global_error_policy.clone(),
-                    ),
+                    general_error_policy: processor.global_error_policy.clone(),
                     from_where: processor_input_where_by_inputs(&processor.from),
                     filter_where: processor.filter_where.clone(),
                     materialized_state: processor.materialized_state.clone(),
-                    operation: BranchedProcessorOperationSpec::WasmProcessor {
-                        output_routes: branched_outputs(&processor.output_routes),
+                    operation: ParametrizedProcessorOperationSpec::WasmProcessor {
+                        output_routes: parametrized_outputs(&processor.output_routes),
                         resource: processor.resource.clone(),
                         resource_version: processor.resource_version,
                         file: processor.file.clone(),
@@ -627,7 +624,11 @@ pub(crate) fn branched_node_specs_from_models(
                         rejected_state_policy: processor.rejected_state_policy,
                     },
                 };
-                processors.push(processor_node_spec(spec, &processor.branched_by, &branches));
+                processors.push(processor_node_spec(
+                    spec,
+                    &processor.parametrized_by,
+                    &branches,
+                ));
             }
             _ => {}
         }
@@ -635,7 +636,7 @@ pub(crate) fn branched_node_specs_from_models(
 
     processors.sort_by(|left, right| left.spec.processor.cmp(&right.spec.processor));
 
-    BranchedNodeSpecs {
+    ParametrizedNodeSpecs {
         processors: processors.into_iter().map(Arc::new).collect(),
     }
 }
@@ -643,7 +644,7 @@ pub(crate) fn branched_node_specs_from_models(
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        BranchSelection, CreateJunction, CreateSchema, ParametrizerEviction, ParseAsType,
+        CreateJunction, CreateSchema, NodeParametrization, ParametrizerEviction, ParseAsType,
         ProcessorOutput, ProcessorOutputs, ScheduledNode, SchemaField,
     };
 
@@ -677,7 +678,7 @@ mod tests {
                 ttl: branch_ttl.to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: Some(ParametrizerEviction::Lru {
-                    max_instances: NonZeroU64::new(8)
+                    max_branches: NonZeroU64::new(8)
                         .assured("the fixture's branch capacity is a nonzero literal"),
                 }),
             }),
@@ -698,14 +699,14 @@ mod tests {
                         FlushPolicy::Immediate,
                     ),
                 ]),
-                branched_by: BranchSelection::branched_by(parametrizer_name.clone()),
+                parametrized_by: NodeParametrization::parametrized_by(parametrizer_name.clone()),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
             }),
             SchemaFingerprint::from_digest([schema_byte; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::branched(
+        .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
             parametrizer_name,
             branch_schema,
             nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -719,13 +720,13 @@ mod tests {
     #[test]
     fn scheduled_planner_preserves_topology_schema_and_branch_policy() {
         let nodes = scheduled_junction(7, "incoming", "5m");
-        let specs = branched_node_specs_from_scheduled_nodes(&nodes);
+        let specs = parametrized_node_specs_from_scheduled_nodes(&nodes);
         let plan = specs
             .processor(ModelKind::Junction, &named("route_events"))
             .assured("the scheduled junction produces a processor plan by construction");
 
         assert_eq!(plan.spec.input_relays, vec![named("incoming")]);
-        let BranchedProcessorOperationSpec::Junction { output_routes } = &plan.spec.operation
+        let ParametrizedProcessorOperationSpec::Junction { output_routes } = &plan.spec.operation
         else {
             panic!("the planned node should remain a junction");
         };
@@ -739,33 +740,33 @@ mod tests {
         );
         assert_eq!(plan.parametrizer.as_ref(), Some(&named("by_tenant")));
         assert_eq!(plan.branch_ttl.as_deref(), Some("5m"));
-        assert_eq!(plan.branch_max_instances, NonZeroU64::new(8));
+        assert_eq!(plan.branch_max_branches, NonZeroU64::new(8));
         assert_eq!(
             plan.binding.schema_fingerprint,
             Some(SchemaFingerprint::from_digest([7; 32]))
         );
         assert!(matches!(
-            plan.binding.resolved_branching,
-            Some(ResolvedBranching::Branched { .. })
+            plan.binding.resolved_parametrization,
+            Some(ResolvedParametrization::Parametrized { .. })
         ));
     }
 
     #[test]
     fn prepared_revision_reuse_requires_equal_topology_schema_and_branch_decisions() {
         let current =
-            branched_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "5m"));
+            parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "5m"));
         let current = current
             .processor(ModelKind::Junction, &named("route_events"))
             .assured("the fixture contains the current junction plan");
 
         let unchanged =
-            branched_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "5m"));
+            parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "5m"));
         let changed_topology =
-            branched_node_specs_from_scheduled_nodes(&scheduled_junction(1, "alternate", "5m"));
+            parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "alternate", "5m"));
         let changed_schema =
-            branched_node_specs_from_scheduled_nodes(&scheduled_junction(2, "incoming", "5m"));
+            parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(2, "incoming", "5m"));
         let changed_branch =
-            branched_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "10m"));
+            parametrized_node_specs_from_scheduled_nodes(&scheduled_junction(1, "incoming", "10m"));
 
         assert!(
             unchanged
@@ -782,29 +783,5 @@ mod tests {
             );
         }
         assert!(!current.reuses_prepared_revision(None));
-    }
-
-    #[test]
-    fn unit_generations_leave_the_processor_program_definition_unchanged() {
-        let nodes = crate::registry::test_fixtures::unplaced_schedule(vec![
-            crate::registry::test_fixtures::wasm_processor("filter", "incoming", "outgoing"),
-        ]);
-        let mut changed = nodes.clone();
-        changed
-            .values_mut()
-            .find(|node| node.kind() == ModelKind::WasmProcessor)
-            .assured("the fixture contains a WASM processor")
-            .begin_wasm_state_generation();
-
-        let current = branched_node_specs_from_scheduled_nodes(&nodes);
-        let current = current
-            .processor(ModelKind::WasmProcessor, &named("filter"))
-            .assured("the scheduled WASM processor has a plan");
-        let changed = branched_node_specs_from_scheduled_nodes(&changed);
-        let changed = changed
-            .processor(ModelKind::WasmProcessor, &named("filter"))
-            .assured("the changed WASM processor has a plan");
-
-        assert!(changed.reuses_prepared_revision(Some(current)));
     }
 }

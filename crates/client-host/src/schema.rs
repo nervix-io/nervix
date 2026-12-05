@@ -184,7 +184,7 @@ impl Schema {
         }))
     }
 
-    /// The fields of one part. An unbranched relay's branch key has none.
+    /// The fields of one part. An unparametrized relay's branch key has none.
     pub fn fields(&self, part: Part) -> &[SchemaField] {
         match part {
             Part::Rows => &self.schema.fields,
@@ -208,7 +208,7 @@ impl Schema {
         })
     }
 
-    /// The name of the parametrizer a branched relay's rows belong to, or `None` for an unbranched
+    /// The name of the parametrizer a parametrized relay's rows belong to, or `None` for an unparametrized
     /// relay or an endpoint.
     pub fn parametrizer(&self) -> Option<&str> {
         match &self.schema.branch {
