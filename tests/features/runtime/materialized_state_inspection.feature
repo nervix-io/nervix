@@ -383,10 +383,11 @@ Feature: Bounded typed materialized relay inspection
       SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
-    # The reading node keeps room for transport and the page's descriptor, but not for opening its
-    # container: decoding a group's identities alone takes the 1 MiB identity record bound.
+    # The reading node keeps room for the page's descriptor, which it reads under twice its few
+    # hundred bytes and gives back, but not for its container: receiving and opening two small rows
+    # takes about 5 KiB, the container's bytes beside the decoders' scratch and what the rows keep.
     When inspection client "reader" connects away from the last relay owner when possible
-    And bulk memory on the reading node keeps only "524288" bytes free
+    And bulk memory on the reading node keeps only "3072" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
       SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;

@@ -1690,9 +1690,10 @@ Every step of encoding or opening a sealed container charges what that step buil
 both the pool and a page's set-aside memory use, and a debug build asserts the rule where the step
 allocates, so an underestimate fails its owner's test rather than a node:
 
-- A group's identity seal charges its records' remote keys with their heap, the one arena block
-  whose capacity holds the serializer's resolvers for every identity beside the most one key's
-  archive holds at once, and the section the keys archive to at most, counted from the keys.
+- A group's identity seal charges its records' remote keys with their heap and the string a
+  datetime's text writer frees as it grows, the one arena block whose capacity holds the
+  serializer's resolvers for every identity beside the most one key's archive holds at once, and
+  the section the keys archive to at most, counted from the keys.
 - A group's column seal projects its rows into arrays allocated at exactly the sizes the rows'
   layout counts, and charges those buffers, the gather's working memory for every source batch,
   Arrow's IPC writer, whose copy of the body grows as a vector does and holds up to three times what
@@ -1706,7 +1707,9 @@ allocates, so an underestimate fails its owner's test rather than a node:
   decoded batch reads in place, beside the decoded schema and arrays, and borrows the array data
   each array is built from.
 
-Groups fill by the same section bounds the seals charge, so a page's plan and its container agree. Periodic writers select their namespace before executor
+Groups fill by the same section bounds the seals charge, so a page's plan and its container agree.
+The owner tests hold every rule against the most its step holds at once, which the test build's
+allocator measures on the step's thread. Periodic writers select their namespace before executor
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
 replacement checkpoint header. A queued writer whose namespace was replaced is inert, and a
 pinned reader continues through the same database snapshot. Replica installation rejects a lower
