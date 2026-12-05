@@ -193,6 +193,9 @@ macro_rules! setting_name {
     (replica_confirmation_recheck) => {
         "runtime-replica-confirmation-recheck"
     };
+    (stop_report_after) => {
+        "runtime-stop-report-after"
+    };
     (catch_up_concurrency) => {
         "runtime-catch-up-concurrency"
     };
@@ -257,6 +260,8 @@ runtime_capabilities! {
     checkpoint_announcement_retry: RuntimeCheckpointAnnouncementRetry(Duration) = Duration::from_millis(100) => duration,
     /// Delay before a WASM checkpoint or reset checks its replica assignment again.
     replica_confirmation_recheck: RuntimeReplicaConfirmationRecheck(Duration) = Duration::from_millis(100) => duration,
+    /// How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop.
+    stop_report_after: RuntimeStopReportAfter(Duration) = Duration::from_secs(2) => duration,
     /// Checkpoint fetches admitted in one catch-up round.
     catch_up_concurrency: RuntimeCatchUpConcurrency(u64) = 16 => count,
     /// Catalog pages visited in one catch-up round.
@@ -372,6 +377,13 @@ mod tests {
                         ..Default::default()
                     },
                     RuntimeReplicaConfirmationRecheck::NAME,
+                ),
+                (
+                    DataPlaneSettingOverrides {
+                        stop_report_after: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeStopReportAfter::NAME,
                 ),
             ] {
                 let refusal = DataPlaneSettings::resolve(overrides)

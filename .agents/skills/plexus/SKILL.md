@@ -50,8 +50,8 @@ For MQTT retained publication, typed publish properties and user-property header
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
 emitter before changing the record, the broker settings or the retry policy.
-For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
-[Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
+For Pulsar topic names, subscription ownership, creation position, startup readiness, `TYPE` and
+instances, read [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar). Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
 keys, redelivery and event-time windows. Choose
 `TIMESTAMP AT metadata.event_time` or `TIMESTAMP AT metadata.publish_time` deliberately: an absent
@@ -794,6 +794,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
   configured maximum from the first failure. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
+- Where a transfer can break after part of it was written, the mode must end with `ON LOST IN
+  FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after the retry policy and its `GIVE UP AFTER`: today a
+  `SYSLOG COLLECTOR` emitter over a `tcp` or `tls` client, and never over `udp` or on any other
+  emitter, which refuse it. Ask the user which outcome hurts less: `RESEND` writes the frames that
+  may already have arrived again (duplicates), `ASSUME DELIVERED` counts them as delivered (they may
+  be missing), and `FAIL` hands each to the error arms as `unavailable` / `publish` with its outcome
+  unknown. Moving a collector between `udp` and `tcp` or `tls` writes the clause change in the
+  same `ALTER`, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`. Read [Lost in
+  flight](../../../docs/src/emitters.md#lost-in-flight).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -810,6 +819,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
+- Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
+  requests through that named client on each node. Local emitters share the places, and waiting for
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
+  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted
@@ -1141,7 +1155,8 @@ watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/no
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
 For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-payload unfolding or local ingest and snapshot capacity, read
+when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
+read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.

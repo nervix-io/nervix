@@ -423,12 +423,11 @@ impl InferencerBranchFixture {
         let Self {
             runtime, owners, ..
         } = self;
-        // Each relay owner gets the stop timeout the runtime gives its relay owners when a domain
-        // stops.
-        let grace = runtime.branch_task_stop_timeout();
+        // Each relay owner stops as the runtime stops its relay owners when a domain stops.
+        let wait = runtime.graceful_task_stop();
         for owner in owners {
             owner
-                .stop(crate::runtime::TaskStopWait::Teardown { grace })
+                .stop(wait)
                 .await
                 .assured("the fixture relay owner stops");
         }

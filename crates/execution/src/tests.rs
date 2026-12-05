@@ -1979,7 +1979,7 @@ mod shuttle_checks {
     }
 
     #[test]
-    fn shuttle_occupied_connector_leaves_filesystem_and_consensus_execution_untouched() {
+    fn shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched() {
         check_random_and_pct(|| {
             shuttle::future::block_on(super::connector_blocking_isolation());
         });

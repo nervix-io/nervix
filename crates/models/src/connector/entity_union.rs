@@ -467,6 +467,9 @@ macro_rules! connector_emitters {
                 -> ::error_stack::Result<(), $crate::AlterEmitterError> {
                 match self { $(Self::$Variant(destination) => $crate::EmitterPublication::apply_change(destination, change),)+ }
             }
+            fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                match self { $(Self::$Variant(destination) => $crate::EmitterPublication::set_lost_in_flight(destination, action),)+ }
+            }
         }
 
         $(
@@ -500,6 +503,9 @@ macro_rules! connector_emitters {
                             requested: requested.kind(),
                         }))
                     }
+                }
+                fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                    self.mode.retry_policy_mut().lost_in_flight = Some(action);
                 }
             }
             impl From<$Mode> for $ModeChange {
@@ -633,9 +639,20 @@ macro_rules! connector_emitters {
                         <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS,)+
                 }
             }
+
+            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
+                match self {
+                    $(Self::$Variant =>
+                        match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
+                            Some(code) => code.outcomes,
+                            None => <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES,
+                        },)+
+                }
+            }
         }
 
-        // An entity whose outside system answers nothing has no answer to give a code.
+        // An entity whose outside system answers nothing has no answer to give a code or an
+        // outcome.
         $(
             const _: () = assert!(
                 !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
@@ -643,6 +660,23 @@ macro_rules! connector_emitters {
                         .external_code
                         .is_none(),
                 "an emitter entity whose outside system answers nothing declares no external code"
+            );
+            const _: () = assert!(
+                !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an emitter entity whose outside system answers nothing declares no external outcome"
+            );
+        )+
+
+        // An entity declares its outcomes in one place: beside the code its outside system answers
+        // with, or, where that system answers with none, as its own outcomes.
+        $(
+            const _: () = assert!(
+                <$Model as $crate::EmitterDeclaration>::CAPABILITIES
+                    .external_code
+                    .is_none()
+                    || <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an emitter entity with an external code declares its outcomes beside that code"
             );
         )+
     };

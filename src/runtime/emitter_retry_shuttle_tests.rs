@@ -126,7 +126,7 @@ fn an_attempt_in_flight_when_the_limit_runs_out_never_fails_a_confirmed_row() {
             let EmitterPublication {
                 batches, payloads, ..
             } = buffer.publication_mut();
-            let answers = payloads.answers(batches, write.payloads, outcome);
+            let answers = payloads.answers(batches, write.payloads, outcome, None);
             assert!(answers.is_ok(), "the answers name records of the write");
             answers.discarded(
                 "the write's failure only repeats the one the give-up owner recorded, and the \

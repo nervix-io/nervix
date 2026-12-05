@@ -50,6 +50,7 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
     nervix_models::EmitterRetryPolicy {
         pacing,
         give_up_after: None,
+        lost_in_flight: None,
     }
 }
 
@@ -2285,6 +2286,7 @@ fn sentry_emitter_rejects_http_client() {
                 codec("event_codec", "event_schema"),
                 Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: named("sentry_main"),
                     mount: None,
                     config: vec![

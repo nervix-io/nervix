@@ -242,6 +242,7 @@ mod emitter_encoding;
 mod emitter_envelope;
 mod emitter_http_requests;
 mod emitter_lifecycle;
+mod emitter_lost_in_flight;
 mod emitter_ordering_group;
 mod emitter_publishing;
 mod emitter_record_writes;
@@ -337,6 +338,7 @@ mod processor_partition_moves;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
+mod processor_unit_steps;
 mod processor_wasm_state_reset;
 mod processors;
 mod published_generation;
@@ -484,11 +486,13 @@ use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
 use emitter_encoding::EncodedRecordEmitter;
 use emitter_envelope::{CompiledEnvelope, EnvelopeError, EnvelopeInput, RowEnvelopes};
+use emitter_lost_in_flight::LostInFlightRows;
 use emitter_ordering_group::{CompiledOrderingGroup, OrderingGroupError, OrderingGroups};
 use emitter_publishing::{
     EmitterConnector, EmitterConnectorState, EmitterPublishBatchOwner, EmitterPublishControl,
     EmitterPublishFailure, EmitterPublishResult, RejectedEmitterRecord, RejectedRecordInput,
-    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records,
+    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records, route_row_error,
+    row_execution_time,
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
@@ -523,7 +527,7 @@ use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeR
 use entity_gate::{
     ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
     EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
-    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopWait,
+    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
@@ -534,7 +538,7 @@ pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
     ExecutedFilterMap, FilterMapBatchInputs, FilterMapOutcomeInputs, InferencerFilterMapTensors,
     ProgramRun, VmUninitializedInput, append_filter_map_nested_value, evaluate_filter_map_on_batch,
-    evaluate_output_branch_program, execute_filter_map_program_on_batch,
+    evaluate_parametrization_program, execute_filter_map_program_on_batch,
     expression_reads_sensitive_source, plan_emitter_filter_map_batch, plan_filter_map_messages,
 };
 use force_flush::{
@@ -621,7 +625,7 @@ use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRes
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
-    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest,
+    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
 };
 pub(in crate::runtime) use processor_branch_task::{
@@ -732,20 +736,21 @@ use test_fixtures::{
     offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
     parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_execution_revision,
-    test_ingestor_quiesce_control, test_named_parametrization, test_optional_schema,
-    test_parametrization, test_relay_boundary_services, test_schema, u32_branch_key,
-    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
-    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
-    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
-    window_aggregate, window_outputs, window_plan, with_inherit_all,
+    runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
+    single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
+    test_execution_revision, test_ingestor_quiesce_control, test_named_parametrization,
+    test_optional_schema, test_parametrization, test_relay_boundary_services, test_schema,
+    u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
+    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
+    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
+    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
+    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
+    with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
-    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
+    CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
     compile_emitter_filter_map_program, compile_key_projection_program,
 };
@@ -753,7 +758,7 @@ use vm_compile::{
     CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
     OutputNamespaceInput, RouteProgram, RuntimeFilterScope, RuntimeVmCompileError,
     RuntimeVmCompileResult, RuntimeVmSchema, RuntimeVmSchemaPair, bind_ingestor_filter_map_program,
-    bind_ingestor_measure_program, bind_output_branch_program,
+    bind_ingestor_measure_program, bind_parametrization_program,
     bind_processor_output_filter_map_program, bind_scoped_filter_program,
     collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
@@ -1071,7 +1076,6 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
-pub use entity_gate::branch_task_stop_timeout;
 pub(crate) use entity_gate::{
     EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
     EntityGateOperationError, OwnershipHold,

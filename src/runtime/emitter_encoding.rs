@@ -200,7 +200,7 @@ impl EmitterConnector for EncodedRecordEmitter {
             .fault_injection
             .received_emitter_record_outcome(&context.emitter, record_count, outcome);
         prepared
-            .answers(batches, payloads, outcome)?
+            .answers(batches, payloads, outcome, context.lost_in_flight)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
             .await
     }

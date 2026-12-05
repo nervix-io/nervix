@@ -772,6 +772,7 @@ impl EmitterDeclaration for KafkaTopicEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: KafkaTopicPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(KafkaTopicName::DECLARATION),

@@ -99,15 +99,26 @@ impl RemoteAckTiming {
     /// sender reports the delivery's records alive. The shortest positive duration floors it, so a
     /// sub-microsecond policy never rounds the cadence to zero.
     pub fn retry_interval(self) -> Duration {
-        (self.remote_ack_alive_interval / 4).max(SHORTEST_POSITIVE_DURATION)
+        let quarter = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the resend interval stays a quarter of the alive interval until its repair task \
+             declares it https://app.clickup.com/t/86bd7cnbk",
+            self.remote_ack_alive_interval / 4
+        );
+        quarter.max(SHORTEST_POSITIVE_DURATION)
     }
 
     /// The longest wait a held delivery's backoff reaches before it asks for its grant again:
     /// twenty-five alive intervals, 2.5 seconds at the default, so a held delivery notices that
     /// room returned at most that late. It paces asking, and never ends a wait.
     pub fn retry_ceiling(self) -> Duration {
-        self.remote_ack_alive_interval
-            .checked_mul(25)
+        let ceiling = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the backoff ceiling stays twenty-five alive intervals until its repair task declares \
+             it https://app.clickup.com/t/86bd7cnbk",
+            self.remote_ack_alive_interval.checked_mul(25)
+        );
+        ceiling
             .assured(
                 "a validated alive interval is at most u32::MAX seconds, so twenty-five of them \
                  fit a Duration",
@@ -126,7 +137,13 @@ impl RemoteAckTiming {
     /// progress or was last recorded or consulted: twice the total admission budget, so it outlasts
     /// the delivery and its channel's idle rotation.
     pub fn relay_channel_retention(self) -> Duration {
-        self.remote_relay_total_timeout.checked_mul(2).assured(
+        let retention = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the channel retention stays twice the total admission budget until its repair task \
+             declares it https://app.clickup.com/t/86bd8j4cy",
+            self.remote_relay_total_timeout.checked_mul(2)
+        );
+        retention.assured(
             "a validated total admission budget is at most u32::MAX seconds, so twice it fits a \
              Duration",
         )

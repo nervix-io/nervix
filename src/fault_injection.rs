@@ -121,11 +121,13 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod stop_delays;
 mod subscription_opening;
 mod subscription_response;
 #[cfg(test)]
 mod syslog_tests;
 mod transaction_cleanup;
+mod wasm_reset_preparation;
 mod wasm_reset_publication;
 mod wasm_state_page_reply;
 
@@ -303,6 +305,8 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
+    /// A relay capacity change that exercises the window replacement path without repartitioning.
+    window_swaps_on_relay_capacity: DashMap<EntitySwapFaultKey, (RelayName, NodeRef), RandomState>,
     /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
     entity_swap_replacement_pauses: EntitySwapPauses,
     /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
@@ -429,6 +433,9 @@ struct FaultInjectionState {
     owner_relay_fanout_delays: DashMap<String, Duration, RandomState>,
     /// Every ownership handoff checkpoint read in a domain first waits this long.
     ownership_handoff_checkpoint_read_delays: DashMap<String, Duration, RandomState>,
+    /// The tasks of these entities wait this long at the end of every stop, before the work their
+    /// stop asks of them.
+    stop_delays: DashMap<stop_delays::StopDelayPoint, Duration, RandomState>,
     /// A local schedule swap pauses after removing one attached emitter from its relay.
     emitter_swap_after_detach_pauses:
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
@@ -645,6 +652,7 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
+                window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
                 entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),
@@ -690,6 +698,7 @@ impl Default for FaultInjection {
                 owner_relay_partition_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
                 ownership_handoff_checkpoint_read_delays: DashMap::default(),
+                stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
@@ -1362,8 +1371,8 @@ impl FaultInjection {
     /// snapshot task of every branch of a deduplicator or window processor, after its branch
     /// stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
     /// materialized relay's records, on each cluster node that keeps it, after its domain's stop
-    /// told it to write. A wait longer than a stop grace leaves that write running after the task
-    /// that owned the state was ended.
+    /// told it to write. A branch that stops gracefully waits for that write; an enforced stop
+    /// leaves it running after the task that owned the state was ended.
     pub fn delay_stopped_state_writes(&self, node: DomainNodeRef, delay: Duration) {
         self.inner.delayed_stopped_state_writes.insert(node, delay);
     }

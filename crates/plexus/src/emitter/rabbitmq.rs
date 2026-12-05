@@ -16,13 +16,13 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqQueuePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(RabbitMqQueuePublishingMode)
+    broker_mode!(RabbitMqQueuePublishingMode, RabbitMqQueueEmitter)
 }
 
 pub(super) fn exchange_mode<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqExchangePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(RabbitMqExchangePublishingMode)
+    broker_mode!(RabbitMqExchangePublishingMode, RabbitMqExchangeEmitter)
 }
 
 pub(super) fn queue_body<'src>(

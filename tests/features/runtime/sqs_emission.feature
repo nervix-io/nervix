@@ -828,10 +828,10 @@ Feature: SQS emission
       | 1            | BATCH  |
       | 3            | BATCH  |
 
-  # The answer script answers the denied action as AWS refuses an access it denies, so the emitter
-  # meets the refusal either where it looks its queue up or where it sends to it.
+  # The service refuses either the queue lookup or the send. After it accepts requests again,
+  # the emitter clears the diagnostic and delivers the message.
   @sqs_access_denied
-  Scenario Outline: An SQS emitter the queue service denies access to shows the refusal as misconfigured and delivers once access returns
+  Scenario Outline: An SQS emitter reports a queue or credential refusal as misconfigured and delivers after recovery
     Given SQS is running
     And SQS is reached through an answer script
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -841,7 +841,7 @@ Feature: SQS emission
       CREATE UNPACED DOMAIN {{domain}};
       """
     And SQS queue "denied_{{test_id}}" is observed
-    When the SQS answer script denies access to every "<action>" request
+    When the SQS answer script refuses every "<action>" request with status <status>, JSON error "<error_type>" and query code "<query_code>"
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
@@ -891,14 +891,26 @@ Feature: SQS emission
       misconfigured: -
       """
 
-    Examples:
-      | cluster_size | send   | action           | refusal                                                                                                               |
-      | 1            | SINGLE | GetQueueUrl      | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 3            | BATCH  | GetQueueUrl      | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 1            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
-      | 3            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
-      | 1            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
-      | 3            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
+    Examples: Queue policy refusal
+      | cluster_size | send   | action           | status | error_type                                     | query_code   | refusal                                                                                                               |
+      | 1            | SINGLE | GetQueueUrl      | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 3            | BATCH  | GetQueueUrl      | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 1            | SINGLE | SendMessage      | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
+      | 3            | SINGLE | SendMessage      | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
+      | 1            | BATCH  | SendMessageBatch | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
+      | 3            | BATCH  | SendMessageBatch | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
+
+    @sqs_setup_refusal
+    Examples: Encryption key and credentials
+      | cluster_size | send   | action           | status | error_type                        | query_code                | refusal                                                                      |
+      | 1            | SINGLE | SendMessage      | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS SendMessage failed: the queue service answered KMS.AccessDeniedException |
+      | 1            | BATCH  | SendMessageBatch | 400    | com.amazonaws.sqs#KmsAccessDenied |                           | SQS SendMessageBatch failed: the queue service answered KmsAccessDenied      |
+      | 3            | SINGLE | SendMessage      | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS SendMessage failed: the queue service answered KMS.AccessDeniedException |
+      | 3            | BATCH  | SendMessageBatch | 400    | com.amazonaws.sqs#KmsAccessDenied |                           | SQS SendMessageBatch failed: the queue service answered KmsAccessDenied      |
+      | 1            | SINGLE | SendMessage      | 403    | InvalidClientTokenId              |                           | SQS SendMessage failed: the queue service answered InvalidClientTokenId      |
+      | 1            | BATCH  | SendMessageBatch | 403    | InvalidClientTokenId              |                           | SQS SendMessageBatch failed: the queue service answered InvalidClientTokenId |
+      | 3            | SINGLE | SendMessage      | 403    | InvalidClientTokenId              |                           | SQS SendMessage failed: the queue service answered InvalidClientTokenId      |
+      | 3            | BATCH  | SendMessageBatch | 403    | InvalidClientTokenId              |                           | SQS SendMessageBatch failed: the queue service answered InvalidClientTokenId |
 
   # The answer script refuses the message that carries the marker as AWS refuses a message whose body
   # it does not accept: a SendMessage request carrying it is refused whole, and a SendMessageBatch
@@ -980,6 +992,63 @@ Feature: SQS emission
       | 3            | SINGLE |
       | 1            | BATCH  |
       | 3            | BATCH  |
+
+  Scenario Outline: An SQS batch send names the entry a temporary service failure leaves to retry
+    Given SQS is running
+    And SQS is reached through an answer script
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "batch_retry_{{test_id}}" is observed
+    When the SQS answer script refuses the message carrying "retry-this-record" with "InternalError" and the message "The service could not send retry-this-record"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (note STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (note string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge sqs-batch-retry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE EMITTER retried FROM events
+        TO sqs_main QUEUE 'batch_retry_{{test_id}}' SEND BATCH
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "sqs-batch-retry-{{test_id}}.example.com" path "/events"
+      """
+      {"note":"retry-this-record"}
+      """
+    Then within "30s" DESCRIBE EMITTER "retried" on the leader node contains
+      """
+      transient error: SQS batch entry m0 failed with InternalError
+      """
+    When the SQS answer script passes every request
+    Then within "30s" the observed broker receives payloads
+      """
+      "note":"retry-this-record"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # Nervix never creates the queue: the emitter names the queue it could not find as a
   # misconfiguration until the operator creates it, then sends what it held.

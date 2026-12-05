@@ -1,9 +1,9 @@
 //! Inspection of a configured connector client.
 //!
 //! Layer: edges.
-//! - **Owns.** Reading a client's committed declaration and rendering its effective public keys.
-//! - **Depends on.** The registry, client vocabulary and the schema's confidentiality projection.
-//! - **Must not know.** Connector drivers, live connections or emitter execution.
+//! - **Owns.** Rendering a client's public configuration and its node-local request use.
+//! - **Depends on.** The registry, the runtime's request-place observation and client vocabulary.
+//! - **Must not know.** Connector drivers or how the runtime admits requests.
 
 #![cfg_attr(
     nervix_lint,
@@ -69,8 +69,21 @@ impl SessionServiceImpl {
         let mut lines = vec![
             format!("client: {}", client.name.as_str()),
             format!("connector: {}", client.connector.keyword()),
-            "config:".to_string(),
         ];
+        if let Some(maximum) = model.client_max_requests() {
+            lines.push(format!("max requests: {maximum}"));
+            let (running, waiting) = match self
+                .inner
+                .runtime
+                .client_request_places(domain, client.name)
+            {
+                Some(used) => (used.running, used.waiting),
+                None => (0, 0),
+            };
+            lines.push(format!("requests in use on this node: {running}"));
+            lines.push(format!("requests waiting on this node: {waiting}"));
+        }
+        lines.push("config:".to_string());
         for (key, value) in inspected {
             let origin = if authored.contains(key.as_str()) {
                 ""

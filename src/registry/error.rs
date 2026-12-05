@@ -186,6 +186,10 @@ pub(crate) enum ConnectorDeclarationIssue {
         kind: nervix_models::PulsarSubscriptionType,
         instances: nervix_models::IngestorInstances,
     },
+    /// An `ON LOST IN FLIGHT` clause the entity or the publishing mode refuses, or one missing
+    /// where every transport of the entity can break a transfer partway.
+    #[error(transparent)]
+    LostInFlight(nervix_models::LostInFlightRefusal),
     #[error("VALUES requires at least one mapping")]
     EmptyValues,
     #[error("{entity} declares no direct value type contract")]
@@ -377,6 +381,24 @@ pub(crate) enum RegistryError {
         identifier: ModelName,
         relay: RelayName,
         parametrization: ParametrizerName,
+    },
+    #[error(
+        "parametrization is invalid for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    LowerRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
+    },
+    #[error(
+        "parametrization compile failed for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    CompileRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
     },
     #[error("external partition topology is invalid in domain '{domain}'")]
     PartitionTopology { domain: DomainName },

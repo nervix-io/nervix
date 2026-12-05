@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AlterClient, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
+    AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
     AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
     AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
@@ -301,6 +301,7 @@ enum EmitterOperationForm {
     SetGeneralError,
     Envelope,
     SetInstances,
+    SetLostInFlight,
 }
 
 /// One targeted change an emitter's envelope takes.
@@ -693,14 +694,19 @@ impl Arbitrary<'_> {
             }
             StatementVariant::AlterClient => {
                 let client = self.name();
-                let mut config = self.config_entries();
-                if config.is_empty() {
-                    config.push(nervix_models::ClientConfigEntry {
-                        key: self.string(),
-                        value: self.string(),
-                    });
-                }
-                Statement::AlterClient(AlterClient { client, config })
+                let operation = if self.entropy.flag() {
+                    AlterClientOperation::SetMaxRequests(self.client_request_count())
+                } else {
+                    let mut config = self.config_entries();
+                    if config.is_empty() {
+                        config.push(nervix_models::ClientConfigEntry {
+                            key: self.string(),
+                            value: self.string(),
+                        });
+                    }
+                    AlterClientOperation::SetConfig(config)
+                };
+                Statement::AlterClient(AlterClient { client, operation })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
@@ -1444,6 +1450,14 @@ impl Arbitrary<'_> {
         if !plexus || capabilities.instancing.refusal(kind).is_none() {
             forms.push(EmitterOperationForm::SetInstances);
         }
+        if !plexus
+            || capabilities
+                .lost_in_flight
+                .alteration_refusal(kind)
+                .is_none()
+        {
+            forms.push(EmitterOperationForm::SetLostInFlight);
+        }
         forms
     }
 
@@ -1518,6 +1532,9 @@ impl Arbitrary<'_> {
             },
             EmitterOperationForm::SetInstances => AlterEmitterOperation::SetInstances {
                 instances: self.emitter_instances_of(kind),
+            },
+            EmitterOperationForm::SetLostInFlight => AlterEmitterOperation::SetLostInFlight {
+                action: self.entropy.pick(nervix_models::LostInFlightAction::ALL),
             },
         }
     }

@@ -940,8 +940,9 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   to its owner's other commands, and never refuses that work to stay responsive: the heavy work a
   command needs runs on the owner's data side, and the command is answered when that work completes
   while the owner keeps answering its other commands. New owners serve the two planes from separate
-  tasks. A loop that still serves both runs the heavy work a command needs as an attempt that runs
-  alone while it makes progress and answers commands beside it while it waits for capacity.
+  tasks. A loop that still serves both runs the heavy work a command needs on a task of its own that
+  reports back to the loop, which holds back only what that work changes, or as an attempt that
+  runs alone while it makes progress and answers commands beside it while it waits for capacity.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#control-commands-beside-data-work)
   owns the rule and names the loops that still serve both planes.
 - In async code, a loop whose body performs async work calls
@@ -1102,9 +1103,14 @@ apply throughout the transition.
 ### Planned operations cost backpressure, never data
 
 - Only a cluster disruption may lose, refuse or repeat a record: a node crash, a network partition,
-  a failover or forced recovery of a node that stopped answering, or the ceiling the operator set
-  for a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)). Even then the
-  loss is the narrowest the disruption forces, and it is reported.
+  a failover or forced recovery of a node that stopped answering, the ceiling the operator set for
+  a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)), or a connection to
+  an external system that closes, or stops answering, while data is in flight. Even then the loss is
+  the narrowest the disruption forces, and it is reported.
+- When a transfer that carries several messages breaks after part of it was written, Nervix never
+  guesses what the other side kept. The statement's declared `ON LOST IN FLIGHT` policy decides
+  whether those messages are sent again, counted as delivered or failed, and every such outcome is
+  reported and counted. No connector, host or fixed rule decides it for the user.
 - Everything else keeps every record it was given. That covers every planned or routine operation
   (an alteration, a move, a drain, a rebalance, a handoff, a pause or quiesce, a repartition, a
   reconciliation retry, a restart in order) and every temporary condition of a healthy cluster (a
@@ -1227,8 +1233,10 @@ rules state.
 - A value computed from other settings or the machine is a named derivation on its owner, never a
   flag of its own. A derivation states a relationship its owner's contract fixes, such as a failure
   detector's timeout following its heartbeat. A fraction, multiple or offset of another setting
-  picked to reproduce a convenient default is a hidden tunable however it is named; the
-  `nervix::hidden_tunable` diagnostic does not see arithmetic on a setting, so review owns this.
+  picked to reproduce a convenient default is a hidden tunable however it is named. The
+  `nervix::hidden_tunable` diagnostic refuses a duration that a numeric literal divides or
+  multiplies outside a setting's own definition; review owns every other arithmetic on a setting,
+  and whether a definition's own derivation is one its contract fixes.
   Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a deadline, a restated
   default or bound) takes it from the resolved setting or its definition, and a charge covers what
   is allocated at every valid value. Defaults and bounds are written once, in the owning definition,
