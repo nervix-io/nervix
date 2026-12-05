@@ -2810,17 +2810,17 @@ of the ingestor. Until the leader has observed the topic, the units' plans are s
 no consumer. `SHARED` and `KEY_SHARED` also accept fixed counts, whose units each consume the whole
 topic.
 
-A Pulsar ingestor's client gives the driver one attempt at an operation. The driver would otherwise
-repeat a subscribe the broker answers with `ConsumerBusy` or `ServiceNotReady` without limit, which
-would leave a refused consumer waiting with nothing to report. The join's refusal reaches the
-connector instead, as `PulsarTopicIngestorError::SubscriptionRefused` with the broker's server error
-and reason. An owned subscription joins at open so that a statement following `START` finds it
-created, but a refusal for what holds right now, `ConsumerBusy` or `ServiceNotReady`, leaves the
-instance to its first resume, where it is the transient status and the host's retry cadence
-applies. Any other refusal fails the open, as a failure to subscribe does. The broker treats a
-redelivery request as a rewind on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver does not
-clear its receive queue, so a rejection there can deliver the messages behind it twice; the
-position class stays replayable and delivery at least once.
+The generic composer hands the Pulsar ingestor its resolved configuration. `open` prepares the
+client from those entries under its host's outward TLS policy. The first `resume` connects the
+client, resolves any assigned partitions and joins the subscription. The host can finish applying
+the graph while that work proceeds. A failed connection or join appears in the ingestor's transient
+status, and the host tries again on its configured retry cadence. The driver makes one attempt per
+connection or operation. A broker that refuses the join, including with `ConsumerBusy` or
+`ServiceNotReady`, leaves its server error and reason in
+`PulsarTopicIngestorError::SubscriptionRefused`. The broker treats a redelivery request as a rewind
+on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver keeps its receive queue, so a rejection
+there can deliver the messages behind it twice. The position class is replayable and delivery is
+at least once.
 
 The Pulsar retirement resolves the preceding input's client entries through its pinned mounts
 and keeps their lease through the removal. The connector connects a client, joins the subscription
@@ -2857,11 +2857,10 @@ the others, and that wait counts toward its own time: one whose time is over by 
 `RemovalDeadline`. A lone removal the broker refuses, because someone else is connected, is reported
 at once.
 
-Opening an owned subscription joins it. A provisioned subscription is joined by the instance's
-first resume instead, because a failed open ends the domain's execution start while a failed resume
-is the ingestor's transient status, retried on the ingestor's retry policy. Before joining, the
-instance subscribes with a non-durable cursor of the same name. While the durable subscription
-exists, the broker refuses that with `NotAllowedError` and the reason `Durable subscription with
+An owned subscription is created when a resume first joins it. For a provisioned subscription,
+the instance first checks for the durable subscription by subscribing with a non-durable cursor of
+the same name. While the durable subscription exists, the broker refuses that with
+`NotAllowedError` and the reason `Durable subscription with
 the same name already exists`; the reason, not the error code the broker also answers for other
 refusals such as a topic's subscription limit, is what says the subscription exists. Otherwise the
 broker opens the non-durable cursor, which the instance closes again before reporting the
