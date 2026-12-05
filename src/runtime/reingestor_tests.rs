@@ -1293,32 +1293,23 @@ impl BufferingReingestor {
         NodeRef::new(ModelKind::Reingestor, &self.reingestor)
     }
 
-    /// Requests the drop that destroys the reingestor, as its coordinator does, and returns what
-    /// the task answered it released.
-    async fn request_drop(&self) -> entity_drop::DiscardedWorkCounts {
-        timeout(
-            Duration::from_secs(10),
-            self.runtime
-                .discard_reingestor_tasks(&self.domain, &self.node(), 1),
-        )
-        .await
-        .expect("the drop's coordinator returns within its test deadline")
-    }
-
-    /// Waits for the task the drop ended, and keeps what the task leaves behind.
-    async fn ended(self) -> DroppedReingestor {
+    /// Drops the reingestor through its coordinator, as a `DROP` does, and keeps what the drop
+    /// answered and what the ended task leaves behind.
+    async fn request_drop(self) -> DroppedReingestor {
+        let node = self.node();
         let Self {
+            runtime,
+            domain,
             output_rx,
             audit_rx,
             output_counters,
             task,
             ..
         } = self;
-        timeout(Duration::from_secs(10), task.into_task())
-            .await
-            .expect("the dropped task ends")
-            .expect("the dropped task does not panic");
+        let released = drop_reingestor_task(&runtime, &domain, &node, task).await;
         DroppedReingestor {
+            _runtime: runtime,
+            released,
             output_rx,
             audit_rx,
             output_counters,
@@ -1343,8 +1334,8 @@ impl BufferingReingestor {
             .pause_accepted_processor_input(self.accepted_input());
     }
 
-    /// Requests the drop just as the held batch's program has run to its end, and returns what
-    /// the task answered it released.
+    /// Requests the drop just as the held batch's program has run to its end, and keeps what the
+    /// drop answered and what the ended task leaves behind.
     ///
     /// The batch's first poll ends where its program waits for a data worker of `executor`,
     /// whose only worker `filled` holds, and the barrier holds the batch there. Releasing the
@@ -1355,11 +1346,12 @@ impl BufferingReingestor {
     /// the program's result, and the batch meets the drop just after its program. A drop
     /// requested before a wait begins ends that wait without polling its work.
     async fn request_drop_as_the_held_program_ends(
-        &self,
+        self,
         executor: &Executor,
         filled: FilledCpuPlace,
-    ) -> entity_drop::DiscardedWorkCounts {
-        let faults = &self.runtime.inner.fault_injection;
+    ) -> DroppedReingestor {
+        let runtime = self.runtime.clone();
+        let faults = &runtime.inner.fault_injection;
         let accepted_input = self.accepted_input();
         timeout(
             Duration::from_secs(10),
@@ -1391,8 +1383,12 @@ impl BufferingReingestor {
     }
 }
 
-/// What a dropped [`BufferingReingestor`]'s task leaves behind once it ended.
+/// What a dropped [`BufferingReingestor`] answered, and what its task leaves behind once it ended.
 struct DroppedReingestor {
+    /// The runtime the task ran on, kept so that its events stay open for the test to read.
+    _runtime: Runtime,
+    /// What the drop's coordinator answered the task released as done.
+    released: entity_drop::DiscardedWorkCounts,
     output_rx: mpsc::Receiver<EntrypointInput>,
     audit_rx: mpsc::Receiver<EntrypointInput>,
     output_counters: Arc<NodeQuiesceCounters>,
@@ -1658,16 +1654,16 @@ async fn a_drop_ends_the_wait_for_routing_and_releases_what_the_relay_delivered(
     let first = reingestor.deliver_rows(&[1, 2]).await;
     let second = reingestor.deliver(3).await;
 
-    let released = reingestor.request_drop().await;
+    let mut dropped = reingestor.request_drop().await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(3),
         "the task answers the drop with the three messages its relay delivered, each once, while \
          the routing stays unpublished"
     );
     assert_heard_done(first).await;
     assert_heard_done(second).await;
-    reingestor.ended().await.assert_nothing_handed_on();
+    dropped.assert_nothing_handed_on();
 }
 
 /// A drop that comes just as the input predicate's program ends reaches the batch between the
@@ -1696,17 +1692,17 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
     reingestor.hold_the_next_batch();
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
 
-    let released = reingestor
+    let mut dropped = reingestor
         .request_drop_as_the_held_program_ends(&executor, filled)
         .await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(4),
         "the drop releases the two rejected messages and the two kept ones, each once"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
-    reingestor.ended().await.assert_nothing_handed_on();
+    dropped.assert_nothing_handed_on();
     assert_eq!(executor.snapshot().data_cpu.waiting, 0);
 }
 
@@ -1736,17 +1732,17 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
     reingestor.hold_the_next_batch();
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
 
-    let released = reingestor
+    let mut dropped = reingestor
         .request_drop_as_the_held_program_ends(&executor, filled)
         .await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(4),
         "the drop releases the two failed messages and the two the route built, each once"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
-    reingestor.ended().await.assert_nothing_handed_on();
+    dropped.assert_nothing_handed_on();
     assert_eq!(executor.snapshot().data_cpu.waiting, 0);
 }
 
@@ -1780,16 +1776,16 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
     // The filler's queued job and the arm's condition.
     wait_until_data_jobs_wait(&executor, 2).await;
 
-    let released = reingestor.request_drop().await;
+    let mut dropped = reingestor.request_drop().await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(4),
         "the task answers the drop with the two failed messages and the two the route built, each \
          once, while the class stays full"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
-    reingestor.ended().await.assert_nothing_handed_on();
+    dropped.assert_nothing_handed_on();
     filled.release().await;
     assert_eq!(
         executor.snapshot().data_cpu.waiting,
@@ -1834,15 +1830,14 @@ async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_
     .await
     .expect("the task takes the batch within its test deadline");
 
-    let released = reingestor.request_drop().await;
+    let mut dropped = reingestor.request_drop().await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(4),
         "the task answers the drop with each route's two messages, each once, while the entry \
          point stays full"
     );
     assert_heard_done(completion).await;
-    let mut dropped = reingestor.ended().await;
     let blocking = dropped
         .output_rx
         .try_recv()
@@ -1890,15 +1885,14 @@ async fn a_drop_ends_a_due_flush_waiting_for_room_in_the_entry_point_and_release
     .await
     .expect("the flush comes due within its test deadline");
 
-    let released = reingestor.request_drop().await;
+    let mut dropped = reingestor.request_drop().await;
     assert_eq!(
-        released,
+        dropped.released,
         released_messages(1),
         "the task answers the drop with the flushed message, once, while the entry point stays \
          full"
     );
     assert_heard_done(completion).await;
-    let mut dropped = reingestor.ended().await;
     let blocking = dropped
         .output_rx
         .try_recv()
