@@ -1,7 +1,7 @@
 Feature: Schema type strictness
   Scenario Outline: Parametrization values must exactly match branch schema field types
     Given a <cluster_size> node nervix cluster is started
-    When these Plexus commands fail with "branch SET compile failed: SET field 'tenant' has expression type Utf8, expected declared output type UInt32"
+    When these Plexus commands fail with "parametrization compile failed"
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING );
@@ -20,6 +20,10 @@ Feature: Schema type strictness
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
+      """
+    Then the last command error contains
+      """
+      SET field 'tenant' has expression type Utf8, expected declared output type UInt32
       """
 
     Examples:

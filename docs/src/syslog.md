@@ -230,7 +230,7 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, branch construction, flush policy, error arms, and general error
+port on every Nervix pod. Routes, parametrization, flush policy, error arms, and general error
 policy follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
