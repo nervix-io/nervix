@@ -1,11 +1,11 @@
-//! The one Pulsar client both directions connect through.
+//! The shared builder for Pulsar driver clients.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Turning a client's entries into a connected driver client: its address, the token
-//!   or certificate it authenticates with, how much of a broker's certificate it confirms, and
-//!   leaving every retry to the host; what connecting failed with, and what a broker answers when
-//!   it refuses a request.
+//! - **Owns.** Preparing a driver client locally from its address, authentication, the supplied
+//!   outward TLS policy and certificate trust settings. It builds and connects the prepared
+//!   client on request, configures one attempt per connection or operation, and carries typed
+//!   connection failures and broker refusals back to the caller.
 //! - **Depends on.** The connector contract's TLS configuration, typed client configuration
 //!   entries, `error-stack` and `pulsar`.
 //! - **Must not know.** Ingestors, emitters, topics, subscriptions, why a caller connects, or the
