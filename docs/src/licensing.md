@@ -54,9 +54,11 @@ of activation at once.
   long as the license is valid.
 - **Ephemeral** activation is for development, continuous integration, testing and other short-lived
   clusters. It enables the same capabilities as a persistent one for a fixed lifetime, counted from
-  the activation and never extended. When the lifetime ends, the cluster stops processing: its
-  domains stop and `START` is refused, while its data and administrative access remain. Activating
-  again lifts the stop, and the stopped domains then wait for an explicit `START`.
+  the activation. When the lifetime ends, Nervix starts a graceful stop and refuses new starts.
+  Any stop still in progress is forced 60 seconds after expiry in the cluster's committed
+  licensing time. Your data and administrative access remain available. You can back up the
+  data or restore it into a stopped domain. `RESTORE ... RESUME` requires an open stop gate.
+  Activating again lifts the gate, and the stopped domains then wait for an explicit `START`.
 
 ```plexus
 ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';
@@ -97,12 +99,13 @@ a removal grace included.
 | `REFRESH LICENSE` | Asks the licensing service for a current decision now. |
 | `RELEASE LICENSE` | Gives the activation back and returns the cluster to the free policy. It returns once the cluster has recorded the release and tells the service afterwards, so an outage of the service does not hold it up, unless a key rotation is still in progress. |
 | `ROTATE LICENSE CLUSTER KEY` | Replaces the key that identifies the cluster to the service. |
-| `DESCRIBE LICENSE` | Shows the mode, the policy, the decision and every capability. |
+| `DESCRIBE LICENSE` | Shows the mode, policy, decision, capabilities and active transitions on the node you ask. |
 
 Every statement runs without a selected domain. If the cluster's leader changes while a statement
 runs, or cannot confirm that it still leads, the statement does not fail: the client repeats it and
 it completes once. A new leader first catches up with everything its predecessor stored, so a
 repeated statement finds what it already changed.
-[Cluster Licensing](node-settings.md#cluster-licensing) describes each in detail, [Licensing
-Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
-[Shared Licensing Protocol](licensing-protocol.md) the signed documents.
+[Cluster Licensing](node-settings.md#cluster-licensing) describes each statement in detail.
+[Licensing Metrics](metrics-and-observability.md#licensing-metrics) explains what you can watch.
+[Licensing Architecture](licensing-architecture.md) explains how Nervix makes and enforces the
+policy, and [Shared Licensing Protocol](licensing-protocol.md) describes the signed documents.

@@ -643,7 +643,7 @@ compares it with the workflows.
 | `loom` | Check | The Loom models and their weakening qualification |
 | `turmoil` | Check | The Turmoil simulation suite and its replay check |
 | `client-conformance` | Check | The [host-binding](client-host-bindings.md#qualification-and-observability) and independent-client probes and every host suite's cluster tier against one- and three-node clusters, gated by the prepared boundary tiers and packaging smoke. Boundary tiers and Python cluster examples also run in ordinary CI. |
-| `licensing-smoke` | Check, through Licensing Smoke | The [production licensing smoke test](licensing-protocol.md#production-smoke-test): one- and three-node clusters activate the smoke-test account against `licensing.nervix.io`. The Licensing Smoke workflow also runs it nightly on `main` |
+| `licensing-smoke` | Check, through Licensing Smoke | Required [release evidence](licensing-architecture.md#test-service-and-qualification) for production licensing. One- and three-node clusters activate against `licensing.nervix.io`, check the verified test capability and release it. Licensing Smoke also runs nightly on `main`. |
 | `bolero-random` | Check, through Bolero | Bolero's randomized properties and corpus replay, which a manual run of the Bolero workflow always runs |
 | `extra-doctests` | Check | Capability doctests |
 | `extra-miri` | Check | Miri over the expiry map and standalone relay channel |
