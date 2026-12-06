@@ -2774,6 +2774,26 @@ read preserves that pending failure. This state is instance-local, bounded to on
 persisted. No receive queue, network wait or host cadence changes. The public field contracts live
 in the [Pulsar ingestor manual](./ingestors.md#pulsar).
 
+### Pulsar ingestor preparation and resume
+
+The host converts the unit's [ingestor plan](#ingestor-boundary) and resolved client entries into a
+`PulsarTopicIngestorPlan`. The plan carries the qualified topic, subscription, base consumer name,
+acknowledgement settings and any partition assignment. The ingestor prepares its client locally
+in `open(plan, host, instance_index)`, taking the node's outward TLS policy from its host handle.
+The Pulsar ingestor and [emitter](#emitter-boundary) use the same driver client builder. Each
+prepares its own client during `open` and first contacts the broker during `resume`.
+
+The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
+if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
+whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
+The next resume rejoins using the connected client and its retained partition selection.
+
+Nervix can finish applying the graph while the ingestor waits for the broker. A failed connection
+or join appears in the ingestor's transient status, and the host retries the resume at its configured
+cadence. The shared builder gives the driver one attempt per connection or operation. A broker that
+refuses a join, including with `ConsumerBusy` or `ServiceNotReady`, leaves its server error and
+reason in `PulsarTopicIngestorError::SubscriptionRefused`.
+
 ### Pulsar subscription ownership
 
 A Pulsar ingestor's Model declares who owns its subscription, and its plan carries the declaration.
@@ -2811,17 +2831,9 @@ of the ingestor. Until the leader has observed the topic, the units' plans are s
 no consumer. `SHARED` and `KEY_SHARED` also accept fixed counts, whose units each consume the whole
 topic.
 
-The generic composer hands the Pulsar ingestor its resolved configuration. `open` prepares the
-client from those entries under its host's outward TLS policy. The first `resume` connects the
-client, resolves any assigned partitions and joins the subscription. The host can finish applying
-the graph while that work proceeds. A failed connection or join appears in the ingestor's transient
-status, and the host tries again on its configured retry cadence. The driver makes one attempt per
-connection or operation. A broker that refuses the join, including with `ConsumerBusy` or
-`ServiceNotReady`, leaves its server error and reason in
-`PulsarTopicIngestorError::SubscriptionRefused`. The broker treats a redelivery request as a rewind
-on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver keeps its receive queue, so a rejection
-there can deliver the messages behind it twice. The position class is replayable and delivery is
-at least once.
+The broker treats a redelivery request as a rewind on a `FAILOVER` or `EXCLUSIVE` subscription,
+and the driver keeps its receive queue, so a rejection there can deliver the messages behind it
+twice. The position class is replayable and delivery is at least once.
 
 The Pulsar retirement resolves the preceding input's client entries through its pinned mounts
 and keeps their lease through the removal. The connector connects a client, joins the subscription
