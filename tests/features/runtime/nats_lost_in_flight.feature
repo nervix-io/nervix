@@ -8,7 +8,7 @@ Feature: A Core NATS publisher chooses what to do when its connection breaks dur
   @slots_8
   Scenario Outline: A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records
     Given NATS is running
-    And a NATS endpoint the scenario controls is configured
+    And a NATS endpoint with a 16KiB receive window the scenario controls is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

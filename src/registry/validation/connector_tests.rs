@@ -54,6 +54,13 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
     }
 }
 
+/// NATS SUBJECT requires a declared action even in fixtures whose assertion concerns another rule.
+fn nats_subject_without_limit(pacing: RetryPolicy) -> nervix_models::EmitterRetryPolicy {
+    let mut retry = without_limit(pacing);
+    retry.lost_in_flight = Some(nervix_models::LostInFlightAction::Resend);
+    retry
+}
+
 #[test]
 fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     let domain: DomainName = named("validation");
@@ -1218,7 +1225,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     validate(&emitter).expect("a Kafka record keeps both headers");
     *emitter.connector = EmitterEntity::Nats(NatsEmitter::Subject(NatsSubjectEmitter {
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
+            retry_policy: nats_subject_without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),
@@ -2639,7 +2646,7 @@ fn literal_nats_reply_subjects_are_validated_before_execution() {
         client: named("nats_main"),
         subject: named("requests"),
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(RetryPolicy {
+            retry_policy: nats_subject_without_limit(RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),
