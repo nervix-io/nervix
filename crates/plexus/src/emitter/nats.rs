@@ -15,13 +15,13 @@ use super::*;
 pub(super) fn subject_mode<'src>()
 -> impl Parser<'src, &'src [Token], NatsSubjectPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(NatsSubjectPublishingMode)
+    unconfirmed_mode!(NatsSubjectPublishingMode, NatsSubjectEmitter)
 }
 
 pub(super) fn stream_mode<'src>()
 -> impl Parser<'src, &'src [Token], NatsStreamPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    consumer_mode!(NatsStreamPublishingMode)
+    consumer_mode!(NatsStreamPublishingMode, NatsStreamEmitter, BrokerAck)
 }
 
 pub(super) fn subject_body<'src>(

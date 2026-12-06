@@ -696,6 +696,7 @@ impl EmitterDeclaration for PulsarTopicEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: PulsarTopicPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(PulsarTopicName::DECLARATION),

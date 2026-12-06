@@ -687,13 +687,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
   # asks node-2 to describe and send the row, which node-2 seals for it on its bulk workers. With
-  # every bulk worker busy, the fetch waits for one instead of being refused, so the event is held
-  # back rather than dropped as an internal error. The class frees within the fetch's request
-  # deadline, and the event is enriched and delivered once. The periodic snapshot is ten minutes
-  # away: node-2 would answer the fetch from a generation its checkpoint writer had already sealed,
-  # with no bulk job left to wait.
+  # every bulk worker busy, the fetch waits for one instead of being refused, and only node-2's
+  # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
+  # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
+  # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
+  # checkpoint writer had already sealed, with no bulk job left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -747,11 +747,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","seq":1}
       """
     Then within "20s" a bulk job waits for a place on node "node-2"
-    When bulk execution is released on every node
+    When physical time passes for "40s"
+    And bulk execution is released on every node
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
       """
+    And the relay subscription does not receive a payload within "1s"
 
   # A committed change compiles each user-defined function it adds on the bulk workers. The change
   # is already decided, and a full bulk class holds the compilation back until a place frees.

@@ -19,7 +19,6 @@ fn parameters(input: &[u8; 384]) -> ClusterParameterValues {
         licensing_request_timeout: Some(generated.licensing_request_timeout()),
         licensing_retry_backoff_max: Some(generated.licensing_retry_backoff_max()),
         licensing_stream_idle_timeout: Some(generated.licensing_stream_idle_timeout()),
-        payload_unfold_limit: Some(generated.payload_unfold_limit()),
         password_iterations: Some(generated.password_iterations()),
         node_unavailability_timeout: Some(generated.node_unavailability_timeout()),
         remote_ack_alive_interval: Some(generated.remote_ack_alive_interval()),
@@ -150,7 +149,6 @@ fn every_duration_refuses_zero_at_its_definition_boundary() {
 fn compact_parameters_preserve_count_and_full_width_byte_boundaries() {
     let count = u64::from(u32::MAX);
     let values = ClusterParameterValues::resolve(ClusterParameterSeedValues {
-        payload_unfold_limit: Some(count),
         transaction_max_statements: Some(count),
         transaction_max_open: Some(count),
         command_execution_capacity: Some(count),
@@ -179,7 +177,7 @@ fn compact_parameters_preserve_count_and_full_width_byte_boundaries() {
         .assured("JSON keeps semantic values"),
         values
     );
-    assert_eq!(values.payload_unfold_limit(), count);
+    assert_eq!(values.transaction_max_statements(), count);
     assert_eq!(values.resource_max_archive_bytes(), u64::MAX);
 }
 

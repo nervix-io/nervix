@@ -25,9 +25,10 @@ use super::{
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, JSON_TEXT_ELEMENTS,
+    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, JSON_TEXT_ELEMENTS,
     LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
     ScalarEncoding, StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
@@ -148,8 +149,12 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "pool checkout, including connection and authentication; timeout_ms also \
-                   applies when shorter",
+            wait: "room in the client pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "opening or testing a connection after a pool place is granted, including \
+                   authentication; timeout_ms also applies when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::PoolAcquireTimeout,
                 omitted: OmittedDeadline::Derived(
@@ -158,7 +163,8 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "initial validation and each insert; also bounds each pool checkout when shorter",
+            wait: "initial validation and each insert; also bounds opening or testing a \
+                   connection when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Unbounded,
@@ -176,6 +182,126 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// One answer of the MySQL error table and what it means for the rows of an insert.
+const fn server_answer(
+    answer: ExternalResponseCode<'static>,
+    outcome: ConnectorOutcome,
+) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration { answer, outcome }
+}
+
+/// What each answer a MySQL server gives a MySQL table emitter means, by its error number and its
+/// SQLSTATE, which an error route reads together as `error.external_code`.
+///
+/// The emitter looks an answer up by its error number first and by its SQLSTATE after, so a number
+/// this table names decides before the class of its SQLSTATE: 1153, a packet above the server's
+/// `max_allowed_packet`, refuses its row although its SQLSTATE `08S01` belongs to the connection
+/// exceptions. A SQLSTATE's first two characters name its class.
+///
+/// A row the table will never take is refused for its rows: a data exception (class `22`), an
+/// integrity constraint violation (`23`), a packet above `max_allowed_packet` (1153), an ENUM or SET
+/// value the column does not allow (1265, which MySQL answers in strict mode with the warning class
+/// `01000`), a value its column cannot hold (1366) and a violated CHECK constraint (3819). A setup
+/// the operator has to repair is a misconfiguration: a refused login (1045), a locked account
+/// (3118), an expired password (1862), a database the user may not use (1044) or that does not
+/// exist (1049), a missing table (1146) or column (1054), a missing privilege on the table or on one
+/// of its columns (1142, 1143), a NOT NULL column without a default that the emitter leaves out
+/// (1364), a generated column it writes (3105) and a target that cannot take inserts (1471). A lost
+/// or refused connection (class `08`), a lock wait that timed out (1205) and a deadlock (1213) are
+/// transient, and so is any answer this table does not name and any failure the server did not
+/// answer.
+pub const MYSQL_SERVER_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "MySQL server error number and SQLSTATE",
+    form: "the error number, then the SQLSTATE in parentheses, as MySQL writes an error",
+    example: "1062 (23000)",
+    outcomes: &[
+        server_answer(
+            ExternalResponseCode::Number(1153),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1265),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1366),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(3819),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1044),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1045),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1049),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1054),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1142),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1143),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1146),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1364),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1471),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1862),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(3105),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(3118),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1205),
+            ConnectorOutcome::Transient,
+        ),
+        server_answer(
+            ExternalResponseCode::Number(1213),
+            ConnectorOutcome::Transient,
+        ),
+        server_answer(
+            ExternalResponseCode::Class("22"),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Class("23"),
+            ConnectorOutcome::RecordRejection,
+        ),
+        server_answer(
+            ExternalResponseCode::Class("08"),
+            ConnectorOutcome::Transient,
+        ),
+    ],
+};
+
 impl EmitterDeclaration for MySqlTableEmitter {
     const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&MYSQL_STORE_ENCODINGS);
 
@@ -189,6 +315,7 @@ impl EmitterDeclaration for MySqlTableEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: MySqlTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(MySqlTableName::DECLARATION),
@@ -211,12 +338,7 @@ impl EmitterDeclaration for MySqlTableEmitter {
         }],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "MySQL server error number and SQLSTATE",
-            form: "the error number, then the SQLSTATE in parentheses, as MySQL writes an error",
-            example: "1062 (23000)",
-            outcomes: &[],
-        }),
+        external_code: Some(MYSQL_SERVER_ERROR_CODES),
         bounds: MYSQL_BOUNDS,
     };
 }

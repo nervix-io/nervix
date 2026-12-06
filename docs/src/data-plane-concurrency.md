@@ -998,9 +998,10 @@ workers or for room in a memory class:
 An attempt runs alone while it makes progress, so commands keep their order behind work that moves.
 Once it waits, the loop answers its commands beside it:
 
-- While the restore waits, the loop answers commands that need the branches as unrestored, as
-  [Restoring Processor Branches](./shutdown.md#restoring-processor-branches) states. Those answers
-  are light, so the loop is soon back driving the restore.
+- While the restore waits, the loop can refuse a checkpoint and answer a state inspection. A
+  handover with queued input waits for the restore to finish, then the old task processes that
+  input before handing over. [Restoring Processor Branches](./shutdown.md#restoring-processor-branches)
+  describes how the loop handles the other commands.
 - A claimed key's build that waits goes on on a task of its own and reports the built branch back
   through the unit's commands. Meanwhile the loop goes on with everything else, further claims build
   beside it, and the key's input stays parked until the report installs the branch ([Partition
@@ -1480,28 +1481,28 @@ closes after domain drain. It joins every cancelled task before withdrawing repl
 so shutdown releases the task's exact retained state without waiting for a remote dispatch to end.
 
 The snapshot task of a deduplicator or window branch has the runtime as its owner too, because it
-outlives its branch task: once that task is gone, stopped or ended at its stop grace, the snapshot
-task still writes what the branch published last. The checkpoint writer of the state a scheduled
-node's placement keeps, a materialized relay's records, a Kafka ingestor's domain offsets or a
-node's branch-aggregated state, has the same owner, because it makes its last write only after every
-task that changes that state has ended. The placement keeps a handle that holds the writer's task
-and a drop guard over a cancellation token: the domain's stop drops the guard once those tasks have
-ended, a placement dropped without its stop drops it as it goes, and either tells the writer to make
-its last write, while a reassignment that replaces the placement's runtime aborts the task and
-disarms the guard. The owner also counts each task for its domain. A domain's stop, once every task
-of its execution has ended and every checkpoint writer has been told, waits for that domain's count
-to reach zero, so a write a branch ended at its grace left behind and every checkpoint writer's last
-write finish before the stop completes, and it waits for no other domain's tasks. A stopping runtime
-then closes the owner, which tells every task still waiting for its branch or its placement to make
-that write, and joins every one of them before it closes the announcement owner. Nothing is
-cancelled: these waits are what keep the node's storage from being released under a write, so they
-last as long as the slowest of those writes. The owner is a task tracker, a cancellation token and a
-concurrent map from each domain with snapshot tasks to a tracker of its own, closed as it is created
-so that a wait returns as soon as it counts nothing. A branch reaches the map once, when its task
-starts, and a placement once for each checkpoint writer it starts, and each counts its task while it
-holds the domain's entry; a domain's stop reads the entry, releases it before it waits, and removes
-it only while it counts nothing, so it never removes a tracker a starting task joins. No lock is
-held across a wait.
+outlives its branch task: once that task is gone, stopped, or ended at once by an enforced stop or
+by the limit of the node's termination, the snapshot task still writes what the branch published
+last. The checkpoint writer of the state a scheduled node's placement keeps, a materialized relay's
+records, a Kafka ingestor's domain offsets or a node's branch-aggregated state, has the same owner,
+because it makes its last write only after every task that changes that state has ended. The
+placement keeps a handle that holds the writer's task and a drop guard over a cancellation token:
+the domain's stop drops the guard once those tasks have ended, a placement dropped without its stop
+drops it as it goes, and either tells the writer to make its last write, while a reassignment that
+replaces the placement's runtime aborts the task and disarms the guard. The owner also counts each
+task for its domain. A domain's stop, once every task of its execution has ended and every
+checkpoint writer has been told, waits for that domain's count to reach zero, so a write a branch
+ended at once left behind and every checkpoint writer's last write finish before the stop completes,
+and it waits for no other domain's tasks. A stopping runtime then closes the owner, which tells
+every task still waiting for its branch or its placement to make that write, and joins every one of
+them before it closes the announcement owner. Nothing is cancelled: these waits are what keep the
+node's storage from being released under a write, so they last as long as the slowest of those
+writes. The owner is a task tracker, a cancellation token and a concurrent map from each domain with
+snapshot tasks to a tracker of its own, closed as it is created so that a wait returns as soon as it
+counts nothing. A branch reaches the map once, when its task starts, and a placement once for each
+checkpoint writer it starts, and each counts its task while it holds the domain's entry; a domain's
+stop reads the entry, releases it before it waits, and removes it only while it counts nothing, so
+it never removes a tracker a starting task joins. No lock is held across a wait.
 
 The announcement, the progress and the announcer's handover change together under a short lock
 that belongs to the one placement and is never held across an await. The placement's originator,
@@ -2393,13 +2394,13 @@ it:
 - accepted branch input and programs wait for a place in their bounded worker class through the
   executor's borrowed `AcceptedWork` contract. The class semaphore preserves arrival order ahead
   of later requests. The owner takes no further input while waiting, holds no queue lock across
-  the wait, and preserves its processor state. Teardown drops the future within its existing
-  grace or drain deadline, returning the wait's charge and place. An inferencer obtains its queue
+  the wait, and preserves its processor state. An enforced teardown drops the future at once,
+  returning the wait's charge and place. An inferencer obtains its queue
   place before handing its native session to a job. Logical deadlines due during the
   wait are handled before the branch takes another input. Borrowed ACK scopes renew active and
   retained rows without copying their sets; window acknowledgement parking and endpoint absolute
-  deadlines keep their existing meaning. The branch stop grace covers both queuing STOP and
-  joining its task
+  deadlines keep their existing meaning. An enforced stop ends the branch without queuing STOP
+  and joins its task, and a graceful stop waits for both however long they take
 - one already-resolved histogram series serializes its bounded accumulator update, once per
   recording: a batch's delivery latencies arrive as one folded recording, so the lock is taken once
   per batch; counter series are atomic

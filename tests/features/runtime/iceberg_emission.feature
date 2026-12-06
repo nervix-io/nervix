@@ -13,7 +13,8 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands are executed
+    When the DNS fixture answers "iceberg-catalog.nervix.test" with "name not found"
+    And these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
@@ -48,10 +49,21 @@ Feature: Iceberg emission
       ON GENERAL ERROR LOG;
       START;
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-catalog.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
+    When the DNS fixture answers "iceberg-objects.nervix.test" with "name not found"
     And MQTT message is published to topic "iceberg_dns_in_{{test_id}}"
       """
       {"user_id":42}
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-objects.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
     Then the Iceberg table "dns_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":42}
@@ -167,6 +179,10 @@ Feature: Iceberg emission
     And within "20s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
       """
       misconfigured: failed to commit Iceberg staged batches
+      """
+    And the last command output contains
+      """
+      failed to write Iceberg data files
       """
     And the last command output contains
       """
@@ -1445,6 +1461,112 @@ Feature: Iceberg emission
       | 3            | 0             | 403    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 403 Forbidden           |
       | 1            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
       | 3            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
+
+  # The catalog's port refuses every connection, so nothing answers the emitter's table check: the
+  # emitter stays unready, holds the rows of both branches and gives each of them up once GIVE UP
+  # AFTER passes. A failure that got no answer has no code of an outside system to carry.
+  Scenario Outline: An Iceberg emitter whose catalog refuses every connection gives up the rows of every branch with no external code
+    Given MQTT is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (
+        user_id I64,
+        action STRING
+      );
+      CREATE SCHEMA failed_notification (
+        user_id I64,
+        action STRING,
+        external_code STRING OPTIONAL,
+        no_external_code BOOL
+      );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
+        user_id integer,
+        action string
+      );
+      CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire
+        TO SCHEMA notification;
+      CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
+      CREATE RELAY failed_notifications SCHEMA failed_notification PARAMETRIZED BY by_mqtt_notifications;
+      CREATE MQTT CLIENT mqtt_ingress
+        CONFIG {
+          'addr' = '{{mqtt_addr}}',
+          'client_id' = 'nervix-cucumber-iceberg-unanswered-{{test_id}}'
+        };
+      CREATE MQTT TOPIC INGESTOR mqtt_notifications
+        FROM mqtt_ingress TOPIC 'iceberg_unanswered_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
+        ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        PARAMETRIZED BY by_mqtt_notifications
+        SET user_id = message.user_id
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      CREATE S3 CLIENT s3_down
+        CONFIG {
+          'endpoint' = 'http://127.0.0.1:1',
+          'region' = 'us-east-1',
+          'access_key_id' = 'unanswered',
+          'secret_access_key' = 'unanswered'
+        };
+      CREATE ICEBERG_REST CLIENT catalog_down
+        CONFIG {
+          'uri' = 'http://127.0.0.1:1'
+        };
+      CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_down TABLE 'unanswered_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/unanswered_{{test_id}}' CATALOG catalog_down COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO failed_notifications
+          SET user_id = input.user_id,
+              action = input.action,
+              external_code = error.external_code,
+              no_external_code = is_null(error.external_code)
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_notifications_subscription TO failed_notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":45,"action":"first of 45"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":46,"action":"first of 46"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":45,"action":"second of 45"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":46,"action":"second of 46"}
+      """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      transient error: could not verify table '{{domain}}.unanswered_{{test_id}}'
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":45 | "action":"first of 45" | "no_external_code":true
+      "user_id":46 | "action":"first of 46" | "no_external_code":true
+      "user_id":45 | "action":"second of 45" | "no_external_code":true
+      "user_id":46 | "action":"second of 46" | "no_external_code":true
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
 
   Scenario Outline: Iceberg emitter holds ACK until the append succeeds
     Given MQTT is running

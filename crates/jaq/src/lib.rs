@@ -41,6 +41,10 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod streaming;
+
+pub use streaming::{JaqStreamingFormat, PieceReach, PieceValue, PieceValues};
+
 /// Why a program could not be compiled or run, or its value could not be read as JSON.
 ///
 /// A conversion that a typed error refuses keeps that error as the frame beneath, recorded once.
@@ -706,6 +710,9 @@ mod number_properties;
 
 #[cfg(test)]
 mod string_properties;
+
+#[cfg(test)]
+mod streaming_properties;
 
 #[cfg(test)]
 mod tests {

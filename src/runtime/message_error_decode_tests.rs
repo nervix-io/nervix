@@ -66,13 +66,12 @@ fn event_codec() -> Arc<CompiledCodec> {
 async fn refusal(codec: &Arc<CompiledCodec>, payload: &[u8]) -> Report<CodecError> {
     let mut decoder = JsonDecoder::default();
     let mut records = codec.schema().batch_builder(1);
-    let decoded = decode_ingested_payload(
+    let decoded = decode_whole_payload(
         &Executor::default(),
         codec,
         payload,
         &mut decoder,
         &mut records,
-        usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).expect("default fits usize"),
     )
     .await;
     match decoded {

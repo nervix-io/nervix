@@ -20,6 +20,7 @@
 
 use std::future::Future;
 
+use bytes::Bytes;
 use nervix_connector::{
     IngestMetadataRow, IngestRowHeaders, RetainedIngestHeaders, RetainedIngestMetadata,
 };
@@ -480,7 +481,8 @@ impl BufferedIngestMetadata {
     )
 )]
 pub(in crate::runtime) struct BufferedIngestPayload {
-    pub(super) payloads: Vec<Vec<u8>>,
+    /// The payloads' bytes, which a delivery decoding them shares rather than copies.
+    pub(super) payloads: Vec<Bytes>,
     /// Row-aligned with `payloads`.
     pub(super) metadata: Vec<BufferedIngestMetadata>,
     observed_at: Timestamp,
@@ -493,7 +495,7 @@ impl BufferedIngestPayload {
         observed_at: Timestamp,
     ) -> Self {
         Self {
-            payloads: vec![payload.to_vec()],
+            payloads: vec![Bytes::copy_from_slice(payload)],
             metadata: vec![metadata],
             observed_at,
         }
@@ -503,7 +505,12 @@ impl BufferedIngestPayload {
         entries: Vec<(Vec<u8>, BufferedIngestMetadata)>,
         observed_at: Timestamp,
     ) -> Self {
-        let (payloads, metadata) = entries.into_iter().unzip();
+        let mut payloads = Vec::with_capacity(entries.len());
+        let mut metadata = Vec::with_capacity(entries.len());
+        for (payload, entry) in entries {
+            payloads.push(Bytes::from(payload));
+            metadata.push(entry);
+        }
         Self {
             payloads,
             metadata,
@@ -529,24 +536,21 @@ impl BufferedIngestPayload {
             .row()
     }
 
-    /// The payloads this buffer holds, each with its place in the buffer, which
-    /// [`Self::metadata_row`] reads the payload's metadata at.
-    pub(super) fn indexed_payloads(&self) -> impl Iterator<Item = BatchPayload<'_, usize>> {
+    /// The payloads this buffer holds, in order, for a delivery that decodes them: the payload at
+    /// a place in the buffer has its metadata at the same place in [`Self::metadata_rows`]. Each
+    /// shares this buffer's bytes, so the delivery outlives whatever holds the buffer.
+    pub(super) fn kept_payloads(&self) -> impl Iterator<Item = BatchPayload<'static>> + '_ {
         self.payloads
             .iter()
-            .enumerate()
-            .map(|(index, payload)| BatchPayload {
-                payload,
-                entry: index,
-            })
+            .map(|payload| BatchPayload::Kept(payload.clone()))
     }
 
-    /// The metadata row of the payload at `index` in this buffer.
-    pub(super) fn metadata_row(&self, index: usize) -> IngestMetadataRow<'_> {
+    /// The metadata row of every payload this buffer holds, in order.
+    pub(super) fn metadata_rows(&self) -> Vec<IngestMetadataRow<'_>> {
         self.metadata
-            .get(index)
-            .assured("the metadata is row-aligned with the payloads every index names")
-            .row()
+            .iter()
+            .map(BufferedIngestMetadata::row)
+            .collect()
     }
 
     pub(super) const fn observed_at(&self) -> Timestamp {
@@ -554,7 +558,7 @@ impl BufferedIngestPayload {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        self.payloads.iter().map(Vec::len).sum()
+        self.payloads.iter().map(Bytes::len).sum()
     }
 }
 

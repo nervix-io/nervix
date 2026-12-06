@@ -303,8 +303,12 @@ const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "a pool checkout: the wait for the pool, name resolution, connection, TLS, \
-                   authentication and the borrow test",
+            wait: "room in the client pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "name resolution, connection, TLS, authentication and the borrow test after a \
+                   pool place is granted",
             bound: WaitBound::Key {
                 key: DeadlineKey::PoolAcquireTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_POOL_ACQUIRE_TIMEOUT),
@@ -438,6 +442,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: PostgresTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(PostgresTableName::DECLARATION),

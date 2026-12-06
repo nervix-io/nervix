@@ -1,17 +1,15 @@
-//! Pulsar ingestor and emitter connector.
+//! Pulsar topic entities, shared topic qualification, and the emitter implementation.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The one client both directions connect through, producer configuration, the one
-//!   producer an emitter keeps and registers again once its broker no longer holds it, topic
-//!   qualification, the consumers of the declared subscription type an ingestor reads through,
-//!   message properties as ingest headers, per-message acknowledgement, record and property
-//!   publication, the event time and delivery time a message carries from its record, the
-//!   bounded receipts a NO ACK producer retains through finish, and the classification of a send
-//!   or its receipt, including a message the client refuses because it exceeds the maximum
-//!   message size the broker announced.
-//! - **Depends on.** The connector contract, vocabulary values, `error-stack`, Tokio and
-//!   `pulsar`.
+//! - **Owns.** The topic entities' public exports and shared topic qualification. The emitter
+//!   prepares its client from its plan in `open`, creates its producer on first resume and
+//!   registers it again when the broker stops holding it. It owns record and property publication,
+//!   the bounded receipts a `NO ACK` emitter retains through `finish`, and send and receipt
+//!   outcomes, including a message over the broker's announced size limit. The ingestor module
+//!   owns its consumers and the message-times module owns the record-to-Pulsar time conversion.
+//! - **Depends on.** The connector contract and emitter host handle, vocabulary values, the shared
+//!   Pulsar client builder, `error-stack`, Tokio and `pulsar`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 

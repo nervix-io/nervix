@@ -257,7 +257,7 @@ fn the_statement_deadline_is_optional_and_accepts_only_positive_whole_millisecon
         );
     }
     assert_eq!(
-        POSTGRES_BOUNDS.waits[1].bound,
+        POSTGRES_BOUNDS.waits[2].bound,
         WaitBound::Key {
             key: DeadlineKey::Timeout,
             omitted: OmittedDeadline::Unbounded
@@ -321,9 +321,9 @@ fn a_pool_checkout_is_bounded_by_its_key_with_the_default_the_schema_declares() 
         declared.deadline_keys(),
         vec![DeadlineKey::Timeout, DeadlineKey::PoolAcquireTimeout]
     );
-    let bounds: Vec<WaitBound> = declared.waits.iter().map(|wait| wait.bound).collect();
+    assert_eq!(declared.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
-        bounds[0],
+        declared.waits[1].bound,
         WaitBound::Key {
             key: DeadlineKey::PoolAcquireTimeout,
             omitted: OmittedDeadline::Default(Duration::from_secs(30)),

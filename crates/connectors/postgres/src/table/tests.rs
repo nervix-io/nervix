@@ -1123,6 +1123,7 @@ fn refused_pool() -> PostgresPool {
         ClientPoolBounds::new(0, NonZeroU32::MIN).expect("an empty minimum fits any maximum");
     PostgresPool {
         connections: policy.pool_options(bounds).connect_lazy_with(driver),
+        places: ClientPlaces::new(bounds.maximum()),
         checkout: policy.checkout,
         statement,
     }

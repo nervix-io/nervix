@@ -27,7 +27,7 @@
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
     EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError, HostServiceError,
-    MissingExternalEntity, PooledClient, PooledClientLease,
+    MissingExternalEntity, PooledClient, PooledClientLease, measure_client_capacity_wait,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -93,6 +93,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// connector. The task holds the guard that cancels it; every clone of this context only
     /// observes it.
     pub(super) task_end: CancellationToken,
+    /// What the host does with the records a transfer that broke had already written, as the
+    /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
+    pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
 }
 
 impl EmitterConnectorContext {
@@ -232,6 +235,14 @@ pub(in crate::runtime) enum EmitterRuntimeError {
     UnknownEmitterRecord { record: usize, records: usize },
     #[error("emitter connector answered twice for record {record}")]
     EmitterRecordAnsweredTwice { record: usize },
+    /// The connector said a transfer broke after it wrote `records` records, which only an emitter
+    /// whose entity, mode and client transport can break a transfer partway may say, and that
+    /// emitter declares `ON LOST IN FLIGHT`.
+    #[error(
+        "emitter connector reported {records} records written on a broken transfer, but the \
+         emitter declares no ON LOST IN FLIGHT"
+    )]
+    UndeclaredLostInFlight { records: usize },
     #[error("emitter connector left {unanswered} of {records} records unanswered")]
     UnansweredEmitterRecords { unanswered: usize, records: usize },
     #[error("emitter connector broke its preparation of batch {batch_index}: {violation}")]
@@ -316,6 +327,7 @@ impl EmitterRuntimeError {
             | Self::RowAlreadyPrepared { .. }
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
+            | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::RowRequestDivision { .. }
             | Self::InvalidConnectorConfig
@@ -396,6 +408,7 @@ impl EmitterRuntimeError {
             | Self::RowAlreadyPrepared { .. }
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
+            | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::RowRequestDivision { .. }
             | Self::FlushTiming
@@ -1313,6 +1326,7 @@ impl EmitterTask {
                 udfs,
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
+                lost_in_flight: plan.lost_in_flight,
             };
             let _registration = super::emitter_supervision::EmitterTaskRegistration::new(&context);
             let failure_status = context.status.clone();
@@ -1891,35 +1905,31 @@ impl EmitterTaskLoop<'_> {
                     {
                         let acks = self.state.connector.pending_acks(&self.state.buffer);
                         let context = self.context;
-                        context
-                            .remote_ack_timing
-                            .keep_alive_while(&acks, async {
-                                if self.state.connector.retries_installation() {
-                                    self.state.connector =
-                                        EmitterConnectorState::open_until_cancelled(
-                                            self.plan,
-                                            self.context,
-                                            self.input_schema,
-                                            self.output_schema,
-                                            self.codec,
-                                            &mut *self.work_cancel_rx,
-                                        )
-                                        .await;
-                                } else {
-                                    self.state
-                                        .connector
-                                        .resume_until_cancelled(
-                                            self.context,
-                                            &mut *self.work_cancel_rx,
-                                        )
-                                        .await
-                                        .discarded(
-                                            "the retained connector records its resume failure \
-                                             for the host retry",
-                                        );
-                                }
-                            })
-                            .await;
+                        let measure_wait = self.state.give_up.measures_client_wait();
+                        let reopen = context.remote_ack_timing.keep_alive_while(&acks, async {
+                            if self.state.connector.retries_installation() {
+                                self.state.connector = EmitterConnectorState::open_until_cancelled(
+                                    self.plan,
+                                    self.context,
+                                    self.input_schema,
+                                    self.output_schema,
+                                    self.codec,
+                                    &mut *self.work_cancel_rx,
+                                )
+                                .await;
+                            } else {
+                                self.state
+                                    .connector
+                                    .resume_until_cancelled(self.context, &mut *self.work_cancel_rx)
+                                    .await
+                                    .discarded(
+                                        "the retained connector records its resume failure for \
+                                         the host retry",
+                                    );
+                            }
+                        });
+                        let ((), waited) = measure_client_capacity_wait(measure_wait, reopen).await;
+                        self.state.buffer.exclude_client_wait(waited);
                         self.state
                             .buffer
                             .report_staged_messages(self.state.connector.staged_messages());

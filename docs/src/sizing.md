@@ -309,7 +309,6 @@ without a restart.
 
 | Parameter | Default | Bounds | What the cluster accepts |
 | --- | --- | --- | --- |
-| `PAYLOAD_UNFOLD_LIMIT` | `65536` | 1 to 4,294,967,295 | The most records a codec unfolds from one ingested payload |
 | `MAX_BATCH_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
 | `CLIENT_BATCH_ROWS` | `65536` | 1 to 4,294,967,295 | The most rows one client payload batch may contain |
 | `CLIENT_PRODUCER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding producer payload bytes one session may reserve |

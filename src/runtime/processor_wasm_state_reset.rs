@@ -549,7 +549,7 @@ async fn prepare_reset_targets(
                         slot.live()
                             .verified("a reset's preparation is given only running branches"),
                         ProcessorBranchStopMode::Handoff(response),
-                        runtime.planned_task_stop()
+                        runtime.graceful_task_stop()
                     )
                 )
                 .await;

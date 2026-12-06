@@ -10,3 +10,12 @@ pub fn derived(header: &[u8]) -> Vec<u8> {
         Vec::with_capacity(header.len())
     )
 }
+
+/// An expectation on arithmetic that takes no ratio of a duration hides nothing.
+pub fn summed(first: std::time::Duration, second: std::time::Duration) -> std::time::Duration {
+    nervix_lint_fixtures::expect_lint!(
+        nervix::hidden_tunable,
+        "the fixture expects a ratio the sum does not take",
+        first + second
+    )
+}

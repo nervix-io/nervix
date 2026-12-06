@@ -568,9 +568,14 @@ impl NatsSubjectEmitter {
             // Saturation is the policy here: the backoff doubles until it reaches the configured
             // ceiling and stays there, so a doubling that leaves `Duration` clamps to it too.
             let doubled = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "doubling past Duration MAX must remain at the configured retry ceiling",
-                delay.saturating_mul(2)
+                nervix::hidden_tunable,
+                "the backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "doubling past Duration MAX must remain at the configured retry ceiling",
+                    delay.saturating_mul(2)
+                )
             );
             delay = doubled.min(policy.max_backoff);
         }

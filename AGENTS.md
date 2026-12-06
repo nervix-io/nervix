@@ -628,6 +628,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   TLS set, the outward TLS policy and the paths it governs; a non-approved hash or the purpose a
   site records for it; a dependency that brings cryptography into the `nervix-server` product graph;
   the authored-cryptography check and the `non_aws_lc_crypto` count; the FIPS migration's steps.
+- [Licensing Architecture](docs/src/licensing-architecture.md): cluster identity and trust,
+  the licensing record and its commands, committed licensing time, policy publication and
+  enforcement, disconnected operation, transitions, inspection and test service integration.
+  [Shared Licensing Protocol](docs/src/licensing-protocol.md) owns the signed contract and
+  [Cluster Licensing](docs/src/node-settings.md#cluster-licensing) owns the public statements.
 - [Execution Plans](docs/src/execution-plans.md): revision construction; typed node, resource,
   ingestor, emitter, processor or message-error plans; schedule-delta application; graph publication;
   plan-based recovery.
@@ -1103,9 +1108,14 @@ apply throughout the transition.
 ### Planned operations cost backpressure, never data
 
 - Only a cluster disruption may lose, refuse or repeat a record: a node crash, a network partition,
-  a failover or forced recovery of a node that stopped answering, or the ceiling the operator set
-  for a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)). Even then the
-  loss is the narrowest the disruption forces, and it is reported.
+  a failover or forced recovery of a node that stopped answering, the ceiling the operator set for
+  a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)), or a connection to
+  an external system that closes, or stops answering, while data is in flight. Even then the loss is
+  the narrowest the disruption forces, and it is reported.
+- When a transfer that carries several messages breaks after part of it was written, Nervix never
+  guesses what the other side kept. The statement's declared `ON LOST IN FLIGHT` policy decides
+  whether those messages are sent again, counted as delivered or failed, and every such outcome is
+  reported and counted. No connector, host or fixed rule decides it for the user.
 - Everything else keeps every record it was given. That covers every planned or routine operation
   (an alteration, a move, a drain, a rebalance, a handoff, a pause or quiesce, a repartition, a
   reconciliation retry, a restart in order) and every temporary condition of a healthy cluster (a
@@ -1228,8 +1238,10 @@ rules state.
 - A value computed from other settings or the machine is a named derivation on its owner, never a
   flag of its own. A derivation states a relationship its owner's contract fixes, such as a failure
   detector's timeout following its heartbeat. A fraction, multiple or offset of another setting
-  picked to reproduce a convenient default is a hidden tunable however it is named; the
-  `nervix::hidden_tunable` diagnostic does not see arithmetic on a setting, so review owns this.
+  picked to reproduce a convenient default is a hidden tunable however it is named. The
+  `nervix::hidden_tunable` diagnostic refuses a duration that a numeric literal divides or
+  multiplies outside a setting's own definition; review owns every other arithmetic on a setting,
+  and whether a definition's own derivation is one its contract fixes.
   Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a deadline, a restated
   default or bound) takes it from the resolved setting or its definition, and a charge covers what
   is allocated at every valid value. Defaults and bounds are written once, in the owning definition,
@@ -1273,6 +1285,20 @@ rules state.
   that resists the class test is not a setting: it is fixed with the reason that fixes it, never
   kept as a literal, and a retained exception is a reason-bearing expectation on that one
   declaration or operation, naming its repair task.
+
+## Licensing
+
+- A licensed permission comes from the node's published `LicensingPolicy`. Owners read its typed
+  verdict, and metrics and inspection report from the same authority. A signature, a successful
+  request, a stream hint or connectivity on its own grants nothing.
+- A licensing command carries its inputs, including observations of time. The state machine
+  performs no clock or network I/O. Licensing time moves forward through committed commands.
+- Verify decisions and trust against the committed identity and activation on apply, and rebuild
+  verification from the original signed bytes on state load and snapshot installation.
+- Licensing never limits base features. The free policy disables optional capabilities. Firm
+  ephemeral expiry uses the committed stop gate, and transitions preserve their committed grace.
+- Use the Component values and shared-crate pins in [Sources of Instruction](#sources-of-instruction)
+  for work spanning Nervix and the licensing service.
 
 ## Cryptography
 

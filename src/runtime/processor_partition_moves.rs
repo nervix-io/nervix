@@ -1135,7 +1135,7 @@ async fn release_branch(
         key,
         task,
         ProcessorBranchStopMode::Handoff(response),
-        context.runtime_handle.planned_task_stop(),
+        context.runtime_handle.graceful_task_stop(),
     )
     .await;
     let (restored_at, incarnation) = match receiver.await {
@@ -1230,7 +1230,7 @@ async fn forget_branch(
         &branch.key,
         task,
         ProcessorBranchStopMode::Evict,
-        context.runtime_handle.planned_task_stop(),
+        context.runtime_handle.graceful_task_stop(),
     )
     .await;
 }
