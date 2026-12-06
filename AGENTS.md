@@ -628,6 +628,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   TLS set, the outward TLS policy and the paths it governs; a non-approved hash or the purpose a
   site records for it; a dependency that brings cryptography into the `nervix-server` product graph;
   the authored-cryptography check and the `non_aws_lc_crypto` count; the FIPS migration's steps.
+- [Licensing Architecture](docs/src/licensing-architecture.md): cluster identity and trust,
+  the licensing record and its commands, committed licensing time, policy publication and
+  enforcement, disconnected operation, transitions, inspection and test service integration.
+  [Shared Licensing Protocol](docs/src/licensing-protocol.md) owns the signed contract and
+  [Cluster Licensing](docs/src/node-settings.md#cluster-licensing) owns the public statements.
 - [Execution Plans](docs/src/execution-plans.md): revision construction; typed node, resource,
   ingestor, emitter, processor or message-error plans; schedule-delta application; graph publication;
   plan-based recovery.
@@ -1280,6 +1285,20 @@ rules state.
   that resists the class test is not a setting: it is fixed with the reason that fixes it, never
   kept as a literal, and a retained exception is a reason-bearing expectation on that one
   declaration or operation, naming its repair task.
+
+## Licensing
+
+- A licensed permission comes from the node's published `LicensingPolicy`. Owners read its typed
+  verdict, and metrics and inspection report from the same authority. A signature, a successful
+  request, a stream hint or connectivity on its own grants nothing.
+- A licensing command carries its inputs, including observations of time. The state machine
+  performs no clock or network I/O. Licensing time moves forward through committed commands.
+- Verify decisions and trust against the committed identity and activation on apply, and rebuild
+  verification from the original signed bytes on state load and snapshot installation.
+- Licensing never limits base features. The free policy disables optional capabilities. Firm
+  ephemeral expiry uses the committed stop gate, and transitions preserve their committed grace.
+- Use the Component values and shared-crate pins in [Sources of Instruction](#sources-of-instruction)
+  for work spanning Nervix and the licensing service.
 
 ## Cryptography
 
