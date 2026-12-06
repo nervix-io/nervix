@@ -728,7 +728,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             operational: self.entropy.node_operational_capabilities(),
             listeners: self.listeners(),
             parameter_seeds: nervix_models::ClusterParameterSeedValues {
-                payload_unfold_limit: Some(count),
                 remote_ack_alive_interval: Some(ack_unit),
                 remote_ack_sweep_interval: Some(ack_unit),
                 remote_relay_total_timeout: Some(ack_unit * 50),
