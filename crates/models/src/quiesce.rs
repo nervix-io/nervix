@@ -2007,12 +2007,16 @@ mod tests {
                 subject: named("events"),
             },
         )));
-        assert_single_aspect(
-            Model::Emitter(base.clone()),
-            Model::Emitter(connector),
-            ModelChangeAspect::EmitterConnector,
-            QuiesceLevel::EntityPause,
+        let changes =
+            Model::Emitter(base.clone()).change_aspects_against(&Model::Emitter(connector));
+        assert_eq!(
+            changes.aspects(),
+            &[
+                ModelChangeAspect::EmitterConnector,
+                ModelChangeAspect::EmitterPublishingMode,
+            ]
         );
+        assert_eq!(changes.quiesce_level(), QuiesceLevel::EntityPause);
 
         // The envelope is written in the destination's section, so a changed envelope is a
         // changed destination.
