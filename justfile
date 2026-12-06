@@ -1708,6 +1708,11 @@ test-subscription-rows: tests-deps
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
 
+# Measure the same focused listener owners, for a patch confined to the public listeners, through
+# the configured compiler cache.
+coverage-listener-owners output *args: build-deps
+    cargo llvm-cov --no-clean --package nervix-server --features testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ args }}
+
 # Type-check one workspace package and all of its targets without building binaries. Extra
 # arguments are forwarded to Cargo, so a server check can add `--features testing`.
 check-package package *args:
