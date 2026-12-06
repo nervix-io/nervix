@@ -28,8 +28,8 @@ use nervix_models::{
     PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
     RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
-    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
-    WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
+    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, WireSchemaField, WireSchemaName,
+    ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nonzero_ext::nonzero;
 
@@ -2318,66 +2318,6 @@ fn sentry_emitter_rejects_http_client() {
             "SENTRY EVENT emitter requires a SENTRY client, found HTTP client 'sentry_main'"
         ),
         "unexpected error: {error:#}"
-    );
-
-    let _ = fs::remove_dir_all(path);
-}
-
-#[test]
-fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
-    let domain = DomainName::parse("default").expect("valid domain");
-
-    let error = registry
-        .apply_batch(
-            &domain,
-            vec![
-                schema("event_schema"),
-                wire_schema("event_wire"),
-                codec("event_codec", "event_schema"),
-                client_model("collector"),
-                relay("notifications", "event_schema"),
-                Model::Ingestor(CreateIngestor {
-                    labels: Default::default(),
-                    name: named("syslog_ing"),
-                    output_routes: unparametrized_transforming_outputs("notifications"),
-                    input: nervix_models::IngestorInput::Transport(
-                        nervix_models::TransportIngestorInput {
-                            source: IngestorEntity::from(SyslogListenerIngestor {
-                                client: named("collector"),
-                                mode: nervix_models::SyslogIngestMode::NoAck,
-                                rate_limits: nervix_models::RateLimits::NONE,
-                                quiesce: nervix_models::IngestQuiesceMode::Drop,
-                            }),
-                            codec: named("event_codec"),
-                        },
-                    ),
-                    timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
-                    filter_where: None,
-                }),
-            ],
-        )
-        .expect_err("a SYSLOG LISTENER ingestor must reject a KAFKA client");
-
-    assert_eq!(
-        error.current_context(),
-        &RegistryError::IngestorClientConnectorMismatch {
-            domain: domain.clone(),
-            ingestor: named("syslog_ing"),
-            kind: nervix_models::IngestorEntityKind::Syslog(
-                nervix_models::SyslogIngestorEntity::Listener
-            ),
-            client: named("collector"),
-            required: nervix_models::ConnectorKind::Syslog,
-            found: nervix_models::ConnectorKind::Kafka,
-        }
-    );
-    assert_eq!(
-        error.current_context().to_string(),
-        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
-         client 'collector' is a KAFKA client"
     );
 
     let _ = fs::remove_dir_all(path);

@@ -2,9 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Assertions that a listener accepts a client whose keys its side reads, refuses a key
-//!   only collectors read and a host name in its bind address, naming the key and the side, and
-//!   leaves a templated address to the check it runs once the client is rendered.
+//! - **Owns.** Assertions that a listener requires a SYSLOG client, accepts keys its side reads,
+//!   refuses a key only collectors read and a host name in its bind address, naming the key and
+//!   the side, and leaves a templated address to the check it runs once the client is rendered.
 //! - **Depends on.** The connector validation, the registry and its test fixtures.
 //! - **Must not know.** How a listener binds or reads its socket.
 
@@ -23,7 +23,8 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        codec, named, relay, schema, temp_db_path, unparametrized_transforming_outputs, wire_schema,
+        client_model, codec, named, relay, schema, temp_db_path,
+        unparametrized_transforming_outputs, wire_schema,
     },
 };
 
@@ -80,6 +81,48 @@ fn apply_syslog_listener(config: &[(&str, &str)]) -> Result<(), Report<RegistryE
     );
     let _ = fs::remove_dir_all(path);
     applied.map(|_| ())
+}
+
+#[test]
+fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
+    let path = temp_db_path();
+    let registry = Registry::open(&path).expect("registry should open");
+    let domain = DomainName::parse("default").expect("valid domain");
+
+    let error = registry
+        .apply_batch(
+            &domain,
+            vec![
+                schema("event_schema"),
+                wire_schema("event_wire"),
+                codec("event_codec", "event_schema"),
+                client_model("collector"),
+                relay("notifications", "event_schema"),
+                syslog_listener("syslog_ing", "collector"),
+            ],
+        )
+        .expect_err("a SYSLOG LISTENER ingestor must reject a KAFKA client");
+
+    assert_eq!(
+        error.current_context(),
+        &RegistryError::IngestorClientConnectorMismatch {
+            domain: domain.clone(),
+            ingestor: named("syslog_ing"),
+            kind: nervix_models::IngestorEntityKind::Syslog(
+                nervix_models::SyslogIngestorEntity::Listener
+            ),
+            client: named("collector"),
+            required: nervix_models::ConnectorKind::Syslog,
+            found: nervix_models::ConnectorKind::Kafka,
+        }
+    );
+    assert_eq!(
+        error.current_context().to_string(),
+        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
+         client 'collector' is a KAFKA client"
+    );
+
+    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
