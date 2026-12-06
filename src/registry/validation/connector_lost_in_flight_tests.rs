@@ -14,23 +14,12 @@
 )]
 
 use nervix_models::{
-    ClientConfigEntry, ClientName, CreateClientSyslog, EmitterRetryPolicy, LostInFlightAction,
-    RetryPolicy, SyslogCollectorEmitter, SyslogCollectorPublishingMode, SyslogEmitter,
+    ClientConfigEntry, ClientName, CreateClientSyslog, LostInFlightAction, SyslogCollectorEmitter,
+    SyslogCollectorPublishingMode, SyslogEmitter,
 };
 
 use super::*;
-use crate::registry::test_fixtures::{emitter, named};
-
-fn retry_policy(lost_in_flight: Option<LostInFlightAction>) -> EmitterRetryPolicy {
-    EmitterRetryPolicy {
-        pacing: RetryPolicy {
-            backoff: "250ms".to_string(),
-            max_backoff: "30s".to_string(),
-        },
-        give_up_after: None,
-        lost_in_flight,
-    }
-}
+use crate::registry::test_fixtures::{emitter, emitter_retry_policy, named};
 
 /// A Syslog collector writing `lost_in_flight` through the client `forwarder`.
 fn collector(lost_in_flight: Option<LostInFlightAction>) -> CreateEmitter {
@@ -41,7 +30,7 @@ fn collector(lost_in_flight: Option<LostInFlightAction>) -> CreateEmitter {
     *collector.connector =
         EmitterEntity::Syslog(SyslogEmitter::Collector(SyslogCollectorEmitter {
             mode: SyslogCollectorPublishingMode::NoAck {
-                retry_policy: retry_policy(lost_in_flight),
+                retry_policy: emitter_retry_policy("250ms", "30s", lost_in_flight),
             },
             client: named("forwarder"),
         }));

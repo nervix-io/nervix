@@ -956,6 +956,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   be supplied together, and the connection presents them to a broker that requires a client
   certificate. Read
   [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq).
+- For `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` emitters in `MODE NO ACK`, ask what to do when the
+  broker's answer is lost and write the chosen `ON LOST IN FLIGHT` action after the retry policy.
+  When changing an emitter to `NO ACK`, include the choice in that `ALTER` statement. Follow the
+  [RabbitMQ publishing contract](../../../docs/src/emitters.md#unroutable-messages-and-publishing-outcomes).
 - Treat every route as a newly constructed output. Add `INHERIT` only where that node permits it,
   and initialize every required output field on set-only routes.
 - Write the route's error arms for the failures the user wants handled, most specific first. Add the

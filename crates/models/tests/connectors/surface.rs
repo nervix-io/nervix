@@ -879,10 +879,8 @@ fn assert_generated_ingestor_states_what_its_entity_declares(bytes: &[u8]) {
     );
 }
 
-/// Checks that a generated emitter names a declared publishing mode, writes a body of the
-/// declared form, batching its declared legality admits, instances only where its entity runs
-/// several and only the envelope clauses and properties its entity declares, and publishes
-/// through a client of a declared connector.
+/// Checks that a generated emitter names a declared publishing mode and follows its lost in-flight
+/// declaration. Its body, batching, instances, envelope and client follow the entity declaration.
 fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
     let mut arbitrary = Arbitrary::new(bytes, Domain::Plexus);
     let emitters = EmitterEntityKind::all().collect::<Vec<_>>();
@@ -899,6 +897,18 @@ fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
         emitter.connector.unmet_publishing(),
         None,
         "{emitter_kind} names a mode without the choices it requires"
+    );
+    let publishing = emitter.connector.publishing();
+    let clause = declared.lost_in_flight.check(
+        emitter_kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &|_| None,
+    );
+    assert_eq!(
+        clause,
+        Ok(()),
+        "{emitter_kind} writes an invalid lost-transfer action"
     );
     let formed = match (declared.body, &emitter.body) {
         (EmitterBodyForm::Codec, EmitterBody::Codec { .. })

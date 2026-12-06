@@ -96,6 +96,9 @@ pub enum TransferUnit {
     /// The frames of the current batch written on a connection that then broke, a partly written
     /// frame included. The destination answers none of them.
     StreamedFrames,
+    /// The messages written before the broker's round-trip answer, including a partly written
+    /// message whose disposition remains unknown.
+    RoundTripMessages,
 }
 
 impl TransferUnit {
@@ -105,6 +108,10 @@ impl TransferUnit {
             Self::StreamedFrames => {
                 "the frames of the current batch written on the broken connection, a partly \
                  written frame included"
+            }
+            Self::RoundTripMessages => {
+                "the messages of one write whose channel was lost or whose round-trip answer \
+                 missed its deadline, including a partly written message"
             }
         }
     }
@@ -151,6 +158,18 @@ impl LostInFlightDeclaration {
         match self {
             Self::Refused => false,
             Self::Partial(partial) => partial.modes.contains(&mode),
+        }
+    }
+
+    /// Whether `mode` requires an action for every client transport the entity can use.
+    pub fn requires_in_every_transport(self, mode: EmitterPublishingModeKind) -> bool {
+        match self {
+            Self::Partial(PartialTransfers {
+                modes,
+                transports: LostInFlightTransports::Any,
+                ..
+            }) => modes.contains(&mode),
+            _ => false,
         }
     }
 
