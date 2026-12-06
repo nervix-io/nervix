@@ -248,6 +248,7 @@ mod emitter_publishing;
 mod emitter_record_writes;
 mod emitter_remote_consumers;
 mod emitter_retry;
+mod emitter_store_values;
 mod emitter_supervision;
 mod emitter_swap;
 mod emitter_task;

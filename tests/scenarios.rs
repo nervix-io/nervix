@@ -306,6 +306,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
 mod waiting_operations;

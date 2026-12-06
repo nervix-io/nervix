@@ -61,6 +61,7 @@ mod rate_limit;
 mod redis;
 mod sentry;
 mod sqs;
+mod store_encoding;
 mod syslog;
 mod websockets;
 mod zeromq;
@@ -73,7 +74,7 @@ pub use self::{
     host_policy::*, host_port::*, http::*, iceberg::*, ingestor::*, ingestor_metadata::*,
     ingestor_payload::*, kafka::*, lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*,
     mysql::*, nats::*, otel::*, postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*,
-    redis::*, sentry::*, sqs::*, syslog::*, websockets::*, zeromq::*,
+    redis::*, sentry::*, sqs::*, store_encoding::*, syslog::*, websockets::*, zeromq::*,
 };
 pub(crate) use self::{
     entity_union::ALTERED_PAIR_CHECKED, ingestor::AlteredIngestorEntity, rate_limit::NO_RATE_LIMITS,
