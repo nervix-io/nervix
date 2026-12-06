@@ -207,13 +207,19 @@ pub(crate) enum ConnectorDeclarationIssue {
         expected: nervix_models::MappedValueType,
         actual: arrow_schema::DataType,
     },
-    /// The entity's binding declares a `DURATION`, alone or as a list element, rejected: no
-    /// destination column holds one losslessly.
-    #[error("{section} key '{key}' is a DURATION, which {entity} declares rejected")]
-    RejectedDuration {
+    /// The entity's store declares the mapped type's innermost scalar rejected at its position,
+    /// alone or as a list element: the store holds no value of it.
+    #[error(
+        "{section} key '{key}' {is} {scalar}, which {entity} declares rejected: {reason}",
+        is = if position.nested { "is a list of" } else { "is a" },
+        scalar = position.scalar
+    )]
+    RejectedType {
         section: nervix_models::MappedValueSection,
         key: String,
+        position: nervix_models::StoreTypePosition,
         entity: EmitterEntityKind,
+        reason: &'static str,
     },
     #[error("{0}")]
     Envelope(nervix_models::EnvelopeDeclarationError),

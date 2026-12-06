@@ -300,6 +300,7 @@ mod tests {
                 column: "mapped".to_string(),
                 expression: crate::runtime::test_fixtures::expression(expression),
             }],
+            None,
         )
         .assured("the mapping lowers whatever schema it reads")
     }

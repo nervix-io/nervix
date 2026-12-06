@@ -451,93 +451,63 @@ fn binds_bytes_as_bytea_hex_and_arrays_as_json_text() {
 }
 
 #[test]
-fn every_mapped_type_binds_the_text_its_declared_encoding_names() {
-    use nervix_models::{ParseAsType, PostgresValueEncoding};
+fn every_mapped_type_binds_the_text_of_a_representation_that_holds_every_value() {
+    use nervix_models::{POSTGRES_STORE_ENCODINGS, ParseAsType, StoreEncoding, StorePrecision};
 
     struct BindingCase {
         ty: ParseAsType,
         array: ArrayRef,
-        text: Option<&'static str>,
-        encoding: PostgresValueEncoding,
+        text: &'static str,
     }
     macro_rules! binding {
-        ($ty:ident, $array:ident, $value:expr, $text:expr, $encoding:ident) => {
+        ($ty:ident, $array:ident, $value:expr, $text:expr) => {
             BindingCase {
                 ty: ParseAsType::$ty,
                 array: StdArc::new($array::from(vec![$value])),
                 text: $text,
-                encoding: PostgresValueEncoding::$encoding,
             }
         };
     }
     let cases = [
-        binding!(Bool, BooleanArray, true, Some("true"), BooleanText),
-        binding!(U8, UInt8Array, u8::MAX, Some("255"), DecimalInteger),
-        binding!(I8, Int8Array, i8::MIN, Some("-128"), DecimalInteger),
-        binding!(U16, UInt16Array, u16::MAX, Some("65535"), DecimalInteger),
-        binding!(I16, Int16Array, i16::MIN, Some("-32768"), DecimalInteger),
-        binding!(
-            U32,
-            UInt32Array,
-            u32::MAX,
-            Some("4294967295"),
-            DecimalInteger
-        ),
-        binding!(
-            I32,
-            Int32Array,
-            i32::MIN,
-            Some("-2147483648"),
-            DecimalInteger
-        ),
-        binding!(
-            U64,
-            UInt64Array,
-            u64::MAX,
-            Some("18446744073709551615"),
-            DecimalInteger
-        ),
-        binding!(
-            I64,
-            Int64Array,
-            i64::MIN,
-            Some("-9223372036854775808"),
-            DecimalInteger
-        ),
-        binding!(
-            F32,
-            Float32Array,
-            0.1_f32,
-            Some("0.10000000149011612"),
-            DecimalFloat
-        ),
-        binding!(F64, Float64Array, f64::NAN, None, DecimalFloat),
-        binding!(F64, Float64Array, f64::NEG_INFINITY, None, DecimalFloat),
-        binding!(String, StringArray, "é", Some("é"), Text),
-        binding!(
-            Bytes,
-            BinaryArray,
-            b"\x00\xff".as_slice(),
-            Some(r"\x00ff"),
-            ByteaHex
-        ),
+        binding!(Bool, BooleanArray, true, "true"),
+        binding!(U8, UInt8Array, u8::MAX, "255"),
+        binding!(I8, Int8Array, i8::MIN, "-128"),
+        binding!(U16, UInt16Array, u16::MAX, "65535"),
+        binding!(I16, Int16Array, i16::MIN, "-32768"),
+        binding!(U32, UInt32Array, u32::MAX, "4294967295"),
+        binding!(I32, Int32Array, i32::MIN, "-2147483648"),
+        binding!(U64, UInt64Array, u64::MAX, "18446744073709551615"),
+        binding!(I64, Int64Array, i64::MIN, "-9223372036854775808"),
+        binding!(F32, Float32Array, 0.1_f32, "0.10000000149011612"),
+        binding!(F32, Float32Array, f32::NAN, "NaN"),
+        binding!(F64, Float64Array, f64::NAN, "NaN"),
+        binding!(F64, Float64Array, f64::INFINITY, "Infinity"),
+        binding!(F64, Float64Array, f64::NEG_INFINITY, "-Infinity"),
+        binding!(String, StringArray, "é", "é"),
+        binding!(Bytes, BinaryArray, b"\x00\xff".as_slice(), r"\x00ff"),
         binding!(
             Datetime,
             TimestampNanosecondArray,
-            0_i64,
-            Some("1970-01-01T00:00:00+00:00"),
-            TimestampText
+            1_i64,
+            "1970-01-01T00:00:00.000000001+00:00"
         ),
     ];
     for case in cases {
-        assert_eq!(
-            PostgresValueEncoding::for_type(&case.ty),
-            case.encoding,
+        // The store holds every value of each type it binds at the top level, so the host
+        // refuses none of them, and the text keeps the value.
+        assert!(
+            matches!(
+                POSTGRES_STORE_ENCODINGS.of(&case.ty),
+                StoreEncoding::Native {
+                    precision: StorePrecision::Exact,
+                    ..
+                }
+            ),
             "{}",
             case.ty
         );
         let column = MappedTextColumn::new(&case.array).expect("the declared type binds");
-        assert_eq!(column.text(0).as_deref(), case.text, "{}", case.ty);
+        assert_eq!(column.text(0).as_deref(), Some(case.text), "{}", case.ty);
     }
 }
 

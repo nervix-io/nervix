@@ -185,6 +185,7 @@ class InventoryTests(unittest.TestCase):
             "typed-gate-product-graph",
             "typed-audit-report",
             "clickhouse-client-tls-pairing",
+            "store-encoding-declarations",
             "client-config-schema",
             "connector-entity-presentation",
             "redis-delivered-messages",

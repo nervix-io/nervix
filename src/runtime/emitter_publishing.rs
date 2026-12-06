@@ -1787,6 +1787,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .assured("the fixture maps its integer input unchanged");
         let projection = super::super::emitter_values::MappedValuesProjection::compile(

@@ -747,7 +747,10 @@ Feature: Iceberg emission
       | 1            |                                    | 1     | 6         |
       | 3            |                                    | 1     | 6         |
 
-  Scenario Outline: Iceberg emitter commits nested datetime lists at microsecond precision
+  # A timestamptz column holds whole microseconds, so an instant with finer digits, at any depth of a
+  # nested list, refuses its row before the write instead of losing those digits.
+  @store_encodings
+  Scenario Outline: An Iceberg emitter stores nested datetime lists of whole microseconds and refuses a row holding a finer instant
     Given MQTT is running
     And Iceberg dependencies are running
     And a <cluster_size> node nervix cluster is started
@@ -763,6 +766,8 @@ Feature: Iceberg emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (user_id I64, observed <nested_type>);
+      CREATE SCHEMA emitter_error (user_id I64, error_class STRING, error_operation STRING, error_message STRING);
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
@@ -790,16 +795,32 @@ Feature: Iceberg emission
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'nested_notifications_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/nested_notifications_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'observed' = input.observed } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+      ON ANY ERROR SEND TO emitter_errors
+      SET user_id = input.user_id, error_class = error.class, error_operation = error.operation,
+          error_message = error.message
       ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
     And MQTT message is published to topic "iceberg_nested_in_{{test_id}}"
       """
-      {"user_id":42,"observed":[["1970-01-01T00:00:00.000001234Z","1969-12-31T23:59:59.999999999Z"],["1970-01-01T00:00:01.000001999Z"]]}
+      {"user_id":42,"observed":[["1970-01-01T00:00:00.000001Z","1969-12-31T23:59:59.999999Z"],["1970-01-01T00:00:01.000001Z"]]}
+      """
+    And MQTT message is published to topic "iceberg_nested_in_{{test_id}}"
+      """
+      {"user_id":43,"observed":[["1970-01-01T00:00:00.000002Z"],["1970-01-01T00:00:01.000001999Z"]]}
       """
     Then the Iceberg table "nested_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":42,"observed":[[1,-1],[1000001]]}
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":43 | "error_class":"validation" | "error_operation":"values" | "error_message":"ICEBERG VALUES key 'observed' holds a DATETIME finer than whole microseconds, which the store does not hold"
+      """
+    And the Iceberg table "nested_notifications_{{test_id}}" does not contain a row within "2s"
+      """
+      {"user_id":43}
       """
 
     Examples:
