@@ -43,6 +43,7 @@ impl SentryEventEmitter {
                         max_backoff: "1s".into(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             platform,

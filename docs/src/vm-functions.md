@@ -1518,7 +1518,7 @@ How each ending treats the window:
 | Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows' acknowledgement shares stay parked, so they do not hold the cut open; the cut captures them as window state. |
-| A task aborted after its shutdown grace period | Loses the changes made after its last publication. |
+| A task an enforced stop or a forced exit ends | Loses the changes made after its last publication. |
 
 Snapshot transfer between nodes follows the bulk transfer rules of the [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer). The save and its forced

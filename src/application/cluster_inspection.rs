@@ -25,10 +25,7 @@ use nervix_models::{
     StateInspectionOrigin, StateInspectionStage, Unit,
 };
 
-use super::{
-    command_result::{CommandResult, RenderedStateInspection},
-    model_mutation::{command_error, command_ok},
-};
+use super::{command_result::CommandResult, observation::rendered_inspection};
 use crate::{
     client_row::ArrowRowBatch,
     runtime_schema::{batch_payload_bytes, parse_as_type_from_arrow},
@@ -90,29 +87,18 @@ pub(super) fn observed_page(
     })
 }
 
-/// The answer that carries `inspected` about `entity`, with its text.
+/// The answer that carries `inspected` about `entity`, with its text, written within the session's
+/// string limit ([`rendered_inspection`]).
 pub(super) fn observed_answer(
     entity: StateInspectionEntity,
     inspected: StateInspectionResult,
+    limits: &SessionLimits,
 ) -> CommandResult {
     let state = StateInspection {
         entity,
         result: inspected,
     };
-    let text = match state.display_text() {
-        Ok(text) => text,
-        Err(error) => return command_error(format!("{error:#}")),
-    };
-    let mut result = if matches!(state.result, StateInspectionResult::Page(_)) {
-        command_ok(text)
-    } else {
-        command_error(text)
-    };
-    result.state = Some(Box::new(RenderedStateInspection {
-        inspection: state,
-        format: InspectionFormat::Text,
-    }));
-    result
+    rendered_inspection(state, InspectionFormat::Text, limits)
 }
 
 fn fingerprint(revision: u64, sections: &[StateInspectionSection]) -> [u8; 32] {

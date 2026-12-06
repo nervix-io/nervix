@@ -851,9 +851,10 @@ pub trait IngestorDeclaration {
     /// entity that declares none.
     const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
 
-    /// Whether this entity's outside system answers its connector at all. An entity whose
-    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
-    /// classify, no external outcome.
+    /// Whether this entity's outside system answers its connector at all, and what an answer can
+    /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
+    /// having nothing to classify, no external outcome; one whose every answer judges a whole
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
     /// Whether this ingestor can honor `quiesce`, as its entity declares.

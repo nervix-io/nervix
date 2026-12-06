@@ -155,6 +155,7 @@ impl EmitterDeclaration for SentryEventEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: true,
         publishing_modes: SentryEventPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[OptionDeclaration {
             keywords: "PLATFORM",

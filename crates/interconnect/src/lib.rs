@@ -199,7 +199,13 @@ impl TransportOptions {
         let fraction = self.entropy.next_u64() % (u64::from(self.reconnect_jitter_permille) + 1);
         let fraction = u32::try_from(fraction)
             .verified("validated jitter contains at most one thousand parts");
-        let reduction = (base / 1000)
+        let thousandth = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the jitter setting counts thousandths of the delay, so a thousandth of the delay is \
+             the setting's unit, not a chosen ratio: the setting chooses the fraction",
+            base / 1000
+        );
+        let reduction = thousandth
             .checked_mul(fraction)
             .verified("at most one thousand thousandths fit the original delay");
         base.checked_sub(reduction)

@@ -893,6 +893,7 @@ pub(in crate::registry) fn emitter(
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: ClientName::parse(client).expect("valid identifier"),

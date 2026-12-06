@@ -116,6 +116,7 @@ async fn post(
     path: String,
     #[step] step: &cucumber::gherkin::Step,
 ) {
+    let node = expand_placeholders(world, &node);
     let host = expand_placeholders(world, &host);
     let path = expand_placeholders(world, &path);
     let payload = expand_placeholders(world, docstring(step));
@@ -171,7 +172,12 @@ async fn answers(
     cause: String,
 ) {
     let response = world.endpoint_requests.collect(&name).await;
-    assert_eq!(response.status, status, "endpoint request '{name}'");
+    assert_eq!(
+        response.status,
+        status,
+        "endpoint request '{name}' answered with {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
     let outcome: serde_json::Value =
         serde_json::from_slice(&response.body).unwrap_or_else(|error| {
             panic!("endpoint did not encode the client outcome vocabulary: {error}")

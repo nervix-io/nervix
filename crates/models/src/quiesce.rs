@@ -1567,6 +1567,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("emitter"),
@@ -1976,6 +1977,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter_two"),
@@ -1998,6 +2000,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -2092,6 +2095,7 @@ mod tests {
                     max_backoff: "45s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         };
         assert_single_aspect(

@@ -91,8 +91,6 @@ use crate::{
     client::{NatsClientOptions, NatsClientOptionsError},
 };
 
-const NATS: &str = "nats";
-
 /// What one NATS SUBJECT emitter publishes through: its client entries, subject and reconnect
 /// backoff.
 pub struct NatsSubjectEmitterConfig {
@@ -192,7 +190,7 @@ impl CoreBuffer {
 
     /// A completed driver flush leaves no queued bytes, even when reconnection discarded part
     /// of this attempt. Clear that drained state, but keep the uncertain records unresolved.
-    fn flushed(&mut self, generation: u64) -> Result<(), Report<CoreFlushError>> {
+    fn flushed(&mut self, generation: u64) -> Result<(), Report<NatsEmitterError>> {
         let pending = std::mem::replace(self, Self::Empty);
         match pending {
             Self::Empty => Ok(()),
@@ -203,7 +201,7 @@ impl CoreBuffer {
                 if connection.accepts(generation) {
                     Ok(())
                 } else {
-                    Err(Report::new(CoreFlushError::ConnectionChanged { records }))
+                    Err(Report::new(NatsEmitterError::ConnectionChanged { records }))
                 }
             }
         }
@@ -211,7 +209,9 @@ impl CoreBuffer {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-enum CoreFlushError {
+enum NatsEmitterError {
+    #[error("failed to queue a record on the {connector} client", connector = ConnectorKind::Nats)]
+    Publish,
     #[error(
         "{} client failed to flush its pending records",
         nervix_models::ConnectorKind::Nats
@@ -284,7 +284,9 @@ impl CoreWrites {
     fn refused(refusal: NatsAnswer) -> Report<EmitterWriteError> {
         let description = refusal.to_string();
         Report::new(refusal)
-            .change_context(EmitterWriteError::Misconfigured { connector: NATS })
+            .change_context(EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -358,7 +360,10 @@ impl CoreWrites {
                         None,
                     ));
                 }
-                Err(error) => return Err(NatsSubjectEmitter::publish_error(error)),
+                Err(error) => {
+                    let failure = Report::new(error).change_context(NatsEmitterError::Publish);
+                    return Err(Self::publish_failure(failure));
+                }
             }
         }
         self.flush(client).await.map_err(Self::publish_failure)?;
@@ -368,21 +373,23 @@ impl CoreWrites {
     /// Drains the client's queued bytes, then checks the connection that flushed them. The
     /// driver's completed flush orders its generation observation; its private atomics and socket
     /// remain outside Nervix's modeled execution.
-    async fn flush(&mut self, client: &NatsClient) -> Result<(), Report<CoreFlushError>> {
+    async fn flush(&mut self, client: &NatsClient) -> Result<(), Report<NatsEmitterError>> {
         if let CoreBuffer::Empty = self.pending {
             return Ok(());
         }
         client
             .flush()
             .await
-            .change_context(CoreFlushError::ClientFlush)?;
+            .change_context(NatsEmitterError::ClientFlush)?;
         self.pending.flushed(client.connection_generation())
     }
 
-    fn publish_failure(error: Report<CoreFlushError>) -> Report<EmitterWriteError> {
+    fn publish_failure(error: Report<NatsEmitterError>) -> Report<EmitterWriteError> {
         let description = format!("{error:#}");
         error
-            .change_context(EmitterWriteError::Publish { connector: NATS })
+            .change_context(EmitterWriteError::Publish {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -391,7 +398,9 @@ impl CoreWrites {
     fn elapsed(timeout: ConfiguredDeadline) -> Report<EmitterWriteError> {
         let elapsed = timeout.elapsed(CORE_WRITE);
         Report::new(elapsed)
-            .change_context(EmitterWriteError::Publish { connector: NATS })
+            .change_context(EmitterWriteError::Publish {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(elapsed.to_string())
     }
 
@@ -407,11 +416,13 @@ impl CoreWrites {
             Ok(Err(error)) => {
                 let description = format!("{error:#}");
                 Err(error
-                    .change_context(EmitterFinishError::Flush { connector: NATS })
+                    .change_context(EmitterFinishError::Flush {
+                        connector: ConnectorKind::Nats.keyword(),
+                    })
                     .attach_printable(description))
             }
             Err(_elapsed) => Err(Report::new(EmitterFinishError::Unsent {
-                connector: NATS,
+                connector: ConnectorKind::Nats.keyword(),
                 records,
             })),
         }
@@ -447,8 +458,9 @@ impl NatsSubjectEmitter {
     fn write_timeout(
         config: &[ClientConfigEntry],
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: NATS })
+        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: ConnectorKind::Nats.keyword(),
+        })
     }
 
     /// Prepares the connection options of an emitter's client: its configuration, its reconnect
@@ -466,9 +478,13 @@ impl NatsSubjectEmitter {
                 let description = *report.current_context();
                 let context = match description {
                     NatsClientOptionsError::CredentialsPreparation => {
-                        EmitterOpenError::Initialize { connector: NATS }
+                        EmitterOpenError::Initialize {
+                            connector: ConnectorKind::Nats.keyword(),
+                        }
                     }
-                    _ => EmitterOpenError::InvalidConfiguration { connector: NATS },
+                    _ => EmitterOpenError::InvalidConfiguration {
+                        connector: ConnectorKind::Nats.keyword(),
+                    },
                 };
                 return Err(report.change_context(context).attach_printable(description));
             }
@@ -519,12 +535,16 @@ impl NatsSubjectEmitter {
         if let Some(answer) = NatsAnswer::of_connection(&source) {
             let description = answer.to_string();
             return Report::new(answer)
-                .change_context(EmitterOpenError::DestinationMisconfigured { connector: NATS })
+                .change_context(EmitterOpenError::DestinationMisconfigured {
+                    connector: ConnectorKind::Nats.keyword(),
+                })
                 .attach_printable(description);
         }
         let description = source.to_string();
         Report::new(source)
-            .change_context(EmitterOpenError::Initialize { connector: NATS })
+            .change_context(EmitterOpenError::Initialize {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -548,9 +568,14 @@ impl NatsSubjectEmitter {
             // Saturation is the policy here: the backoff doubles until it reaches the configured
             // ceiling and stays there, so a doubling that leaves `Duration` clamps to it too.
             let doubled = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "doubling past Duration MAX must remain at the configured retry ceiling",
-                delay.saturating_mul(2)
+                nervix::hidden_tunable,
+                "the backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "doubling past Duration MAX must remain at the configured retry ceiling",
+                    delay.saturating_mul(2)
+                )
             );
             delay = doubled.min(policy.max_backoff);
         }
@@ -563,18 +588,6 @@ impl NatsSubjectEmitter {
 
     fn is_core_record_rejection(error: &NatsPublishError) -> bool {
         matches!(error.kind(), NatsPublishErrorKind::MaxPayloadExceeded)
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "formats the typed external NATS driver failure; no internal runtime \
-                      ownership is inferred"
-        )
-    )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: NATS })
-            .attach_printable(error.to_string())
     }
 }
 
@@ -590,11 +603,15 @@ impl NatsSubjectEmitter {
     ) -> Report<nervix_connector::EmitterLifecycleError> {
         let context = match error.current_context().outcome() {
             nervix_models::ConnectorOutcome::Misconfiguration => {
-                nervix_connector::EmitterLifecycleError::ResumeMisconfigured { connector: NATS }
+                nervix_connector::EmitterLifecycleError::ResumeMisconfigured {
+                    connector: ConnectorKind::Nats.keyword(),
+                }
             }
             nervix_models::ConnectorOutcome::RecordRejection
             | nervix_models::ConnectorOutcome::Transient => {
-                nervix_connector::EmitterLifecycleError::Resume { connector: NATS }
+                nervix_connector::EmitterLifecycleError::Resume {
+                    connector: ConnectorKind::Nats.keyword(),
+                }
             }
         };
         error.change_context(context)
@@ -674,7 +691,7 @@ mod tests {
     use nervix_models::{DeadlineKey, Timestamp};
 
     use super::*;
-    use crate::subject::scripted_server::{DownServer, ScriptedServer};
+    use crate::subject::scripted_server::{DownServer, ScriptedServer, close_client};
 
     #[nervix_primitives::test]
     async fn credentials_admission_refusal_is_an_emitter_initialization_failure() {
@@ -717,7 +734,9 @@ mod tests {
         };
         assert_eq!(
             error.current_context(),
-            &EmitterOpenError::Initialize { connector: NATS }
+            &EmitterOpenError::Initialize {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert!(matches!(
             error.downcast_ref::<AdmissionError>(),
@@ -829,7 +848,9 @@ mod tests {
         let error = resumed.expect_err("a refused login opens no connection");
         assert_eq!(
             error.current_context(),
-            &nervix_connector::EmitterLifecycleError::ResumeMisconfigured { connector: NATS }
+            &nervix_connector::EmitterLifecycleError::ResumeMisconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert_eq!(
             error.downcast_ref::<NatsAnswer>(),
@@ -867,7 +888,9 @@ mod tests {
             .assured("the server refused the subject, so the write stays pending");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: NATS }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert_eq!(
             failure.downcast_ref::<NatsAnswer>(),
@@ -1015,7 +1038,7 @@ mod tests {
             .expect("the flush the client could not finish fails the write");
         assert!(matches!(
             failure.current_context(),
-            EmitterWriteError::Publish { connector: NATS }
+            EmitterWriteError::Publish { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         let elapsed = failure
             .downcast_ref::<DeadlineElapsed>()
@@ -1058,8 +1081,8 @@ mod tests {
             .infrastructure_error
             .assured("the interrupted write reports its uncertainty");
         assert_eq!(
-            failure.downcast_ref::<CoreFlushError>(),
-            Some(&CoreFlushError::ConnectionChanged {
+            failure.downcast_ref::<NatsEmitterError>(),
+            Some(&NatsEmitterError::ConnectionChanged {
                 records: NonZeroU64::MIN,
             })
         );
@@ -1117,11 +1140,13 @@ mod tests {
         };
         assert_eq!(
             *failure.current_context(),
-            EmitterFinishError::Flush { connector: NATS }
+            EmitterFinishError::Flush {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert_eq!(
-            failure.downcast_ref::<CoreFlushError>(),
-            Some(&CoreFlushError::ConnectionChanged {
+            failure.downcast_ref::<NatsEmitterError>(),
+            Some(&NatsEmitterError::ConnectionChanged {
                 records: NonZeroU64::MIN,
             })
         );
@@ -1245,7 +1270,7 @@ mod tests {
         assert_eq!(
             *failure.current_context(),
             EmitterFinishError::Unsent {
-                connector: NATS,
+                connector: ConnectorKind::Nats.keyword(),
                 records: 2
             }
         );
@@ -1324,6 +1349,41 @@ mod tests {
         assert_eq!(message, b"waited");
     }
 
+    #[nervix_primitives::test]
+    async fn a_core_write_to_a_closed_client_keeps_the_driver_publish_error() {
+        let server = ScriptedServer::start().await;
+        let addr = server.addr();
+        let script = nervix_primitives::task::spawn(server.accept(1024 * 1024));
+        let mut emitter = bounded(core_emitter(&addr, &[])).await;
+        let _connection = script.await.assured("the server greeted the client");
+        close_client(
+            emitter.client.as_ref().assured("the fixture is connected"),
+            CHECK_BOUND,
+        )
+        .await;
+
+        let outcome = bounded(emitter.publish(vec![record(0, b"event", &[])]))
+            .await
+            .into_parts();
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .assured("the client refused the publish");
+        assert!(matches!(
+            failure.current_context(),
+            EmitterWriteError::Publish { .. }
+        ));
+        assert_eq!(
+            failure.downcast_ref::<NatsEmitterError>(),
+            Some(&NatsEmitterError::Publish)
+        );
+        let driver = failure
+            .downcast_ref::<NatsPublishError>()
+            .assured("the report keeps the driver's publish error");
+        assert_eq!(driver.kind(), NatsPublishErrorKind::Send);
+    }
+
     /// Finishing a core emitter whose client closed while it still held a record reports the
     /// client's failure with the driver's flush error beneath.
     #[nervix_primitives::test]
@@ -1347,29 +1407,14 @@ mod tests {
         });
         let (message, _connection) = script.await.expect("the scripted server ran");
         assert_eq!(message, b"held");
-        connector
-            .client
-            .as_ref()
-            .assured("the fixture is connected")
-            .drain()
-            .await
-            .expect("the client takes the request to close");
-        // The client closes once its connection handler takes the request; from then on a flush
-        // fails.
-        let closed = nervix_primitives::time::timeout(CHECK_BOUND, async {
-            while connector
+        close_client(
+            connector
                 .client
                 .as_ref()
-                .assured("the fixture is connected")
-                .flush()
-                .await
-                .is_ok()
-            {
-                nervix_primitives::task::consume_budget().await;
-            }
-        })
+                .assured("the fixture is connected"),
+            CHECK_BOUND,
+        )
         .await;
-        assert!(closed.is_ok(), "the drained client did not close");
 
         let finished = bounded(connector.finish(check_deadline())).await;
 
@@ -1379,7 +1424,9 @@ mod tests {
         };
         assert_eq!(
             *failure.current_context(),
-            EmitterFinishError::Flush { connector: NATS }
+            EmitterFinishError::Flush {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert!(
             failure
@@ -1445,7 +1492,9 @@ mod tests {
             .expect_err("the value breaks the deadline rule");
             assert_eq!(
                 *failure.current_context(),
-                EmitterOpenError::InvalidConfiguration { connector: NATS },
+                EmitterOpenError::InvalidConfiguration {
+                    connector: ConnectorKind::Nats.keyword()
+                },
                 "{value:?}"
             );
             assert!(

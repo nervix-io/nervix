@@ -15,8 +15,9 @@ use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
 use nervix_models::{
     ConnectorEvent, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass, Timestamp,
 };
+use nervix_test_environment::counting_redis::CountingRedis;
 
-use super::{counting_redis::CountingRedis, test_fixture::Fixture, *};
+use super::{test_fixture::Fixture, *};
 
 /// The lease a host takes for one emitter on a command pool it opened against the fixture peer.
 async fn lease(fixture: &Fixture, redis: &CountingRedis) -> PooledClientLease<RedisCommandPool> {

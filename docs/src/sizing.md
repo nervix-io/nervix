@@ -3,8 +3,7 @@
 A Nervix node sizes itself from two inputs: how many CPUs it has and how much memory it may use.
 It detects both when it starts, and either can be overridden. Every CPU-class and database worker
 count, thread count, memory budget, client credit, operation limit and memory-pressure watermark the
-node is not given explicitly derives from them, while the three storage worker pools keep fixed
-sizes, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
+node is not given explicitly derives from them, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
 the whole cluster and prerequisites must agree between the nodes that run together.
 
 This chapter is the operator's view of those settings. [Node Settings](node-settings.md) owns their
@@ -310,7 +309,6 @@ without a restart.
 
 | Parameter | Default | Bounds | What the cluster accepts |
 | --- | --- | --- | --- |
-| `PAYLOAD_UNFOLD_LIMIT` | `65536` | 1 to 4,294,967,295 | The most records a codec unfolds from one ingested payload |
 | `MAX_BATCH_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
 | `CLIENT_BATCH_ROWS` | `65536` | 1 to 4,294,967,295 | The most rows one client payload batch may contain |
 | `CLIENT_PRODUCER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding producer payload bytes one session may reserve |

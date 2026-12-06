@@ -81,6 +81,7 @@
   - [Cluster Interconnect](./interconnect.md)
   - [Name Resolution](./name-resolution.md)
   - [Cryptography](./cryptography.md)
+  - [Licensing Architecture](./licensing-architecture.md)
   - [Shared Licensing Protocol](./licensing-protocol.md)
   - [Client Session Protocol](./client-session-protocol.md)
   - [Client Host Bindings](./client-host-bindings.md)

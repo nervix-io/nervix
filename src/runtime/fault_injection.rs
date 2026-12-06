@@ -311,4 +311,10 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) fn mark_owner_relay_fanout_complete(&self, _domain: &DomainName) {}
+
+    pub(in crate::runtime) fn payload_decoding_hold(&self, _codec: &ModelName) -> Option<usize> {
+        None
+    }
+
+    pub(in crate::runtime) async fn hold_payload_decoding_if_armed(&self, _codec: &ModelName) {}
 }

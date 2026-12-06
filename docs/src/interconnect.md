@@ -687,10 +687,12 @@ A refused byte-stream opening carries the same four operation classes in the fix
 diagnostic remains the bounded error body. Request decoding, execution admission, I/O and encoding
 failures carry no operation class, so their status or display text cannot turn them into ordinary
 state absence. Successful stream framing, content length and quotas are unchanged. This response-header contract is part of the current wire fingerprint. A changed snapshot
-precondition retains its distinct `412` refusal and the original opening deadline. If a fresh
-description has not published a replacement revision, the materialized dependency remains not ready
-and follows its declared wait, skip or default policy; a newly published revision is fetched within
-that same opening budget.
+precondition retains its distinct `412` refusal, and the requester describes the owner again. If
+that description names no replacement revision, the materialized dependency remains not ready and
+follows its declared wait, skip or default policy; a newly published revision is opened in turn,
+for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
+of its own: each waits for the owner for as long as the owner lives
+([Liveness And Deadlines](#liveness-and-deadlines)).
 
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let
@@ -1739,13 +1741,17 @@ it holds the sending owner's permit, and two nodes swapping at once must not wai
 
 The receiver decides admission before it hands the batch to the runtime consumers of the relay, and
 it hands the batch to the consumers that run on the node at that moment. An owner routes an attached
-batch to a node because its schedule places an attached consumer of the relay there. That consumer
-can leave the node after the owner routed the batch: a forced recovery moves every runtime node off
-a node that application health or gossip judged unavailable, including one that is still running,
-and the node stops the moved consumer when it applies the published schedule. The gap between
-admission and dispatch can be long: the receiver sends the terminal admission outcome to the owner
-before it dispatches the batch, and that send waits, and is sent again, until it reaches the owner
-or membership removes the owner.
+batch to a node because its schedule places an attached consumer of the relay there. During a
+partition transition, a unit retained only to hold old branch state takes no new input and is not
+a remote consumer route. A retained single unit does not become a whole-relay destination for the
+new partition units.
+
+A consumer can leave the node after the owner routed the batch: a forced recovery moves every
+runtime node off a node that application health or gossip judged unavailable, including one that is
+still running. The node stops the moved consumer when it applies the published schedule. The gap
+between admission and dispatch can be long: the receiver sends the terminal admission outcome to
+the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
+the owner or membership removes the owner.
 
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
@@ -2455,7 +2461,8 @@ placement that the request names supplies its schema fingerprint.
 
 Sealing a newer materialized generation may replace a description before its bulk fetch opens.
 The producer then returns a typed precondition refusal (HTTP 412). The requester re-describes and
-opens the replacement within the first opening attempt's original absolute deadline. This is
+opens the replacement, again each time the producer replaces it, and each step waits for as long as
+the owner lives. This is
 neither an absent dependency nor a general execution failure: `REQUIRED WAIT`, `REQUIRED SKIP`
 and defaults still apply to the state actually read. Other refusals and transport, length, digest
 or decoding failures remain errors. An opened stream retains its exact artifact as before; the

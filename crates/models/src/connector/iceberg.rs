@@ -36,7 +36,7 @@ use crate::{
     ClientConfigEntry, ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality,
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    EmitterValueMappings, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     ExternalResponseCode, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
     OptionPresence, OptionValue, PayloadSizeLimit,
 };
@@ -543,19 +543,20 @@ const ICEBERG_EXTERNAL_CODES: ExternalCodeDeclaration = {
             rule(Code("unauthorized_client"), Misconfiguration),
             rule(Code("NamespaceNotFound"), Misconfiguration),
             rule(Code("TableNotFound"), Misconfiguration),
-            rule(Code("LocationMismatch"), Misconfiguration),
-            rule(Code("IncompatibleSchema"), Misconfiguration),
             rule(Code("CredentialInvalid"), Misconfiguration),
             rule(Code("PermissionDenied"), Misconfiguration),
             rule(Code("ConfigInvalid"), Misconfiguration),
             rule(Code("CatalogCommitConflicts"), Transient),
             rule(Code("RateLimited"), Transient),
-            rule(Code("Unexpected"), Transient),
         ],
     }
 };
 
 impl EmitterDeclaration for IcebergTableEmitter {
+    // The catalog answers a table check or a commit, and the object store a file operation of a
+    // commit: each answer applies alike to every row the operation covers, so none rejects a row.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::WholeOperation;
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         // One writer stages the rows and commits each snapshot of the table.
@@ -573,6 +574,7 @@ impl EmitterDeclaration for IcebergTableEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: IcebergTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(IcebergTableName::DECLARATION),
