@@ -2774,6 +2774,26 @@ read preserves that pending failure. This state is instance-local, bounded to on
 persisted. No receive queue, network wait or host cadence changes. The public field contracts live
 in the [Pulsar ingestor manual](./ingestors.md#pulsar).
 
+### Pulsar ingestor preparation and resume
+
+The host converts the unit's [ingestor plan](#ingestor-boundary) and resolved client entries into a
+`PulsarTopicIngestorPlan`. The plan carries the qualified topic, subscription, base consumer name,
+acknowledgement settings and any partition assignment. The ingestor prepares its client locally
+in `open(plan, host, instance_index)`, taking the node's outward TLS policy from its host handle.
+The Pulsar ingestor and [emitter](#emitter-boundary) use the same driver client builder. Each
+prepares its own client during `open` and first contacts the broker during `resume`.
+
+The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
+if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
+whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
+The next resume rejoins using the connected client and its retained partition selection.
+
+Nervix can finish applying the graph while the ingestor waits for the broker. A failed connection
+or join appears in the ingestor's transient status, and the host retries the resume at its configured
+cadence. The shared builder gives the driver one attempt per connection or operation. A broker that
+refuses a join, including with `ConsumerBusy` or `ServiceNotReady`, leaves its server error and
+reason in `PulsarTopicIngestorError::SubscriptionRefused`.
+
 ### Pulsar subscription ownership
 
 A Pulsar ingestor's Model declares who owns its subscription, and its plan carries the declaration.
@@ -2811,17 +2831,9 @@ of the ingestor. Until the leader has observed the topic, the units' plans are s
 no consumer. `SHARED` and `KEY_SHARED` also accept fixed counts, whose units each consume the whole
 topic.
 
-The generic composer hands the Pulsar ingestor its resolved configuration. `open` prepares the
-client from those entries under its host's outward TLS policy. The first `resume` connects the
-client, resolves any assigned partitions and joins the subscription. The host can finish applying
-the graph while that work proceeds. A failed connection or join appears in the ingestor's transient
-status, and the host tries again on its configured retry cadence. The driver makes one attempt per
-connection or operation. A broker that refuses the join, including with `ConsumerBusy` or
-`ServiceNotReady`, leaves its server error and reason in
-`PulsarTopicIngestorError::SubscriptionRefused`. The broker treats a redelivery request as a rewind
-on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver keeps its receive queue, so a rejection
-there can deliver the messages behind it twice. The position class is replayable and delivery is
-at least once.
+The broker treats a redelivery request as a rewind on a `FAILOVER` or `EXCLUSIVE` subscription,
+and the driver keeps its receive queue, so a rejection there can deliver the messages behind it
+twice. The position class is replayable and delivery is at least once.
 
 The Pulsar retirement resolves the preceding input's client entries through its pinned mounts
 and keeps their lease through the removal. The connector connects a client, joins the subscription
@@ -4467,13 +4479,18 @@ scheduled, so a capped hint reads shorter there.
   OpenDAL error across Iceberg's storage interface.
 
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
-  store's permission, signing credential or configuration failure as misconfiguration. The
+  store's permission, signing credential or configuration answer as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store, a store
-  that reaches its deadline and every answer the declaration does not name use the transient
-  class. The emitter keeps the typed driver
-  cause beneath its report and leaves the retry schedule to the host. A commit failure applies
-  to the staged work it covers. It has no per-record rejection.
+  with the response diagnostics still attached. A commit conflict, an unavailable store and every
+  answer the declaration does not name use the transient class. The entity declares
+  `ExternalAnswers::WholeOperation`: every answer judges a table check or a commit as a whole, so
+  a commit failure applies to the staged work it covers and no answer rejects a record. Only an
+  answer the declaration names carries an external code. A failure the drivers name only
+  `Unexpected` carries none and is transient: a request that got no answer, one past its
+  deadline, a server error whose status the drivers do not keep, or an answer they could not read.
+  A storage configuration OpenDAL refuses before it sends a request carries none either, and is a
+  misconfiguration. The emitter keeps the typed driver cause beneath its report and leaves the
+  retry schedule to the host.
 
   The emitter stages its writes and commits them later through the staged-commit hooks of the
   shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
@@ -5226,8 +5243,15 @@ Such an entity has nothing to classify, so it declares no outcome and no externa
 declaration checks when it compiles. Every failed send or receive is transient, no record is
 rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
 it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm. Every other entity keeps the default,
-`ExternalAnswers::Classified`.
+table that a lookup could confirm.
+
+An entity whose outside system answers, but whose every answer judges a whole operation, never a
+single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
+they name, none of them a record rejection, which its declaration checks when it compiles, and
+every answer they do not name is transient. The capability matrix states it in the same `External
+outcomes` row, after the declared outcomes. `ICEBERG TABLE` declares it: the catalog answers a table
+check or a commit, and the object store a file operation of a commit, so each answer applies to
+every row the operation covers. Every other entity keeps the default, `ExternalAnswers::Classified`.
 
 ### NATS server refusals
 

@@ -1,14 +1,15 @@
-//! Pulsar ingestor transport.
+//! Pulsar topic ingestor and its subscription operations.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Topic qualification, the consumer of the declared subscription type each instance
-//!   reads through and the name it registers under, the check that a provisioned subscription
-//!   exists, the removal of a subscription its ingestor owned, checked message metadata and ordered
-//!   properties, acknowledgements the broker answers, redelivery requests, and the classification
-//!   of a join, an acknowledgement or a redelivery request that did not take effect.
-//! - **Depends on.** The connector contract, typed client configuration entries, `error-stack`,
-//!   the recovery vocabulary, Tokio and `pulsar`.
+//! - **Owns.** The ingestor's resolved plan and local client preparation in `open`. On `resume`
+//!   it connects, resolves assigned partition topics and joins the declared subscription as the
+//!   instance's consumer. It also owns the provisioned-subscription check, the removal of an owned
+//!   subscription, checked message metadata and ordered properties, broker-confirmed
+//!   acknowledgements, redelivery requests and their typed outcomes.
+//! - **Depends on.** The connector contract and ingestor host handle, the shared Pulsar client
+//!   builder and topic qualification, typed client entries, the recovery vocabulary,
+//!   `error-stack`, Tokio and `pulsar`.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, why an
 //!   ingestor's subscription is removed, or Plexus.
 

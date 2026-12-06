@@ -346,7 +346,11 @@ impl SessionServiceImpl {
             }
             _ => StateInspectionResult::Rejected(StateInspectionRejection::NotReady),
         };
-        observed_answer(StateInspectionEntity::ClusterLicense, inspected)
+        observed_answer(
+            StateInspectionEntity::ClusterLicense,
+            inspected,
+            &self.inner.session_limits,
+        )
     }
 }
 

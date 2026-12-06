@@ -698,14 +698,16 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `ON EMITTING`, or both in that order. At least one direction is required.
 - An `ON INGESTION` program runs once per value a payload holds, and every object it yields becomes
   one message: `.[]` unfolds an array, and a program that yields nothing acknowledges the payload
-  without a message. A payload is decoded or rejected as a whole, unfolds into at most 65,536
-  messages, and stays the unit of ingestor acknowledgement. `ON EMITTING` must yield exactly one
-  value per record.
+  without a message. A `JAQ JSON` or `JAQ CBOR` payload is read value by value: its messages move
+  on in ingest groups while the rest of it is read, it unfolds into any number of messages, and a
+  failure ends it there, keeping the messages before it. A payload stays the unit of ingestor
+  acknowledgement. `ON EMITTING` must yield exactly one value per record.
 - A payload its codec refuses is consumed, never redelivered: the ingestor's `ON GENERAL ERROR LOG`
   reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
   it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
   redelivery or dead-lettering for malformed payloads.
-- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs.
+- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
+  charges relay memory for what it holds, waiting when there is no room.
   Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
   `Ingestors` → `When Every Data-Path Permit Is Held`: what each transport keeps or drops while a
   payload waits is the transport's own.

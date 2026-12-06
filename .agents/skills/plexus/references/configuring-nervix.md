@@ -283,7 +283,9 @@ current connection, retry and deadline limits.
   JAQ-backed codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or
   both in that order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per
   batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
-  unfolds into several messages is decoded, acknowledged, and redelivered as a whole.
+  unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
+  `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
+  keeping the messages before it.
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,

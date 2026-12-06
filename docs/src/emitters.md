@@ -4677,7 +4677,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Iceberg REST, OAuth and object storage: HTTP status or named failure; for example `403` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
-| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`LocationMismatch`: misconfigured<br>`IncompatibleSchema`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>`Unexpected`: transient |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>whole_operation: every answer judges a whole operation, never a single record: no answer rejects a record, and an answer no declared outcome names is transient |
 | Buffers | records staged on disk until a commit: set by COMMIT EACH ... MAX SIZE; when full, holds back what fills it |
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
@@ -5121,15 +5121,23 @@ its commits, and the object store, which answers the reads and writes of the tab
 emitter classifies the answers it declares, which also supply the **External outcomes** row above
 and in the [ICEBERG TABLE emit table](connector-capabilities.md#iceberg-table-emit). That row writes
 an answer as the catalog's HTTP status, as an OAuth error code of the catalog's token endpoint, or
-as the name the Iceberg library, the object store or its request signer gives the failure, which
-the table below explains. Every answer the row does not name is transient. `LocationMismatch` and
-`IncompatibleSchema` name the emitter's own findings about a table it checked, not answers of
-either system, so `error.external_code` never carries them.
+as the name the Iceberg library, the object store or its request signer gives the answer, which
+the table below explains. It ends with what the emitter declares about every answer: each one
+judges a whole operation, and an answer the row does not name is transient.
 
 No answer rejects a record. A table check or a commit judges the destination, not a row, so its
 outcome applies alike to every row it covers, and the emitter keeps those rows, staged with their
 acknowledgements, until a commit holds them or the emitter gives them up. The emitter rejects a row
 only before it stages it, as [Iceberg staging and commits](#iceberg-staging-and-commits) describes.
+
+A failure that got no answer has no code of an outside system to carry: a request whose connection
+is refused or lost, whose host name does not resolve or that runs past its deadline, and a
+storage configuration that OpenDAL refuses before it sends any request, such as an `S3` client
+without a region. A server error (`5xx`) other than the catalog's `503` carries no code either. The
+row does not name it, and the Iceberg library and OpenDAL keep no status the emitter could read
+for the catalog's `500`, `502` or `504` to a commit or for any server error of the object store.
+The emitter's own findings about a table it checked, a location other than `LOCATION` or columns
+the mapped values cannot be written into, are not answers either, and carry no code.
 
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
@@ -5138,17 +5146,18 @@ only before it stages it, as [Iceberg staging and commits](#iceberg-staging-and-
 | A table check the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client` | Misconfigured | Stays unready, shows `access to table 'Analytics.Events.orders' was refused` on its `misconfigured:` line, followed by the answer, such as `403 Forbidden`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A table check the catalog answers with `503` or with an answer the row does not name, or that gets no answer, such as after a lost connection or a failed name lookup | Transient | Stays unready, shows `could not verify table 'Analytics.Events.orders'` on its `transient error:` line, followed by the cause, and checks again on its `RETRY POLICY`'s backoff |
 | A commit the catalog answers that the table does not exist (`TableNotFound`), because the table or its namespace is gone | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, and checks the table again, as in the rows above, before it tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
-| A commit the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client`; an object-store request refused for its credentials or permissions (`PermissionDenied`, `CredentialInvalid`); or an object store that cannot work as the storage client configures it (`ConfigInvalid`), such as an `S3` client without a region | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, followed by the answer, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A commit the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client`; an object-store request refused for its credentials or permissions (`PermissionDenied`, `CredentialInvalid`); an object store that answers that the storage client's bucket does not exist (`ConfigInvalid`); or a storage configuration OpenDAL refuses before it sends any request, such as an `S3` client without a region | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, followed by the answer or the refused configuration, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A commit whose table no longer takes the mapped columns, after a change since the check | Misconfigured | Keeps its staged rows and their acknowledgements, shows the column and its cause on its `misconfigured:` line, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure, as [Iceberg table schema](#iceberg-table-schema) describes |
-| A commit conflict (`CatalogCommitConflicts`); a request over its rate limit (`RateLimited`); a catalog `503`; or a failure the Iceberg library reports as `Unexpected`: a catalog `500`, `502` or `504`, after which the fate of the commit is unknown, a server error of the object store, or a request that gets no answer, such as after a lost connection, a failed name lookup or an object-store call past its `timeout_ms` | Transient | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff, first looking for its append in the table's history, as [Iceberg retries](#iceberg-retries) describes |
+| A commit conflict (`CatalogCommitConflicts`); a request over its rate limit (`RateLimited`); a catalog `503`; a catalog `500`, `502` or `504`, after which the fate of the commit is unknown; a server error of the object store; or a request that gets no answer, such as after a refused or lost connection, a failed name lookup or an object-store call past its `timeout_ms` | Transient | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff, first looking for its append in the table's history, as [Iceberg retries](#iceberg-retries) describes |
 | A commit that fails for another reason, such as a table with a partition field or one that declares an encryption key, as [Iceberg data files](#iceberg-data-files) describes, or an Azure account the location does not name | Transient | Keeps its staged rows and their acknowledgements, shows the failure on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff |
 
 When a configured [`GIVE UP AFTER`](#giving-up) ends the retry of rows the emitter holds before it
 stages them, such as while its table check fails, their error carries the last failure's answer as
 `error.external_code` where the **External outcomes** row names it: `403` or `503` from the
-catalog, for example, or `Unexpected` for a catalog Nervix could not reach. It carries none after a
-missing namespace or table, a table that cannot be used as configured, a failure to open the
-emitter, or an answer the row does not name. Rows the emitter staged give up together, through
+catalog, for example. It carries none after a failure that got no answer, such as a catalog Nervix
+could not reach, a server error other than the catalog's `503`, a missing namespace or table, a
+table that cannot be used as configured, a failure to open the emitter, or an answer the row does
+not name. Rows the emitter staged give up together, through
 its `ON GENERAL ERROR` policy, and that report names no row, as [Giving up](#giving-up) describes.
 
 ## Codec Behavior On Emission

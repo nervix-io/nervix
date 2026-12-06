@@ -93,6 +93,7 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod pause;
+mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
 mod relay_memory;
@@ -157,6 +158,7 @@ pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
+use payload_decoding_hold::PayloadDecodingHold;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
@@ -441,6 +443,10 @@ struct FaultInjectionState {
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
+    /// The next payload decoding through a codec holds once before the value of the given
+    /// position, so a test observes what the values before it delivered while the rest of the
+    /// payload is unread.
+    payload_decoding_holds: DashMap<ModelName, Arc<PayloadDecodingHold>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     ownership_handoff_preparation_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// A destination pauses after making a handoff preparation durable but before returning its
@@ -701,6 +707,7 @@ impl Default for FaultInjection {
                 stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
+                payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
