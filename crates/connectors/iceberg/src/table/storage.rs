@@ -727,10 +727,9 @@ mod tests {
         }
     }
 
-    #[nervix_primitives::test(start_paused = true)]
-    async fn a_storage_write_spends_the_configured_timeout_once() {
-        use std::error::Error as _;
-
+    /// An S3 storage client whose store never answers, with `timeout_ms` of one second, built the
+    /// way the emitter's file I/O builds it.
+    fn unanswered_storage_with_a_one_second_deadline() -> StdArc<dyn Storage> {
         let deadline = ConfiguredDeadline::timeout(&[nervix_models::ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "1000".to_string(),
@@ -754,9 +753,81 @@ mod tests {
             (S3_ALLOW_ANONYMOUS.to_string(), "true".to_string()),
             ("timeout_ms".to_string(), "1000".to_string()),
         ]));
-        let storage = factory
+        factory
             .build(&config)
-            .assured("the configured storage client can be built without a request");
+            .assured("the configured storage client can be built without a request")
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_storage_write_past_its_deadline_carries_no_external_code_and_stays_transient() {
+        use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+        let storage = unanswered_storage_with_a_one_second_deadline();
+        let error = storage
+            .write(
+                "s3://bucket/table/data.parquet",
+                Bytes::from_static(b"data"),
+            )
+            .await
+            .expect_err("the store never answers the write");
+
+        let report = super::super::outcomes::data_file_failure(error);
+
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(
+            report.downcast_ref::<ExternalErrorCode>().is_none(),
+            "a write no object store answered carries no external code: {report:#}"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_storage_write_whose_connection_is_refused_carries_no_external_code_and_stays_transient()
+     {
+        use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+        // A loopback port whose listener is gone refuses every connection, so no object store
+        // answers the write.
+        let closed = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("a loopback port can be bound");
+        let port = closed
+            .local_addr()
+            .assured("the bound port has an address")
+            .port();
+        drop(closed);
+        let mut config = S3Config::default();
+        config.endpoint = Some(format!("http://127.0.0.1:{port}"));
+        config.region = Some("us-east-1".to_string());
+        config.skip_signature = true;
+        let storage = test_storage(Backend::S3(Box::new(config)), "s3://bucket/");
+        let error = storage
+            .write(
+                "s3://bucket/table/data.parquet",
+                Bytes::from_static(b"data"),
+            )
+            .await
+            .expect_err("no object store listens on the port");
+
+        let report = super::super::outcomes::data_file_failure(error);
+
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(
+            report.downcast_ref::<ExternalErrorCode>().is_none(),
+            "a write no object store answered carries no external code: {report:#}"
+        );
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_storage_write_spends_the_configured_timeout_once() {
+        use std::error::Error as _;
+
+        let storage = unanswered_storage_with_a_one_second_deadline();
         let started = nervix_primitives::time::Instant::now();
         let error = storage
             .write(

@@ -4603,10 +4603,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__outcomes__tests__bolero_iceberg_commit_causes_keep_their_declared_outcomes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "iceberg-declared-outcomes"
-invariant = "Each typed Iceberg catalog or OpenDAL storage commit failure keeps its original cause and external code, and reports its declared misconfiguration or transient outcome regardless of diagnostic text."
+invariant = "Each typed Iceberg catalog or OpenDAL storage failure keeps its original cause regardless of diagnostic text: an answer the declaration names keeps its external code and its declared misconfiguration or transient outcome, a failure the drivers name only Unexpected carries no code and is transient, and a storage configuration refused before any request carries no code and is a misconfiguration."
 manifest = "Cargo.toml"
 max_input_bytes = 96
 package = "nervix-connector-iceberg"
