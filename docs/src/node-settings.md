@@ -680,7 +680,9 @@ A cluster starts with the embedded free policy, which disables every capability:
 `licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
 node join, domain creation or restore, so a cluster has only the limits it has without a license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
-describes what a license adds and how to obtain one.
+describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
+explains how the cluster publishes policy, preserves authority through leader changes and
+enforces the expiry and restore rules.
 
 ```plexus
 ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';

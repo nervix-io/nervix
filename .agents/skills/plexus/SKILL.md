@@ -170,6 +170,8 @@ For activation, refresh, `ROTATE LICENSE CLUSTER KEY`, `RELEASE LICENSE`, `DESCR
 effective policy, capabilities and credential handling, read
 [Node Settings → Cluster Licensing](../../../docs/src/node-settings.md#cluster-licensing) and
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
+Use `DESCRIBE LICENSE` on the node you want to inspect and read reported policy, capabilities
+and transitions together.
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
@@ -177,9 +179,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
-Plexus supplies no service-address or trust-anchor override. The same section owns ephemeral
-expiry and the stop gate: an expired ephemeral cluster refuses `START` until a new
-`ACTIVATE LICENSE`, and the domains licensing stopped still need an explicit `START` afterwards.
+Plexus supplies no service-address or trust-anchor override. With the ephemeral stop gate closed,
+use `RESTORE` without `RESUME` to restore stopped domains. After a new `ACTIVATE LICENSE`, use
+an explicit `START` for each domain that should run.
 For source UUID inspection and restore behavior, read
 [Backup And Restore](../../../docs/src/backup-and-restore.md#what-a-restore-recreates).
 For authentication refusals and retry behavior, follow
