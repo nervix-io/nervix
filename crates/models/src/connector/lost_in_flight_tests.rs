@@ -1,10 +1,12 @@
 use rstest::rstest;
 
 use super::*;
-use crate::{KafkaEmitterEntity, SyslogEmitterEntity};
+use crate::{KafkaEmitterEntity, NatsEmitterEntity, SyslogEmitterEntity};
 
 const COLLECTOR: EmitterEntityKind = EmitterEntityKind::Syslog(SyslogEmitterEntity::Collector);
 const TOPIC: EmitterEntityKind = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic);
+const NATS_SUBJECT: EmitterEntityKind = EmitterEntityKind::Nats(NatsEmitterEntity::Subject);
+const NATS_STREAM: EmitterEntityKind = EmitterEntityKind::Nats(NatsEmitterEntity::Stream);
 
 /// A transfer that can break partway in `NO ACK` over the stream protocols of a `protocol` key.
 const STREAMED: LostInFlightDeclaration = LostInFlightDeclaration::Partial(PartialTransfers {
@@ -158,6 +160,43 @@ fn every_transport_requires_the_clause_where_the_entity_declares_any() {
 }
 
 #[test]
+fn a_core_nats_write_requires_an_action_while_a_stream_refuses_one() {
+    let subject = NATS_SUBJECT.capabilities().lost_in_flight;
+    assert_eq!(
+        subject.check(
+            NATS_SUBJECT,
+            EmitterPublishingModeKind::NoAck,
+            None,
+            &unwritten,
+        ),
+        Err(LostInFlightRefusal::Missing {
+            entity: NATS_SUBJECT,
+            mode: EmitterPublishingModeKind::NoAck,
+        })
+    );
+    for action in LostInFlightAction::ALL {
+        assert_eq!(
+            subject.check(
+                NATS_SUBJECT,
+                EmitterPublishingModeKind::NoAck,
+                Some(action),
+                &unwritten,
+            ),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        NATS_STREAM
+            .capabilities()
+            .lost_in_flight
+            .refusal(NATS_STREAM, EmitterPublishingModeKind::BrokerAck,),
+        Some(LostInFlightRefusal::Undeclared {
+            entity: NATS_STREAM,
+        })
+    );
+}
+
+#[test]
 fn an_entity_that_declares_no_partial_transfers_refuses_the_clause_everywhere() {
     let refused = LostInFlightDeclaration::Refused;
     assert_eq!(
@@ -252,6 +291,11 @@ fn a_streamed_transfer_describes_its_unit() {
         "the frames of the current batch written on the broken connection, a partly written frame \
          included"
     );
+    assert_eq!(
+        TransferUnit::CoreNatsWriteRecords.description(),
+        "the records one Core NATS write handed to its client before its connection changed or \
+         its timeout_ms expired, with no completed flush"
+    );
 }
 
 /// An entity whose transfers can break partway can be made to settle them by every action, and
@@ -276,5 +320,7 @@ fn every_action_is_a_runtime_capability_only_where_a_transfer_can_break_partway(
             "ON LOST IN FLIGHT FAIL".to_string(),
         ]
     );
+    assert_eq!(lost(NATS_SUBJECT), lost(COLLECTOR));
+    assert!(lost(NATS_STREAM).is_empty());
     assert!(lost(TOPIC).is_empty());
 }

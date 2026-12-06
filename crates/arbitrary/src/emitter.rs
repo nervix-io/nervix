@@ -655,8 +655,8 @@ impl Arbitrary<'_> {
 }
 
 /// Each entity's publishing policies, one picked per draw. A policy whose mode the entity declares
-/// can break a transfer partway also draws its `ON LOST IN FLIGHT` action, or none, which a client
-/// whose transport cannot break partway needs.
+/// can break a transfer partway always draws an action when every transport requires it. A client
+/// whose transport can avoid partial transfers can still draw no clause.
 macro_rules! publication_generators {
     ($($method:ident($arbitrary:ident) -> $Mode:ident for $Entity:ident = [$($policy:expr),+ $(,)?];)+) => {
         impl Arbitrary<'_> {
@@ -665,8 +665,16 @@ macro_rules! publication_generators {
                 let policies = [$($policy,)+];
                 let mut policy = $arbitrary.entropy.pick(policies);
                 let declaration = <$Entity as EmitterDeclaration>::CAPABILITIES.lost_in_flight;
-                if declaration.offered_in(policy.publishing().kind()) {
-                    policy.retry_policy_mut().lost_in_flight = $arbitrary.lost_in_flight();
+                if let LostInFlightDeclaration::Partial(partial) = declaration
+                    && partial.modes.contains(&policy.publishing().kind())
+                {
+                    let action = match partial.transports {
+                        LostInFlightTransports::Any => {
+                            Some($arbitrary.entropy.pick(LostInFlightAction::ALL))
+                        }
+                        LostInFlightTransports::Choice { .. } => $arbitrary.lost_in_flight(),
+                    };
+                    policy.retry_policy_mut().lost_in_flight = action;
                 }
                 policy
             })+

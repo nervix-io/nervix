@@ -8,7 +8,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cucumber::{then, when};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     task::{AbortOnDropHandle, spawn},
     time::{Instant, timeout},
@@ -125,6 +125,50 @@ async fn post(
         .http_uri(&node, &path)
         .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
     world.endpoint_requests.post(name, uri, host, payload);
+}
+
+/// Send enough independent records in one acknowledged request to fill a Core NATS client's
+/// socket while the controlled endpoint stops reading it. A small single-record write can finish
+/// its local flush before the endpoint drops the connection.
+#[when(
+    expr = "endpoint request {string} posts {int} padded records of branch {string} on node \
+            {string} host {string} path {string}"
+)]
+async fn post_padded_records(
+    world: &mut ScenarioWorld,
+    name: String,
+    count: usize,
+    branch: String,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let uri = world
+        .cluster()
+        .http_uri(&node, &path)
+        .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
+    let padding = "x".repeat(240_000);
+    let records = (1..=count)
+        .map(|number| {
+            serde_json::json!({
+                "branch": &branch,
+                "record": format!("{branch}-burst-{number}"),
+                "padding": &padding,
+            })
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::to_string(&records)
+        .assured("the scenario's strings and integer record numbers form valid JSON");
+    world.endpoint_requests.post(name, uri, host, payload);
+    world
+        .placeholders
+        .insert("nats_burst_count".to_string(), count.to_string());
+    world
+        .placeholders
+        .insert("nats_padding_bytes".to_string(), padding.len().to_string());
 }
 
 /// The request is still held: the node has not answered it within `duration`, which leaves the
