@@ -96,6 +96,9 @@ pub enum TransferUnit {
     /// The frames of the current batch written on a connection that then broke, a partly written
     /// frame included. The destination answers none of them.
     StreamedFrames,
+    /// The records one Core NATS write handed to its client before the connection was replaced
+    /// ahead of its flush, or before the write ran out of its configured deadline.
+    CoreNatsWriteRecords,
 }
 
 impl TransferUnit {
@@ -105,6 +108,10 @@ impl TransferUnit {
             Self::StreamedFrames => {
                 "the frames of the current batch written on the broken connection, a partly \
                  written frame included"
+            }
+            Self::CoreNatsWriteRecords => {
+                "the records one Core NATS write handed to its client before its connection \
+                 changed or its timeout_ms expired, with no completed flush"
             }
         }
     }

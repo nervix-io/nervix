@@ -449,7 +449,7 @@ whether they are sent again, counted as delivered or failed.
 | Pulsar | `NO ACK`; `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | Producer acceptance for `NO ACK`; one broker receipt per record for `ACK` |
 | RabbitMQ | `NO ACK`; `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | The channel's answer to one round trip after each write for `NO ACK`; publisher confirm for `ACK` |
 | MQTT | `NO ACK` at `QOS 0`; `ACK SEQUENTIAL` or `ACK PARALLEL MAX <n>` at `QOS 1` or `QOS 2` | Client acceptance at `QOS 0`, `PUBACK` at `QOS 1`, or `PUBCOMP`, which completes the QoS 2 handshake, at `QOS 2` |
-| NATS SUBJECT | `NO ACK` | The Core NATS write's queued bytes drained and flushed on the same connection, without a server round trip |
+| NATS SUBJECT | `NO ACK` with a required `ON LOST IN FLIGHT` action | The Core NATS write's queued bytes drained and flushed on the same connection, without a server round trip; a broken write settles its handed-over records by the declared action |
 | NATS STREAM | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | JetStream `PubAck` for each record |
 | Redis Pub/Sub | `NO ACK` | Server acceptance of `PUBLISH`; the subscriber count is not a delivery guarantee |
 | ZeroMQ | `NO ACK` | Socket acceptance |
@@ -2749,6 +2749,7 @@ CREATE NATS SUBJECT EMITTER <name>
   FROM <relay>
   TO <client> SUBJECT 'orders.Created'
     MODE <mode>
+    ON LOST IN FLIGHT <action>
     ENCODE USING <codec>
     [REPLY TO reply_queue]
   <construction>
@@ -2775,7 +2776,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | REPLY TO reply_queue |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
@@ -2798,8 +2799,10 @@ error class `destination_limit`. The other messages can still be written. The re
 no `error.external_code` because the client rejects it before the server answers. See
 [Broker and message emitters](#broker-and-message-emitters) for how the limit applies to batches.
 
-`NO ACK` publishes through Core NATS. A write delivers its records only after the client's queued
-bytes have drained and their connection has flushed. The flush is local: the server answers
+`NO ACK` publishes through Core NATS. Every `NATS SUBJECT EMITTER` writes `ON LOST IN FLIGHT`
+after its retry policy, choosing `RESEND`, `ASSUME DELIVERED` or `FAIL`. A write delivers its
+records only after the client's queued bytes have drained and their connection has flushed. The
+flush is local: the server answers
 nothing, so a delivered record can still be lost if its connection fails before the server reads
 it, or if the server refuses it. A server that refuses the client's login, or the subject to a user
 who may not publish to it, makes the emitter misconfigured: `DESCRIBE EMITTER` shows
@@ -2807,19 +2810,25 @@ who may not publish to it, makes the emitter misconfigured: `DESCRIBE EMITTER` s
 Permissions Violation for Publish to "<subject>"`, the records wait, and the emitter tries again at
 its `RETRY POLICY`'s `MAX`. The server sends a refused publish's notice only after it read the
 publish, so the records of a write flushed before the notice arrived count as delivered, and the
-next write is the first the emitter holds. If the connection is replaced before the write completes, its records stay unresolved and
-Nervix retries them on the emitter's policy. A replacement connection's flush cannot certify bytes
-discarded with the failed connection. Records queued while the client is already disconnected
-can complete on its next connection; another replacement makes that write uncertain too.
+next write is the first the emitter holds. If the connection is replaced before a write's flush
+completes, the records that write handed to the client have an unknown outcome. A replacement
+connection's flush cannot certify bytes discarded with the failed connection. Nervix applies the
+emitter's `ON LOST IN FLIGHT` action to precisely those records: `RESEND` writes them again and
+may duplicate records the server received; `ASSUME DELIVERED` counts them as delivered without
+writing them again and may lose records the server did not receive; `FAIL` gives each an
+`unavailable` publish error whose outcome is unknown, which the emitter's error arms handle.
+Records the write had not handed to the client remain unresolved and follow the normal retry
+policy. Records queued while the client is already disconnected can complete on its next
+connection; another replacement makes that write uncertain too.
 
 The client's optional `timeout_ms` bounds each write, the hand-over and the flush included. A write
 that runs out of it, because the client cannot write to a server that went down or stopped reading,
-fails as the emitter's transient status, which names `timeout_ms` and its bound, and the emitter
-retries it on its policy. The client may still send records from that attempt, while a failed
-connection may have discarded others, so a retry can duplicate records the server received. A
-write first drains what an earlier attempt left with the client, within its own `timeout_ms`,
-before handing over more records. If that pending flush used a replacement connection, the write
-reports the uncertainty before the next retry resends the unresolved records. Without
+fails as the emitter's transient status, which names `timeout_ms` and its bound. The records it
+handed to the client are lost in flight and follow the declared action. The client may still send
+records from that attempt, while a failed connection may have discarded others. A write first
+drains what an earlier attempt left with the client, within its own `timeout_ms`, before handing
+over more records. If that pending flush used a replacement connection, the write reports the
+uncertainty of the earlier attempt before it handles its own records. Without
 `timeout_ms` a write waits for its flush however long that takes.
 
 The client connects again on its own after it loses its server, on the emitter's `RETRY POLICY`: it
@@ -3019,6 +3028,7 @@ CREATE SYSLOG COLLECTOR EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
@@ -5214,7 +5224,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | --- | --- | --- | --- |
 | Kafka | `ACK` retry after an ambiguous delivery report or timeout; librdkafka's own resend after a lost broker answer unless the client enables idempotence; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` can lose a record after local producer-queue admission; broker durability follows Kafka client and topic configuration | None; Kafka producer idempotence is pass-through client configuration, which keeps librdkafka's own resends from storing a record twice but not a retry the emitter sends after `ACK TIMEOUT` |
 | Pulsar | `ACK` retry after an ambiguous broker receipt; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` does not expose broker failures after producer acceptance; retention and durability remain broker policy | None |
-| NATS | JetStream retry after an ambiguous `PubAck`; Core `NO ACK` retry after a timed-out write or a connection change, including records the server may already have received; either mode after a lost upstream ACK or attached sibling failure | Core NATS `NO ACK` confirms a local drain and flush on the write's connection, without durable stream acknowledgement; a connection failure after that completion can lose what the server has not read | On a `NATS STREAM` emitter, `MESSAGE ID`: JetStream does not store again a message whose `Nats-Msg-Id` its stream stored within the stream's duplicate window, which the stream's operator configures. A retry carries the ID its first attempt carried, and an ID computed from the record's own fields also covers its redelivery within that window. Core `NO ACK` offers none |
+| NATS | JetStream retry after an ambiguous `PubAck`; Core `NO ACK` retry of a write that timed out or lost its connection only with `ON LOST IN FLIGHT RESEND`, including records the server may already have received; either mode after a lost upstream ACK or attached sibling failure | Core NATS `NO ACK` confirms only a local drain and flush on the write's connection, so a later connection failure can lose what the server has not read. `ON LOST IN FLIGHT ASSUME DELIVERED` can count an uncertain record as delivered when the server missed it; `FAIL` sends its unknown outcome to the emitter's error arms | On a `NATS STREAM` emitter, `MESSAGE ID`: JetStream does not store again a message whose `Nats-Msg-Id` its stream stored within the stream's duplicate window, which the stream's operator configures. A retry carries the ID its first attempt carried, and an ID computed from the record's own fields also covers its redelivery within that window. Core `NO ACK` offers none |
 | RabbitMQ | Confirming `ACK` retry after a nack, timeout, or lost confirm; `NO ACK` retry after its channel or connection is lost before a write's round trip completes; either mode after a lost upstream ACK or attached sibling failure | Without `MANDATORY`, a message no binding routes is dropped by the broker and its record reported delivered; `NO ACK` can lose a record after the broker's channel has taken it; persistence requires PERSISTENT and a provisioned durable queue | None |
 | SQS | Retry after an ambiguous `SendMessage` or `SendMessageBatch` result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; SQS retains its own at-least-once behavior | On a FIFO queue, `DEDUPLICATION ID` or the queue's content-based deduplication: SQS does not deliver again a message whose id, or body, it accepted within the previous five minutes. A retry carries the id and body its first attempt carried, and an id computed from the record's own fields also covers its redelivery within that interval |
 | MQTT | QoS 1 or 2 retry after an ambiguous handshake or a missed `ACK TIMEOUT`, as a new publish beside the client's own publish of the record, answered late or sent again after a reconnect that resumes the session; at QoS 1, the client's own resend after a reconnect of a publish whose `PUBACK` the lost connection carried away; any mode after a lost upstream ACK or attached sibling failure | QoS 0 can lose a record after client acceptance; later delivery follows the configured broker and session guarantees | None |

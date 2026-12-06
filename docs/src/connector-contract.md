@@ -3329,7 +3329,9 @@ that mode and refuses it by name elsewhere; the registry requires it where the m
 client's literal transport can break a transfer partway and refuses it everywhere else, on the
 complete result of every change; the console, the generated capability matrix and the capability
 inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO ACK` over `tcp` or
-`tls`, its transfer unit being the frames of one write on one connection.
+`tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
+one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
+NATS write handed to its client before the same connection finished flushing them.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -3366,10 +3368,11 @@ delivered at the completion point its mode declares, and for `NO ACK` on Kafka, 
 QoS 0 that point is the client taking the record, so the client can still hold delivered records
 when the emitter stops. A Core NATS write delivers only after its queued bytes drain and flush on
 the same connection. A failed or timed-out write retains its pending count and connection
-expectation; its records stay unresolved for the host's retry. That count includes records the
-client may still send and records a failed connection may have discarded, until a later flush
-settles the client's buffer. A replacement connection cannot certify the preceding connection's
-unwritten bytes.
+expectation; it reports the records it handed to the client as lost in flight for the host's
+declared action, while records it had not handed over stay unresolved for retry. The pending count
+still includes records the client may send and records a failed connection may have discarded,
+until a later flush settles the client's buffer. A replacement connection cannot certify the
+preceding connection's unwritten bytes.
 `finish` sends what the client still holds by the deadline the host gives it and answers with one
 of two outcomes:
 
@@ -4335,7 +4338,10 @@ scheduled, so a capped hint reads shorter there.
   provisions. A write completes once the connection's local flush has drained the records it handed
   over, within `timeout_ms` when the client sets it, and `finish` flushes on their connection the
   records a cut-short write left with the client, as [Finishing an emitter](#finishing-an-emitter)
-  describes. The client's refusal of a payload above the server's `max_payload` rejects its record
+  describes. A failed or timed-out write reports precisely the records it handed to the client as
+  lost in flight; the host applies the emitter's required `ON LOST IN FLIGHT` action, as
+  [Transfers that break partway](#transfers-that-break-partway) describes. The client's refusal of
+  a payload above the server's `max_payload` rejects its record
   as `destination_limit`, and a reply subject the publication rule refuses rejects its record. The
   server's notice that it refused a publish on the emitter's subject fails the next write as a
   misconfiguration, so its records wait, as [NATS server refusals](#nats-server-refusals)

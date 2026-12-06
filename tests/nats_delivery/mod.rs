@@ -2,10 +2,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The wait for a client to find the scenario's controlled NATS endpoint down, a domain
-//!   stop concurrent with that endpoint forwarding again, and the observation that stopping waited
-//!   for it before it reported what the emitter's client held as sent.
-//! - **Depends on.** The scenario's cluster, its controlled NATS endpoint, shared command steps and
-//!   the shared STOP timing record.
+//!   stop concurrent with that endpoint forwarding again, the observation that stopping waited
+//!   before it reported what the client held as sent, and the error route's outcome for a broken
+//!   Core NATS write.
+//! - **Depends on.** The scenario's cluster, controlled endpoint and subscription, shared command
+//!   steps and the shared STOP timing record.
 //! - **Must not know.** The NATS emitter's private state or how its driver queues what it sends.
 
 #![cfg_attr(
@@ -13,7 +14,7 @@
     nervix::layer(harness, reason = "owns the public scenario boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use cucumber::{then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -136,6 +137,234 @@ fn controlled_endpoint(world: &ScenarioWorld) -> &NatsEndpoint {
         .nats_endpoint
         .as_ref()
         .expect("a NATS endpoint the scenario controls must be configured first")
+}
+
+/// A small Core NATS publish can finish its local socket flush before the proxy drops it. The
+/// padded burst forces a broken write; its public occurrence and metric must count the same
+/// positive number of uncertain records.
+#[then(expr = "the NATS lost-in-flight observation confirms a positive count for {string}")]
+fn lost_in_flight_observation_matches_metric(world: &mut ScenarioWorld, action: String) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .assured("the scenario described its emitter after the interrupted write");
+    let last = output
+        .lines()
+        .find(|line| line.trim_start().starts_with("lost_in_flight_last{"))
+        .assured("DESCRIBE EMITTER shows its latest lost-in-flight occurrence");
+    assert!(
+        last.contains(&format!("action={action} ")),
+        "the broken write settled under another action: {last}"
+    );
+    let count = last
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("messages="))
+        .assured("the occurrence names its message count")
+        .parse::<usize>()
+        .assured("the occurrence count is a nonnegative integer");
+    let burst = world
+        .placeholders
+        .get("nats_burst_count")
+        .assured("the scenario posted its padded burst")
+        .parse::<usize>()
+        .assured("the burst size is a nonnegative integer");
+    assert!(
+        count > 0 && count <= burst,
+        "invalid lost count {count} of {burst}"
+    );
+    let label = format!("action=\"{action}\"");
+    let metric = output
+        .lines()
+        .find(|line| {
+            line.contains("nervix_emitter_records_lost_in_flight_total{") && line.contains(&label)
+        })
+        .assured("DESCRIBE EMITTER exposes the action's interaction metric");
+    let total = metric
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("total="))
+        .assured("the interaction metric names its total")
+        .parse::<usize>()
+        .assured("the interaction total is a nonnegative integer");
+    assert_eq!(total, count, "the occurrence and metric disagree: {metric}");
+    world
+        .placeholders
+        .insert("nats_lost_count".to_string(), count.to_string());
+}
+
+fn burst_number(record: &str) -> usize {
+    record
+        .strip_prefix("alpha-burst-")
+        .assured("a burst record keeps its source branch and identity")
+        .parse::<usize>()
+        .assured("a burst record keeps its numeric identity")
+}
+
+/// The proxy held a publish before it reached the broker. RESEND must eventually make every
+/// member visible, although a record already sent by the client may appear more than once. The
+/// other actions do not promise which uncertain records reached the broker. Later records from
+/// both branches must still arrive, in any order.
+#[then(
+    expr = "within {string} the observed broker receives the NATS burst and later branches \
+            according to {string}"
+)]
+async fn broker_receives_burst_by_action(
+    world: &mut ScenarioWorld,
+    duration: String,
+    action: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    let deadline = Instant::now()
+        .checked_add(duration)
+        .assured("the scenario duration fits the monotonic clock");
+    let burst = world
+        .placeholders
+        .get("nats_burst_count")
+        .assured("the scenario posted its padded burst")
+        .parse::<usize>()
+        .assured("the burst size is a nonnegative integer");
+    assert!(
+        matches!(action.as_str(), "resend" | "assume_delivered" | "fail"),
+        "the scenario names a declared lost-in-flight action"
+    );
+    let observer = world
+        .broker_observer
+        .as_mut()
+        .assured("the scenario observes its NATS subject");
+    let padding_bytes = world
+        .placeholders
+        .get("nats_padding_bytes")
+        .assured("the scenario posted its padded burst")
+        .parse::<usize>()
+        .assured("the padding size is a nonnegative integer");
+    let expected_padding = "x".repeat(padding_bytes);
+    let mut received = BTreeSet::new();
+    let mut later = BTreeSet::new();
+    while later.len() < 2 || (action == "resend" && received.len() < burst) {
+        nervix_primitives::task::consume_budget().await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = observer
+            .try_next_message(remaining)
+            .await
+            .assured("the NATS observer stays readable")
+            .assured("the expected NATS records arrive before the scenario deadline");
+        let value = serde_json::from_str::<serde_json::Value>(&message.payload)
+            .assured("the wire codec emits JSON objects");
+        let record = value["record"]
+            .as_str()
+            .assured("the emitted record keeps its identity");
+        let branch = value["branch"]
+            .as_str()
+            .assured("the emitted record keeps its branch");
+        let padding = value["padding"]
+            .as_str()
+            .assured("the emitted record keeps its padding");
+        if record.ends_with("-last") {
+            assert!(
+                (record == "alpha-last" && branch == "alpha")
+                    || (record == "beta-last" && branch == "beta"),
+                "unexpected later record {value}"
+            );
+            assert!(
+                padding.is_empty(),
+                "later records carry no padding: {value}"
+            );
+            assert!(
+                later.insert(record.to_string()),
+                "duplicate later record {value}"
+            );
+        } else {
+            assert_eq!(branch, "alpha", "a burst record changed branch: {value}");
+            assert_eq!(padding, expected_padding, "burst padding changed");
+            let number = burst_number(record);
+            assert!(
+                (1..=burst).contains(&number),
+                "burst number outside 1..={burst}"
+            );
+            received.insert(number);
+        }
+    }
+    if action == "resend" {
+        assert_eq!(
+            received.len(),
+            burst,
+            "RESEND must deliver every burst record"
+        );
+    }
+    assert_eq!(
+        later,
+        BTreeSet::from(["alpha-last".to_string(), "beta-last".to_string()])
+    );
+}
+
+/// FAIL routes the uncertain burst members to their original branch. A failed member may also
+/// have reached the broker: the outcome is unknown. RESEND and ASSUME DELIVERED route none.
+#[then(expr = "the NATS lost-in-flight error route follows {string}")]
+async fn lost_in_flight_errors_follow_the_record_branch(world: &mut ScenarioWorld, action: String) {
+    let burst = world
+        .placeholders
+        .get("nats_burst_count")
+        .assured("the scenario posted its padded burst")
+        .parse::<usize>()
+        .assured("the burst size is a nonnegative integer");
+    let lost = world
+        .placeholders
+        .get("nats_lost_count")
+        .assured("the scenario observed the broken write")
+        .parse::<usize>()
+        .assured("the lost count is a nonnegative integer");
+    let expected_errors = if action == "fail" { lost } else { 0 };
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario created the failure subscription");
+    let mut failed = BTreeSet::new();
+    for _ in 0..expected_errors {
+        nervix_primitives::task::consume_budget().await;
+        let event = session
+            .try_next_subscription(Duration::from_secs(60))
+            .await
+            .assured("the failure subscription stays readable")
+            .assured("the interrupted record reaches its failure subscription");
+        assert_eq!(event.subscription.as_str(), "failed_subscription");
+        let (key, payload) = event
+            .payload
+            .split_once(" payload=")
+            .assured("a parametrized subscription displays its branch and payload");
+        assert_eq!(key, r#"key={"branch":"alpha"}"#);
+        let value = serde_json::from_str::<serde_json::Value>(payload)
+            .assured("the failure subscription sends a JSON record");
+        for (field, expected) in [
+            ("branch", "alpha"),
+            ("error_code", "unavailable"),
+            ("operation", "publish"),
+        ] {
+            assert_eq!(
+                value.get(field).and_then(serde_json::Value::as_str),
+                Some(expected),
+                "the error route changed {field}: {value}"
+            );
+        }
+        let record = value["record"]
+            .as_str()
+            .assured("the error route keeps its source record identity");
+        let number = burst_number(record);
+        assert!(
+            (1..=burst).contains(&number),
+            "the failed record belongs to the burst"
+        );
+        assert!(
+            failed.insert(number),
+            "duplicate failure for record {number}"
+        );
+    }
+    let extra = session
+        .try_next_subscription(Duration::from_millis(500))
+        .await
+        .assured("the failure subscription stays readable");
+    assert!(
+        extra.is_none(),
+        "an extra NATS failure was routed: {extra:?}"
+    );
 }
 
 /// A client reconnecting through the endpoint after it went down is refused, so it holds what it
