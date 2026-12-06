@@ -16947,6 +16947,40 @@ async fn when_ingestor_dispatch_pause_is_released(world: &mut ScenarioWorld, ing
         .release_ingestor_dispatch_pause(&ingestor);
 }
 
+/// The codec a scenario's decoding hold names, as its compiled codec names itself.
+fn scenario_codec_name(world: &ScenarioWorld, codec: &str) -> nervix_models::ModelName {
+    let codec = expand_placeholders(world, codec);
+    nervix_models::ModelName::try_from(codec.as_str())
+        .assured("the scenario codec is an identifier-shaped name")
+}
+
+#[given(expr = "the decoding through codec {string} holds before value {int}")]
+#[when(expr = "the decoding through codec {string} holds before value {int}")]
+async fn given_payload_decoding_hold(world: &mut ScenarioWorld, codec: String, value: usize) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.hold_payload_decoding(codec, value);
+}
+
+#[then(expr = "the decoding through codec {string} reaches its hold")]
+async fn then_payload_decoding_hold_is_reached(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
+    let reached = nervix_primitives::time::timeout(
+        Duration::from_secs(20),
+        world.fault_injection.wait_for_payload_decoding_hold(&codec),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the scenario's decoding did not reach its armed hold within twenty seconds"
+    );
+}
+
+#[when(expr = "the decoding through codec {string} leaves its hold")]
+async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.release_payload_decoding_hold(&codec);
+}
+
 #[given(
     expr = "the entity gate response from node {string} for domain {string} pauses after \
             engagement"
@@ -19263,6 +19297,29 @@ fn jaq_native_payload_fixture(fixture: &str) -> (Vec<u8>, &'static str) {
                 ciborium::into_writer(&value, &mut encoded)
                     .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
             }
+            (encoded, "application/cbor")
+        }
+        "cbor_notification_sequence_with_truncated_third_item" => {
+            let mut encoded = Vec::new();
+            for (user_id, payload) in [(41, "first"), (42, "second")] {
+                let value = serde_json::json!({"user_id": user_id, "payload": payload});
+                ciborium::into_writer(&value, &mut encoded)
+                    .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
+            }
+            // A map announcing two entries that holds only its first key: the third item ends
+            // before it is complete, so it is malformed however the payload is read.
+            let mut third = Vec::new();
+            ciborium::into_writer(
+                &serde_json::json!({"user_id": 43, "payload": "third"}),
+                &mut third,
+            )
+            .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
+            let truncated_at = third
+                .windows(b"user_id".len())
+                .position(|window| window == b"user_id")
+                .unwrap_or_else(|| panic!("the third CBOR item holds its first key"))
+                + b"user_id".len();
+            encoded.extend_from_slice(&third[..truncated_at]);
             (encoded, "application/cbor")
         }
         "xml_declared_notification_batch" => (

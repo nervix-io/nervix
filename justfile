@@ -1704,6 +1704,11 @@ test-subscription-rows: tests-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --features benchmarks,testing --lib subscription_row:: -- --nocapture
 
+# The page coordination every state inspection shares on the node: what a read keeps between
+# pages, and its projection written within the session limit.
+test-inspection-pages filter="application::observation::inspection_pages" *args: build-deps
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Focused production listener owners, without running the full server unit suite.
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
@@ -4061,8 +4066,9 @@ bench-smoke-bodies:
     just bench-state-inspection-bodies
 
 # Measure the data-plane work a node admits through its bounded executor, as the runtime submits it:
-# one parametrized input prepared into its branch batches, and an emitter batch encoded through a JAQ
-# transformation. Extra arguments are forwarded to Criterion.
+# one parametrized input prepared into its branch batches, an emitter batch encoded through a JAQ
+# transformation, and a JSON payload decoded through a JAQ codec's ON INGESTION program into ingest
+# groups. Extra arguments are forwarded to Criterion.
 bench-admitted-work *args: build-web-console
     cargo bench --package nervix-server --bench admitted_work --features benchmarks -- {{ args }}
 
