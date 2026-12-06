@@ -1380,7 +1380,7 @@ mod tests {
                             retry_policy: nervix_models::EmitterRetryPolicy {
                                 pacing: retry_policy(),
                                 give_up_after: None,
-                                lost_in_flight: None,
+                                lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                             },
                         },
                         client: named("emitter"),

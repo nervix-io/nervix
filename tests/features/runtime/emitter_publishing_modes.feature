@@ -107,7 +107,7 @@ Feature: Emitter publishing modes
 
       CREATE RABBITMQ QUEUE EMITTER rabbit_no_ack FROM outgoing
         TO rabbit_main QUEUE 'rabbit_no_ack'
-          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s
+          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_ack_sequential FROM outgoing

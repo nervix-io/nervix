@@ -21,12 +21,12 @@ use nervix_models::{
     HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError,
     HttpRequestIngestMode, HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter,
     IngestorEntity, IngestorName, JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, MaterializedRelayState,
-    MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, NatsEmitter,
-    NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric, OtelValueMapping,
-    PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
-    PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
-    RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
+    LostInFlightAction::Resend, MaterializedRelayState, MqttIngestMode, MqttIngestor, MqttQos,
+    MqttSession, MqttTopicIngestor, NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality,
+    OtelLogsEmitter, OtelMetric, OtelValueMapping, PostgresEmitter, PostgresTableEmitter,
+    ProcessorInputs, ProcessorOutputs, PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity,
+    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
     SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
     WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
@@ -38,10 +38,11 @@ use crate::registry::{
     storage::Registry,
     test_fixtures::{
         TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema, branch_schema_with_types,
-        client_model, codec, emitter, endpoint, explicitly_unparametrized_relay,
-        ingestor_statement, jaq_native_codec, named, parametrized_by, protobuf_codec, relay,
-        relay_parametrized_by, relay_parametrized_by_relay_branch, schema, signaling_protocol,
-        temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
+        client_model, codec, emitter, emitter_retry_policy, endpoint,
+        explicitly_unparametrized_relay, ingestor_statement, jaq_native_codec, named,
+        parametrized_by, protobuf_codec, relay, relay_parametrized_by,
+        relay_parametrized_by_relay_branch, schema, signaling_protocol, temp_db_path,
+        unparametrized_transforming_outputs, vhost, wire_schema,
     },
 };
 
@@ -1150,10 +1151,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
 
     *emitter.connector = EmitterEntity::RabbitMq(RabbitMqEmitter::Queue(RabbitMqQueueEmitter {
         mode: nervix_models::RabbitMqQueuePublishingMode::NoAck {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
+            retry_policy: emitter_retry_policy("250ms", "30s", Some(Resend)),
         },
         client: named("rabbitmq_main"),
         queue: named("events_out"),
@@ -2947,10 +2945,7 @@ fn a_routing_key_is_an_exact_non_null_non_sensitive_string() {
         emitter.connector = Box::new(EmitterEntity::RabbitMq(
             nervix_models::RabbitMqEmitter::Exchange(nervix_models::RabbitMqExchangeEmitter {
                 mode: nervix_models::RabbitMqExchangePublishingMode::NoAck {
-                    retry_policy: without_limit(RetryPolicy {
-                        backoff: "1s".to_string(),
-                        max_backoff: "30s".to_string(),
-                    }),
+                    retry_policy: emitter_retry_policy("1s", "30s", Some(Resend)),
                 },
                 client: named("rabbit_main"),
                 exchange: nervix_models::RabbitMqExchangeName::parse("events")

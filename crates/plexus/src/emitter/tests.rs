@@ -2517,6 +2517,7 @@ fn parses_create_emitter_rabbitmq() {
             FROM p99
             ATTACHED
             TO broker1 QUEUE 'queue1' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+            ON LOST IN FLIGHT RESEND
             ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
     "#;
 
