@@ -382,7 +382,7 @@ Feature: Emitter publishing modes
       """
     And the last command output contains
       """
-      MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s
+      MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND
       """
     When these Plexus commands are executed on the leader node
       """
@@ -392,7 +392,7 @@ Feature: Emitter publishing modes
       """
       to: CLICKHOUSE TABLE clickhouse_main TABLE 'clickhouse_events'
       options: none
-      mode: ACK RETRY POLICY BACKOFF 180ms MAX 18s
+      mode: ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND
       quiesce: none
       envelope: none
       batch: MAX MESSAGES 2 MAX SIZE 1MiB
