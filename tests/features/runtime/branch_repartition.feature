@@ -1102,7 +1102,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m PARTITIONS <from>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m PARTITIONS <from> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-infer-backup-{{test_id}}.example.com;
