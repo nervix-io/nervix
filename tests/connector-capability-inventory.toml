@@ -71,6 +71,27 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
 capability = "STALLED PEER timeout_ms"
 entity = "CLICKHOUSE TABLE EMITTER"
 scenarios = [

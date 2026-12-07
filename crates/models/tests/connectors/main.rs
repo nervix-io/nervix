@@ -1271,7 +1271,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
-                    lost_in_flight: None,
+                    lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                 },
             },
             client: client.clone(),

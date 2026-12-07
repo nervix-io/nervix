@@ -19,7 +19,7 @@
     )
 )]
 
-use std::{collections::VecDeque, fmt, mem::size_of};
+use std::{collections::VecDeque, convert::Infallible, fmt, mem::size_of};
 
 use arch_into::ArchInto as _;
 use bytes::Bytes;
@@ -211,6 +211,35 @@ pub(crate) struct SetLimit {
     pub(crate) messages: usize,
     /// A value the job does not read: it ends the set before it, even with no message produced.
     pub(crate) before_position: Option<usize>,
+}
+
+/// The bytes of a payload a decoding reads, piece by piece.
+///
+/// The decoding chooses each piece, from where its next value starts, and its source copies that
+/// piece's bytes once the job's charge covers them: a payload held in memory is copied, a payload
+/// kept in a file is read from it. A source answers with exactly the bytes asked for, which always
+/// lie within the payload whose length the decoding was started with.
+pub(crate) trait PayloadSource {
+    /// Why the bytes of a piece could not be read.
+    type Error;
+
+    /// The `bytes` bytes of the payload from `start` on, as a piece of their own.
+    async fn piece(&mut self, start: usize, bytes: usize) -> Result<Bytes, Self::Error>;
+}
+
+/// A payload held in memory, of which each piece is copied.
+impl PayloadSource for &[u8] {
+    type Error = Infallible;
+
+    async fn piece(&mut self, start: usize, bytes: usize) -> Result<Bytes, Infallible> {
+        let end = start
+            .checked_add(bytes)
+            .assured("a piece lies within its payload");
+        let piece = self
+            .get(start..end)
+            .verified("a piece is chosen within the payload the decoding was started for");
+        Ok(Bytes::copy_from_slice(piece))
+    }
 }
 
 /// What one job of a payload's decoding produced.
@@ -406,6 +435,16 @@ impl PayloadDecoding {
         match &self.input {
             DecodingInput::Streaming(input) => input.next_position,
             DecodingInput::Whole { .. } | DecodingInput::Ended => 0,
+        }
+    }
+
+    /// The bytes of the payload before the value the next job reads first, where reading that value
+    /// starts (any space before it included), while the payload has values left to read.
+    pub(crate) fn next_offset(&self) -> Option<usize> {
+        match &self.input {
+            DecodingInput::Streaming(input) => Some(input.next_offset),
+            DecodingInput::Whole { .. } => Some(0),
+            DecodingInput::Ended => None,
         }
     }
 
@@ -898,23 +937,54 @@ pub(crate) enum DecodingStopped {
     Cancelled,
 }
 
+/// Why a payload read through a [`PayloadSource`] produced no further set.
+#[derive(Debug)]
+pub(crate) enum SourcedStop<E> {
+    /// The decoding produced no set, as [`DecodingStopped`] says.
+    Decoding(DecodingStopped),
+    /// The source could not read the piece the decoding chose. The decoding is back in place.
+    Source(E),
+}
+
 impl PayloadDecoding {
-    /// Runs the next job of the payload in `decoding` behind the node's data-path semaphore, and
-    /// hands back the messages it produced with the charge that holds them.
-    ///
-    /// Each attempt charges the relay class for the piece it reads, waiting for room while it
-    /// holds nothing, copies that piece of `payload`, the payload the decoding was started for, and
-    /// grows the charge as the job holds values and messages, never waiting for room. An attempt
-    /// that keeps nothing gives everything back and runs again: under a larger charge, which this
-    /// waits for while holding nothing, or with the piece the decoding names. `decoding` travels
-    /// with each job and is back in place whenever this returns, and whenever the caller stops
-    /// waiting.
+    /// Runs the next job of the payload in `decoding`, the payload `payload` holds in memory, as
+    /// [`Self::next_set_from`] does.
     pub(crate) async fn next_set(
         executor: &Executor,
         decoding: &mut Option<Self>,
         payload: &[u8],
         limit: SetLimit,
     ) -> Result<ChargedSet, DecodingStopped> {
+        let mut source = payload;
+        match Self::next_set_from(executor, decoding, &mut source, limit).await {
+            Ok(charged) => Ok(charged),
+            Err(SourcedStop::Decoding(stopped)) => Err(stopped),
+            Err(SourcedStop::Source(never)) => match never {},
+        }
+    }
+
+    /// Runs the next job of the payload in `decoding` behind the node's data-path semaphore, and
+    /// hands back the messages it produced with the charge that holds them.
+    ///
+    /// Each attempt charges the relay class for the piece it reads, waiting for room while it
+    /// holds nothing, takes that piece from `source`, the payload the decoding was started for, and
+    /// grows the charge as the job holds values and messages, never waiting for room. An attempt
+    /// that keeps nothing gives everything back and runs again: under a larger charge, which this
+    /// waits for while holding nothing, or with the piece the decoding names. `decoding` travels
+    /// with each job and is back in place whenever this returns, and whenever the caller stops
+    /// waiting.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the source the payload's pieces are read from"
+        )
+    )]
+    pub(crate) async fn next_set_from<S: PayloadSource>(
+        executor: &Executor,
+        decoding: &mut Option<Self>,
+        source: &mut S,
+        limit: SetLimit,
+    ) -> Result<ChargedSet, SourcedStop<S::Error>> {
         // The charge an attempt that ran short needed, which every later attempt starts from.
         let mut share = 0_u64;
         // The most the class can hold, once a charge found it.
@@ -946,7 +1016,7 @@ impl PayloadDecoding {
                         ..
                     } = *report.current_context()
                     else {
-                        return Err(DecodingStopped::Admission(report));
+                        return Err(SourcedStop::Decoding(DecodingStopped::Admission(report)));
                     };
                     // A payload read in pieces reads a piece the class can hold; a whole payload,
                     // or a piece already chosen within what the class holds, is refused.
@@ -961,15 +1031,10 @@ impl PayloadDecoding {
                     });
                 }
             };
-            let end = span
-                .start
-                .checked_add(span.bytes)
-                .assured("a piece lies within its payload");
-            let piece = Bytes::copy_from_slice(
-                payload
-                    .get(span.start..end)
-                    .verified("a piece is chosen within the payload the decoding was started for"),
-            );
+            let piece = match source.piece(span.start, span.bytes).await {
+                Ok(piece) => piece,
+                Err(error) => return Err(SourcedStop::Source(error)),
+            };
             let state = decoding
                 .take()
                 .verified("the decoding is in place between jobs");
@@ -988,7 +1053,9 @@ impl PayloadDecoding {
                 .await;
             let (reservation, step) = match ran {
                 Ok(ran) => ran,
-                Err(report) => return Err(DecodingStopped::Execution(report)),
+                Err(report) => {
+                    return Err(SourcedStop::Decoding(DecodingStopped::Execution(report)));
+                }
             };
             match step {
                 UnfoldStep::Unfolded(set) => {
@@ -1001,7 +1068,9 @@ impl PayloadDecoding {
                 UnfoldStep::Short { needed } => {
                     share = executor.next_share(MemoryClass::Relay, reservation.bytes(), needed);
                 }
-                UnfoldStep::Cancelled => return Err(DecodingStopped::Cancelled),
+                UnfoldStep::Cancelled => {
+                    return Err(SourcedStop::Decoding(DecodingStopped::Cancelled));
+                }
             }
         }
     }
@@ -1072,6 +1141,12 @@ impl UnfoldedSet {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.messages.len()
+    }
+
+    /// The zero-based position of the input value each message not appended yet came from, in
+    /// order.
+    pub(crate) fn message_inputs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.messages.iter().map(|message| message.input)
     }
 
     /// Whether the messages are a whole payload's, kept all or none in one batch.
