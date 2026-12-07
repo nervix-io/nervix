@@ -877,6 +877,14 @@ test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
+# Run the processor unit owner tests: its supervisor loop and the heavy steps beside it, its branch
+# tasks and restores, its partition moves and its part in a WASM reset.
+test-processor-unit-owners filter="runtime::processor_" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Verify inference resource replacement without traversing unrelated features or build artifacts.
 test-inferencer-rebinding *args: build-deps
     #!/usr/bin/env bash

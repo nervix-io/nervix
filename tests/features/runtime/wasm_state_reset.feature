@@ -73,7 +73,9 @@ Feature: Coordinated WASM processor state reset
       | 3            | 1             |
 
   # A reset prepares one branch's fresh guest on the data side of the processor's unit, so the
-  # unit keeps taking the input of its other branches while the preparation is under way.
+  # unit keeps taking the input of its other branches while the preparation is under way. The unit
+  # takes no branch-lifecycle snapshot of its own while a reset prepares, so the preparation stays
+  # held for longer than the 100ms snapshot interval before the sibling's input arrives.
   Scenario Outline: A branch reset that is still preparing keeps its sibling branch running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -93,7 +95,8 @@ Feature: Coordinated WASM processor state reset
       RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
       """
     Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
-    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    When physical time passes for "1s"
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":2}
       """
