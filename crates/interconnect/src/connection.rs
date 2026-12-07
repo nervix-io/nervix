@@ -25,7 +25,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::poll_fn,
+    future::{Future, poll_fn},
     hash::RandomState,
     net::SocketAddr,
     ops::Deref,
@@ -431,22 +431,29 @@ struct ClientConnection {
     peer_epoch: u64,
     /// The authenticated connection retains the peer's protocol owner for all of its frames.
     relay_owner: Option<StdArc<RelayPeerOwner>>,
+    /// A relay lease signals this when the retained binding can no longer take a delivery.
+    relay_rebind: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
 }
 
-/// A kept dial target can outlive its relay owner. Retiring that owner ends the connection's
-/// binding, so the slot drains its old streams and authenticates again at the retained endpoint.
+/// A kept connection still carries health probes. Refresh its relay binding once a delivery
+/// needs it and membership lists the peer again.
 async fn wait_for_outbound_connection_end(
-    relay_owner: &RelayPeerOwner,
+    relay_rebind: &CancellationToken,
+    peer_returned: impl Future<Output = ()>,
     slot_retired: &CancellationToken,
     admission_closed: &CancellationToken,
     connection_closed: &CancellationToken,
 ) {
+    let relay_binding_ended = async {
+        relay_rebind.cancelled().await;
+        peer_returned.await;
+    };
     nervix_primitives::select! {
         biased;
-        _ = relay_owner.closed.cancelled() => {}
+        () = relay_binding_ended => {}
         _ = slot_retired.cancelled() => {}
         _ = admission_closed.cancelled() => {}
         _ = connection_closed.cancelled() => {}
@@ -1424,11 +1431,9 @@ impl TransportState {
                         Ok(()) => {
                             self.observations.connection_established(key.class);
                             self.note_joined(&key.node_id);
-                            let relay_owner = connection.relay_owner.as_deref().assured(
-                                "a published connection completed its authenticated binding",
-                            );
                             wait_for_outbound_connection_end(
-                                relay_owner,
+                                &connection.relay_rebind,
+                                self.requests().target_returned(&key.node_id),
                                 &slot_cancel,
                                 &self.admission_closed,
                                 &connection.closed,
@@ -1677,6 +1682,7 @@ impl TransportState {
                 stream_slots: StreamSlotQuotas::new(key.class),
                 peer_epoch: 0,
                 relay_owner: None,
+                relay_rebind: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1748,6 +1754,7 @@ impl TransportState {
                     accepted.process_epoch,
                     binding_sequence,
                 )?),
+                relay_rebind: connection.relay_rebind.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -1879,6 +1886,8 @@ impl TransportState {
         let Some(target) = targets.get(node_id) else {
             return StreamLeaseAttempt::NoTarget;
         };
+        let requires_relay_owner =
+            class == PoolClass::Relay || subquota == RequestSubquota::Admission;
         let slots = target.slots(class);
         let start = self.next_connection.fetch_add(1, Ordering::Relaxed) % slots.len();
         let (before_start, from_start) = slots.split_at(start);
@@ -1890,13 +1899,16 @@ impl TransportState {
             let Some(permit) = connection.stream_slots.try_lease(subquota) else {
                 continue;
             };
-            if connection.closed.is_cancelled()
-                || connection.retiring.is_cancelled()
-                || connection
+            if connection.closed.is_cancelled() || connection.retiring.is_cancelled() {
+                continue;
+            }
+            if requires_relay_owner
+                && connection
                     .relay_owner
                     .as_ref()
                     .is_some_and(|owner| owner.closed.is_cancelled())
             {
+                connection.relay_rebind.cancel();
                 continue;
             }
             return StreamLeaseAttempt::Leased(StreamLease {

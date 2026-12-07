@@ -14,6 +14,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+
 use super::*;
 
 fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
@@ -109,19 +111,20 @@ async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absenc
     let mut pair = connected_transports().await;
     let endpoint = NodeEndpoint::new("localhost", pair.transport_b.local_addr().port());
     let targets = BTreeMap::from([(pair.node_b.clone(), endpoint)]);
-
-    let control = Envelope::Control(ControlEnvelope::Terminate);
-    pair.transport_a
-        .send(&pair.node_b, control.clone())
-        .await
-        .expect("the first control message establishes a management connection");
+    let receiver = ClusterNodeIdentity::new(pair.node_b.clone(), ClusterNodeIncarnation::new(1));
+    let probe_identity = receiver.clone();
+    pair.transport_b
+        .register_handler::<ApplicationHealthProbe, _, _>(move |_, _| {
+            let identity = probe_identity.clone();
+            async move { identity }
+        })
+        .expect("the receiver registers its health probe");
     assert_eq!(
-        pair.incoming_b
-            .recv()
+        pair.transport_a
+            .probe_health(&pair.node_b)
             .await
-            .expect("the control message reaches the peer")
-            .envelope,
-        control
+            .expect("the first probe establishes a management connection"),
+        receiver
     );
     assert_eq!(
         pair.transport_a.peer_run(&pair.node_b),
@@ -133,6 +136,13 @@ async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absenc
         .replace_live_nodes(&BTreeSet::from([pair.node_a.clone()]));
     pair.transport_a.replace_outbound_targets(&BTreeMap::new());
     assert_eq!(pair.transport_a.peer_run(&pair.node_b), None);
+    assert_eq!(
+        pair.transport_a
+            .probe_health(&pair.node_b)
+            .await
+            .expect("the retained management connection still carries health probes"),
+        receiver
+    );
 
     pair.transport_a.keep_outbound_targets(&BTreeMap::new());
     pair.transport_a

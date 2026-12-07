@@ -827,9 +827,10 @@ credential replacement builds a new pool, and its connection-change notification
 waiter to check the pools again.
 
 Membership can retire a peer's relay owner while keeping its endpoint available for health
-checks. Connections still bound to the retired owner stop granting new leases when it ends. Their
-slots let existing streams finish and authenticate again at the retained endpoint. Relay delivery
-can then use the current owner when the peer returns.
+checks. The connection can still carry probes while the peer is absent, and relay transfers and
+grant requests ask the slot to refresh its binding. Once a relay needs that binding and
+membership lists the peer again, the slot lets existing streams finish and authenticates again
+at the retained endpoint.
 
 A connection stops granting stream leases the moment it begins to drain, whether it is retiring or
 the transport is shutting down. A lease checks for the drain only after it holds its slot, so it
