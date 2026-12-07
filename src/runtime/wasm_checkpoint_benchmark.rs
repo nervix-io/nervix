@@ -104,8 +104,8 @@ impl WasmCheckpointBenchmark {
         futures_util::future::join_all(checkpoints).await;
     }
 
-    /// Write every branch's state once, all of them at the same time, on the storage workers and
-    /// without synchronizing the storage, the way periodic runtime-state snapshots are written.
+    /// Write every branch's state once, all of them at the same time, as ordinary blocking calls
+    /// and without synchronizing the storage, the way periodic runtime-state snapshots are written.
     pub async fn write_every_branch_without_synchronization(&self) {
         let writes = self.branches.iter().map(|branch| async move {
             let captured = branch.capture(

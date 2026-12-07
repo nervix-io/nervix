@@ -649,14 +649,13 @@ entity = "MYSQL TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/mysql_deadlines.feature", scenario = "A MySQL emitter whose server never answers is reported within timeout_ms" },
   { feature = "tests/features/runtime/mysql_deadlines.feature", scenario = "A MySQL insert deadline is reported and its rows are retried after a table unlock" },
-  { feature = "tests/features/runtime/mysql_deadlines.feature", scenario = "MySQL emitters report a pool checkout deadline while their shared connection is busy" },
 ]
 
 [[capability]]
 capability = "STALLED PEER pool_acquire_timeout_ms"
 entity = "MYSQL TABLE EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/mysql_pool_keys.feature", scenario = "MySQL emitters report the configured pool acquire deadline on <nodes> nodes" },
+  { feature = "tests/features/runtime/mysql_deadlines.feature", scenario = "A MySQL emitter whose server never answers is reported within pool_acquire_timeout_ms" },
 ]
 
 [[capability]]
@@ -723,6 +722,27 @@ capability = "MODE NO ACK"
 entity = "NATS SUBJECT EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/nats_emission.feature", scenario = "NATS SUBJECT emitter publishes JSON payloads from a relay" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
 ]
 
 [[capability]]
@@ -1664,6 +1684,27 @@ capability = "MODE NO ACK"
 entity = "SYSLOG COLLECTOR EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/syslog_dns_resolution.feature", scenario = "Syslog UDP emitter reaches an endpoint named by the node DNS fixture" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT RESEND writes the frames of a broken transfer again and loses none" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT ASSUME DELIVERED confirms the frames of a broken transfer and writes none of them again" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT FAIL gives the records of a broken transfer's frames an unavailable error and delivers the rest" },
 ]
 
 [[capability]]

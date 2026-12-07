@@ -55,6 +55,13 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    pub(in crate::runtime) async fn pause_wasm_state_reset_preparation_if_armed(
+        &self,
+        _domain: &DomainName,
+        _processor: &NodeRef,
+    ) {
+    }
+
     pub(in crate::runtime) async fn pause_materialized_row_release_if_armed(
         &self,
         _domain: &DomainName,
@@ -304,4 +311,10 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) fn mark_owner_relay_fanout_complete(&self, _domain: &DomainName) {}
+
+    pub(in crate::runtime) fn payload_decoding_hold(&self, _codec: &ModelName) -> Option<usize> {
+        None
+    }
+
+    pub(in crate::runtime) async fn hold_payload_decoding_if_armed(&self, _codec: &ModelName) {}
 }

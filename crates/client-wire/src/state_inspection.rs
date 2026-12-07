@@ -19,6 +19,7 @@ pub use nervix_models::{
 use crate::{RowSchema, StateRowFrame};
 mod codec;
 mod presentation;
+pub use presentation::BoundedRendering;
 mod stream;
 mod wasm;
 pub use stream::{BufferedWasmStateRead, WasmStateReadSequence, WasmStateRecord};

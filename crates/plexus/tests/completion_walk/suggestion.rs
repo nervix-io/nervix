@@ -34,6 +34,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // Drawn so the pair is orderable: a walk that wrote a minimum above the maximum would report
     // the ordering check rather than the branch it set out to reach.
     ("max_pool_size", "8"),
+    ("max_requests", "2"),
     ("min_pool_size", "1"),
     ("mqtt_qos", "1"),
     ("operation_number", "1"),

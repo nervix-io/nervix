@@ -7,7 +7,8 @@
 use ahash::{HashSet, HashSetExt as _};
 use rustc_ast::LitKind;
 use rustc_hir::{
-    Expr, ExprKind, HirId, ImplItem, ImplItemKind, Item, ItemKind, QPath, TraitItem, TraitItemKind,
+    AssignOpKind, BinOpKind, Expr, ExprKind, HirId, ImplItem, ImplItemKind, Item, ItemKind, Node,
+    QPath, TraitItem, TraitItemKind,
     def::{DefKind, Res},
     intravisit::{self, Visitor},
 };
@@ -496,8 +497,171 @@ fn callee<'tcx>(cx: &LateContext<'tcx>, expression: &'tcx Expr<'tcx>) -> Option<
     Some(call)
 }
 
+/// Whether `value` is a `Duration`, resolved through aliases, imports and references.
+fn duration<'tcx>(cx: &LateContext<'tcx>, value: Ty<'tcx>) -> bool {
+    let value = cx
+        .tcx
+        .normalize_erasing_regions(cx.typing_env(), ty::Unnormalized::new_wip(value));
+    let ty::Adt(adt, _) = value.peel_refs().kind() else {
+        return false;
+    };
+    crate::definition_path(cx.tcx, adt.did()) == "core::time::Duration"
+}
+
+/// How a numeric literal scales a duration at one operation.
+#[derive(Clone, Copy)]
+enum Scaling {
+    Division,
+    Multiplication,
+}
+
+impl Scaling {
+    fn of_operator(operator: BinOpKind) -> Option<Self> {
+        match operator {
+            BinOpKind::Div => Some(Self::Division),
+            BinOpKind::Mul => Some(Self::Multiplication),
+            _ => None,
+        }
+    }
+
+    fn of_assignment(operator: AssignOpKind) -> Option<Self> {
+        match operator {
+            AssignOpKind::DivAssign => Some(Self::Division),
+            AssignOpKind::MulAssign => Some(Self::Multiplication),
+            _ => None,
+        }
+    }
+
+    /// The `Duration` methods that divide or multiply a duration by a number and return one.
+    fn of_method(name: &str) -> Option<Self> {
+        match name {
+            "checked_div" | "div_f32" | "div_f64" => Some(Self::Division),
+            "checked_mul" | "saturating_mul" | "mul_f32" | "mul_f64" => Some(Self::Multiplication),
+            _ => None,
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Division => "divides",
+            Self::Multiplication => "multiplies",
+        }
+    }
+}
+
+/// One operation that scales a duration by a numeric literal, diagnosed at `span`.
+struct Ratio {
+    scaling: Scaling,
+    span: Span,
+}
+
+/// Whether one operand is a duration and the other holds a numeric literal.
+fn scales_duration<'tcx>(
+    cx: &LateContext<'tcx>,
+    scaled: &'tcx Expr<'tcx>,
+    factor: &'tcx Expr<'tcx>,
+) -> bool {
+    let typeck = cx.typeck_results();
+    duration(cx, typeck.expr_ty(scaled)) && numeric_literal(std::slice::from_ref(factor))
+}
+
+/// The ratio `expression` writes: an operator, a compound assignment or a `Duration` method that
+/// divides or multiplies a duration by a numeric literal and produces a duration.
+fn ratio<'tcx>(cx: &LateContext<'tcx>, expression: &'tcx Expr<'tcx>) -> Option<Ratio> {
+    let typeck = cx.typeck_results();
+    match expression.kind {
+        ExprKind::Binary(operator, left, right) => {
+            let scaling = Scaling::of_operator(operator.node)?;
+            if !duration(cx, typeck.expr_ty(expression)) {
+                return None;
+            }
+            if !scales_duration(cx, left, right) && !scales_duration(cx, right, left) {
+                return None;
+            }
+            Some(Ratio {
+                scaling,
+                span: operator.span,
+            })
+        }
+        ExprKind::AssignOp(operator, target, value) => {
+            let scaling = Scaling::of_assignment(operator.node)?;
+            if !scales_duration(cx, target, value) {
+                return None;
+            }
+            Some(Ratio {
+                scaling,
+                span: operator.span,
+            })
+        }
+        ExprKind::MethodCall(segment, _, arguments, _) => {
+            let definition = typeck.type_dependent_def_id(expression.hir_id)?;
+            let scaling = Scaling::of_method(cx.tcx.item_name(definition).as_str())?;
+            let owner = owner_type(cx, definition)?;
+            if crate::definition_path(cx.tcx, owner) != "core::time::Duration" {
+                return None;
+            }
+            if !numeric_literal(arguments) {
+                return None;
+            }
+            Some(Ratio {
+                scaling,
+                span: segment.ident.span,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expression` is an operand of a ratio around it, which is diagnosed instead: a chain
+/// such as `heartbeat * 4 / 5` is one ratio, written once, at its outermost operation.
+fn inside_ratio<'tcx>(cx: &LateContext<'tcx>, expression: &'tcx Expr<'tcx>) -> bool {
+    let Node::Expr(parent) = cx.tcx.parent_hir_node(expression.hir_id) else {
+        return false;
+    };
+    ratio(cx, parent).is_some()
+}
+
+/// Diagnoses a duration that a numeric literal divides or multiplies: a time limit is a setting of
+/// the operation that owns it or a derivation its contract fixes, never a ratio of another one.
+fn diagnose_ratio<'tcx>(
+    cx: &LateContext<'tcx>,
+    expression: &'tcx Expr<'tcx>,
+    flow: &mut Flow,
+) -> bool {
+    let Some(ratio) = ratio(cx, expression) else {
+        return false;
+    };
+    // A derive or attribute macro's generated operation is the macro's, not its author's.
+    if macro_generated(ratio.span) || inside_ratio(cx, expression) {
+        return true;
+    }
+    let owner = cx.tcx.hir_enclosing_body_owner(expression.hir_id);
+    let root = cx.tcx.typeck_root_def_id(owner.to_def_id());
+    // A governed constant is diagnosed once, at its name, with its whole initializer, and a
+    // setting's own default states its derivation beside its definition.
+    if governed_constant(cx, root) || declares_setting_default(cx, root) {
+        return true;
+    }
+    flow.diagnostic(
+        cx,
+        expression.hir_id,
+        ratio.span,
+        HIDDEN_TUNABLE,
+        format!(
+            "a numeric literal {} a duration: a time limit is a setting of the operation that \
+             owns it or a derivation its contract fixes, never a ratio of another setting or \
+             duration",
+            ratio.scaling.describe()
+        ),
+    );
+    true
+}
+
 pub fn expression<'tcx>(cx: &LateContext<'tcx>, expression: &'tcx Expr<'tcx>, flow: &mut Flow) {
     if excluded() {
+        return;
+    }
+    if diagnose_ratio(cx, expression, flow) {
         return;
     }
     let Some(call) = callee(cx, expression) else {

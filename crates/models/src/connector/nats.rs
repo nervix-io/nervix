@@ -691,6 +691,16 @@ pub struct NatsSubjectEmitter {
     pub subject: NatsPublishSubjectName,
 }
 
+/// A Core NATS write hands records to its client before one connection flushes them. A replaced
+/// connection or an expired write deadline leaves the outcome of those records unknown, since the
+/// server sends no acknowledgement for any of them.
+const NATS_SUBJECT_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::CoreNatsWriteRecords,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Any,
+    });
+
 impl EmitterDeclaration for NatsSubjectEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -704,6 +714,7 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsSubjectPublishingMode::KINDS,
+        lost_in_flight: NATS_SUBJECT_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsPublishSubjectName::DECLARATION),
@@ -743,6 +754,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsStreamPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),

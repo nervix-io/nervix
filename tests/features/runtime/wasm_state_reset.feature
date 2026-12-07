@@ -72,6 +72,64 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
+  # A reset prepares one branch's fresh guest on the data side of the processor's unit, so the
+  # unit keeps taking the input of its other branches while the preparation is under way. The unit
+  # takes no branch-lifecycle snapshot of its own while a reset prepares, so the preparation stays
+  # held for longer than the 100ms snapshot interval before the sibling's input arrives.
+  Scenario Outline: A branch reset that is still preparing keeps its sibling branch running
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    When the next reset preparation of WASM processor "counting_guest" is held
+    And these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      """
+    Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
+    When physical time passes for "1s"
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    When the held reset preparation of WASM processor "counting_guest" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      state reset: READY, branch, generation 2
+      state reset reason: TRANSACTION
+      state reset readiness: READY
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   @wasm_reset_authority_recovery @deloxide_stress
   Scenario Outline: A branch reset survives authority refusals in both application attempts
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"

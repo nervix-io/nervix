@@ -27,7 +27,9 @@ use nervix_recovery::NoReceiver;
 
 use super::{
     AckCompletion, AckOutcome, AckProgress, IngestorQuiesceControl,
-    endpoint_acknowledgement::{EndpointAdmissionRefusal, EndpointRequestOutcome},
+    endpoint_acknowledgement::{
+        EndpointAdmissionRefusal, EndpointInputRefusal, EndpointRequestOutcome,
+    },
 };
 use crate::metrics::{EndpointPauseRefusal, IngestorEndpointMetrics};
 
@@ -172,9 +174,14 @@ impl EndpointFramePause {
 }
 pub(super) enum EndpointPauseOutcome {
     Finished(EndpointRequestOutcome),
+    /// The request's messages were dispatched, and its answer waits for their acknowledgement.
     Acknowledging {
         completion: AckCompletion,
         intake_ending: watch::Receiver<bool>,
+        /// The refusal of the rest of the request's input, such as a body its codec refused after
+        /// the messages before the failure, which answers the request once those messages were
+        /// acknowledged.
+        refused: Option<EndpointInputRefusal>,
     },
 }
 
@@ -281,9 +288,10 @@ impl EndpointPauseWait<'_> {
                 Ok(EndpointPauseOutcome::Acknowledging {
                     completion,
                     mut intake_ending,
+                    refused,
                 }) => Some(nervix_primitives::select! {
                     biased;
-                    outcome = await_acknowledgement(completion) => outcome,
+                    outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
                     _ = intake_ending.wait_for(|ending| *ending) => EndpointRequestOutcome::Interrupted,
                 }),
                 Err(_) => None,

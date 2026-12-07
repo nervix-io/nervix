@@ -32,3 +32,41 @@ pub use ingestor::{
     NatsPullRefusal, NatsStreamIngestor, NatsStreamIngestorError, NatsStreamIngestorMessage,
     NatsStreamIngestorPlan, NatsStreamIngestorPosition,
 };
+use nervix_models::{NatsConsumerName, NatsStreamName};
+
+const STREAM_LABEL: &str = NatsStreamName::DECLARATION.label;
+const CONSUMER_LABEL: &str = NatsConsumerName::DECLARATION.label;
+
+pub(super) const STREAM_ENTITY: &str =
+    lookup_label(&lookup_label_bytes::<{ STREAM_LABEL.len() }>(STREAM_LABEL));
+pub(super) const CONSUMER_ENTITY: &str = lookup_label(&lookup_label_bytes::<
+    { CONSUMER_LABEL.len() },
+>(CONSUMER_LABEL));
+
+/// The vocabulary's external-name labels use snake case. Lookups display the connector in upper
+/// case followed by the name of the external entity, with spaces between words.
+const fn lookup_label_bytes<const N: usize>(label: &str) -> [u8; N] {
+    let source = label.as_bytes();
+    let mut display = [b' '; N];
+    let mut connector = true;
+    let mut index = 0;
+    while index < N {
+        let byte = source[index];
+        if byte == b'_' {
+            connector = false;
+        } else if connector {
+            display[index] = byte.to_ascii_uppercase();
+        } else {
+            display[index] = byte;
+        }
+        index += 1;
+    }
+    display
+}
+
+const fn lookup_label(bytes: &[u8]) -> &str {
+    match str::from_utf8(bytes) {
+        Ok(label) => label,
+        Err(_) => panic!("changing ASCII case and separators preserves the declared label's UTF-8"),
+    }
+}

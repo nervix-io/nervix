@@ -135,7 +135,7 @@ Feature: Emitter publishing modes
       CREATE NATS SUBJECT EMITTER nats_no_ack FROM outgoing
         TO nats_main SUBJECT 'nats_no_ack'
           MODE NO ACK RETRY POLICY BACKOFF 110ms MAX 11s
-          ENCODE USING event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE NATS STREAM EMITTER nats_jetstream FROM outgoing
         TO nats_main STREAM 'nats_jetstream' SUBJECT 'nats_jetstream'

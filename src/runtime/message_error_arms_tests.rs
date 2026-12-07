@@ -335,8 +335,8 @@ impl Route {
             .await;
         for owner in self.owners {
             owner
-                .stop(crate::runtime::TaskStopWait::Teardown {
-                    grace: Duration::from_secs(1),
+                .stop(crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_secs(1),
                 })
                 .await
                 .assured("the relay owner ends with the fixture");

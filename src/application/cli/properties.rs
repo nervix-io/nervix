@@ -607,6 +607,7 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 relay_memory_recheck: Some(self.cluster_duration()),
                 checkpoint_announcement_retry: Some(self.cluster_duration()),
                 replica_confirmation_recheck: Some(self.cluster_duration()),
+                stop_report_after: Some(self.cluster_duration()),
                 catch_up_concurrency: Some(count),
                 catch_up_pages: Some(count),
                 retained_removals: Some(count),
@@ -727,7 +728,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             operational: self.entropy.node_operational_capabilities(),
             listeners: self.listeners(),
             parameter_seeds: nervix_models::ClusterParameterSeedValues {
-                payload_unfold_limit: Some(count),
                 remote_ack_alive_interval: Some(ack_unit),
                 remote_ack_sweep_interval: Some(ack_unit),
                 remote_relay_total_timeout: Some(ack_unit * 50),

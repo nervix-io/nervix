@@ -433,8 +433,13 @@ impl<'a> LicensingClient<'a> {
                         _ = sleep(jitter) => {},
                         _ = self.service.inner.licensing_requests.refresh_requested(), if matches!(&operation, Operation::Refresh { .. }) => {},
                     }
-                    backoff = backoff
-                        .checked_mul(2)
+                    let doubled = nervix_primitives::expect_lint!(
+                        nervix::hidden_tunable,
+                        "the licensing request backoff keeps doubling until its repair task \
+                         decides how it grows https://app.clickup.com/t/86bd8j4cq",
+                        backoff.checked_mul(2)
+                    );
+                    backoff = doubled
                         .assured("doubling a validated u32-seconds backoff fits Duration")
                         .min(self.backoff_max);
                 }
