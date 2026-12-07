@@ -49,6 +49,14 @@ pub enum StoreScalar {
 
 impl StoreScalar {
     /// How many scalar types a store declares an encoding for.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "StoreScalar has exactly fifteen variants, which ALL lists once each at this \
+                      length"
+        )
+    )]
     pub const COUNT: usize = 15;
 
     /// Every scalar type, in the order a declaration lists them.
