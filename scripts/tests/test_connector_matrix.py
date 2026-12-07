@@ -54,7 +54,7 @@ def declarations():
             "instancing": "INSTANCES <count> | INSTANCES PER PARTITION",
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
-            "envelope": [], "properties": [], "value_contract": None,
+            "envelope": [], "properties": [], "value_contract": None, "store_encodings": None,
             "answers": {"class": "classified",
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
@@ -263,6 +263,21 @@ class ConnectorMatrixTests(unittest.TestCase):
         surface["clients"][0]["keys"][0]["readers"] = "everyone"
         with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` declares unknown readers 'everyone'"):
             matrix.render_matrix(surface, reasons())
+
+    def test_a_row_store_states_what_it_holds_at_the_top_level_and_in_a_list(self):
+        surface = declarations()
+        text = matrix.render_matrix(surface, reasons())
+        self.assertNotIn("VALUES held", text)
+        surface["emit"][0]["store_encodings"] = {
+            "top_level": ["`F64`: double; finite values; NaN and infinities are refused"],
+            "list": "recursive JSON text",
+            "elements": ["`DURATION`: refused when the statement is created: no JSON value holds it"],
+        }
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| VALUES held at the top level | `F64`: double; finite values; NaN and "
+                      "infinities are refused |", text)
+        self.assertIn("| VALUES held in a list (recursive JSON text) | `DURATION`: refused when "
+                      "the statement is created: no JSON value holds it |", text)
 
     def test_declared_frame_limits_replace_the_absent_protocol_maximum(self):
         surface = declarations()
