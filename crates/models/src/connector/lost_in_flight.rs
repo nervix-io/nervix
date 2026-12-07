@@ -99,6 +99,8 @@ pub enum TransferUnit {
     /// The records one Core NATS write handed to its client before the connection was replaced
     /// ahead of its flush, or before the write ran out of its configured deadline.
     CoreNatsWriteRecords,
+    /// The rows of one ClickHouse insert whose upload began before its connection or reply was lost.
+    ClickHouseInsertRows,
 }
 
 impl TransferUnit {
@@ -112,6 +114,10 @@ impl TransferUnit {
             Self::CoreNatsWriteRecords => {
                 "the records one Core NATS write handed to its client before its connection \
                  changed or its timeout_ms expired, with no completed flush"
+            }
+            Self::ClickHouseInsertRows => {
+                "the rows of one insert whose upload began before its connection broke or its \
+                 timeout_ms expired without an answer"
             }
         }
     }

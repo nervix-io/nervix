@@ -191,8 +191,9 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
 
     let parsed = parse_create_emitter(
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'to' = to, 'end' = input.end, 'from' = `from` } BATCH MAX \
-         MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'to' = to, 'end' = input.end, \
+         'from' = `from` } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR \
+         LOG;",
     )
     .expect("values named like keywords stay in their entries");
     let EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
@@ -786,7 +787,8 @@ fn rejects_missing_incomplete_or_foreign_publishing_modes() {
              ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         ),
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = input.id } FLUSH \
+         IMMEDIATE ON GENERAL ERROR LOG;"
             .to_string(),
     ] {
         assert!(
@@ -996,7 +998,8 @@ fn sqs_quoted_fifo_queue_completes_its_group_and_policy() {
 #[test]
 fn direct_emitter_completion_only_offers_where_construction() {
     let input = "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK \
-                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ";
+                 RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = \
+                 input.id } ";
     let suggestions = suggest_create_emitter(input, input.len());
 
     assert!(suggestions.contains(&"WHERE".to_string()));
@@ -1251,7 +1254,7 @@ fn parses_create_emitter_clickhouse() {
         CREATE CLICKHOUSE TABLE EMITTER to_ch
             FROM notifications
             TO clickhouse_client TABLE 'sales.Orders'
-            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
                 "clickhouse_user_id" = input.user_id,
                 "clickhouse_now" = NOW(),
                 "clickhouse_action" = LOWER(input.action)
@@ -1312,7 +1315,7 @@ fn rejects_clickhouse_emitter_without_flush_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
     );
 
@@ -1329,7 +1332,7 @@ fn clickhouse_values_keep_an_array_value_whole() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         "#,
     );
@@ -1363,7 +1366,7 @@ fn rejects_clickhouse_values_with_an_unclosed_array() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         "#,
     );
@@ -1654,7 +1657,7 @@ fn rejects_non_iceberg_emitter_with_commit_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB COMMIT EACH 1m MAX SIZE 512MiB ON GENERAL ERROR LOG;
         "#,
     );
