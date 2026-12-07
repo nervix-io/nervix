@@ -347,16 +347,19 @@ fn processor_node_spec(
     parametrized_by: &nervix_models::NodeParametrization,
     branches: &HashMap<ParametrizerName, CreateParametrizer>,
 ) -> ParametrizedProcessorNodeSpec {
-    let branch_policy = parametrized_by.parametrizer().map(|parametrizer| {
-        let branch = branches.get(parametrizer).verified(
-            "the registry resolved every branch reference before the schedule reached planning",
-        );
-        BranchPolicy {
-            parametrizer: parametrizer.clone(),
-            ttl: branch.ttl.clone(),
-            max_branches: branch.max_branches,
+    let branch_policy = match parametrized_by.parametrizer() {
+        None => None,
+        Some(parametrizer) => {
+            let branch = branches.get(parametrizer).verified(
+                "the registry resolved every branch reference before the schedule reached planning",
+            );
+            Some(BranchPolicy {
+                parametrizer: parametrizer.clone(),
+                ttl: branch.ttl.clone(),
+                max_branches: branch.max_branches,
+            })
         }
-    });
+    };
     ParametrizedProcessorNodeSpec {
         spec,
         branch_policy,
