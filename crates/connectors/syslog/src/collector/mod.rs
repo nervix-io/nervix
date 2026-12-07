@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The Syslog sender a client's transport configures, DNS-backed UDP, TCP and TLS
 //!   connections opened within the client's `connect_timeout_ms`, frame writes bounded by its
-//!   `timeout_ms`, RFC 6587 stream framing, and the payload limits each transport enforces.
+//!   `timeout_ms`, RFC 6587 stream framing, the payload limits each transport enforces, and which
+//!   frames of a write a broken TCP or TLS connection leaves lost in flight.
 //! - **Depends on.** The connector contract, this crate's shared client configuration,
 //!   the node resolver, `error-stack`, Tokio, `rustls` and `tokio-rustls`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
@@ -21,17 +22,27 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        tls_policy,
+        reason = "the Syslog collector emitter dials through its node's resolver under the node's \
+                  outward TLS policy"
+    )
+)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
+use bytes::Buf as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
     EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome, RecordEmitter,
+    EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -52,10 +63,11 @@ use crate::config::{SyslogConfigError, tls_client_config};
 const SYSLOG: &str = "syslog";
 
 /// What one Syslog emitter sends through: the entries its client declares its transport with.
+///
+/// The node resolver every connection resolves the collector's host through, and the outward TLS
+/// policy a TLS transport's handshakes take, reach the emitter through its host handle.
 pub struct SyslogCollectorEmitterConfig {
-    pub tls_policy: nervix_connector::OutwardTlsPolicy,
     pub config: Vec<ClientConfigEntry>,
-    pub dns: DnsResolver,
 }
 
 pub struct SyslogCollectorEmitter {
@@ -77,6 +89,61 @@ enum SyslogSender {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
+/// Why one frame write failed, and what the failure leaves in doubt.
+#[derive(Debug)]
+struct FrameWriteFailure {
+    error: Report<EmitterWriteError>,
+    transfer: FrameTransfer,
+}
+
+/// How a failed frame relates to the frames written before it in the same write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameTransfer {
+    /// The frame went to no connection, or as a UDP datagram of its own: its failure breaks no
+    /// transfer of earlier frames, and none of it was sent.
+    Separate,
+    /// The frame was written on a TCP or TLS connection that broke. Every frame the write put on
+    /// that connection before it may or may not have reached the server, and so may this one once
+    /// the socket accepted any byte of it.
+    Stream { partly_written: bool },
+}
+
+/// One frame a stream connection carries: the RFC 6587 framing the client's `framing` wraps the
+/// payload in, around the payload, exactly as the server reads it back.
+struct StreamFrame<'a> {
+    /// The octet count and space that lead an octet-counted frame, empty otherwise.
+    prefix: String,
+    payload: &'a [u8],
+    /// The newline that ends a non-transparently framed frame, empty otherwise.
+    trailer: &'static [u8],
+}
+
+impl<'a> StreamFrame<'a> {
+    fn new(framing: SyslogFraming, payload: &'a [u8]) -> Self {
+        match framing {
+            SyslogFraming::OctetCounting => Self {
+                prefix: format!("{} ", payload.len()),
+                payload,
+                trailer: b"",
+            },
+            SyslogFraming::NonTransparent => Self {
+                prefix: String::new(),
+                payload,
+                trailer: b"\n",
+            },
+        }
+    }
+
+    /// The frame's bytes in the order the connection carries them, which a write advances past
+    /// every byte the socket accepts.
+    fn bytes(&self) -> impl bytes::Buf + '_ {
+        self.prefix
+            .as_bytes()
+            .chain(self.payload)
+            .chain(self.trailer)
+    }
+}
+
 #[derive(Debug, Error)]
 enum SyslogPayloadError {
     #[error("encoded Syslog UDP payload is {size} bytes; maximum is {maximum}")]
@@ -91,11 +158,35 @@ enum SyslogPayloadError {
     NonTransparentLf,
 }
 
+impl SyslogPayloadError {
+    /// The rejection of `record`, whose payload `error` refuses before it is written: a frame
+    /// larger than its transport carries is over the destination's limit, and an LF that
+    /// non-transparent framing would read as the frame's end is a value the frame cannot hold.
+    fn rejected(
+        error: &Report<Self>,
+        record: &EmitterRecord,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = format!("{error:#}");
+        match error.current_context() {
+            Self::OversizedUdp { .. } | Self::OversizedOctetCount { .. } => {
+                record.over_destination_limit(message, None)
+            }
+            Self::NonTransparentLf => record.unrepresentable(message),
+        }
+    }
+}
+
 impl SyslogCollectorEmitter {
     async fn prepare(
         config: SyslogCollectorEmitterConfig,
-        _host: EmitterHost,
+        host: EmitterHost,
     ) -> EmitterStartResult<Self> {
+        // A node without its resolver cannot open the emitter at all, so that is reported before
+        // anything its configuration says.
+        let dns = host
+            .dns()
+            .change_context(EmitterOpenError::Initialize { connector: SYSLOG })?;
+        let tls_policy = host.tls_policy();
         let client = Self::client_config(&config.config)?;
         let connect_timeout = Self::connect_timeout(&config.config)?;
         let write_timeout = Self::write_timeout(&config.config)?;
@@ -117,8 +208,7 @@ impl SyslogCollectorEmitter {
             };
             Some((
                 TlsConnector::from(
-                    tls_client_config(&config.config, &config.tls_policy)
-                        .map_err(Self::config_error)?,
+                    tls_client_config(&config.config, &tls_policy).map_err(Self::config_error)?,
                 ),
                 name,
             ))
@@ -128,25 +218,11 @@ impl SyslogCollectorEmitter {
         Ok(Self {
             sender: None,
             client,
-            dns: config.dns,
+            dns,
             connect_timeout,
             tls,
             write_timeout,
         })
-    }
-
-    /// Checks that `config` declares a usable Syslog transport and deadlines, loading its TLS
-    /// material when the transport is TLS, so an unusable configuration fails the emitter's start
-    /// instead of every connection attempt.
-    pub fn check_client_config(config: &[ClientConfigEntry]) -> EmitterStartResult<()> {
-        let client = Self::client_config(config)?;
-        Self::connect_timeout(config)?;
-        Self::write_timeout(config)?;
-        if client.transport == SyslogCollectorTransport::Tls {
-            tls_client_config(config, &nervix_connector::OutwardTlsPolicy::default())
-                .map_err(Self::config_error)?;
-        }
-        Ok(())
     }
 
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
@@ -355,25 +431,80 @@ impl SyslogCollectorEmitter {
     /// Writes one frame, and fails the write once it has taken longer than the client's
     /// `timeout_ms`: a server that stops reading fills the connection's buffers and holds the
     /// write. The retained emitter replaces a failed connection before retrying, so the frame a timed-out
-    /// write left partly written is never continued.
-    async fn publish_payload(&mut self, payload: &[u8]) -> EmitterWriteResult<()> {
+    /// write left partly written is never continued. A failure on a TCP or TLS connection says
+    /// whether the socket had accepted any byte of the frame.
+    async fn publish_payload(&mut self, payload: &[u8]) -> Result<(), FrameWriteFailure> {
         let Some(mut sender) = self.sender.take() else {
-            return Err(Report::new(EmitterWriteError::NotInitialized {
-                connector: SYSLOG,
-            }));
+            return Err(FrameWriteFailure {
+                error: Report::new(EmitterWriteError::NotInitialized { connector: SYSLOG }),
+                transfer: FrameTransfer::Separate,
+            });
         };
-        let write = Self::write_frame(&mut sender, payload);
-        let written = match self.write_timeout {
-            None => write.await,
-            Some(deadline) => match timeout(deadline.bound(), write).await {
-                Ok(written) => written,
-                Err(_) => Err(Self::write_elapsed(deadline)),
-            },
+        let written = match &mut sender {
+            SyslogSender::Udp(socket) => {
+                let written = self.bounded(Self::send_datagram(socket, payload)).await;
+                match written {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(FrameWriteFailure {
+                        error,
+                        transfer: FrameTransfer::Separate,
+                    }),
+                }
+            }
+            SyslogSender::Tcp { stream, framing } => {
+                self.write_stream(stream, StreamFrame::new(*framing, payload))
+                    .await
+            }
+            SyslogSender::Tls(stream) => {
+                self.write_stream(
+                    stream.as_mut(),
+                    StreamFrame::new(SyslogFraming::OctetCounting, payload),
+                )
+                .await
+            }
         };
         if written.is_ok() {
             self.sender = Some(sender);
         }
         written
+    }
+
+    /// Writes and flushes `frame` on a stream connection within the client's `timeout_ms`. The
+    /// frame's unwritten bytes live outside the write, so a write the deadline cuts short still
+    /// tells whether the socket accepted any of them.
+    async fn write_stream(
+        &self,
+        stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+        frame: StreamFrame<'_>,
+    ) -> Result<(), FrameWriteFailure> {
+        let mut unwritten = frame.bytes();
+        let length = unwritten.remaining();
+        let written = self
+            .bounded(write_stream_frame(stream, &mut unwritten))
+            .await;
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) => Err(FrameWriteFailure {
+                error,
+                transfer: FrameTransfer::Stream {
+                    partly_written: unwritten.remaining() < length,
+                },
+            }),
+        }
+    }
+
+    /// `write`, failed once it has taken longer than the client's `timeout_ms` where it sets one.
+    async fn bounded(
+        &self,
+        write: impl std::future::Future<Output = EmitterWriteResult<()>>,
+    ) -> EmitterWriteResult<()> {
+        let Some(deadline) = self.write_timeout else {
+            return write.await;
+        };
+        match timeout(deadline.bound(), write).await {
+            Ok(written) => written,
+            Err(_) => Err(Self::write_elapsed(deadline)),
+        }
     }
 
     /// The failure of a frame write that ran out of the client's `timeout_ms`, with the elapsed
@@ -386,23 +517,13 @@ impl SyslogCollectorEmitter {
             .attach_printable(message)
     }
 
-    async fn write_frame(sender: &mut SyslogSender, payload: &[u8]) -> EmitterWriteResult<()> {
-        match sender {
-            SyslogSender::Udp(socket) => {
-                let written = socket.send(payload).await.map_err(Self::publish_error)?;
-                if written != payload.len() {
-                    return Err(Self::publish_error(format!(
-                        "Syslog UDP socket accepted {written} of {} bytes",
-                        payload.len()
-                    )));
-                }
-            }
-            SyslogSender::Tcp { stream, framing } => {
-                write_stream_frame(stream, *framing, payload).await?;
-            }
-            SyslogSender::Tls(stream) => {
-                write_stream_frame(stream.as_mut(), SyslogFraming::OctetCounting, payload).await?;
-            }
+    async fn send_datagram(socket: &UdpSocket, payload: &[u8]) -> EmitterWriteResult<()> {
+        let written = socket.send(payload).await.map_err(Self::publish_error)?;
+        if written != payload.len() {
+            return Err(Self::publish_error(format!(
+                "Syslog UDP socket accepted {written} of {} bytes",
+                payload.len()
+            )));
         }
         Ok(())
     }
@@ -487,20 +608,34 @@ impl EmitterLifecycle for SyslogCollectorEmitter {
 impl RecordEmitter for SyslogCollectorEmitter {
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId> {
         let mut outcome = PerRecordOutcome::with_capacity(records.len());
-        // A socket that accepted a frame has not delivered it, so a write failure leaves every
-        // record of this write for retry, including records whose frames were already accepted
-        // and may therefore be delivered twice.
+        // A socket that accepted a frame has not delivered it, so a record is delivered only once
+        // every frame of this write was written. A failed UDP datagram leaves every record of this
+        // write for retry, records whose datagrams were already sent included. A broken TCP or TLS
+        // connection leaves the frames this write put on it, and the one it broke in once the
+        // socket accepted any byte of it, lost in flight: the server may or may not have read them,
+        // so the host settles them by the emitter's `ON LOST IN FLIGHT`. Records after the broken
+        // frame were never written and stay for retry.
         let mut staged_deliveries = Vec::with_capacity(records.len());
         for record in records {
             nervix_primitives::task::consume_budget().await;
+            // The emitter refused the payload itself; a syslog collector answers no record, so no
+            // record carries a code.
             if let Err(reason) = self.validate_payload(&record.payload) {
-                outcome.reject(record.rejected(reason.to_string()));
+                outcome.reject(SyslogPayloadError::rejected(&reason, &record));
                 continue;
             }
             match self.publish_payload(&record.payload).await {
                 Ok(()) => staged_deliveries.push(record.id),
-                Err(error) => {
-                    outcome.fail(error);
+                Err(FrameWriteFailure { error, transfer }) => {
+                    match transfer {
+                        FrameTransfer::Separate => outcome.fail(error),
+                        FrameTransfer::Stream { partly_written } => {
+                            if partly_written {
+                                staged_deliveries.push(record.id);
+                            }
+                            outcome.fail_in_flight(error, staged_deliveries);
+                        }
+                    }
                     return outcome;
                 }
             }
@@ -519,34 +654,17 @@ impl RecordEmitter for SyslogCollectorEmitter {
                   callbacks remain analyzed"
     )
 )]
+/// Writes every byte of a frame `unwritten` holds and flushes the stream. Each byte the socket
+/// accepts leaves `unwritten` as it is written, a write cut short included, so its caller reads
+/// how far the frame got.
 async fn write_stream_frame(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
-    framing: SyslogFraming,
-    payload: &[u8],
+    unwritten: &mut impl bytes::Buf,
 ) -> EmitterWriteResult<()> {
-    match framing {
-        SyslogFraming::OctetCounting => {
-            let prefix = format!("{} ", payload.len());
-            stream
-                .write_all(prefix.as_bytes())
-                .await
-                .map_err(SyslogCollectorEmitter::publish_error)?;
-            stream
-                .write_all(payload)
-                .await
-                .map_err(SyslogCollectorEmitter::publish_error)?;
-        }
-        SyslogFraming::NonTransparent => {
-            stream
-                .write_all(payload)
-                .await
-                .map_err(SyslogCollectorEmitter::publish_error)?;
-            stream
-                .write_all(b"\n")
-                .await
-                .map_err(SyslogCollectorEmitter::publish_error)?;
-        }
-    }
+    stream
+        .write_all_buf(unwritten)
+        .await
+        .map_err(SyslogCollectorEmitter::publish_error)?;
     stream
         .flush()
         .await
@@ -781,7 +899,8 @@ mod tests {
         else {
             panic!("the TCP configuration must open a TCP stream");
         };
-        write_stream_frame(&mut sender, SyslogFraming::OctetCounting, b"hello")
+        let frame = StreamFrame::new(SyslogFraming::OctetCounting, b"hello");
+        write_stream_frame(&mut sender, &mut frame.bytes())
             .await
             .assured("the connected Syslog stream accepts the frame");
         let (mut received, _) = listener
@@ -858,6 +977,74 @@ mod tests {
             .await
             .assured("the hosts-file address was dialled");
         assert_eq!(fixture.authority.questions_for("listed.nervix.test"), 0);
+    }
+
+    /// A node without its resolver cannot open the emitter, and says so before anything the
+    /// emitter's configuration says: these entries declare no transport at all.
+    #[nervix_primitives::test]
+    async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+        let opened = <SyslogCollectorEmitter as nervix_connector::EmitterConnector>::open(
+            SyslogCollectorEmitterConfig { config: Vec::new() },
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("an emitter that dials by name needs its node's resolver"),
+            Err(error) => error,
+        };
+
+        // The failure is the node's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize { connector: SYSLOG }
+        );
+        assert_eq!(
+            error.downcast_ref::<nervix_connector::HostServiceError>(),
+            Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_dials_through_the_resolver_of_the_handle_it_is_opened_with() {
+        // Only the fixture's resolver knows this name, so a connection proves whose resolver the
+        // emitter kept.
+        let fixture = DnsFixture::start("127.0.7.2 handle.nervix.test\n").await;
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.7.2:0")
+            .await
+            .assured("a loopback TCP port is available");
+        let port = listener
+            .local_addr()
+            .assured("the listener is bound")
+            .port();
+        let config = vec![
+            ClientConfigEntry {
+                key: "protocol".to_string(),
+                value: "tcp".to_string(),
+            },
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: format!("handle.nervix.test:{port}"),
+            },
+        ];
+        let mut emitter = <SyslogCollectorEmitter as nervix_connector::EmitterConnector>::open(
+            SyslogCollectorEmitterConfig { config },
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(fixture.resolver.clone())
+                .host(),
+        )
+        .await
+        .assured("the node provides the resolver the emitter dials through");
+
+        emitter
+            .resume()
+            .await
+            .assured("the name the handle's resolver lists has a listener");
+
+        listener
+            .accept()
+            .await
+            .assured("the address the handle's resolver listed was dialled");
+        assert!(!emitter.needs_resume());
     }
 
     #[nervix_primitives::test]
@@ -955,8 +1142,21 @@ mod tests {
         silent.abort();
     }
 
-    #[test]
-    fn an_invalid_deadline_fails_the_client_check() {
+    /// Opens a collector for `config` as its host does, on a node with a resolver.
+    async fn opened(config: Vec<ClientConfigEntry>) -> EmitterStartResult<SyslogCollectorEmitter> {
+        let fixture = DnsFixture::start("").await;
+        let host = nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.resolver.clone())
+            .host();
+        <SyslogCollectorEmitter as nervix_connector::EmitterConnector>::open(
+            SyslogCollectorEmitterConfig { config },
+            host,
+        )
+        .await
+    }
+
+    #[nervix_primitives::test]
+    async fn an_invalid_deadline_fails_the_open() {
         for key in ["connect_timeout_ms", "timeout_ms"] {
             for value in ["0", "1s", ""] {
                 let entries = [
@@ -973,9 +1173,10 @@ mod tests {
                         value: value.to_string(),
                     },
                 ];
-                let failure = SyslogCollectorEmitter::check_client_config(&entries)
+                let failure = opened(entries.to_vec())
+                    .await
                     .err()
-                    .assured("an invalid deadline fails the check");
+                    .assured("an invalid deadline fails the open");
                 assert!(
                     matches!(
                         failure.current_context(),
@@ -1002,19 +1203,23 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn a_tls_collector_check_loads_the_trust_root_it_names() {
+    /// Opening prepares the TLS material and dials nothing, so an unusable file is the open's
+    /// failure and a usable one leaves a collector that still has to resume.
+    #[nervix_primitives::test]
+    async fn opening_a_tls_collector_loads_the_trust_root_it_names() {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .assured("a self-signed identity for a fixed name can be generated");
         let root = TempDir::new().assured("a temporary directory opens");
         let authority = root.path().join("authority.pem");
         std::fs::write(&authority, identity.cert.pem()).assured("the authority is writable");
-        SyslogCollectorEmitter::check_client_config(&tls_collector(&authority.to_string_lossy()))
-            .assured("a readable trust root passes the check");
-        let failure =
-            SyslogCollectorEmitter::check_client_config(&tls_collector("/definitely/missing.pem"))
-                .err()
-                .assured("an unreadable trust root fails the check");
+        let mut collector = opened(tls_collector(&authority.to_string_lossy()))
+            .await
+            .assured("a readable trust root opens");
+        assert!(collector.needs_resume());
+        let failure = opened(tls_collector("/definitely/missing.pem"))
+            .await
+            .err()
+            .assured("an unreadable trust root fails the open");
         assert_eq!(
             failure.current_context(),
             &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
@@ -1060,13 +1265,23 @@ mod tests {
         .await;
         let started = Instant::now();
 
-        let failure = connector
+        let FrameWriteFailure {
+            error: failure,
+            transfer,
+        } = connector
             .publish_payload(&vec![b'x'; 4 * 1024 * 1024])
             .await
             .err()
             .assured("a server that reads nothing never takes the whole frame");
 
         assert_eq!(started.elapsed(), Duration::from_secs(2));
+        // The socket took what its buffers hold before the server stopped reading.
+        assert_eq!(
+            transfer,
+            FrameTransfer::Stream {
+                partly_written: true
+            }
+        );
         assert!(matches!(
             failure.current_context(),
             EmitterWriteError::Publish { connector: SYSLOG }
@@ -1086,6 +1301,166 @@ mod tests {
             leading,
             "writing a frame to the Syslog server did not finish within timeout_ms 2s"
         );
+    }
+
+    /// A server that stops reading in the middle of a write's second frame breaks the transfer:
+    /// the first frame and the part of the second the socket took are lost in flight, and the
+    /// third frame, never written, is left unanswered for retry.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_broken_stream_reports_the_frames_it_wrote_lost_in_flight() {
+        let server = nervix_primitives::net::TcpSocket::new_v4()
+            .assured("an IPv4 TCP socket can be created");
+        server
+            .set_recv_buffer_size(4_096)
+            .assured("a TCP socket takes a receive buffer size");
+        server
+            .bind("127.0.0.1:0".parse().assured("literal socket address"))
+            .assured("a loopback TCP port is available");
+        let server = server.listen(1).assured("a bound socket listens");
+        let address = server.local_addr().assured("the listener is bound");
+        let client = nervix_primitives::net::TcpSocket::new_v4()
+            .assured("an IPv4 TCP socket can be created");
+        client
+            .set_send_buffer_size(4_096)
+            .assured("a TCP socket takes a send buffer size");
+        let stream = client
+            .connect(address)
+            .await
+            .assured("the listener accepts connections");
+        // The server accepts the connection and never reads from it.
+        let (_unread, _) = server.accept().await.assured("the connection arrives");
+        let write_timeout = ConfiguredDeadline::timeout(&[ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "2000".to_string(),
+        }])
+        .assured("two seconds is a valid deadline")
+        .assured("the entry sets timeout_ms");
+        let mut connector = sender_fixture(
+            SyslogSender::Tcp {
+                stream,
+                framing: SyslogFraming::OctetCounting,
+            },
+            Some(write_timeout),
+        )
+        .await;
+        let record = |id, payload: Vec<u8>| {
+            EmitterRecord::new(
+                EmitterRecordId::new(id),
+                None,
+                payload,
+                Vec::new(),
+                nervix_models::Timestamp::from_unix_nanos(0),
+            )
+        };
+
+        let outcome = connector
+            .publish(vec![
+                record(0, b"<13>1 - - - - - - first".to_vec()),
+                record(1, vec![b'x'; 4 * 1024 * 1024]),
+                record(2, b"<13>1 - - - - - - last".to_vec()),
+            ])
+            .await
+            .into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        assert_eq!(
+            outcome.lost_in_flight,
+            vec![EmitterRecordId::new(0), EmitterRecordId::new(1)]
+        );
+        assert!(outcome.infrastructure_error.is_some());
+        assert!(
+            connector.needs_resume(),
+            "a broken connection is replaced before the next write"
+        );
+    }
+
+    /// A stream connection that broke reports whether the socket took any byte of the frame: none,
+    /// some, or every byte with the flush failing after them.
+    #[nervix_primitives::test]
+    async fn a_broken_stream_says_whether_the_frame_was_partly_written() {
+        for (accepted, flushes, partly_written) in
+            [(0, true, false), (3, true, true), (64, false, true)]
+        {
+            let connector = udp_connector().await;
+            let mut writer = BreakingWriter { accepted, flushes };
+            let failure = connector
+                .write_stream(
+                    &mut writer,
+                    StreamFrame::new(SyslogFraming::OctetCounting, b"hello"),
+                )
+                .await
+                .err()
+                .assured("a stream that breaks fails the frame");
+            assert_eq!(
+                failure.transfer,
+                FrameTransfer::Stream { partly_written },
+                "{accepted} bytes accepted, flush succeeds: {flushes}"
+            );
+        }
+    }
+
+    /// A collector with no open connection writes no byte, so its failure leaves nothing in doubt.
+    #[nervix_primitives::test]
+    async fn a_write_without_a_connection_leaves_nothing_lost_in_flight() {
+        let mut connector = udp_connector().await;
+        connector.sender = None;
+
+        let outcome = connector
+            .publish(vec![EmitterRecord::new(
+                EmitterRecordId::new(0),
+                None,
+                b"<13>1 - - - - - - unsent".to_vec(),
+                Vec::new(),
+                nervix_models::Timestamp::from_unix_nanos(0),
+            )])
+            .await
+            .into_parts();
+
+        assert!(outcome.lost_in_flight.is_empty());
+        assert!(outcome.infrastructure_error.is_some());
+    }
+
+    /// A stream that takes `accepted` bytes and then refuses every write, and whose flush fails
+    /// unless `flushes`.
+    struct BreakingWriter {
+        accepted: usize,
+        flushes: bool,
+    }
+
+    impl tokio::io::AsyncWrite for BreakingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.accepted == 0 {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+            let taken = buffer.len().min(self.accepted);
+            self.accepted = self
+                .accepted
+                .checked_sub(taken)
+                .assured("the writer takes no more than it has left to accept");
+            std::task::Poll::Ready(Ok(taken))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.flushes {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -1180,7 +1555,8 @@ mod tests {
             (SyslogFraming::NonTransparent, b"hello\n".as_slice()),
         ] {
             let (mut writer, mut reader) = tokio::io::duplex(64);
-            write_stream_frame(&mut writer, framing, b"hello")
+            let frame = StreamFrame::new(framing, b"hello");
+            write_stream_frame(&mut writer, &mut frame.bytes())
                 .await
                 .expect("Syslog stream frame must write");
             drop(writer);
@@ -1211,6 +1587,68 @@ mod tests {
         let (tcp, _listener) = tcp_connector(SyslogFraming::NonTransparent).await;
         assert!(tcp.validate_payload(b"line one\nline two").is_err());
         assert!(tcp.validate_payload(b"one line").is_ok());
+    }
+
+    /// A frame larger than its transport carries is over the destination's limit; an LF that
+    /// non-transparent framing would end the frame at is a value the frame cannot hold. Neither
+    /// reached a collector, so neither carries a code.
+    #[nervix_primitives::test]
+    async fn an_oversized_frame_is_over_the_destination_limit_and_an_lf_is_unrepresentable() {
+        let udp = udp_connector().await;
+        let datagram_payload = usize::try_from(SYSLOG_FRAME_LIMITS.datagram_payload())
+            .assured("a datagram payload fits a 64-bit usize");
+        let oversized = EmitterRecord::new(
+            EmitterRecordId::new(0),
+            None,
+            vec![
+                0_u8;
+                datagram_payload
+                    .checked_add(1)
+                    .assured("a datagram payload is far below usize::MAX")
+            ],
+            Vec::new(),
+            nervix_models::Timestamp::from_unix_nanos(0),
+        );
+        let refusal = udp
+            .validate_payload(&oversized.payload)
+            .err()
+            .assured("a payload above the datagram limit is refused");
+        let rejected = SyslogPayloadError::rejected(&refusal, &oversized);
+        assert_eq!(
+            rejected.error.class,
+            nervix_models::RejectedErrorClass::DestinationLimit
+        );
+        assert_eq!(
+            rejected.error.operation,
+            nervix_models::MessageErrorOperation::Publish
+        );
+        assert_eq!(rejected.error.external_code, None);
+        assert_eq!(
+            rejected.error.message,
+            format!(
+                "encoded Syslog UDP payload is {} bytes; maximum is {datagram_payload}",
+                oversized.payload.len()
+            )
+        );
+
+        let (tcp, _listener) = tcp_connector(SyslogFraming::NonTransparent).await;
+        let framed = EmitterRecord::new(
+            EmitterRecordId::new(1),
+            None,
+            b"line one\nline two".to_vec(),
+            Vec::new(),
+            nervix_models::Timestamp::from_unix_nanos(0),
+        );
+        let refusal = tcp
+            .validate_payload(&framed.payload)
+            .err()
+            .assured("an LF is refused under non-transparent framing");
+        let rejected = SyslogPayloadError::rejected(&refusal, &framed);
+        assert_eq!(
+            rejected.error.class,
+            nervix_models::RejectedErrorClass::Validation
+        );
+        assert_eq!(rejected.error.external_code, None);
     }
 
     #[nervix_primitives::test]

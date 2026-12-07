@@ -1,10 +1,11 @@
-//! The Kafka producer's retained-record count explored under Shuttle.
+//! The Kafka producer's retained-record count, and a finish's wait for it, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants the count is held to while the delivery reports of the records an emitter
 //!   handed over are served concurrently with further hand-overs and counts: every record counts
 //!   from before its hand-over until its report is served, and a publish that reads a record's
-//!   report never finds that record still counted.
+//!   report never finds that record still counted. And those of a finish's wait: it ends once the
+//!   last report was served and never before, also when an earlier finish stopped waiting.
 //! - **Depends on.** The producer context's retention and delivery opaque, a channel as the
 //!   driver's queue of records, a task as its polling thread, and the model harness's Shuttle
 //!   runner.
@@ -14,6 +15,12 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
+
+use std::{
+    future::{Future as _, poll_fn},
+    pin::pin,
+    task::Poll,
+};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
@@ -118,4 +125,75 @@ fn a_publish_that_reads_a_report_finds_its_record_no_longer_retained() {
 #[test]
 fn shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained() {
     check_interleavings(a_publish_that_reads_a_report_finds_its_record_no_longer_retained);
+}
+
+/// Hands [`RECORDS`] records to a task that serves their reports, counting each in `served`.
+fn hand_over_every_record(
+    context: &KafkaProducerContext,
+    served: &Arc<AtomicU64>,
+) -> nervix_primitives::task::JoinHandle<()> {
+    let (driver, taken) = mpsc::unbounded_channel();
+    for _ in 0..RECORDS {
+        if driver.send(context.retain(None)).is_err() {
+            panic!("the records are handed over before the polling task starts");
+        }
+    }
+    nervix_primitives::task::spawn(serve_reports(taken, Arc::clone(served)))
+}
+
+fn a_finish_waits_for_the_last_report_and_no_longer() {
+    shuttle::future::block_on(async {
+        let context = KafkaProducerContext::new();
+        let served = Arc::new(AtomicU64::new(0));
+        let polling = hand_over_every_record(&context, &served);
+
+        // The wait starts before, while or after the polling task serves the reports. A report
+        // whose wake it missed would leave it waiting for ever.
+        context.drained().await;
+
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            RECORDS,
+            "the wait ended while a record's report was not yet being served"
+        );
+        assert_eq!(
+            context.retained_records(),
+            0,
+            "the wait ended while the producer retained a record"
+        );
+        polling.await.assured(CHECK_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_finish_waits_for_the_last_report_and_no_longer() {
+    check_interleavings(a_finish_waits_for_the_last_report_and_no_longer);
+}
+
+fn a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report() {
+    shuttle::future::block_on(async {
+        let context = KafkaProducerContext::new();
+        let served = Arc::new(AtomicU64::new(0));
+        let polling = hand_over_every_record(&context, &served);
+
+        {
+            let mut abandoned = pin!(context.drained());
+            poll_fn(|task| {
+                // Whether the records are served by now is the schedule's choice.
+                let _ended = abandoned.as_mut().poll(task).is_ready();
+                Poll::Ready(())
+            })
+            .await;
+        }
+        context.drained().await;
+
+        assert_eq!(served.load(Ordering::SeqCst), RECORDS);
+        assert_eq!(context.retained_records(), 0);
+        polling.await.assured(CHECK_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report() {
+    check_interleavings(a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report);
 }

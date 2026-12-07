@@ -21,7 +21,7 @@ Feature: SQS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_sqs_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_sqs_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -35,10 +35,9 @@ Feature: SQS ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_sqs_notifications
+        PARAMETRIZED BY by_sqs_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -85,7 +84,7 @@ Feature: SQS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_sqs_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_sqs_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -98,10 +97,9 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_sqs_notifications
+        PARAMETRIZED BY by_sqs_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -146,7 +144,7 @@ Feature: SQS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_forwarded_endpoint}}',
         'region' = 'us-east-1',
@@ -159,16 +157,15 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
-      transient error: failed to resolve SQS queue 'outage_{{test_id}}'
+      transient error: could not verify SQS queue 'outage_{{test_id}}'
       """
     When the TCP forwarder at "127.0.5.1" restarts
     And SQS message is published to queue "outage_{{test_id}}"
@@ -189,7 +186,8 @@ Feature: SQS ingestion
       | 1            |
       | 3            |
 
-  Scenario Outline: An SQS ingestor created for a queue that does not exist reports the queue by name
+  @sqs_missing_queue
+  Scenario Outline: An SQS ingestor created for a queue that does not exist shows the queue as misconfigured by name and consumes once the operator creates it
     Given SQS is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -201,7 +199,7 @@ Feature: SQS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
         'region' = 'us-east-1',
@@ -214,15 +212,167 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
-      transient error: SQS queue 'missing_{{test_id}}' does not exist
+      misconfigured: SQS queue 'missing_{{test_id}}' does not exist
+      """
+    When the operator creates SQS queue "missing_{{test_id}}"
+    And SQS message is published to queue "missing_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The service refuses either the queue lookup or the receive. After it accepts requests again,
+  # the ingestor clears the diagnostic and consumes the message.
+  @sqs_access_denied
+  Scenario Outline: An SQS ingestor reports a queue or credential refusal as misconfigured and consumes after recovery
+    Given SQS is running
+    And SQS is reached through an answer script
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "denied_{{test_id}}" exists
+    When the SQS answer script refuses every "<action>" request with status <status>, JSON error "<error_type>" and query code "<query_code>"
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_scripted_endpoint}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key',
+        'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE INGESTOR sqs_in
+        FROM sqs_main QUEUE 'denied_{{test_id}}' INSTANCES 1
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: <refusal>
+      """
+    When the SQS answer script passes every request
+    And SQS message is published to queue "denied_{{test_id}}"
+      """
+      {"user_id":7}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":7
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples: Queue policy refusal
+      | cluster_size | action         | status | error_type                                     | query_code   | refusal                                                                                                               |
+      | 1            | GetQueueUrl    | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 3            | GetQueueUrl    | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 1            | ReceiveMessage | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+      | 3            | ReceiveMessage | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+
+    @sqs_setup_refusal
+    Examples: Encryption key and credentials
+      | cluster_size | action         | status | error_type                        | query_code                | refusal                                                                                                                       |
+      | 1            | ReceiveMessage | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS ReceiveMessage failed: the queue service answered KMS.AccessDeniedException                                               |
+      | 3            | ReceiveMessage | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS ReceiveMessage failed: the queue service answered KMS.AccessDeniedException                                               |
+      | 1            | ReceiveMessage | 403    | InvalidClientTokenId              |                           | SQS ReceiveMessage failed: the queue service answered InvalidClientTokenId                                                    |
+      | 1            | GetQueueUrl    | 403    | InvalidClientTokenId              |                           | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered InvalidClientTokenId |
+      | 3            | ReceiveMessage | 403    | InvalidClientTokenId              |                           | SQS ReceiveMessage failed: the queue service answered InvalidClientTokenId                                                    |
+      | 3            | GetQueueUrl    | 403    | InvalidClientTokenId              |                           | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered InvalidClientTokenId |
+
+  # A receive the service answers with a missing queue makes the ingestor look its queue up again,
+  # which names the queue it cannot find until the operator creates it again.
+  @sqs_missing_queue
+  Scenario Outline: An SQS ingestor whose queue is deleted shows the queue as misconfigured by name and consumes once the operator creates it again
+    Given SQS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "deleted_{{test_id}}" exists
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_endpoint}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key',
+        'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE INGESTOR sqs_in
+        FROM sqs_main QUEUE 'deleted_{{test_id}}' INSTANCES 1
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And SQS message is published to queue "deleted_{{test_id}}"
+      """
+      {"user_id":1}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":1
+      """
+    When SQS queue "deleted_{{test_id}}" is deleted
+    Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: SQS queue 'deleted_{{test_id}}' does not exist
+      """
+    When the operator creates SQS queue "deleted_{{test_id}}"
+    And SQS message is published to queue "deleted_{{test_id}}"
+      """
+      {"user_id":2}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":2
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
       """
 
     Examples:
@@ -250,7 +400,7 @@ Feature: SQS ingestion
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
       CREATE WIRE JSON CODEC held_event_codec_v2 FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
       CREATE SCHEMA held_metadata (marker STRING, receive_count U32 OPTIONAL, sent_at DATETIME OPTIONAL);
-      CREATE RELAY held_events SCHEMA held_metadata UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_metadata UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_held_endpoint}}',
         'region' = 'us-east-1',
@@ -264,9 +414,8 @@ Feature: SQS ingestion
         TO held_events
           INHERIT ALL
           SET receive_count = metadata.receive_count, sent_at = metadata.sent_at
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION held_subscription TO held_events;
       START;
@@ -330,7 +479,7 @@ Feature: SQS ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 16;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 16;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_held_endpoint}}',
@@ -350,14 +499,12 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS QUEUE EMITTER sqs_forward FROM notifications TO sqs_out QUEUE 'parallel_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 100ms MAX 200ms ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -417,7 +564,7 @@ Feature: SQS ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -430,14 +577,12 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS QUEUE EMITTER sqs_forward FROM notifications TO sqs_main QUEUE 'rejected_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 100ms MAX 200ms ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

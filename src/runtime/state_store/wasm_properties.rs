@@ -52,15 +52,15 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                 );
                 assert_eq!(checkpoint.lsm(), revision);
             }
-            for branched in [false, true] {
-                let branch_key = if branched {
+            for parametrized in [false, true] {
+                let branch_key = if parametrized {
                     Some(
                         BranchKey::from_fields([(
                             nervix_models::FieldName::parse("tenant")
                                 .assured("the field name is valid"),
                             crate::runtime::RuntimeValue::String(arbitrary.string()),
                         )])
-                        .assured("a concrete branch has one typed field"),
+                        .assured("a branch has one typed field"),
                     )
                 } else {
                     None

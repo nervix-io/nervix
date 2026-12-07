@@ -62,14 +62,14 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_deduplicator_describe_output(
                 &describe.name,
                 &deduplicator,
                 scheduled_node.as_ref(),
             ),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_window_processor(
@@ -145,7 +145,7 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_window_processor_describe_output(
                 &describe.name,
                 &processor,
@@ -153,6 +153,6 @@ impl SessionServiceImpl {
                 scheduled_node.as_ref(),
             ),
             lines,
-        ))
+        )
     }
 }

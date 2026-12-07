@@ -187,9 +187,9 @@ provider for SDKs that construct their own configurations; its first-installatio
 unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
-Pulsar, Redis Pub/Sub, WebSocket connections, Syslog, Prometheus, Sentry and OTEL HTTP. Driver-owned
-TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ, Postgres/MySQL pools,
-MongoDB, SQS/Smithy, Redis command pools and OTEL gRPC. Their existing AWS-LC/provider and driver
+Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
+OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
+Postgres/MySQL pools, MongoDB, SQS/Smithy and OTEL gRPC. Their existing AWS-LC/provider and driver
 filtering contracts remain in place; the cluster policy does not claim to govern them. A new outward
 TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
 the configuration, joins this list of gaps in the same change.
@@ -225,9 +225,9 @@ algorithm and validated iteration count. No text password-hash format is stored.
 user is created, rather than describing one node's capacity or a prerequisite for joining.
 Its definition supplies the single default, 210,000, and accepts 1 through 1,000,000 iterations.
 `PasswordCost` validates the same bound during construction, JSON decoding and archive decoding,
-before the credentials executor can receive work. `PasswordCredential` has one current profile,
-PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation excludes
-salt and digest. Passwords themselves are never persisted.
+before any password work reaches the password semaphore. `PasswordCredential` has one current
+profile, PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation
+excludes salt and digest. Passwords themselves are never persisted.
 
 The consensus publication retains the largest admitted verification cost. Creation-policy changes,
 new users and restored users raise it; lowering the creation policy does not lower verification
@@ -235,9 +235,9 @@ work. An authentication captures that count and its optional user from one immut
 Known, unknown and invalid names perform two native calls with the same total iteration work:
 verification followed by padding, including one padding iteration. Padding protects users created
 at a smaller cost. Command replay compares the exact credential admitted with its CREATE USER,
-without replacing its salt or digest. Credential work keeps its isolated CPU class and reserves
-the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the worker's
-bounded stack. Cancellation is checked before work and between the two authentication operations.
+without replacing its salt or digest. Credential work runs behind its own password semaphore and
+reserves the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the
+blocking thread's bounded stack. Cancellation is checked before work and between the two authentication operations.
 
 The Credentials memory class has 19 MiB shared by password work and mounted NATS credentials
 files. Each password operation charges its 64-byte verifier buffer; a file charges its complete
@@ -369,7 +369,7 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `crates/models/src/command.rs`: `CommandExecutionReference::derive_step`; `src/runtime/wasm_guest_state_reset.rs` | Derive bounded deterministic statement/reset identities. Command ownership and the selected branch/generation scope the operation; the digest is not a credential or secret capability. |
 | `crates/models/src/udf.rs` and `crates/nervix-roto/src/lib.rs` | Identify admitted UDF source and check stored source/hash consistency. Declaration, compilation and execution policy decide what may execute; the hash is not a code signature. |
 | `crates/consensus/src/transaction.rs` and `src/application/command_execution.rs` | Detect changed repetitions of an authenticated owner's request. Owner identity, reference admission and password verification are separate checks; digest equality grants no authority. |
-| `crates/consensus/src/transaction_report.rs`, `src/application/transaction.rs` and `src/registry/execution_revision.rs` | Identify topology, planning inputs and scheduled revisions for deduplication, freshness and predecessor matching in the trusted control plane. |
+| `crates/consensus/src/transaction_report.rs`, `src/application/transaction.rs`, `src/registry/execution_revision.rs` and `src/registry/ownership_fingerprint.rs` | Identify topology, planning inputs, scheduled revisions and the ownership of one unit for deduplication, freshness and predecessor matching in the trusted control plane. |
 | `src/registry/partition_topology.rs`: `source_specs`; `crates/models/src/partition_topology.rs`: `PartitionSourceFingerprint` | Pin broker observations to their typed client and locator configuration. This freshness identity authenticates no peer and grants no source access. |
 | `src/application/{configured_choices,session_service}.rs` | Bind a page to its query, candidates and configuration revision. Cursors check freshness; authentication and candidate selection run independently. |
 | `src/registry/ingestor_plan.rs` and `src/application/session/consumers.rs` | Detect changes to a client endpoint's schema and execution contract. Authentication, domain generations and endpoint admission remain separate. |

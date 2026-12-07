@@ -93,7 +93,7 @@ impl UnitLayout {
         }
         if Self::divides_by_partitions(node.kind)
             && node
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
                 .is_some_and(|branch| branch.is_awaiting_topology())
         {
@@ -101,7 +101,7 @@ impl UnitLayout {
         }
         if Self::divides_by_partitions(node.kind)
             && let Some(partitions) = node
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
                 .and_then(|branch| branch.partitions())
             && partitions.count().get() > 1
@@ -181,11 +181,11 @@ impl UnitCorrespondence {
         } else if (lhs == UnitLayout::AwaitingTopology && rhs == UnitLayout::AwaitingTopology)
             || (matches!((lhs, rhs), (UnitLayout::Partitions(a), UnitLayout::Partitions(b)) if a == b)
                 && left
-                    .resolved_branching
+                    .resolved_parametrization
                     .as_ref()
                     .map(|branch| branch.fields())
                     == right
-                        .resolved_branching
+                        .resolved_parametrization
                         .as_ref()
                         .map(|branch| branch.fields()))
         {
@@ -408,36 +408,36 @@ fn connect<K: Ord>(
 #[cfg(test)]
 mod tests {
     use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::{BranchKeyFingerprint, BranchSelection, Model, ParametrizerPartitions};
+    use nervix_models::{BranchKeyFingerprint, Model, NodeParametrization, ParametrizerPartitions};
     use nonzero_ext::nonzero;
     use petgraph::visit::EdgeRef as _;
 
     use super::*;
     use crate::registry::{
         domain_state::DomainState,
-        test_fixtures::{branch, branch_schema, junction, named, relay_branched_by, schema},
+        test_fixtures::{branch, branch_schema, junction, named, relay_parametrized_by, schema},
     };
 
     fn partition_corridor(partitions: NonZeroU16, processors: u8) -> ActiveGraph {
         let Model::Parametrizer(mut parametrization) = branch("tenants", "tenant_key") else {
-            unreachable!("the fixture builds a branch declaration");
+            unreachable!("the fixture builds a parametrizer declaration");
         };
         parametrization.partitions = ParametrizerPartitions::Direct(partitions);
         let mut models = vec![
             schema("record"),
             branch_schema("tenant_key", &["tenant"]),
             Model::Parametrizer(parametrization),
-            relay_branched_by("incoming", "record", "tenants"),
+            relay_parametrized_by("incoming", "record", "tenants"),
         ];
         let mut upstream = String::from("incoming");
         for index in 0..processors {
             let downstream = format!("relay_{index}");
-            models.push(relay_branched_by(&downstream, "record", "tenants"));
+            models.push(relay_parametrized_by(&downstream, "record", "tenants"));
             let name = format!("junction_{index}");
             let Model::Junction(mut processor) = junction(&name, &[&upstream], &downstream) else {
                 unreachable!("the fixture builds a junction declaration");
             };
-            processor.branched_by = BranchSelection::branched_by(named("tenants"));
+            processor.parametrized_by = NodeParametrization::parametrized_by(named("tenants"));
             models.push(Model::Junction(processor));
             upstream = downstream;
         }
@@ -470,9 +470,12 @@ mod tests {
                     }
                     let left = &graph.graph[edge.source()];
                     let right = &graph.graph[edge.target()];
-                    let left_branch = left.resolved_branching.as_ref().assured("a corridor input");
+                    let left_branch = left
+                        .resolved_parametrization
+                        .as_ref()
+                        .assured("a corridor input");
                     let right_branch = right
-                        .resolved_branching
+                        .resolved_parametrization
                         .as_ref()
                         .assured("a corridor output");
                     assert_eq!(left_branch.parametrizer(), Some(&named("tenants")));

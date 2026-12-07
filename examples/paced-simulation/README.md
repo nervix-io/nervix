@@ -7,7 +7,7 @@ emitters, all on one session.
 
 | File | What it is |
 | --- | --- |
-| `paced_simulation.plexus` | The graph: a paced domain, client ingestors with `TIMESTAMP AT` and `TIMESTAMP NOW`, a branched relay, and attached client emitters for readings and rejection notices |
+| `paced_simulation.plexus` | The graph: a paced domain, client ingestors with `TIMESTAMP AT` and `TIMESTAMP NOW`, a parametrized relay, and attached client emitters for readings and rejection notices |
 | `rust/` | The Rust driver, `nervix-paced-simulation`, built on the Rust client library |
 | `python/paced_simulation.py` | The Python driver, built on the native `nervix_client` Python package over the Rust client |
 

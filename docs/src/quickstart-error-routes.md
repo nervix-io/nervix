@@ -1,9 +1,9 @@
 # Error Routes
 
-So far every failure policy has been `LOG`. Nervix can instead capture a failing record as a
-structured error — with a stable reference, code, message, and the partially constructed output —
-and send it to a dead-letter relay for inspection or downstream handling. See
-[Message Errors](processors.md#message-errors).
+So far no route has handled its errors: a failing record is reported, and its source is told that it
+failed. Nervix can instead capture a failing record as a structured error — with a stable reference,
+class, message, and the partially constructed output — and send it to a dead-letter relay for
+inspection or downstream handling. See [Message Errors](processors.md#message-errors).
 The [Errors And Diagnostics](./errors-and-diagnostics.md) architecture chapter explains how a
 runtime failure becomes this structured error and how sensitive data stays out of it.
 
@@ -12,8 +12,10 @@ record arrives with `quantity` of zero.
 
 ## The Dead-Letter Model
 
-Error handlers construct an ordinary record on an ordinary relay. Fields taken from
-`partial_output` must be `OPTIONAL` — the failed operation may not have produced them:
+An error arm constructs an ordinary record on an ordinary relay. Fields taken from
+`partial_output` must be `OPTIONAL` — the failed operation may not have produced them. The other
+fields here are required, so the arm has to set each of them: Nervix refuses a statement whose arm
+leaves a required field unset.
 
 ```plexus
 BEGIN;
@@ -34,26 +36,26 @@ CREATE SCHEMA order_error (
   attempted_price I64 OPTIONAL
 );
 
-CREATE RELAY priced_orders SCHEMA priced_order UNBRANCHED;
+CREATE RELAY priced_orders SCHEMA priced_order UNPARAMETRIZED;
 
-CREATE RELAY order_errors SCHEMA order_error UNBRANCHED;
+CREATE RELAY order_errors SCHEMA order_error UNPARAMETRIZED;
 ```
 
 ## Send Failures To The Dead Letter
 
-`ON MESSAGE ERROR SEND TO` replaces `LOG` on the route. The handler can read the error metadata
-(`error.*`), the original input (`input.*`), and the partial output of the failed construction
-(`partial_output.*`):
+An error arm on the route handles its failed records: `ON ANY ERROR` handles every class of error,
+and `SEND TO` stores a record of it in a relay. The arm can read the error (`error.*`), the original
+input (`input.*`), and the partial output of the failed construction (`partial_output.*`):
 
 ```plexus
 CREATE JUNCTION price_orders
   FROM orders
-  UNBRANCHED
+  UNPARAMETRIZED
   TO priced_orders
     INHERIT ALL EXCEPT status
     SET unit_price = input.amount / input.quantity
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR SEND TO order_errors
+    ON ANY ERROR SEND TO order_errors
       SET error_reference = error.reference,
           error_class = error.class,
           error_message = error.message,
@@ -63,9 +65,13 @@ CREATE JUNCTION price_orders
 COMMIT;
 ```
 
+A record the arm stored counts as handled, so its source is told that it succeeded. Arms are tried
+from top to bottom, so a route can treat one class of error differently from the next; see
+[Message errors](processors.md#message-errors).
+
 `INHERIT ALL EXCEPT status` inherits everything but the one field `priced_order` does not
 declare. Error routes preserve the branch in which the failure executed — this junction is
-unbranched, so `order_errors` is unbranched too. The node-level `ON GENERAL ERROR` policy exists
+unparametrized, so `order_errors` is unparametrized too. The node-level `ON GENERAL ERROR` policy exists
 only on ingestors and emitters
 ([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
 
@@ -86,7 +92,8 @@ Produce one healthy record and one with `quantity` of zero:
 
 `o-3001` flows to `priced_orders` with `unit_price` of `300`. `o-3002` fails the division and
 arrives on `order_errors` as a structured record: a stable `error_reference`, the machine-readable
-`error_class` (`evaluation` for a failed expression), the human-readable `error_message`, and a null `attempted_price` — the division
-never produced one. Hot-path errors never leak sensitive payload values.
+`error_class` (`evaluation` for a failed expression), the human-readable `error_message`, and a null
+`attempted_price` — the division never produced one. Hot-path errors never leak sensitive payload
+values.
 
 Next: add a second way into the graph in [HTTP Ingestion](./quickstart-http-ingestion.md).

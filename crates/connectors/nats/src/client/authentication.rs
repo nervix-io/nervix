@@ -1,9 +1,15 @@
 //! NATS user identities and nonce authentication.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** NATS user identity selection and the driver auth callback.
-//! - **Depends on.** The cryptography boundary, maintained NKey/credentials codecs and primitive ownership.
-//! - **Must not know.** Models, graph routing, connector lifecycle or TLS policy.
+//!
+//! - **Owns.** Decoding a user `nkey_seed`, or a credentials file's user JWT and seed, into the
+//!   user's signing identity, encoding its public key, and the driver's authentication callback
+//!   that signs the server's nonce.
+//! - **Depends on.** The cryptography boundary's Ed25519 signing, the maintained `nkeys-codec`, the
+//!   driver's credentials parser and authentication types, `error-stack`, and the primitives
+//!   boundary's shared ownership.
+//! - **Must not know.** Models, graph routing, connector lifecycle, how a credentials file is read,
+//!   or TLS policy.
 
 #![cfg_attr(
     nervix_lint,

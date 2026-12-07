@@ -50,19 +50,21 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and branch contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
+| Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the lookup before each write, BSON field-name admission, native widths/date precision, conflict filters and upserts, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
-| MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
-| Postgres table path parts, the catalog query before each write, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
-| Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected versus retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
+| Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
+| Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
 | Session subscriptions and domain clock attachment | `Sessions` |
 | Configuration backups, their archives, bounded waits and exact-reference recovery, `DESCRIBE BACKUP`, and `RESTORE` | `Backup And Restore`; cut timeout phases and their elapsed measurements: `Backup And Restore Architecture` → `Observability` |
 | Metrics and runtime inspection | `Metrics And Observability` |
+| Reading the state a running graph holds with `SHOW ... STATE`: selectors, paging, typed rows, sensitivity and refusals | `Relay` → `Inspect Materialized State`, then the inspected kind's `Runtime Nodes` section |
 | Transport attempts, endpoint outcomes, acknowledgements and retries in `/metrics` and `DESCRIBE` | [Connector Interaction Metrics](../../../../docs/src/metrics-and-observability.md#connector-interaction-metrics) |
-| Domain entity labels, bounded metadata, staged inspection and execution continuity | `Entity Labels` |
+| Labels on Models, domains, logical resources and users: bounded metadata, staged inspection and execution continuity | `Entity Labels` |
 | Emitter record outcomes, retries, acquisition, pool waits, finish outcomes and current failure | `Metrics And Observability` → `Emitter outcomes and lifecycle` |
 | Persistent-command history size, retry-fence age and admission refusal metrics | `Metrics And Observability` → `Command Execution History` |
 | Full graph examples | `Examples` |
@@ -73,6 +75,11 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 For transaction preview scopes, operation and step impact, actual engagement, and retained
 inspection, read [Transaction Quiescence And Impact Inspection](https://docs.nervix.io/transaction-quiescence.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.
+
+For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
+continuation fences, refusals, bounds and sensitivity), read
+[State Inspection](https://docs.nervix.io/state-inspection.html) directly. It is an architecture
+chapter and is outside the curated Plexus index.
 
 For native application graphs, endpoint ownership, Arrow/credit limits, ACK boundaries, ALTER,
 restoration and replay, read [Client Ingestors And Emitters](https://docs.nervix.io/client-io-architecture.html)
@@ -249,6 +256,9 @@ current connection, retry and deadline limits.
   Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
+  `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`
+  as `misconfigured:`: correct the access, the client or what it sends first. Every other refusal,
+  Close or lost connection is its transient error. Read `Ingestors` → `WebSocket answers and outcomes`.
 - Every internal schema and every declared JSON, CBOR, or AVRO wire schema is non-empty; types and
   optionality match exactly. Declared wire formats are separate entity kinds even when their names
   coincide. They declare `MODE STRICT|LOOSE` after their names, and a mode-only change uses `ALTER
@@ -258,18 +268,24 @@ current connection, retry and deadline limits.
   `integer`, `float`, `boolean`, `text`, `bytes`, or `array`, where `bytes` carries native CBOR byte
   strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or
   `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
-  RFC3339`, and AVRO `int` and `long` bind only `I32` and `I64`. No wire type binds a `DURATION`:
-  a codec, of any family, whose schema holds one is refused when it is created.
+  RFC3339`, and of the integer types AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION`
+  binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
+  `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
+  with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
+  text.
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
-  CBOR arrays stay bare; a `DATETIME` element in any format and a `BYTES` element carried as text
-  need the list field's `ENCODE field AS RFC3339|BASE64` rule.
-- Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes
-  and `ENCODE field AS BASE64` for bytes in JSON or AVRO strings. Read `Schemas And Codecs` for
-  the exact binding matrix and native byte representations. Every JAQ-backed
-  codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or both in that
-  order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
-  unfolds into several messages is decoded, acknowledged, and redelivered as a whole.
+  CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
+  a `DURATION` element need the list field's `ENCODE` rule.
+- Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes and
+  `ENCODE field AS BASE64` for bytes in JSON or AVRO strings, and a duration rule for durations.
+  Read `Schemas And Codecs` for the exact binding matrix and native byte representations. Every
+  JAQ-backed codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or
+  both in that order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per
+  batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
+  unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
+  `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
+  keeping the messages before it.
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -281,7 +297,7 @@ current connection, retry and deadline limits.
   `Ingestor` for transport metadata and when a TLS connection exposes a verified client subject.
   Check its `Quiesce` section before promising retention and its `Emitter` section before sizing
   the complete codec payload or interpreting a local write as delivery.
-- Every relay declares a schema and explicit branch selection. Its `CAPACITY` is the cluster-wide
+- Every relay declares a schema and explicit parametrization. Its `CAPACITY` is the cluster-wide
   owner-buffer bound, once per partition when its parametrizer declares `PARTITIONS <n>`, not a
   per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
@@ -293,7 +309,7 @@ current connection, retry and deadline limits.
   count while discovery is pending or choose an external partition with a branch expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
-- Every ordinary processor input/output uses the same parametrizer, or all are unbranched.
+- Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
   node-wide materialized dependencies and message-error relays match every input branch exactly.
@@ -328,31 +344,30 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unbranched source) as one container (array, TOML `batch` key, XML `batch`
+  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
   root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
   consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
-  record that alone exceeds it goes to `ON MESSAGE ERROR` as a `validation` error, so leave headroom
-  for the largest record rather than sizing it to a typical one. A failing `ON EMITTING BATCH`
-  rejects every member of that batch with one shared error reference. A payload whose outcome is
-  unknown is retried with the same bytes and members, so consumers deduplicating a retry see a
+  record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
+  headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
+  BATCH` rejects every member of that batch with one shared error reference. A payload whose outcome
+  is unknown is retried with the same bytes and members, so consumers deduplicating a retry see a
   whole repeated batch, never a regrouped one. Keep `MAX SIZE` below the destination's own message
   limit with room for the key, headers or attributes written around the payload: a batch message
   over a limit the client can see (Kafka, MQTT, NATS, Pulsar, SQS) is rejected with every member as
-  a `refused` `publish` error, as is one a Pulsar topic's own `maxMessageSize` refuses under
-  `MODE ACK` and one whose body RabbitMQ refuses as larger than its `max_message_size`. RabbitMQ
-  counts the body alone, so a `MAX SIZE` no larger than `max_message_size` suffices there; see
-  [Emitters](../../../../docs/src/emitters.md#broker-and-message-emitters).
-  A ClickHouse, Postgres, MySQL or MongoDB emitter writes the rows of successive carriers of one
-  relay and branch as inserts or bulk writes of at most `MAX MESSAGES` rows whose measured request —
-  the `JSONEachRow` body, the statement text and bound values, or the member documents — is at most
-  `MAX SIZE`; a row that alone exceeds it follows `ON MESSAGE ERROR` as a `validation` error. MySQL
-  also caps each insert at the rows whose placeholders fit 65,535, and a MongoDB document above
-  16 MiB is rejected before its write; see
-  [Database writes](../../../../docs/src/emitters.md#database-writes).
-  A batching OTEL emitter bounds each export request by the number of successfully mapped source
-  records and the exact uncompressed protobuf size, including resource and scope. An oversized
-  candidate is divided and an oversized singleton follows `ON MESSAGE ERROR`; without the clause,
+  a `refused` `publish` error, as is one a Pulsar topic's own `maxMessageSize` refuses under `MODE
+  ACK` and one whose body RabbitMQ refuses as larger than its `max_message_size`. RabbitMQ counts
+  the body alone, so a `MAX SIZE` no larger than `max_message_size` suffices there; see
+  [Emitters](../../../../docs/src/emitters.md#broker-and-message-emitters). A ClickHouse, Postgres,
+  MySQL or MongoDB emitter writes the rows of successive carriers of one relay and branch as inserts
+  or bulk writes of at most `MAX MESSAGES` rows whose measured request — the `JSONEachRow` body, the
+  statement text and bound values, or the member documents — is at most `MAX SIZE`; a row that alone
+  exceeds it goes to the emitter's error arms as a `validation` error. MySQL also caps each insert
+  at the rows whose placeholders fit 65,535, and a MongoDB document above 16 MiB is rejected before
+  its write; see [Database writes](../../../../docs/src/emitters.md#database-writes). A batching
+  OTEL emitter bounds each export request by the number of successfully mapped source records and
+  the exact uncompressed protobuf size, including resource and scope. An oversized candidate is
+  divided and an oversized singleton goes to the emitter's error arms; without the clause,
   OTEL keeps one export request per pending Arrow batch. Unlike the database emitters, an OTEL
   request never combines records of two Arrow batches, with or without the clause. A receiver's
   HTTP `413` is not retried or divided, so keep `MAX SIZE` within the receiver's limit. With or
@@ -363,7 +378,7 @@ current connection, retry and deadline limits.
   Check SQS `.fifo` queue and group-expression requirements against the
   [SQS emitter contract](../../../../docs/src/emitters.md#sqs), including branch-field scope.
 - Every MongoDB emitter maps integers that fit the BSON signed 64-bit range. A `U64` value above
-  that range is rejected through `ON MESSAGE ERROR` instead of being written or used as an
+  that range is rejected through the emitter's error arms instead of being written or used as an
   `ON CONFLICT` target, so map such a column to `STRING` when the full unsigned range must reach
   the collection.
   BSON `VALUES` keys cannot contain NUL. Mutual TLS uses paired `tls_cert_file` and `tls_key_file`
@@ -371,12 +386,14 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter writes: every write first looks it up, and a
-  missing one fails the write as a transient error retried on `RETRY POLICY`. `ON CONFLICT` names
-  mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it. Both
-  forms upsert by equality with the target values, so back them with a unique index on exactly
-  those fields; `DO UPDATE` keeps the document's unmapped fields. See
-  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb).
+- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
+  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
+  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+  names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
+  Both forms upsert by equality with the target values, so back them with a unique index on
+  exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
+  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb) and its
+  [answers and outcomes](../../../../docs/src/emitters.md#mongodb-answers-and-outcomes).
 - Every optional `COLLECT FOR` policy follows the complete relay input list, has a positive
   duration, and is absent when immediate input execution is intended. Correlator sides are checked
   independently; ingestors never declare input collection. Treat the duration as domain-logical
@@ -392,9 +409,12 @@ current connection, retry and deadline limits.
   in a WASM processor.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
-- Every flush-based route has a flush policy and every route has a message error policy. Treat
-  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH IMMEDIATE` as a branch-local
-  physical 100 µs minimum; start either only when its route buffer changes from empty to non-empty.
+- Every flush-based route has a flush policy and every failure the user wants handled has an error
+  arm on its route. For key failures, check the [Reingestor](../../../../docs/src/processors.md#reingestor)
+  and [expression error](../../../../docs/src/filter-map-functions.md#errors) contracts. Treat
+  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
+  changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
   retry backoff, acknowledgement keepalive, emitter acknowledgement timeout, stop and drain deadlines,
   and any server-supplied HTTP `Retry-After` as physical. A failed attempt keeps the pending
@@ -408,15 +428,19 @@ current connection, retry and deadline limits.
   transient error while the emitter retries.
 - Provision Iceberg table columns with names and types matching the emitter's `VALUES`. A
   required `NAMESPACE` names the catalog namespace independently of the Nervix domain; provision
-  each of its case-preserving dot-separated levels before starting the emitter. Until the catalog
-  holds the namespace and the table, the emitter retries its open and `DESCRIBE EMITTER` names the
-  namespace or the table it lacks. Move an emitter to another namespace with
+  each of its case-preserving dot-separated levels before starting the emitter. The emitter
+  verifies the table before writing. `DESCRIBE EMITTER` reports a missing namespace or table,
+  incompatible location or schema, and refused catalog or storage credentials as
+  `misconfigured`. Read `Emitters` → `Iceberg answers and outcomes` for the outcome of every
+  catalog and object-store answer, and `Iceberg retries` for how it retries. An Azure `LOCATION`
+  without its container or storage service, or a client TLS file the emitter cannot read, stops
+  it at open until the emitter is replaced. Move an emitter to another namespace with
   `SET NAMESPACE '...', SET LOCATION '...'` in one `ALTER`, naming that table's `LOCATION`, or with
   `SET TO` restating its complete destination. A
   `DATETIME`, at the top level or inside a `VEC` or `ARRAY`, is written at the containing
   microsecond and needs a `timestamptz` column, not `timestamptz_ns`. A commit writes each mapped
   column into the table column of its name, in any `VALUES` order, and a null into each optional
-  column `VALUES` leaves out. Opening the emitter refuses, before staging records, a mapped column
+  column `VALUES` leaves out. Verification refuses, before staging records, a mapped column
   the table lacks or types differently, a required table column `VALUES` leaves out, and a required
   column, or a column whose nested values are required, mapped from an expression that can produce
   a null, such as an `OPTIONAL` field; wrap it in `coalesce(...)` with a never-null argument. A
@@ -578,6 +602,9 @@ current connection, retry and deadline limits.
   names. The stream keeps unread messages only as long as its own retention and limits allow, so
   check them before relying on `SUSPEND` across a long pause. Read `Ingestors` → `NATS` for
   redelivery, `MaxRequestBatch`, `MaxRequestExpires` and `AckWait`.
+- A `NATS SUBJECT` emitter writes one `ON LOST IN FLIGHT` action after its `MODE NO ACK` retry
+  policy. Choose `RESEND`, `ASSUME DELIVERED` or `FAIL` for an uncertain Core NATS write; a
+  `NATS STREAM` emitter refuses the clause. Read `Emitters` → `NATS` for the precise outcomes.
 - For NATS routing by the actual delivery, use the metadata fields declared in `Ingestors` →
   `NATS`; a wildcard subscription's subject is concrete, and a stream's reply is its acknowledgement
   subject. `NATS SUBJECT` emitters can write `REPLY TO`; read `Emitters` → `NATS` for its value
@@ -585,9 +612,11 @@ current connection, retry and deadline limits.
   and a client with `tls_ca_file` trusts only that file, not the platform's roots.
 - A `NATS STREAM` emitter publishes to an operator-provisioned `STREAM '<stream>'` and a literal
   `SUBJECT '<subject>'` that stream captures. Use `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX
-  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter opens, and
-  a missing one keeps the emitter unavailable, holding its records, until an operator provisions
-  it; a subject the named stream does not capture is rejected per record. `MESSAGE ID <expression>`
+  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter connects,
+  and a missing stream, a subject the named stream does not capture, and a login, subject or lookup
+  the server refuses make the emitter misconfigured, holding its records until an operator repairs
+  the setup; a message above the stream's maximum message size or the server's `max_payload` is
+  rejected per record as `destination_limit`. `MESSAGE ID <expression>`
   writes `Nats-Msg-Id` so a retry after a lost PubAck can be deduplicated by JetStream within the
   stream's duplicate window. The emitter's own `Nats-Expected-Stream`, and under `MESSAGE ID` its
   `Nats-Msg-Id`, replace a written header spelled exactly that way. Read `Emitters` → `NATS` for the
@@ -609,22 +638,23 @@ current connection, retry and deadline limits.
   SUSPEND` and nothing else: no external connector client, codec, `DECODE USING`, headers, or `NO ACK`. The
   schema is the exact contract producers declare, including optionality and sensitivity, and a
   paced domain requires its timestamp source. Changing its schema, mode, timestamp, filter, routes
-  other than `FLUSH`, or branch declarations ends attached producers. The Rust client may restore a
+  other than `FLUSH`, or parametrizations ends attached producers. The Rust client may restore a
   producer handle with a fresh attachment after a session gap or relocation only when the domain
   `START` generation and endpoint contract still match; unresolved sent batches remain of unknown
-  outcome. A row that fails on a route follows that route's `ON MESSAGE ERROR` policy, so under
-  `LOG` its whole batch fails processing as `rejected`.
+  outcome. A row that fails on a route is offered to that route's error arms, so when it is rethrown
+  or no arm handles it, its whole batch fails processing as `rejected`.
 - Every client emitter declares `CLIENT CONSUMER EMITTER ... TO SCHEMA <output_schema> MODE ACK SEQUENTIAL|ACK
   PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`, a required `BATCH` row and
   byte limit, and an explicit `FLUSH` policy. It constructs exactly that schema as native Arrow;
-  a sensitive input needs explicit leakage, and a row whose encoded IPC cannot fit alone follows
-  `ON MESSAGE ERROR`. There is no external client, codec, header operation, or direct `VALUES`
-  body. An attached emitter holds ingestor acknowledgement until the application ACKs; a detached
-  emitter releases it earlier. Consumers compete for output and are volatile across
-  session or owner loss. The Rust client may restore a matching consumer handle with a fresh
-  attachment, but reports the gap before new output and never sends an old delivery reference to
-  the replacement. Applications must handle a repeated delivery identity with a fresh ACK
-  reference and uncertain ACK confirmation.
+  a sensitive input needs explicit leakage, and a row whose encoded IPC cannot fit alone goes to its
+  error arms. They read each failed row's source record as `input` and the constructed record as the
+  all-optional `partial_output` of the output schema. There is no external client, codec, header
+  operation, or direct `VALUES` body. An attached emitter holds ingestor acknowledgement until the
+  application ACKs; a detached emitter releases it earlier. Consumers compete for output and are
+  volatile across session or owner loss. The Rust client may restore a matching consumer handle with
+  a fresh attachment, but reports the gap before new output and never sends an old delivery
+  reference to the replacement. Applications must handle a repeated delivery identity with a fresh
+  ACK reference and uncertain ACK confirmation.
 - HTTP `EVERY`, Prometheus `EVERY`, and generator `EACH` use domain-logical cadence. HTTP and
   generators run once immediately; Prometheus first runs after one interval. Keep later work on
   the original schedule, coalesce missed periods without a catch-up burst, query Prometheus at the
@@ -657,7 +687,9 @@ current connection, retry and deadline limits.
   Use `metadata.query`, `metadata.evaluated_at` and `TIMESTAMP AT metadata.evaluated_at` for the
   query and its evaluation instant. A `matrix`, `scalar` or `string` result or a native histogram
   fails the poll; ask for an instant vector. A failed poll is not sent again, so its instant stays
-  a gap in the series.
+  a gap in the series. `DESCRIBE INGESTOR` shows a query the API finds invalid, and a `401` or `403`,
+  as `misconfigured:`: correct the `QUERY` with `ALTER`, or the access, and the next poll reads. Every
+  other failure is its transient error. Read `Ingestors` → `When A Prometheus Poll Fails`.
 - Treat Kafka `NO ACK` emitter success as local librdkafka producer-queue admission. Even in
   `ATTACHED` mode, Nervix does not wait for a broker delivery receipt before completing its ACK
   share. `ACK` waits for each record's delivery report, and its `ACK TIMEOUT` replaces the
@@ -665,11 +697,13 @@ current connection, retry and deadline limits.
   every delivery report; `CREATE KAFKA CLIENT` refuses `delivery.report.only.error` as Nervix-owned.
 - A `KAFKA TOPIC` emitter's `TIMESTAMP <expression>` is each record's Kafka create time: an exact,
   non-null, non-sensitive `DATETIME`, written as the millisecond that contains it. A time before
-  `1970-01-01T00:00:00.001Z` rejects its record through `ON MESSAGE ERROR`. Read `Emitters` →
+  `1970-01-01T00:00:00.001Z` rejects its record through the emitter's error arms. Read `Emitters` →
   `Kafka`.
 - Every Sentry emitter references a `SENTRY CLIENT` with a project DSN and a positive `timeout_ms`,
   encodes one event JSON object per record, or per batch through `ON EMITTING BATCH`, and has no
-  `write_header` invocation.
+  `write_header` invocation. `DESCRIBE EMITTER` shows a `401`, `403` or `404` of Sentry as
+  `misconfigured:`: repair the project or its key, and the held event is sent at the next retry. Read
+  `Emitters` → `Sentry outcomes and retries` before changing the client of an emitter that holds one.
 - A Redis PUBSUB emitter counts successful publications with zero receivers as
   `published_without_subscribers`; they still satisfy its server-acceptance delivery boundary.
   Read [Connector-declared events](../../../../docs/src/metrics-and-observability.md#connector-declared-events)
@@ -744,7 +778,7 @@ Choose checks relevant to the configured graph:
 - `SHOW CREATE <kind> <name>;` confirms the stored canonical definition.
 - `DESCRIBE RELAY <relay>;` reports the relay owner and optional materialized-state replicas, or
   one owner line per partition of a partitioned relay;
-  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for concrete branch state and names
+  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
 - `SHOW RELAY <relay> MATERIALIZED STATE;` inspects materialized data and placement, masking
   `SENSITIVE` payload fields and branch-key fields on both the owner and other nodes.
@@ -767,10 +801,10 @@ Choose checks relevant to the configured graph:
 - The observability server's `/metrics` endpoint reports raw graph-edge counters and histograms,
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
-  `nervix_branch_instances` per domain, parametrizer, and physical node, plus
+  `nervix_branches` per domain, parametrizer, and physical node, plus
   `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
-- A server error, negative acknowledgement or log names a concrete branch as `branch <fingerprint>`
-  or `unbranched`, never by key values. Match the fingerprint to the one
+- A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
+  or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
   subscription, which masks `SENSITIVE` key fields.
 - `DESCRIBE RESOURCE` confirms uploads and reports `latest`, the completed version `VERSION LATEST`
@@ -883,6 +917,8 @@ Choose checks relevant to the configured graph:
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

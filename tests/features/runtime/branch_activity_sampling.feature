@@ -2,7 +2,7 @@ Feature: Branch activity sampling
 
   @branch_activity_sampling
   Scenario Outline: Fresh interleaved records correlate after all initial branch state retires
-    Given branched relay expiration scan interval is configured as "6s"
+    Given branch expiration scan interval is configured as "6s"
     And runtime replication is configured with replica count 0 and snapshot interval "30s"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
@@ -37,11 +37,11 @@ Feature: Branch activity sampling
 
       CREATE PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL <branch_ttl>;
 
-      CREATE RELAY left_events SCHEMA notification BRANCHED BY by_correlated_users;
+      CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
-      CREATE RELAY right_events SCHEMA notification BRANCHED BY by_correlated_users;
+      CREATE RELAY right_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
-      CREATE RELAY correlated_events SCHEMA correlated_notification BRANCHED BY by_correlated_users;
+      CREATE RELAY correlated_events SCHEMA correlated_notification PARAMETRIZED BY by_correlated_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -59,10 +59,9 @@ Feature: Branch activity sampling
         TIMESTAMP NOW
         TO left_events
         INHERIT ALL
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
@@ -71,10 +70,9 @@ Feature: Branch activity sampling
         TIMESTAMP NOW
         TO right_events
         INHERIT ALL
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE CORRELATOR match_users
@@ -84,13 +82,12 @@ Feature: Branch activity sampling
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         TO correlated_events
         SET user_id = left.user_id,
           left_seq = left.event_seq,
           right_seq = right.event_seq
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION correlated_events_subscription TO correlated_events;
       """
@@ -119,13 +116,13 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -153,13 +150,13 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 7);
       """
-    And within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -187,13 +184,13 @@ Feature: Branch activity sampling
       """
 
     When physical time passes for "3s"
-    Then within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    Then within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"

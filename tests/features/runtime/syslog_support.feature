@@ -21,7 +21,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'udp',
@@ -38,9 +38,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
@@ -49,7 +48,6 @@ Feature: Syslog support
           ENCODE USING syslog_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -83,7 +81,8 @@ Feature: Syslog support
       batch: none
       batch container: SYSLOG record
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: syslog_events
       codec: syslog_codec
       body: codec
@@ -127,7 +126,7 @@ Feature: Syslog support
       """
       CREATE SCHEMA syslog_event (facility U8, severity U8, message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'udp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -138,9 +137,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -191,7 +189,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'udp',
@@ -208,9 +206,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
@@ -219,7 +216,6 @@ Feature: Syslog support
           ENCODE USING syslog_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -262,7 +258,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT invalid_syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -277,14 +273,60 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "failed to initialize ingestor 'invalid_syslog_intake' in domain '{{domain}}'"
       """
       START;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+
+  Scenario Outline: A Syslog collector whose key file holds no key starts with its domain and shows the client it refuses
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And node "node-1" has TLS resource directory "syslog_tls_dir" for hosts "127.0.0.1"
+    When these Plexus commands are executed
+      """
+      CREATE RESOURCE syslog_tls;
+      """
+    And these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE syslog_tls VERSION "{{syslog_tls_dir}}";
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA syslog_message (facility U8, severity U8, message STRING);
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT invalid_syslog_forwarder
+        MOUNT syslog_tls VERSION 1
+        CONFIG {
+          'protocol' = 'tls',
+          'addr' = '127.0.0.1:6514',
+          'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
+          'tls_key_file' = '{{ syslog_tls }}/tls.crt'
+        };
+      CREATE SYSLOG COLLECTOR EMITTER invalid_syslog_forward
+        FROM syslog_events
+        TO invalid_syslog_forwarder
+          MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "invalid_syslog_forward" on the leader node contains
+      """
+      status: ERROR
+      detail: invalid Syslog TLS configuration: failed to parse TLS client private key
       """
 
     Examples:
@@ -314,7 +356,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -330,9 +372,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -372,7 +413,7 @@ Feature: Syslog support
         peer_addr STRING OPTIONAL
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA received_syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA received_syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -386,9 +427,8 @@ Feature: Syslog support
         TO syslog_events
           INHERIT message
           SET peer_addr = metadata.peer_addr
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -433,7 +473,7 @@ Feature: Syslog support
       CREATE SCHEMA syslog_message (message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
       CREATE SYSLOG CODEC syslog_alternate_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED CAPACITY 4;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -444,9 +484,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -489,7 +528,7 @@ Feature: Syslog support
       CREATE SCHEMA syslog_message (message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
       CREATE SYSLOG CODEC syslog_alternate_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED CAPACITY 4;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -500,9 +539,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -546,7 +584,7 @@ Feature: Syslog support
       """
       CREATE SCHEMA syslog_message (message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -557,9 +595,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -604,7 +641,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -616,9 +653,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -663,7 +699,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -676,9 +712,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -719,7 +754,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -732,9 +767,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -772,7 +806,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -785,9 +819,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -837,7 +870,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -853,9 +886,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -905,7 +937,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -920,9 +952,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -967,7 +998,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -983,9 +1014,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1037,7 +1067,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -1054,9 +1084,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1102,7 +1131,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
@@ -1115,9 +1144,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1160,7 +1188,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
-      CREATE RELAY syslog_events SCHEMA syslog_message UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'udp',
@@ -1173,9 +1201,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1224,7 +1251,7 @@ Feature: Syslog support
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'udp',
@@ -1236,9 +1263,8 @@ Feature: Syslog support
         DECODE USING syslog_codec
         TO syslog_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;

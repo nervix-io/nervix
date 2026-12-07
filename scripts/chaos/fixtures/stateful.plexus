@@ -22,30 +22,28 @@ CREATE WIRE JSON CODEC chaos_state_json
   FROM WIRE SCHEMA chaos_state_wire
   TO SCHEMA chaos_state_record;
 
-CREATE RELAY chaos_state_records SCHEMA chaos_state_record BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_state_records SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_state_ingestor
   FROM chaos_kafka TOPIC 'chaos_state_input' OFFSET BY CONSUMER GROUP 'chaos_stateful' START AT EARLIEST MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_state_json
   TO chaos_state_records
     INHERIT ALL
-    BRANCHED BY chaos_state_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_unique SCHEMA chaos_state_record BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_unique SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE DEDUPLICATOR chaos_dedup
   FROM chaos_state_records
   ATTACHED
   DEDUPLICATE ON input.dedup_key
   MAX TIME 1h
-  BRANCHED BY chaos_state_branch
+  PARAMETRIZED BY chaos_state_branch
   TO chaos_unique
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
   FROM chaos_unique
@@ -55,7 +53,6 @@ CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
     ENCODE USING chaos_state_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_window_summary (
@@ -88,14 +85,14 @@ CREATE WIRE JSON CODEC chaos_window_json
   FROM WIRE SCHEMA chaos_window_wire
   TO SCHEMA chaos_window_summary;
 
-CREATE RELAY chaos_windows SCHEMA chaos_window_summary BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_windows SCHEMA chaos_window_summary PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE WINDOW PROCESSOR chaos_window
   FROM chaos_state_records
   DETACHED
   WIDTH 12 MESSAGES
   STEP 12 MESSAGES
-  BRANCHED BY chaos_state_branch
+  PARAMETRIZED BY chaos_state_branch
   TO chaos_windows
     SET branch_name = first(input.branch_name),
         records = count(input.branch_index),
@@ -106,8 +103,7 @@ CREATE WINDOW PROCESSOR chaos_window
         sequences = collect_array(input.sequence),
         sequence_vector = collect_vec(input.sequence),
         first_sequence = first(input.sequence),
-        last_sequence = last(input.sequence)
-    ON MESSAGE ERROR LOG;
+        last_sequence = last(input.sequence);
 
 CREATE KAFKA TOPIC EMITTER chaos_window_emitter
   FROM chaos_windows
@@ -117,7 +113,6 @@ CREATE KAFKA TOPIC EMITTER chaos_window_emitter
     ENCODE USING chaos_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_profile (
@@ -134,16 +129,15 @@ CREATE WIRE JSON CODEC chaos_profile_json
   FROM WIRE SCHEMA chaos_profile_wire
   TO SCHEMA chaos_profile;
 
-CREATE RELAY chaos_profiles SCHEMA chaos_profile BRANCHED BY chaos_state_branch CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY chaos_profiles SCHEMA chaos_profile PARAMETRIZED BY chaos_state_branch CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
 CREATE KAFKA TOPIC INGESTOR chaos_profile_ingestor
   FROM chaos_kafka TOPIC 'chaos_profile_input' OFFSET BY CONSUMER GROUP 'chaos_profiles' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_profile_json
   TO chaos_profiles
     INHERIT ALL
-    BRANCHED BY chaos_state_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_enriched_record (
@@ -172,19 +166,18 @@ CREATE WIRE JSON CODEC chaos_enriched_json
   FROM WIRE SCHEMA chaos_enriched_wire
   TO SCHEMA chaos_enriched_record;
 
-CREATE RELAY chaos_enriched SCHEMA chaos_enriched_record BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_enriched SCHEMA chaos_enriched_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE JUNCTION chaos_enrich
   FROM chaos_state_records
   ATTACHED
-  BRANCHED BY chaos_state_branch
+  PARAMETRIZED BY chaos_state_branch
   USING MATERIALIZED STATE chaos_profiles DEFAULT { branch_name = 'none', profile_version = 0 }
   TO chaos_enriched
     INHERIT ALL
     SET profile_branch = relay_state.chaos_profiles.branch_name,
         profile_version = relay_state.chaos_profiles.profile_version
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_enriched_emitter
   FROM chaos_enriched
@@ -194,7 +187,6 @@ CREATE KAFKA TOPIC EMITTER chaos_enriched_emitter
     ENCODE USING chaos_enriched_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_counted_record (
@@ -221,7 +213,7 @@ CREATE WIRE JSON CODEC chaos_counted_json
   FROM WIRE SCHEMA chaos_counted_wire
   TO SCHEMA chaos_counted_record;
 
-CREATE RELAY chaos_counted SCHEMA chaos_counted_record BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_counted SCHEMA chaos_counted_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE WASM PROCESSOR chaos_counter
   FROM chaos_state_records
@@ -231,7 +223,7 @@ CREATE WASM PROCESSOR chaos_counter
   MAX FUEL 100000000
   MAX MEMORY 16MiB
   MAX TABLE ELEMENTS 0
-  BRANCHED BY chaos_state_branch
+  PARAMETRIZED BY chaos_state_branch
   TO chaos_counted
     SET event_id = event_id,
         branch_name = branch_name,
@@ -240,7 +232,6 @@ CREATE WASM PROCESSOR chaos_counter
         dedup_key = dedup_key,
         content = content,
         branch_count = branch_count
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 
@@ -252,7 +243,6 @@ CREATE KAFKA TOPIC EMITTER chaos_counted_emitter
     ENCODE USING chaos_counted_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

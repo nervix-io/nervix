@@ -19,9 +19,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 pub(in crate::runtime) mod stored_view;
 
 use super::{
-    KeyProjectionKind, PersistedRuntimeStateEntry, ProcessorCompileError, ReorderKeyPart,
-    RuntimePersistenceError, RuntimeStateKind, RuntimeStateOperationError, RuntimeStatePlacement,
-    RuntimeStateResult, RuntimeStateStore, StoredStateIssue, UdfExecutor,
+    KeyPartErrors, KeyProjectionKind, PersistedRuntimeStateEntry, ProcessorCompileError,
+    ReorderKeyPart, RuntimePersistenceError, RuntimeStateKind, RuntimeStateOperationError,
+    RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore, StoredStateIssue, UdfExecutor,
     checked_add_duration_to_timestamp, compile_key_projection_program,
     native_checkpoint_encoding::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
@@ -69,11 +69,42 @@ impl DeduplicatorKey {
     }
 }
 
+/// One row's key, as a deduplicator admits it.
+#[derive(Debug, Clone)]
+pub(super) enum AdmittedKey {
+    /// The key the row's `DEDUPLICATE ON` parts computed, null parts included.
+    Computed(DeduplicatorKey),
+    /// A part could not be computed, so the row has no key.
+    Failed,
+}
+
+/// What a deduplicator does with one row of a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowAdmission {
+    /// No equal key is held within `MAX TIME`: the row reserved its key and goes on.
+    Forward,
+    /// An equal key is held within `MAX TIME`: the row is a repeat, dropped as a good result.
+    Repeat,
+    /// The row has no key: it reserved nothing and was compared with nothing.
+    Failed,
+}
+
+/// One batch's rows, as a deduplicator admitted them.
+#[derive(Debug)]
+pub(super) struct BatchAdmission {
+    /// Each row's admission, in row order.
+    pub(super) rows: Vec<RowAdmission>,
+    /// The keys the forwarded rows reserved, which the batch gives back when its own dispatch fails.
+    pub(super) reserved: Vec<DeduplicatorKey>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CompiledDeduplicatorKeyProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
+    /// What each `DEDUPLICATE ON` part reports when it cannot be computed for a row.
+    pub(super) part_errors: KeyPartErrors,
 }
 
 /// What one deduplicator branch keeps beyond the branch task that processes it.
@@ -367,7 +398,8 @@ pub(super) fn compile_deduplicator_key_program(
     Ok(CompiledDeduplicatorKeyProgram {
         key_column_offset: 0,
         key_count: deduplicate_on.len(),
-        program: Arc::new(compiled),
+        program: Arc::new(compiled.program),
+        part_errors: compiled.part_errors,
     })
 }
 
@@ -500,6 +532,33 @@ impl DeduplicatorKeyspace {
         }
         self.state.generations.mark_live_dirty();
         true
+    }
+
+    /// Admits one batch's rows in row order, every one seen at `seen_at`. A row whose key is held
+    /// within `max_time` is a repeat, and one whose key is not reserves it, so a later row of the
+    /// batch with an equal key is its repeat. A row without a key reserves nothing and is compared
+    /// with nothing, so every other row is admitted as if it were absent.
+    pub(super) fn admit(
+        &mut self,
+        keys: Vec<AdmittedKey>,
+        seen_at: Timestamp,
+        max_time: Duration,
+    ) -> BatchAdmission {
+        let mut rows = Vec::with_capacity(keys.len());
+        let mut reserved = Vec::new();
+        for key in keys {
+            let AdmittedKey::Computed(key) = key else {
+                rows.push(RowAdmission::Failed);
+                continue;
+            };
+            if self.reserve_new_key(key.clone(), seen_at, max_time) {
+                reserved.push(key);
+                rows.push(RowAdmission::Forward);
+            } else {
+                rows.push(RowAdmission::Repeat);
+            }
+        }
+        BatchAdmission { rows, reserved }
     }
 
     pub(super) fn remove_reserved_keys(&mut self, keys: &[DeduplicatorKey]) {
@@ -668,14 +727,17 @@ pub(in crate::runtime) fn assert_key_payload_decodes_typed(payload: &[u8]) {
 mod tests {
     use std::time::Duration;
 
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_arbitrary::Entropy;
     use nervix_expiry_map::ExpiryMap;
     use nervix_models::{DomainName, ModelKind, ModelName, SchemaFingerprint, Timestamp};
     use nervix_primitives::sync::Arc;
+    use nonzero_ext::nonzero;
     use ordered_float::OrderedFloat;
 
     use super::{
-        DeduplicatorKey, ReorderKeyPart, ReplicatedDeduplicatorState, RuntimeStatePlacement,
+        AdmittedKey, DeduplicatorKey, DeduplicatorKeyspace, ReorderKeyPart,
+        ReplicatedDeduplicatorState, RowAdmission, RuntimeStatePlacement,
         decode_deduplicator_snapshot, encode_deduplicator_snapshot,
     };
     use crate::runtime::RuntimeState;
@@ -844,6 +906,244 @@ mod tests {
         let mut next = ReplicatedDeduplicatorState::keyspace(&state);
         assert!(!next.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(3), MAX_TIME));
         assert!(next.reserve_new_key(key("txn-2"), Timestamp::from_unix_nanos(3), MAX_TIME));
+    }
+
+    /// The value one generated key part holds at a position.
+    #[derive(Debug, Clone, Copy)]
+    enum GeneratedPartKind {
+        Integer,
+        Text,
+    }
+
+    /// One generated row's key: a part that cannot be computed in about one row of four, and
+    /// otherwise a null or one of three values at every position, so that equal keys, null parts
+    /// included, recur within a run.
+    fn generated_admitted_key(
+        entropy: &mut Entropy<'_>,
+        part_kinds: &[GeneratedPartKind],
+    ) -> AdmittedKey {
+        if entropy.byte().is_multiple_of(4) {
+            return AdmittedKey::Failed;
+        }
+        let mut parts = Vec::with_capacity(part_kinds.len());
+        for kind in part_kinds {
+            let value = entropy.byte() % 4;
+            if value == 0 {
+                parts.push(ReorderKeyPart::Null);
+                continue;
+            }
+            let part = match kind {
+                GeneratedPartKind::Integer => ReorderKeyPart::Int64(i64::from(value)),
+                GeneratedPartKind::Text => ReorderKeyPart::Utf8(format!("order-{value}")),
+            };
+            parts.push(part);
+        }
+        AdmittedKey::Computed(DeduplicatorKey::new(parts))
+    }
+
+    /// One key a keyspace holds, and when it was first seen.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HeldKey {
+        key: DeduplicatorKey,
+        seen_at_nanos: i64,
+    }
+
+    /// What admitting one batch decided, by the reference.
+    struct ReferenceAdmission {
+        rows: Vec<RowAdmission>,
+        reserved: Vec<DeduplicatorKey>,
+    }
+
+    /// The deduplication contract, kept apart from the keyspace it checks: a key is held from the
+    /// time it was first seen until `MAX TIME` later, a row whose key is held is a repeat, a row
+    /// whose key is not holds it from then on, and a row without a key changes nothing.
+    ///
+    /// The keys are generated from at most 64 distinct values, so a scan of the held keys is
+    /// bounded.
+    struct ReferenceKeyspace {
+        max_time_nanos: i64,
+        held: Vec<HeldKey>,
+    }
+
+    impl ReferenceKeyspace {
+        fn held_at(&self, now_nanos: i64) -> Vec<HeldKey> {
+            let mut held = Vec::new();
+            for key in &self.held {
+                if self.holds(key, now_nanos) {
+                    held.push(key.clone());
+                }
+            }
+            held
+        }
+
+        fn holds(&self, key: &HeldKey, now_nanos: i64) -> bool {
+            let expires_at = key
+                .seen_at_nanos
+                .checked_add(self.max_time_nanos)
+                .assured("generated times stay far below the nanosecond range");
+            expires_at > now_nanos
+        }
+
+        fn admit(&mut self, keys: &[AdmittedKey], now_nanos: i64) -> ReferenceAdmission {
+            let mut rows = Vec::with_capacity(keys.len());
+            let mut reserved = Vec::new();
+            for key in keys {
+                let AdmittedKey::Computed(key) = key else {
+                    rows.push(RowAdmission::Failed);
+                    continue;
+                };
+                self.held = self.held_at(now_nanos);
+                let mut repeat = false;
+                for held in &self.held {
+                    if held.key == *key {
+                        repeat = true;
+                    }
+                }
+                if repeat {
+                    rows.push(RowAdmission::Repeat);
+                    continue;
+                }
+                self.held.push(HeldKey {
+                    key: key.clone(),
+                    seen_at_nanos: now_nanos,
+                });
+                reserved.push(key.clone());
+                rows.push(RowAdmission::Forward);
+            }
+            ReferenceAdmission { rows, reserved }
+        }
+
+        fn give_back(&mut self, reserved: &[DeduplicatorKey]) {
+            let mut kept = Vec::with_capacity(self.held.len());
+            for held in self.held.drain(..) {
+                if !reserved.contains(&held.key) {
+                    kept.push(held);
+                }
+            }
+            self.held = kept;
+        }
+    }
+
+    /// Every key `keyspace` stores, in the order it stores them.
+    fn stored_keys(keyspace: &DeduplicatorKeyspace) -> Vec<HeldKey> {
+        let mut stored = Vec::new();
+        for (key, seen_at) in keyspace.recent_keys.iter() {
+            stored.push(HeldKey {
+                key: key.clone(),
+                seen_at_nanos: seen_at.unix_nanos(),
+            });
+        }
+        stored
+    }
+
+    /// The keys `keyspace` holds at `now_nanos`, in the order it stores them: those `MAX TIME` has not
+    /// passed for. A key whose time passed may stay stored until the next key is reserved.
+    fn held_keys(
+        keyspace: &DeduplicatorKeyspace,
+        now_nanos: i64,
+        max_time_nanos: i64,
+    ) -> Vec<HeldKey> {
+        let reference = ReferenceKeyspace {
+            max_time_nanos,
+            held: stored_keys(keyspace),
+        };
+        reference.held_at(now_nanos)
+    }
+
+    /// Batches whose rows hold keys, null parts included, or none, separated by advances of the
+    /// domain clock across `MAX TIME`, and some of them failing their dispatch: every row is
+    /// admitted as the reference decides, a row without a key reserves nothing and is compared with
+    /// nothing, so a keyspace that never saw the failed rows decides every other row the same and
+    /// stores the same keys, and a failed dispatch gives back exactly the keys its batch reserved.
+    #[test]
+    fn bolero_keyspace_admits_rows_whose_key_fails_as_if_they_were_absent() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|input| {
+                let mut entropy = Entropy::new(input);
+                let max_time_nanos = entropy.between(1..=20);
+                let max_time = Duration::from_nanos(max_time_nanos);
+                let max_time_nanos =
+                    i64::try_from(max_time_nanos).verified("the generated MAX TIME is at most 20");
+                let part_count = entropy.positive_count(nonzero!(2_usize));
+                let mut part_kinds = Vec::with_capacity(part_count);
+                for _ in 0..part_count {
+                    if entropy.flag() {
+                        part_kinds.push(GeneratedPartKind::Text);
+                    } else {
+                        part_kinds.push(GeneratedPartKind::Integer);
+                    }
+                }
+                let mut keyspace = ReplicatedDeduplicatorState::keyspace(&empty_state());
+                let mut without_failures = ReplicatedDeduplicatorState::keyspace(&empty_state());
+                let mut reference = ReferenceKeyspace {
+                    max_time_nanos,
+                    held: Vec::new(),
+                };
+                let mut now_nanos = 1_000_i64;
+                for _ in 0..entropy.count(32) {
+                    if entropy.byte().is_multiple_of(3) {
+                        let advance = i64::from(entropy.byte() % 26);
+                        now_nanos = now_nanos
+                            .checked_add(advance)
+                            .assured("at most 32 advances of at most 25 nanoseconds each");
+                        continue;
+                    }
+                    let row_count = entropy.positive_count(nonzero!(6_usize));
+                    let mut keys = Vec::with_capacity(row_count);
+                    for _ in 0..row_count {
+                        keys.push(generated_admitted_key(&mut entropy, &part_kinds));
+                    }
+                    let mut present = Vec::with_capacity(row_count);
+                    for key in &keys {
+                        if let AdmittedKey::Computed(key) = key {
+                            present.push(AdmittedKey::Computed(key.clone()));
+                        }
+                    }
+                    let seen_at = Timestamp::from_unix_nanos(now_nanos);
+
+                    let expected = reference.admit(&keys, now_nanos);
+                    let admitted = keyspace.admit(keys, seen_at, max_time);
+                    assert_eq!(
+                        admitted.rows, expected.rows,
+                        "every row is admitted by the contract"
+                    );
+                    assert_eq!(
+                        admitted.reserved, expected.reserved,
+                        "the batch reserves exactly the keys of its forwarded rows"
+                    );
+                    let alone = without_failures.admit(present, seen_at, max_time);
+                    let mut admitted_present = Vec::with_capacity(admitted.rows.len());
+                    for row in &admitted.rows {
+                        if *row != RowAdmission::Failed {
+                            admitted_present.push(*row);
+                        }
+                    }
+                    assert_eq!(
+                        alone.rows, admitted_present,
+                        "the rows around one without a key are admitted as if it were absent"
+                    );
+                    assert_eq!(alone.reserved, admitted.reserved);
+
+                    if entropy.flag() {
+                        // The batch's own dispatch failed, so it gives back what it reserved.
+                        keyspace.remove_reserved_keys(&admitted.reserved);
+                        without_failures.remove_reserved_keys(&alone.reserved);
+                        reference.give_back(&expected.reserved);
+                    }
+                    assert_eq!(
+                        held_keys(&keyspace, now_nanos, max_time_nanos),
+                        reference.held_at(now_nanos),
+                        "the keyspace holds exactly the keys the contract holds"
+                    );
+                    assert_eq!(
+                        stored_keys(&keyspace),
+                        stored_keys(&without_failures),
+                        "a row without a key leaves the keyspace as it found it"
+                    );
+                }
+            });
     }
 
     #[test]

@@ -16,8 +16,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
@@ -44,6 +44,18 @@ impl RelayBoundaryServices {
         if remote_runtime_consumers.is_empty() {
             return Ok(());
         }
+        let direct_hold;
+        let first_message = if let Some(hold) = &batch.relay_hold {
+            hold.first()
+        } else {
+            let Some(hold) =
+                RelayHeldMessages::admit_local(self.fanout.held_messages(), batch.message_count())
+            else {
+                return Ok(());
+            };
+            direct_hold = hold;
+            direct_hold.first()
+        };
         // A consumer's node reports the batch's records alive to their sources once it has admitted
         // them, and not before, so this node reports them alive while their deliveries wait.
         self.remote_ack_timing
@@ -53,6 +65,7 @@ impl RelayBoundaryServices {
                     domain,
                     unit,
                     batch,
+                    first_message,
                     &remote_runtime_consumers,
                 ),
             )
@@ -64,6 +77,7 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        first_message: RelayMessagePosition,
         remote_runtime_consumers: &[RemoteRuntimeConsumer],
     ) -> RelayDispatchResult {
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -188,6 +202,7 @@ impl RelayBoundaryServices {
                         ack_timing: timing,
                         decoded_bytes,
                         delivery,
+                        first_message,
                         domain,
                         unit,
                         consumer,
@@ -198,7 +213,6 @@ impl RelayBoundaryServices {
                     &remote_batch.batch,
                     RelayDeliveryChannel::new(&outbound_slot, None),
                     deadline,
-                    GrantCapacityRefusals::Hold,
                     registration_owner.as_mut(),
                 )
                 .await;

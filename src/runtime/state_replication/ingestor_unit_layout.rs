@@ -63,6 +63,35 @@ fn instance_index(selection: IngestorUnitSelection) -> OwnershipHandoffResult<u6
     }
 }
 
+/// The slice of one ingestor unit's state an ingestor layout handoff projected for one selection.
+/// An ingestor's state is unparametrized, so the slice is named without a branch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::runtime) struct ProjectedIngestorUnitSlice {
+    unit: DomainNodeUnitRef,
+    state: nervix_interconnect::RuntimeState,
+    selection: IngestorUnitSelection,
+}
+
+impl ProjectedIngestorUnitSlice {
+    /// The slice of `placement` projected for `selection`, or `None` for a placement of a branch,
+    /// which no ingestor's state has.
+    fn of(placement: &RuntimeStatePlacement, selection: IngestorUnitSelection) -> Option<Self> {
+        if placement.branch_key.is_some() {
+            return None;
+        }
+        Some(Self {
+            unit: placement.unit_ref(),
+            state: placement.state,
+            selection,
+        })
+    }
+
+    /// Whether the slice was projected from `unit`'s state.
+    pub(in crate::runtime) fn is_of(&self, unit: &DomainNodeUnitRef) -> bool {
+        self.unit == *unit
+    }
+}
+
 fn project_checkpoint(
     placement: &RuntimeStatePlacement,
     mut snapshot: PersistedRuntimeStateEntry,
@@ -146,24 +175,20 @@ impl Runtime {
                 let mut projected = Vec::with_capacity(snapshots.len());
                 for (placement, snapshot) in snapshots {
                     nervix_primitives::task::consume_budget().await;
-                    let snapshot = self
+                    let slice = ProjectedIngestorUnitSlice::of(&placement, selection)
+                        .ok_or_else(|| refuse(IngestorUnitLayoutError::Scope))?;
+                    let (snapshot, charge) = self
                         .project_ingestor_unit_checkpoint(&placement, snapshot, selection)
                         .await?;
                     // The slice goes to this node's store once, before it is described, and every
                     // fetch of it reads it from there.
                     let copy = store
-                        .write_held_copy(
-                            &placement,
-                            snapshot,
-                            self.inner.executor.charge_nothing(MemoryClass::Bulk),
-                        )
+                        .write_held_copy(&placement, snapshot, charge)
                         .await
                         .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
                     let snapshot =
                         crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata());
-                    self.inner
-                        .projected_ingestor_unit_copies
-                        .insert((placement.clone(), selection), copy);
+                    self.inner.projected_ingestor_unit_copies.insert(slice, copy);
                     projected.push(OwnershipHandoffCheckpoint {
                         placement: placement.to_remote(),
                         snapshot,
@@ -183,16 +208,21 @@ impl Runtime {
         selection: IngestorUnitSelection,
         lsm: u64,
     ) -> error_stack::Result<HeldCopy, StateReplicationError> {
-        self.inner
-            .projected_ingestor_unit_copies
-            .get(&(placement.clone(), selection))
-            .map(|copy| copy.clone())
-            .filter(|copy| copy.lsm() == lsm)
-            .ok_or_else(|| {
-                Report::new(StateReplicationError::Capture {
-                    placement: placement.clone(),
-                })
+        let absent = || {
+            Report::new(StateReplicationError::Capture {
+                placement: placement.clone(),
             })
+        };
+        let Some(slice) = ProjectedIngestorUnitSlice::of(placement, selection) else {
+            return Err(absent());
+        };
+        let Some(copy) = self.inner.projected_ingestor_unit_copies.get(&slice) else {
+            return Err(absent());
+        };
+        if copy.lsm() != lsm {
+            return Err(absent());
+        }
+        Ok(copy.clone())
     }
 
     pub(in crate::runtime) async fn project_ingestor_unit_checkpoint(
@@ -200,7 +230,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         snapshot: PersistedRuntimeStateEntry,
         selection: IngestorUnitSelection,
-    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+    ) -> OwnershipHandoffResult<(PersistedRuntimeStateEntry, Reservation)> {
         let length = u64::try_from(snapshot.payload.len())
             .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
         let reservation = self
@@ -218,8 +248,15 @@ impl Runtime {
         let placement = placement.clone();
         self.inner
             .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                project_checkpoint(&placement, snapshot, selection, cancellation)
+            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
+                let projected = project_checkpoint(&placement, snapshot, selection, cancellation)?;
+                // The working memory goes back; the projected slice keeps its own charge.
+                let length = u64::try_from(projected.payload.len())
+                    .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
+                let (kept, _working) = charge
+                    .split(length)
+                    .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+                Ok((projected, kept))
             })
             .await
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
@@ -303,8 +340,10 @@ impl Runtime {
     }
 
     /// Receive one unit's handoff checkpoints from its source into this node's store, one chunk at
-    /// a time, and check they are exactly the placements the unit's branch lifecycle names. Only
-    /// the lifecycle is read back whole, under one charge of its exact length, to name them.
+    /// a time, as exactly the placements the unit's branch lifecycle names. The lifecycle comes
+    /// first and is read back whole, under one charge of its exact length, to name them; every other
+    /// placement is checked against them before it is received, so a duplicate or a placement the
+    /// lifecycle does not name is refused before its transfer.
     async fn receive_handoff_unit(
         &self,
         target: HandoffUnitSource<'_>,
@@ -316,15 +355,8 @@ impl Runtime {
             unit,
             source,
         } = target;
-        let mut received = Vec::with_capacity(checkpoints.len());
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let mut placements = HashSet::default();
+        let mut lifecycle_checkpoint = None;
+        let mut branch_checkpoints = Vec::with_capacity(checkpoints.len());
         for checkpoint in checkpoints {
             nervix_primitives::task::consume_budget().await;
             let placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
@@ -337,50 +369,86 @@ impl Runtime {
             {
                 return Err(refuse(IngestorUnitLayoutError::Scope));
             }
-            if !placements.insert(placement.clone()) {
-                return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
+            if placement.state.kind() == RuntimeStateKind::Correlator {
+                return Err(OwnershipHandoffError::state(
+                    "correlator buffers are not transferable runtime state",
+                ));
             }
             self.refuse_unrestorable_copy(&placement, checkpoint.snapshot.length)?;
-            self.inner
-                .fault_injection
-                .delay_ownership_handoff_checkpoint_read_if_armed(domain)
-                .await;
-            let copy = self
-                .receive_state_checkpoint(
-                    source,
-                    &placement,
-                    &checkpoint.snapshot,
-                    StateCheckpointRead::HandoffCapture,
-                )
-                .await
-                .change_context(OwnershipHandoffError::IngestorUnitLayout)?
-                .into_held()
-                .await
-                .change_context(OwnershipHandoffError::Persistence)?;
-            received.push((placement, copy));
+            if placement.state.kind() == RuntimeStateKind::BranchLru && lifecycle_checkpoint.is_none()
+            {
+                lifecycle_checkpoint = Some((placement, checkpoint.snapshot));
+            } else {
+                branch_checkpoints.push((placement, checkpoint.snapshot));
+            }
         }
-        let scheduled = self.ownership_handoff_scheduled_node(domain, entity)?;
-        let lifecycle = match received
-            .iter()
-            .find(|(placement, _)| placement.state.kind() == RuntimeStateKind::BranchLru)
-        {
-            Some((placement, copy)) => Some(
-                self.read_prepared_copy(placement, copy)
+        let mut received = Vec::with_capacity(branch_checkpoints.len() + 1);
+        let lifecycle = match lifecycle_checkpoint {
+            Some((placement, snapshot)) => {
+                let copy = self
+                    .receive_handoff_checkpoint(domain, source, &placement, &snapshot)
+                    .await?;
+                let (lifecycle, _charge) = self
+                    .read_prepared_copy(&placement, &copy)
                     .await
-                    .change_context(OwnershipHandoffError::Persistence)?,
-            ),
+                    .change_context(OwnershipHandoffError::Persistence)?;
+                received.push((placement, copy));
+                Some(lifecycle)
+            }
             None => None,
         };
-        let expected = self.expected_ownership_handoff_placements(
+        let scheduled = self.ownership_handoff_scheduled_node(domain, entity)?;
+        let mut unnamed = self.expected_ownership_handoff_placements(
             domain,
             &scheduled,
             unit,
-            lifecycle.as_ref().map(|(snapshot, _)| snapshot),
+            lifecycle.as_ref(),
         )?;
-        if expected != placements {
+        for (placement, _) in &received {
+            if !unnamed.remove(placement) {
+                return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
+            }
+        }
+        for (placement, snapshot) in branch_checkpoints {
+            nervix_primitives::task::consume_budget().await;
+            if !unnamed.remove(&placement) {
+                return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
+            }
+            let copy = self
+                .receive_handoff_checkpoint(domain, source, &placement, &snapshot)
+                .await?;
+            received.push((placement, copy));
+        }
+        if !unnamed.is_empty() {
             return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
         }
         Ok(received)
+    }
+
+    /// Receive `snapshot`, the handoff checkpoint `source` describes of `placement`, into this
+    /// node's store, and hold it for the preparation.
+    async fn receive_handoff_checkpoint(
+        &self,
+        domain: &DomainName,
+        source: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        snapshot: &StateSnapshotEnvelope,
+    ) -> OwnershipHandoffResult<HeldCopy> {
+        self.inner
+            .fault_injection
+            .delay_ownership_handoff_checkpoint_read_if_armed(domain)
+            .await;
+        self.receive_state_checkpoint(
+            source,
+            placement,
+            snapshot,
+            StateCheckpointRead::HandoffCapture,
+        )
+        .await
+        .change_context(OwnershipHandoffError::IngestorUnitLayout)?
+        .into_held()
+        .await
+        .change_context(OwnershipHandoffError::Persistence)
     }
 
     pub(super) async fn decode_ownership_handoff_input(
@@ -586,13 +654,11 @@ fn merge_checkpoints(
                 {
                     branches
                         .entry(entry.key.clone())
-                        .and_modify(
-                            |current: &mut BranchInstanceSnapshotEntry<Option<BranchKey>>| {
-                                current.last_ingestion =
-                                    current.last_ingestion.max(entry.last_ingestion);
-                                current.incarnation = current.incarnation.max(entry.incarnation);
-                            },
-                        )
+                        .and_modify(|current: &mut BranchSnapshotEntry<Option<BranchKey>>| {
+                            current.last_ingestion =
+                                current.last_ingestion.max(entry.last_ingestion);
+                            current.incarnation = current.incarnation.max(entry.incarnation);
+                        })
                         .or_insert(entry);
                 }
             }

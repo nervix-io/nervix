@@ -24,7 +24,7 @@ use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, Readable as _, Snapshot as FjallSnapshot};
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -50,12 +50,14 @@ use crate::apply_consensus_command;
 use crate::{
     AppliedConsensusCommand, AppliedEntryContext, ConsensusCommand, ConsensusResponse, LogIdOf,
     SnapshotOf, StateMachineChanges, StateMachineData, StoredMembershipOf, TypeConfig, VoteOf,
+    application_hold::ApplicationHold,
     apply_consensus_command_at,
     durable_batch::{DurableBatch, StorageFailure},
     raft_record::{EntryRecord, LogIdRecord, StoredMembershipRecord, VoteRecord},
     read_key,
-    records::{Records, ResourceRecords, ScheduleRecords},
+    records::{Records, ResourceRecords},
     replication::append_batch_target_bytes,
+    schedule_records::ScheduleRecords,
     snapshot::{
         KEY_MANIFEST, SealedSnapshot, SectionWriter, SnapshotGenerations, SnapshotManifest,
         SnapshotManifestRecord, SnapshotRetention, SnapshotSection, generation_prefix,
@@ -108,7 +110,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "307bafc26d2d93fd", "_", $role)
+        concat!("raft_", "f5f30cfe7cffd2ef", "_", $role)
     };
 }
 
@@ -284,7 +286,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 61,
+    ClusterState = 79,
 }
 
 #[derive(Debug)]
@@ -446,9 +448,7 @@ impl StateMachineData {
             runtime_revision,
             parameters,
             password_work,
-            schedule: ScheduleRecords {
-                domains: Records::load(b's', sm)?,
-            },
+            schedule: ScheduleRecords::load(sm)?,
             domains: Records::load(b'd', sm)?,
             domain_clock_authorities: Records::load(b'a', sm)?,
             users: Records::load(b'u', sm)?,
@@ -461,6 +461,7 @@ impl StateMachineData {
             cordoned_node_ids: Records::load(b'n', sm)?,
             node_admission_fences: Records::load(b'f', sm)?,
             node_records: Records::load(b'C', sm)?,
+            node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
             transactions: Records::load(b't', sm)?,
@@ -474,26 +475,10 @@ impl StateMachineData {
             )?,
         };
         state.resources.check_recovered()?;
+        state.schedule.check_recovered()?;
         state.check_recovered_entity_labels()?;
-        if let Some(parameters) = state.parameters {
-            let required =
-                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
-                    .map_err(|error| io::Error::other(error.into_error()))?;
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < required.get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
-        for (_, user) in state.users.iter() {
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < user.password_credential.cost().get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
+        state.check_recovered_node_losses()?;
+        state.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
         let stored = sm.len().map_err(io::Error::other)?;
@@ -509,7 +494,7 @@ impl StateMachineData {
     /// Checks every recovered label map under the recovered record's committed policy.
     fn check_recovered_entity_labels(&self) -> io::Result<()> {
         let Some(parameters) = self.parameters.as_ref() else {
-            if self.schedule.domains.len() != 0
+            if !self.schedule.is_empty()
                 || self.entity_label_sets().any(|labels| !labels.is_empty())
             {
                 return Err(io::Error::other(StorageFailure::InvalidState));
@@ -525,12 +510,51 @@ impl StateMachineData {
         Ok(())
     }
 
+    /// Checks that every recovered verdict is about the run its node's recovered record names.
+    fn check_recovered_node_losses(&self) -> io::Result<()> {
+        for (node, loss) in self.node_losses.iter() {
+            let recorded = self
+                .node_records
+                .get(node)
+                .map(|committed| committed.record.identity().incarnation());
+            if recorded != Some(loss.incarnation) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the recovered password work covers what the recovered cluster parameters require
+    /// and what every recovered user's credential took.
+    fn check_recovered_password_work(&self) -> io::Result<()> {
+        if let Some(parameters) = self.parameters {
+            let required =
+                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
+                    .map_err(|error| io::Error::other(error.into_error()))?;
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < required.get())
+            {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        for (_, user) in self.users.iter() {
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < user.password_credential.cost().get())
+            {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
     /// How many keyed records this revision stores, besides its metadata.
     fn stored_records(&self) -> Option<usize> {
         let families = [
             usize::from(self.cluster_identity.is_some()),
             usize::from(self.licensing.is_some()),
-            self.schedule.domains.len(),
+            self.schedule.stored_records()?,
             self.domains.len(),
             self.domain_clock_authorities.len(),
             self.users.len(),
@@ -538,6 +562,7 @@ impl StateMachineData {
             self.cordoned_node_ids.len(),
             self.node_admission_fences.len(),
             self.node_records.len(),
+            self.node_losses.len(),
             self.domain_mutations.len(),
             self.domain_restore_installations.len(),
             self.transactions.len(),
@@ -622,8 +647,7 @@ impl StateMachineData {
             (None, None) => {}
         }
         self.schedule
-            .domains
-            .write_changes(&preceding.schedule.domains, b's', batch, sm)?;
+            .write_changes(&preceding.schedule, batch, sm)?;
         self.domains
             .write_changes(&preceding.domains, b'd', batch, sm)?;
         self.domain_clock_authorities.write_changes(
@@ -658,6 +682,8 @@ impl StateMachineData {
             .write_changes(&preceding.domain_mutations, b'x', batch, sm)?;
         self.node_records
             .write_changes(&preceding.node_records, b'C', batch, sm)?;
+        self.node_losses
+            .write_changes(&preceding.node_losses, b'g', batch, sm)?;
         self.domain_restore_installations.write_changes(
             &preceding.domain_restore_installations,
             b'I',
@@ -798,10 +824,13 @@ impl AppliedRange {
 pub(super) struct StoreState {
     db: Database,
     pub(super) executor: Executor,
+    io: OrderedConsensusIo,
     append_batch_entries: u64,
     pub(super) licensing_environment: Arc<crate::LicensingEnvironment>,
     admission: WorkingSetAdmission,
     pub(super) faults: StorageFault,
+    /// A test harness's hold on the application of one committed entry; inert outside test builds.
+    application_hold: ApplicationHold,
     failed: AtomicBool,
     logs: Keyspace,
     meta: Keyspace,
@@ -935,6 +964,11 @@ impl StoreInner {
         self.state_machine.read().clone()
     }
 
+    /// The newest entry the published state was applied through.
+    pub(super) fn last_applied(&self) -> Option<LogIdOf> {
+        self.state_machine.read().last_applied_log_id.clone()
+    }
+
     pub(super) fn with_restore_state_reclamation<T>(
         &self,
         reclaim: impl FnOnce(&crate::RestoreStateRetention<'_>) -> T,
@@ -967,16 +1001,12 @@ impl StoreInner {
         let inner = self.clone();
         // Consensus storage answers no waiting caller with a refusal: a full queue holds the
         // operation back until the ordered worker has room.
-        self.executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, cancellation| {
-                    let working_set = WorkingSet { reservation, turn };
-                    cancellation.check().map_err(io::Error::other)?;
-                    operation(&inner, &working_set.reservation)
-                },
-            )
+        self.io
+            .run(reservation, move |reservation, cancellation| {
+                let working_set = WorkingSet { reservation, turn };
+                cancellation.check().map_err(io::Error::other)?;
+                operation(&inner, &working_set.reservation)
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -1471,55 +1501,48 @@ impl StoreInner {
         expected_leader: Option<LeaderIdOf<TypeConfig>>,
     ) -> io::Result<LogChunkRead> {
         let WorkingSet { reservation, turn } = self.admit(StorageCharge::Commands).await?;
-        let executor = self.executor.clone();
         let inner = self.clone();
-        executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, cancellation| {
-                    let working_set = WorkingSet { reservation, turn };
-                    cancellation.check().map_err(io::Error::other)?;
-                    if let Some(expected_leader) = expected_leader {
-                        let current_vote = inner.read_vote()?;
-                        let is_current_leader = match &current_vote {
-                            Some(vote) => {
-                                vote.leader_id() == &expected_leader && vote.is_committed()
-                            }
-                            None => false,
-                        };
-                        if !is_current_leader {
-                            return Ok(LogChunkRead::LeaderChanged(LeaderChanged::new(
-                                expected_leader,
-                                current_vote,
-                            )));
-                        }
+        self.io
+            .run(reservation, move |reservation, cancellation| {
+                let working_set = WorkingSet { reservation, turn };
+                cancellation.check().map_err(io::Error::other)?;
+                if let Some(expected_leader) = expected_leader {
+                    let current_vote = inner.read_vote()?;
+                    let is_current_leader = match &current_vote {
+                        Some(vote) => vote.leader_id() == &expected_leader && vote.is_committed(),
+                        None => false,
+                    };
+                    if !is_current_leader {
+                        return Ok(LogChunkRead::LeaderChanged(LeaderChanged::new(
+                            expected_leader,
+                            current_vote,
+                        )));
                     }
+                }
 
-                    let decoded = inner.read_log_entries(
-                        (start, end),
-                        LogReadLimit::Bounded {
-                            bytes: append_batch_target_bytes(&inner.executor),
-                            entries: inner.append_batch_entries,
-                        },
-                    )?;
-                    let continuation = decoded.continuation;
-                    let entries = decoded.entries;
-                    if entries.is_empty() {
-                        return Ok(LogChunkRead::Entries {
-                            chunk: None,
-                            continuation,
-                        });
-                    }
-                    Ok(LogChunkRead::Entries {
-                        chunk: Some(LogEntryChunk {
-                            entries: entries.into_iter(),
-                            _working_set: working_set,
-                        }),
+                let decoded = inner.read_log_entries(
+                    (start, end),
+                    LogReadLimit::Bounded {
+                        bytes: append_batch_target_bytes(&inner.executor),
+                        entries: inner.append_batch_entries,
+                    },
+                )?;
+                let continuation = decoded.continuation;
+                let entries = decoded.entries;
+                if entries.is_empty() {
+                    return Ok(LogChunkRead::Entries {
+                        chunk: None,
                         continuation,
-                    })
-                },
-            )
+                    });
+                }
+                Ok(LogChunkRead::Entries {
+                    chunk: Some(LogEntryChunk {
+                        entries: entries.into_iter(),
+                        _working_set: working_set,
+                    }),
+                    continuation,
+                })
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -1537,25 +1560,34 @@ impl FjallStore {
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::from_database_with_fault(db, executor, StorageFault::default(), operations, licensing)
-            .await
+        Self::open(
+            db,
+            executor,
+            StorageFault::default(),
+            ApplicationHold::default(),
+            operations,
+            licensing,
+        )
+        .await
     }
 
-    #[cfg(feature = "testing")]
-    pub(super) async fn from_database_with_storage_fault(
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) async fn from_database_with_test_hooks(
         db: Database,
         executor: Executor,
         fault: StorageFault,
+        application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::from_database_with_fault(db, executor, fault, operations, licensing).await
+        Self::open(db, executor, fault, application_hold, operations, licensing).await
     }
 
-    async fn from_database_with_fault(
+    async fn open(
         db: Database,
         executor: Executor,
         fault: StorageFault,
+        application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
@@ -1563,102 +1595,100 @@ impl FjallStore {
         let admission = WorkingSetAdmission::new(&executor)?;
         let WorkingSet { reservation, turn } =
             admission.admit(&executor, StorageCharge::Commands).await?;
-        let store_executor = executor.clone();
-        let opened = executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, _| {
-                    let working_set = WorkingSet { reservation, turn };
-                    for name in db.list_keyspace_names() {
-                        // Consensus owns this complete database, so every keyspace must be one of
-                        // the four that make up its current durable shape.
-                        if !KEYSPACE_NAMES.contains(&name.as_ref()) {
-                            return Err(io::Error::other(StorageFailure::InvalidState));
-                        }
+        let io = executor.ordered_consensus_io();
+        let store_io = io.clone();
+        let opened = io
+            .run(reservation, move |reservation, _| {
+                let working_set = WorkingSet { reservation, turn };
+                for name in db.list_keyspace_names() {
+                    // Consensus owns this complete database, so every keyspace must be one of
+                    // the four that make up its current durable shape.
+                    if !KEYSPACE_NAMES.contains(&name.as_ref()) {
+                        return Err(io::Error::other(StorageFailure::InvalidState));
                     }
-                    let logs = db
-                        .keyspace(KEYSPACE_LOGS, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let meta = db
-                        .keyspace(KEYSPACE_META, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let sm = db
-                        .keyspace(KEYSPACE_STATE_MACHINE, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let snapshot = db
-                        .keyspace(KEYSPACE_SNAPSHOT, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let installing = read_key::<u64>(&snapshot, KEY_INSTALLING)?;
-                    // An install that was cut short has already cleared the state-machine
-                    // records, so the metadata naming them is absent until the replacement
-                    // finishes. Only a database with no install pending can be a fresh one.
-                    if installing.is_none() && StateMetadata::read(&sm)?.is_none() {
-                        if !sm.is_empty().map_err(io::Error::other)?
-                            || !logs.is_empty().map_err(io::Error::other)?
-                            || !meta.is_empty().map_err(io::Error::other)?
-                            || !snapshot.is_empty().map_err(io::Error::other)?
-                        {
-                            return Err(io::Error::other(StorageFailure::InvalidState));
-                        }
-                        let mut batch = DurableBatch::new(&working_set.reservation)?;
-                        let metadata = StateMetadata::from(&StateMachineData::default());
-                        batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
-                        batch.commit(&db)?;
+                }
+                let logs = db
+                    .keyspace(KEYSPACE_LOGS, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let meta = db
+                    .keyspace(KEYSPACE_META, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let sm = db
+                    .keyspace(KEYSPACE_STATE_MACHINE, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let snapshot = db
+                    .keyspace(KEYSPACE_SNAPSHOT, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let installing = read_key::<u64>(&snapshot, KEY_INSTALLING)?;
+                // An install that was cut short has already cleared the state-machine
+                // records, so the metadata naming them is absent until the replacement
+                // finishes. Only a database with no install pending can be a fresh one.
+                if installing.is_none() && StateMetadata::read(&sm)?.is_none() {
+                    if !sm.is_empty().map_err(io::Error::other)?
+                        || !logs.is_empty().map_err(io::Error::other)?
+                        || !meta.is_empty().map_err(io::Error::other)?
+                        || !snapshot.is_empty().map_err(io::Error::other)?
+                    {
+                        return Err(io::Error::other(StorageFailure::InvalidState));
                     }
-                    let mut retained_log_bytes = 0_u64;
-                    for item in logs.iter() {
-                        let (_, value) = item.into_inner().map_err(io::Error::other)?;
-                        let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
-                        retained_log_bytes = retained_log_bytes
-                            .checked_add(entry_bytes)
-                            .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
+                    let mut batch = DurableBatch::new(&working_set.reservation)?;
+                    let metadata = StateMetadata::from(&StateMachineData::default());
+                    batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
+                    batch.commit(&db)?;
+                }
+                let mut retained_log_bytes = 0_u64;
+                for item in logs.iter() {
+                    let (_, value) = item.into_inner().map_err(io::Error::other)?;
+                    let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
+                    retained_log_bytes = retained_log_bytes
+                        .checked_add(entry_bytes)
+                        .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
+                }
+                let manifest = match read_key::<SnapshotManifestRecord>(&snapshot, KEY_MANIFEST)? {
+                    Some(record) => Some(record.try_into()?),
+                    None => None,
+                };
+                let generations = SnapshotGenerations::new(manifest);
+                let mut stored_generations = BTreeSet::new();
+                for item in snapshot.iter() {
+                    let key = item.key().map_err(io::Error::other)?;
+                    if let Some(generation) = section_generation(&key) {
+                        stored_generations.insert(generation);
                     }
-                    let manifest =
-                        match read_key::<SnapshotManifestRecord>(&snapshot, KEY_MANIFEST)? {
-                            Some(record) => Some(record.try_into()?),
-                            None => None,
-                        };
-                    let generations = SnapshotGenerations::new(manifest);
-                    let mut stored_generations = BTreeSet::new();
-                    for item in snapshot.iter() {
-                        let key = item.key().map_err(io::Error::other)?;
-                        if let Some(generation) = section_generation(&key) {
-                            stored_generations.insert(generation);
-                        }
-                    }
-                    generations.observe_stored(stored_generations.into_iter());
-                    Ok(OpenedStore {
-                        store: Self {
-                            inner: StoreInner {
-                                shared: Arc::new(StoreState {
-                                    db,
-                                    executor: store_executor,
-                                    append_batch_entries: *operations.append_batch_entries.value(),
-                                    licensing_environment,
-                                    admission,
-                                    faults: fault,
-                                    failed: AtomicBool::new(false),
-                                    logs,
-                                    meta,
-                                    sm,
-                                    snapshot,
-                                    state_machine: RwLock::new(StateMachineData::default()),
-                                    snapshots: generations,
-                                    log_bytes_since_snapshot: AtomicU64::new(0),
-                                    retained_log_bytes: AtomicU64::new(retained_log_bytes),
-                                    applied_tx: watch::channel(0).0,
-                                    schedule_tx: watch::channel(0).0,
-                                    domain_tx: watch::channel(0).0,
-                                    resource_tx: watch::channel(0).0,
-                                    transaction_tx: watch::channel(0).0,
-                                }),
-                            },
+                }
+                generations.observe_stored(stored_generations.into_iter());
+                Ok(OpenedStore {
+                    store: Self {
+                        inner: StoreInner {
+                            shared: Arc::new(StoreState {
+                                db,
+                                executor,
+                                io: store_io,
+                                append_batch_entries: *operations.append_batch_entries.value(),
+                                licensing_environment,
+                                admission,
+                                faults: fault,
+                                application_hold,
+                                failed: AtomicBool::new(false),
+                                logs,
+                                meta,
+                                sm,
+                                snapshot,
+                                state_machine: RwLock::new(StateMachineData::default()),
+                                snapshots: generations,
+                                log_bytes_since_snapshot: AtomicU64::new(0),
+                                retained_log_bytes: AtomicU64::new(retained_log_bytes),
+                                applied_tx: watch::channel(0).0,
+                                schedule_tx: watch::channel(0).0,
+                                domain_tx: watch::channel(0).0,
+                                resource_tx: watch::channel(0).0,
+                                transaction_tx: watch::channel(0).0,
+                            }),
                         },
-                        installing,
-                    })
-                },
-            )
+                    },
+                    installing,
+                })
+            })
             .await
             .map_err(io::Error::other)??;
         let OpenedStore { store, installing } = opened;
@@ -1720,8 +1750,8 @@ impl FjallStore {
     /// Join storage work whose async caller was cancelled after its blocking job began.
     ///
     /// Raft is stopped before this barrier is submitted, so no new storage operation can be
-    /// admitted behind it. The consensus storage class has one ordered worker; reaching this
-    /// no-op therefore proves every earlier blocking job has returned and released its store
+    /// admitted behind it. The consensus store owns one ordered lane. Reaching this no-op proves
+    /// every earlier blocking job has returned and released its store
     /// handle.
     pub(super) async fn wait_for_idle(&self) -> io::Result<()> {
         self.inner
@@ -2068,9 +2098,10 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
     /// Where this node's log ends and what it has purged.
     ///
     /// The last log id comes from the last stored entry, which the read holds whole and decodes,
-    /// so the read is charged as Commands work, like every other read of stored log entries. Raft
-    /// asks for it only while it starts, between its other storage operations and never while it
-    /// holds a log chunk, so the read never waits behind a turn its caller holds.
+    /// so the read is charged as Commands work, like every other read of stored log entries. A node
+    /// asks for it before it starts Raft, and Raft asks for it only while it starts, between its
+    /// other storage operations and never while it holds a log chunk, so the read never waits
+    /// behind a turn its caller holds.
     async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
         self.inner
             .run(StorageCharge::Commands, |inner, _| {
@@ -2142,11 +2173,12 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
                 return Err(error);
             }
         };
-        let executor = self.inner.executor.clone();
         let inner = self.inner.clone();
         let job_completion = completion.clone();
-        let submitted = executor
-            .submit_storage(StorageClass::Consensus, reservation, move |reservation| {
+        let submitted = self
+            .inner
+            .io
+            .submit(reservation, move |reservation| {
                 let working_set = WorkingSet { reservation, turn };
                 let result = inner.append_entries(entries, &working_set.reservation);
                 if result.is_err() {
@@ -2216,7 +2248,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
             + openraft::OptionalSend,
     {
         // Gathering ready entries may already have reached the end of the stream.
-        let mut entries = entries.fuse();
+        let mut entries = self.inner.application_hold.entries_to_apply(entries).fuse();
         while let Some(item) = entries.next().await {
             nervix_primitives::task::consume_budget().await;
             let mut ready = vec![item?];
@@ -2315,7 +2347,7 @@ impl RaftSnapshotBuilder<TypeConfig> for FjallStore {
 }
 
 #[cfg(test)]
-mod generators;
+pub(crate) mod generators;
 #[cfg(test)]
 mod properties;
 #[cfg(test)]

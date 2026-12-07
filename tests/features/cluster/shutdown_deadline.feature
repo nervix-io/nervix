@@ -34,7 +34,7 @@ Feature: Process shutdown and its timeout
       CREATE WIRE JSON CODEC held_event_codec
         FROM WIRE SCHEMA held_event_wire
         TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -43,20 +43,18 @@ Feature: Process shutdown and its timeout
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT unreachable_sink CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER held_output FROM held_events
-        TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING held_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <start>
       """

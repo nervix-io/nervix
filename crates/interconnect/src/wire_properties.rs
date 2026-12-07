@@ -35,8 +35,8 @@ use super::{
     RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv, validation_depth,
 };
 use crate::{
-    PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadKind, TransportError,
+    PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
+    RelayPayload, RelayPayloadKind, RelayPayloadRoute, TransportError,
 };
 
 /// Decode `bytes` as a receiver does: within room for the decoded value as large as the body,
@@ -304,7 +304,10 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
         actual.decoded_bytes, expected.decoded_bytes,
         "the decoded byte measure is kept"
     );
-    assert_eq!(actual.kind, expected.kind, "the payload role is kept");
+    assert_eq!(
+        actual.route, expected.route,
+        "the payload role and message position are kept"
+    );
     assert_eq!(actual.domain, expected.domain, "the domain is kept");
     assert_eq!(actual.relay, expected.relay, "the relay is kept");
     assert_eq!(
@@ -399,13 +402,23 @@ impl WireCase {
         for _ in 0..body_length {
             body.push(arbitrary.entropy().byte());
         }
+        let ack_timing =
+            nervix_models::RemoteAckTiming::from_parameters(&arbitrary.cluster_parameter_values());
+        let decoded_bytes = arbitrary.entropy().any_u64();
+        let delivery = delivery(arbitrary.entropy());
+        let route = match kind {
+            RelayPayloadKind::Routed => RelayPayloadRoute::Routed(RelayMessagePosition::new(
+                delivery.channel_incarnation,
+                delivery.sequence,
+            )),
+            RelayPayloadKind::SubscriptionFanout => RelayPayloadRoute::SubscriptionFanout,
+            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress,
+        };
         let payload = RelayPayload {
-            ack_timing: nervix_models::RemoteAckTiming::from_parameters(
-                &arbitrary.cluster_parameter_values(),
-            ),
-            decoded_bytes: arbitrary.entropy().any_u64(),
-            delivery: delivery(arbitrary.entropy()),
-            kind,
+            ack_timing,
+            decoded_bytes,
+            delivery,
+            route,
             domain: arbitrary.rule_name::<DomainName>(),
             relay: arbitrary.rule_name::<RelayName>(),
             unit: arbitrary.unit(),
@@ -520,10 +533,10 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
 /// field may hold any name, any datetime text and any float bit pattern; the receiving runtime
-/// validates the key against what a concrete branch is.
+/// validates the key against what a branch is.
 fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
     if !arbitrary.entropy().flag() {
-        return nervix_models::RemoteBranchKey::Unbranched;
+        return nervix_models::RemoteBranchKey::Unparametrized;
     }
     let count = arbitrary.entropy().count(KEY_FIELDS);
     let mut fields = Vec::with_capacity(count);
@@ -917,11 +930,11 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
         metadata: RelayMetadata {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,
-            kind: RelayPayloadKind::Routed,
+            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unbranched,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: vec![
                 Some(registered_by(1, "registrar-read-before-the-refused-one")),

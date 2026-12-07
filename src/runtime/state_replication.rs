@@ -20,9 +20,7 @@
 
 use error_stack::ResultExt as _;
 use nervix_execution::MemoryClass;
-use nervix_interconnect::{
-    BranchCheckpointCursor, InterconnectStreamRequest as _, StateSnapshotEnvelope, SyncKafkaOffsets,
-};
+use nervix_interconnect::{BranchCheckpointCursor, StateSnapshotEnvelope};
 
 use super::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
@@ -33,7 +31,7 @@ use super::{
 };
 
 mod error;
-pub(crate) use self::error::{AwaitedReplicas, StateReplicationError};
+pub(crate) use self::error::StateReplicationError;
 
 #[derive(Debug)]
 pub(crate) struct StateSyncAck {
@@ -58,10 +56,8 @@ impl RestorableBranchLifecycle {
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
-    ) -> error_stack::Result<
-        Vec<BranchInstanceSnapshotEntry<Option<BranchKey>>>,
-        BranchLruSnapshotError,
-    > {
+    ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
+    {
         decode_branch_lru_snapshot(&self.snapshot.payload)
     }
 }
@@ -73,13 +69,14 @@ mod preparation;
 mod published_branch_state;
 
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
+pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
 use handoff::OwnershipHandoffTransitionRef;
 pub(in crate::runtime) use handoff::{
     ActivatedRuntimeStateHandoff, OwnershipHandoffActivation,
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
-use preparation::{ForcedRecoveryCheckpoint, RuntimeStatePreparationIdentity};
+use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
@@ -89,6 +86,13 @@ use replica_catch_up::RemoteStateOwner;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
+
+/// The unit a forced ownership recovery prepares on this node: its scheduled node, and the replicas
+/// the recovery reads the unit's state from.
+struct ForcedRecoveryTarget {
+    scheduled: ExecutionNode,
+    recovery_sources: Vec<ClusterNodeName>,
+}
 
 impl Runtime {
     /// One process-local lifetime per constructed state, without changing record publication.
@@ -421,6 +425,11 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
+        if placement.state.kind() == RuntimeStateKind::Correlator {
+            return Err(RuntimeStateOperationError::replication(
+                "correlator buffers are not transferable runtime state",
+            ));
+        }
         Ok(())
     }
 
@@ -734,46 +743,13 @@ impl Runtime {
         request: nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
         deadline: Instant,
     ) -> OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation> {
-        let source = &request.source;
-        let destination = &request.destination;
         let domain = &request.domain;
         let entity = &request.entity;
         let unit = request.unit;
-        let base_schedule_fingerprint = request.base_schedule_fingerprint;
-        let scheduled = self
-            .forced_recovery_node_until(domain, entity, base_schedule_fingerprint, deadline)
-            .await?;
-        if scheduled
-            .units
-            .get(&unit)
-            .and_then(|placement| placement.primary_node.as_ref())
-            != Some(source)
-        {
-            return Err(OwnershipHandoffError::participant(format!(
-                "{} '{}' is no longer assigned to lost owner '{}'",
-                entity.kind.as_str(),
-                entity.identifier.as_str(),
-                source
-            )));
-        }
-        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-            OwnershipHandoffError::participant("local node identity is unavailable")
-        })?;
-        let local_node = dispatcher.local_node_id();
-        if local_node != destination {
-            return Err(OwnershipHandoffError::participant(format!(
-                "forced ownership recovery targets node '{destination}' but reached '{local_node}'"
-            )));
-        }
-        let recovery_sources = scheduled
-            .units
-            .get(&unit)
-            .ok_or_else(|| OwnershipHandoffError::participant("scheduled unit is unavailable"))?
-            .assigned_nodes
-            .iter()
-            .filter(|node| *node != source && *node != destination)
-            .cloned()
-            .collect::<Vec<_>>();
+        let ForcedRecoveryTarget {
+            scheduled,
+            recovery_sources,
+        } = self.forced_recovery_target(&request, deadline).await?;
         let mut checkpoints = Vec::new();
         let mut resets = BTreeMap::new();
 
@@ -793,7 +769,7 @@ impl Runtime {
                 })?;
             let recovered = self
                 .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                .await;
+                .await?;
             match recovered.copy {
                 Some(copy) => {
                     // The lifecycle names the branches to recover, so it is read back whole.
@@ -843,7 +819,7 @@ impl Runtime {
                 })?;
             let recovered = self
                 .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                .await;
+                .await?;
             match recovered.copy {
                 Some(copy) => checkpoints.push((placement, copy)),
                 None => {
@@ -877,7 +853,7 @@ impl Runtime {
                     })?;
                 let recovered = self
                     .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                    .await;
+                    .await?;
                 match recovered.copy {
                     Some(copy) => checkpoints.push((placement, copy)),
                     None => {
@@ -921,6 +897,64 @@ impl Runtime {
                 OwnershipStateRecoveryOutcome::Reset
             },
             resets,
+        })
+    }
+
+    /// Waits, within `deadline`, for the schedule `request` was made under, and confirms that it
+    /// still assigns the request's unit to the lost owner and that the recovery reached its
+    /// destination, this node. Returns the unit's scheduled node and the replicas, neither the
+    /// lost owner nor this node, that the recovery reads the unit's state from.
+    async fn forced_recovery_target(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        deadline: Instant,
+    ) -> OwnershipHandoffResult<ForcedRecoveryTarget> {
+        let source = &request.source;
+        let destination = &request.destination;
+        let entity = &request.entity;
+        let unit = request.unit;
+        let scheduled = self
+            .forced_recovery_node_until(
+                &request.domain,
+                &NodeUnitRef::new(entity.clone(), unit),
+                request.base_schedule_fingerprint,
+                deadline,
+            )
+            .await?;
+        if scheduled
+            .units
+            .get(&unit)
+            .and_then(|placement| placement.primary_node.as_ref())
+            != Some(source)
+        {
+            return Err(OwnershipHandoffError::participant(format!(
+                "{} '{}' is no longer assigned to lost owner '{}'",
+                entity.kind.as_str(),
+                entity.identifier.as_str(),
+                source
+            )));
+        }
+        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
+            OwnershipHandoffError::participant("local node identity is unavailable")
+        })?;
+        let local_node = dispatcher.local_node_id();
+        if local_node != destination {
+            return Err(OwnershipHandoffError::participant(format!(
+                "forced ownership recovery targets node '{destination}' but reached '{local_node}'"
+            )));
+        }
+        let recovery_sources = scheduled
+            .units
+            .get(&unit)
+            .ok_or_else(|| OwnershipHandoffError::participant("scheduled unit is unavailable"))?
+            .assigned_nodes
+            .iter()
+            .filter(|node| *node != source && *node != destination)
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(ForcedRecoveryTarget {
+            scheduled,
+            recovery_sources,
         })
     }
 
@@ -1034,19 +1068,28 @@ impl Runtime {
         }
     }
 
+    /// The newest checkpoint of `placement` this node or one of `recovery_sources` holds.
+    ///
+    /// A source that liveness ended is skipped. A live source that has not answered when
+    /// `deadline`, the recovery's budget, passes fails the recovery instead: it may hold a newer
+    /// checkpoint than any other, and the recovery never resets or skips state a live replica
+    /// still holds.
     async fn forced_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
         recovery_sources: &[ClusterNodeName],
         deadline: Instant,
-    ) -> ForcedRecoveryCheckpoint {
+    ) -> OwnershipHandoffResult<ForcedRecoveryCheckpoint> {
         // The surviving copies are compared by their descriptions; only the selected one is
         // received, into this node's store, one chunk at a time.
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
         match self.capture_state_checkpoint(placement, None).await {
             Ok(Some(source)) => match self.describe_checkpoint_source(placement, &source).await {
-                Ok(descriptor) => candidates.push((None, descriptor)),
+                Ok(descriptor) => candidates.push(RecoveryCandidate {
+                    source: None,
+                    descriptor,
+                }),
                 Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
             },
             Ok(None) => {}
@@ -1055,92 +1098,146 @@ impl Runtime {
         let mut requests = FuturesUnordered::new();
         for source in recovery_sources {
             nervix_primitives::task::consume_budget().await;
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
+            if Instant::now() >= deadline {
+                return Err(Report::new(OwnershipHandoffError::BudgetPassed));
+            }
             requests.push(async move {
-                (
-                    source,
-                    self.request_state_description_with_deadline(
+                let description = self
+                    .request_state_description_with_deadline(
                         source,
                         placement,
                         None,
-                        nervix_interconnect::RequestDeadline::Explicit(remaining),
+                        Some(nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                            deadline,
+                        )),
                     )
-                    .await,
-                )
+                    .await;
+                (source, description)
             });
         }
         while let Some((source, response)) = requests.next().await {
             nervix_primitives::task::consume_budget().await;
-            if let Ok(Some(descriptor)) = response {
-                candidates.push((Some(source.clone()), descriptor));
-            }
+            let descriptor = match response {
+                Ok(Some(descriptor)) => descriptor,
+                Ok(None) => continue,
+                Err(error) => {
+                    if let Some(nervix_interconnect::RequestError::DeadlinePassed { .. }) =
+                        error.downcast_ref::<nervix_interconnect::RequestError>()
+                    {
+                        return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
+                    }
+                    continue;
+                }
+            };
+            candidates.push(RecoveryCandidate {
+                source: Some(source.clone()),
+                descriptor,
+            });
         }
         drop(requests);
-        let Some(latest_lsm) = candidates.iter().map(|(_, descriptor)| descriptor.lsm).max() else {
-            return ForcedRecoveryCheckpoint {
-                copy: None,
-                reset_cause,
-            };
-        };
-        let mut latest = candidates
-            .into_iter()
-            .filter(|(_, descriptor)| descriptor.lsm == latest_lsm)
-            .collect::<Vec<_>>();
-        let first = latest[0].1.clone();
-        if latest.iter().any(|(_, descriptor)| {
-            descriptor.length != first.length || descriptor.digest != first.digest
-        }) {
-            return ForcedRecoveryCheckpoint {
-                copy: None,
-                reset_cause: OwnershipStateResetCause::ConflictingCheckpoint,
-            };
-        }
-        // This node's own copy needs no transfer.
-        latest.sort_by_key(|(source, _)| source.is_some());
-        let (source, descriptor) = latest.swap_remove(0);
-        let received = match &source {
-            None => self.hold_selected_copy(placement, &descriptor).await,
-            Some(source) => match self
-                .receive_state_checkpoint(
-                    source,
-                    placement,
-                    &descriptor,
-                    nervix_interconnect::StateCheckpointRead::Published,
-                )
-                .await
-            {
-                Ok(received) => received
-                    .into_held()
-                    .await
-                    .change_context(StateReplicationError::Persist {
-                        placement: placement.clone(),
-                        lsm: descriptor.lsm,
-                    }),
-                Err(error) => Err(error),
-            },
-        };
-        let copy = match received {
-            Ok(copy) => copy,
-            Err(_) => {
-                return ForcedRecoveryCheckpoint {
+        // The newest revision comes first, and among the copies of one revision this node's own,
+        // which needs no transfer.
+        candidates.sort_by(|left, right| {
+            let newer = right.descriptor.lsm.cmp(&left.descriptor.lsm);
+            newer.then(left.source.is_some().cmp(&right.source.is_some()))
+        });
+        let mut remaining = candidates.as_slice();
+        while let Some(newest) = remaining.first() {
+            nervix_primitives::task::consume_budget().await;
+            let revision = newest.descriptor.lsm;
+            let length = newest.descriptor.length;
+            let digest = newest.descriptor.digest;
+            let copies = remaining
+                .iter()
+                .take_while(|candidate| candidate.descriptor.lsm == revision)
+                .count();
+            let (same_revision, older) = remaining.split_at(copies);
+            remaining = older;
+            let conflicting = same_revision.iter().any(|candidate| {
+                candidate.descriptor.length != length || candidate.descriptor.digest != digest
+            });
+            if conflicting {
+                return Ok(ForcedRecoveryCheckpoint {
                     copy: None,
-                    reset_cause: OwnershipStateResetCause::InvalidCheckpoint,
+                    reset_cause: OwnershipStateResetCause::ConflictingCheckpoint,
+                });
+            }
+            // A copy that cannot be received is passed over, as a source that never answered is.
+            for candidate in same_revision {
+                nervix_primitives::task::consume_budget().await;
+                let Some(copy) = self.forced_recovery_copy(placement, candidate).await else {
+                    if candidate.source.is_none() {
+                        reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
+                    }
+                    continue;
                 };
+                debug!(
+                    domain = placement.domain.as_str(),
+                    kind = placement.kind.as_str(),
+                    name = placement.identifier.as_str(),
+                    state = ?placement.state,
+                    lsm = revision,
+                    "selected surviving checkpoint for forced ownership recovery"
+                );
+                return Ok(ForcedRecoveryCheckpoint {
+                    copy: Some(copy),
+                    reset_cause,
+                });
+            }
+        }
+        Ok(ForcedRecoveryCheckpoint {
+            copy: None,
+            reset_cause,
+        })
+    }
+
+    /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store
+    /// keeps it, and another node's copy once it is received into this node's store. `None` when
+    /// the copy is gone or its transfer failed.
+    async fn forced_recovery_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        candidate: &RecoveryCandidate,
+    ) -> Option<HeldCopy> {
+        let descriptor = &candidate.descriptor;
+        let held = match &candidate.source {
+            None => self.hold_selected_copy(placement, descriptor).await,
+            Some(source) => {
+                let received = self
+                    .receive_state_checkpoint(
+                        source,
+                        placement,
+                        descriptor,
+                        nervix_interconnect::StateCheckpointRead::Published,
+                    )
+                    .await;
+                match received {
+                    Ok(received) => {
+                        received
+                            .into_held()
+                            .await
+                            .change_context(StateReplicationError::Persist {
+                                placement: placement.clone(),
+                                lsm: descriptor.lsm,
+                            })
+                    }
+                    Err(error) => Err(error),
+                }
             }
         };
-        debug!(
-            domain = placement.domain.as_str(),
-            kind = placement.kind.as_str(),
-            name = placement.identifier.as_str(),
-            state = ?placement.state,
-            lsm = descriptor.lsm,
-            "selected surviving checkpoint for forced ownership recovery"
-        );
-        ForcedRecoveryCheckpoint {
-            copy: Some(copy),
-            reset_cause,
+        match held {
+            Ok(copy) => Some(copy),
+            Err(error) => {
+                debug!(
+                    domain = placement.domain.as_str(),
+                    kind = placement.kind.as_str(),
+                    name = placement.identifier.as_str(),
+                    lsm = descriptor.lsm,
+                    error = %format_args!("{error:#}"),
+                    "a surviving checkpoint could not be held for forced ownership recovery"
+                );
+                None
+            }
         }
     }
 
@@ -1171,26 +1268,18 @@ impl Runtime {
         {
             return Ok(held);
         }
-        let mut receiver = super::RuntimeStateStore::receive_copy(
-            store,
-            
-                placement,
-                CheckpointMetadata {
-                    lsm: descriptor.lsm,
-                    length: descriptor.length,
-                    digest: descriptor.digest,
-                },
-            )
-            .await
-            .change_context_lazy(failure)?;
-        let source = store
+        // A copy stored whole is copied into a held copy of its own, one chunk.
+        let selected = store
             .selected_copy(placement)
-            .change_context_lazy(failure)?
-            .filter(|copy| {
-                copy.metadata.lsm == descriptor.lsm && copy.metadata.digest == descriptor.digest
-            })
-            .ok_or_else(|| Report::new(failure()))?;
-        self.copy_source_into(CheckpointSource::stored(source), &mut receiver)
+            .change_context_lazy(failure)?;
+        let Some(source) = selected else {
+            return Err(Report::new(failure()));
+        };
+        if source.metadata.lsm != descriptor.lsm || source.metadata.digest != descriptor.digest {
+            return Err(Report::new(failure()));
+        }
+        let receiver = self
+            .copy_held_source(store, CheckpointSource::stored(source), placement, metadata)
             .await
             .change_context_lazy(failure)?;
         receiver
@@ -1279,14 +1368,15 @@ impl Runtime {
                 let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
                 if let Some(ingestor) = self.inner.ingestors.get(&key) {
                     ingestor
-                        .branched
+                        .parametrized
                         .iter()
                         .map(|entrypoint| entrypoint.branch_runtime.clone())
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 }
-            } else if let Some(entrypoints) = execution.branched_entrypoints.get(&entity.identifier)
+            } else if let Some(entrypoints) =
+                execution.parametrized_entrypoints.get(&entity.identifier)
             {
                 entrypoints
                     .iter()
@@ -1319,7 +1409,7 @@ impl Runtime {
             )
         )]
         let mut entries =
-            HashMap::<Option<BranchKey>, BranchInstanceSnapshotEntry<Option<BranchKey>>>::default();
+            HashMap::<Option<BranchKey>, BranchSnapshotEntry<Option<BranchKey>>>::default();
         let mut lsm = 0_u64;
         for snapshot in snapshots {
             lsm = lsm.max(snapshot.lsm);
@@ -1382,9 +1472,12 @@ impl Runtime {
             })
     }
 
+    /// Confirms that the local schedule still holds the domain's Models and `unit`, or every unit of
+    /// its ingestor, exactly as the coordinator read them. A change of another unit leaves it be.
     fn verify_local_handoff_schedule(
         &self,
         domain: &DomainName,
+        unit: &NodeUnitRef,
         expected: [u8; 32],
     ) -> OwnershipHandoffResult<()> {
         let execution = self.inner.executions.get(domain).ok_or_else(|| {
@@ -1393,8 +1486,7 @@ impl Runtime {
                 domain.as_str()
             ))
         })?;
-        let actual = execution.revision.ownership_handoff_fingerprint;
-        if actual != expected {
+        if execution.revision.ownership_base(unit) != expected {
             return Err(OwnershipHandoffError::schedule(format!(
                 "domain '{}' schedule changed during ownership handoff",
                 domain.as_str()
@@ -1509,10 +1601,11 @@ impl Runtime {
         } = request;
         let domain = &domain;
         let entity = &entity;
+        let member = NodeUnitRef::new(entity.clone(), unit);
         if !self.entity_gate_operation_owns_unit(
             &coordination,
             domain,
-            &NodeUnitRef::new(entity.clone(), unit),
+            &member,
             EntityGatePurpose::OwnershipHandoff,
         ) {
             return Err(OwnershipHandoffError::participant(format!(
@@ -1522,7 +1615,7 @@ impl Runtime {
                 entity.identifier.as_str()
             )));
         }
-        self.verify_local_handoff_schedule(domain, base_schedule_fingerprint)?;
+        self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         let mut decoded = self
             .decode_ownership_handoff_input(domain, entity, unit, &source, input)
             .await?;
@@ -1696,20 +1789,18 @@ impl Runtime {
 
     pub(super) fn activate_prepared_ownership_handoff_state(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         for (unit, placement) in &node.units {
             if placement.assigned_nodes.contains(local_node_id) {
                 self.activate_prepared_ownership_handoff_unit(
-                    domain,
+                    revision,
                     node,
                     *unit,
                     local_node_id,
-                    schedule_fingerprint,
                     instantiate_now && placement.primary_node.as_ref() == Some(local_node_id),
                 )?;
             }
@@ -1719,14 +1810,13 @@ impl Runtime {
 
     fn activate_prepared_ownership_handoff_unit(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         unit: nervix_models::Unit,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
-        let entity = DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone());
+        let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
         let Some(prepared) = self
             .inner
@@ -1743,7 +1833,16 @@ impl Runtime {
         {
             return Ok(());
         }
+        let schedule_fingerprint =
+            revision.ownership_target(&NodeUnitRef::new(node.identity(), unit));
         if prepared.target_schedule_fingerprint != schedule_fingerprint {
+            return Ok(());
+        }
+        // Another operation can commit the same target, such as a failover that takes the unit to
+        // the same node and recovers its state on its own.
+        if let Some(transition) = &node.units[&unit].ownership_transition
+            && transition.id != prepared.operation_id
+        {
             return Ok(());
         }
         let committed_transition =
@@ -1831,20 +1930,18 @@ impl Runtime {
 
     pub(super) fn activate_prepared_forced_ownership_recovery_state(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         for (unit, placement) in &node.units {
             if placement.primary_node.as_ref() == Some(local_node_id) {
                 self.activate_prepared_forced_ownership_recovery_unit(
-                    domain,
+                    revision,
                     node,
                     *unit,
                     local_node_id,
-                    schedule_fingerprint,
                     instantiate_now,
                 )?;
             }
@@ -1854,11 +1951,10 @@ impl Runtime {
 
     fn activate_prepared_forced_ownership_recovery_unit(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         unit: nervix_models::Unit,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let scheduled = &node.units[&unit];
@@ -1873,8 +1969,10 @@ impl Runtime {
         else {
             return Ok(());
         };
-        let entity = DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone());
+        let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
+        let schedule_fingerprint =
+            revision.ownership_target(&NodeUnitRef::new(node.identity(), unit));
         let dispatcher = self.inner.remote_dispatcher.load();
         let Some(dispatcher) = dispatcher.as_deref() else {
             return Err(Report::new(RuntimePersistenceError::MissingNodeIncarnation));
@@ -2132,6 +2230,9 @@ impl Runtime {
             .replicated_materialized_stream_states
             .retain(|placement, _| !matches_entity(placement));
         self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| !matches_entity(placement));
+        self.inner
             .replicated_window_processor_states
             .retain(|placement, _| !matches_entity(placement));
         self.inner
@@ -2148,7 +2249,7 @@ impl Runtime {
             .retain(|placement, _| !matches_entity(placement));
         self.inner
             .projected_ingestor_unit_copies
-            .retain(|(placement, _), _| !matches_entity(placement));
+            .retain(|slice, _| !slice.is_of(unit));
     }
 
     #[cfg_attr(
@@ -2580,20 +2681,18 @@ impl Runtime {
                       revision"
         )
     )]
+    /// Ask `target_node_id` for its state of `placement` after `after_lsm`. The owner reads, admits
+    /// and hashes what it holds before it answers, and the request waits for it for as long as it
+    /// lives; only `ceiling`, when the caller's operation has one, ends it sooner.
     pub(super) async fn request_state_sync_with_deadline(
         &self,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-        response_deadline: nervix_interconnect::RequestDeadline,
+        ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         let Some(descriptor) = self
-            .request_state_description_with_deadline(
-                target_node_id,
-                placement,
-                after_lsm,
-                response_deadline,
-            )
+            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
             .await?
         else {
             return Ok(None);
@@ -2615,18 +2714,13 @@ impl Runtime {
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-        response_deadline: nervix_interconnect::RequestDeadline,
+        ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<
         Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
         StateReplicationError,
     > {
         let Some(descriptor) = self
-            .request_state_description_with_deadline(
-                target_node_id,
-                placement,
-                after_lsm,
-                response_deadline,
-            )
+            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
             .await?
         else {
             return Ok(None);
@@ -2649,7 +2743,7 @@ impl Runtime {
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-        response_deadline: nervix_interconnect::RequestDeadline,
+        ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<Option<StateSnapshotEnvelope>, StateReplicationError> {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return Err(Report::new(StateReplicationError::DispatcherUnavailable {
@@ -2657,23 +2751,22 @@ impl Runtime {
                 placement: placement.clone(),
             }));
         };
-        let response = dispatcher
-            .request_with_timeout(
-                target_node_id,
-                nervix_interconnect::StateSyncRequest {
-                    placement: placement.to_remote(),
-                    after_lsm,
-                },
-                response_deadline.resolve(
-                    dispatcher.interconnect.request_timeout(),
-                    dispatcher.interconnect.liveness(),
-                ),
-            )
-            .await
-            .change_context_lazy(|| StateReplicationError::Request {
-                target: target_node_id.clone(),
-                placement: placement.clone(),
-            })?;
+        let request = nervix_interconnect::StateSyncRequest {
+            placement: placement.to_remote(),
+            after_lsm,
+        };
+        let response = match ceiling {
+            Some(ceiling) => {
+                dispatcher
+                    .request_by(target_node_id, request, ceiling)
+                    .await
+            }
+            None => dispatcher.request(target_node_id, request).await,
+        };
+        let response = response.change_context_lazy(|| StateReplicationError::Request {
+            target: target_node_id.clone(),
+            placement: placement.clone(),
+        })?;
         response.result.map_err(|failure| {
             Report::new(StateReplicationError::RemoteFailure {
                 target: target_node_id.clone(),
@@ -2700,58 +2793,46 @@ impl Runtime {
             state.record_persisted(lsm);
             self.announce_checkpoint(offsets.placement(), offsets.replication(), lsm);
         }
-        offsets
-            .wait_for_replica_quorum(
-                lsm,
-                SyncKafkaOffsets::DEADLINE.resolve(
-                    self.inner.interconnect_request_timeout,
-                    nervix_interconnect::InterconnectLiveness::default(),
-                ),
-            )
-            .await
+        offsets.wait_for_replica_quorum(lsm).await;
+        Ok(())
     }
 
-    /// Record a committed Kafka offset and wait until the offset state's replicas hold it.
+    /// Record an offset the running `unit` committed and wait until the offset state's replicas
+    /// hold it.
     ///
     /// The commit only moves the partition's offset in memory. The offset state's snapshot task
     /// persists it on the snapshot interval and when the domain's execution stops, so a crash
     /// resumes from the last persisted or replicated offsets.
     pub(in crate::runtime) async fn commit_domain_kafka_offset(
         &self,
-        state: &KafkaOffsetStateOriginator,
-        position: KafkaOffsetPosition,
+        unit: &UnitOffsetOriginator,
+        position: DomainOffsetPosition,
     ) -> error_stack::Result<(), StateReplicationError> {
-        let publication = self.backup_publication(&state.placement().domain);
-        let lsm = state
+        let placement = unit.placement();
+        let publication = self.backup_publication(&placement.domain);
+        let CommittedUnitOffset { originator, lsm } = unit
             .apply_committed_offset(&position)
             .change_context_lazy(|| StateReplicationError::CommitKafkaOffset {
-                placement: state.placement().clone(),
+                placement: placement.clone(),
                 topic: position.topic.clone(),
                 partition: position.partition,
                 next_offset: position.offset,
             })?;
         drop(publication);
-        let offsets = state.read();
+        let offsets = originator.read();
         if offsets.required_replica_acks() == 0 {
             return Ok(());
         }
         self.announce_checkpoint(offsets.placement(), offsets.replication(), lsm);
-        offsets
-            .wait_for_replica_quorum(
-                lsm,
-                SyncKafkaOffsets::DEADLINE.resolve(
-                    self.inner.interconnect_request_timeout,
-                    nervix_interconnect::InterconnectLiveness::default(),
-                ),
-            )
-            .await
+        offsets.wait_for_replica_quorum(lsm).await;
+        Ok(())
     }
 
     pub(in crate::runtime) async fn reset_domain_kafka_offsets(
         &self,
         state: &KafkaOffsetStateOriginator,
         generation: u64,
-        offsets: Vec<KafkaOffsetPosition>,
+        offsets: Vec<DomainOffsetPosition>,
         application: super::kafka_offset_state::KafkaStartApplication,
     ) -> error_stack::Result<(), StateReplicationError> {
         let _publication = self.backup_publication(&state.placement().domain);
@@ -2881,20 +2962,28 @@ impl Runtime {
             );
             state
         };
-        Ok(ReplicatedKafkaOffsetState::bind(
-            &state,
-            roles,
-            local_node,
-            self.executor().snapshot().data_cpu.workers,
-        ))
+        let parallelism = self.executor().snapshot().data_cpu.workers;
+        let assignment = match self.running_offset_originator(&placement) {
+            Some(unit) => ReplicatedKafkaOffsetState::bind_running(
+                &state,
+                roles,
+                local_node,
+                parallelism,
+                &unit,
+            ),
+            None => ReplicatedKafkaOffsetState::bind(&state, roles, local_node, parallelism),
+        };
+        Ok(assignment)
     }
 
-    /// Decode whatever this placement's materialized state should start from, before the state
-    /// itself is built.
+    /// Build whatever this placement's materialized state should start from, before the placement
+    /// itself is built and publishes it.
     ///
     /// Opening a sealed snapshot is bulk work that has to be admitted and charged, so it happens
     /// here, on a path that can wait, rather than inside the synchronous construction that
-    /// publishes the state into the runtime.
+    /// publishes the state into the runtime. The rows give back the memory they were opened in once
+    /// they are the state's, so nothing a placement prepares holds room another one waits for. A
+    /// snapshot moved here replaces whatever the placement prepared before it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2908,61 +2997,65 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        if self
-            .inner
-            .restored_materialized_stream_states
-            .contains_key(placement)
-        {
-            return Ok(());
-        }
         // A copy a transfer left is already this node's selected checkpoint, so it is read from
-        // the store in bounded pieces like any other.
-        let transferred = self.take_transferred_runtime_state_copy(placement);
-        let source = match () {
-            () => {
-                if !transferred
-                    && self
-                        .inner
-                        .replicated_materialized_stream_states
-                        .contains_key(placement)
-                {
-                    return Ok(());
-                }
-                let Some(store) = self.inner.state_store.as_ref() else {
-                    return Ok(());
-                };
-                let store = store.clone();
-                let placement = placement.clone();
-                let charge = self
-                    .inner
-                    .executor
-                    .reserve(
-                        nervix_execution::MemoryClass::Bulk,
-                        crate::runtime::RESTORE_STATE_WORKING_BYTES,
-                    )
-                    .await
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                let reader = self
-                    .inner
-                    .executor
-                    .run_storage(
-                        nervix_execution::StorageClass::Filesystem,
-                        charge,
-                        move |_charge, cancellation| {
-                            cancellation
-                                .check()
-                                .change_context(RuntimePersistenceError::Cancelled)?;
-                            store.checkpoint_reader(&placement)
-                        },
-                    )
-                    .await
-                    .change_context(RuntimePersistenceError::StorageExecution)??;
-                let Some(reader) = reader else {
-                    return Ok(());
-                };
-                SealedSource::stored(self.inner.executor.clone(), reader)
+        // the store in bounded pieces like any other, and it replaces whatever the placement
+        // prepared earlier.
+        if self.take_transferred_runtime_state_copy(placement) {
+            self.inner
+                .restored_materialized_stream_states
+                .remove(placement);
+        } else {
+            let prepared = &self.inner.restored_materialized_stream_states;
+            let installed = &self.inner.replicated_materialized_stream_states;
+            if prepared.contains_key(placement) || installed.contains_key(placement) {
+                return Ok(());
             }
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(());
         };
+        let store = store.clone();
+        let opening = placement.clone();
+        let charge = self
+            .inner
+            .executor
+            .reserve(
+                nervix_execution::MemoryClass::Bulk,
+                crate::runtime::RESTORE_STATE_WORKING_BYTES,
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let reader = self
+            .inner
+            .executor
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                store.checkpoint_reader(&opening)
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        let Some(reader) = reader else {
+            return Ok(());
+        };
+        let source = RelayContainerSource::Sealed(SealedSource::stored(
+            self.inner.executor.clone(),
+            reader,
+        ));
+        self.install_materialized_stream_restore(placement, schema, source)
+            .await
+    }
+
+    /// Opens `source`, the sealed rows of `placement`, and keeps the state built from them until
+    /// the unit's relay publishes it. The opening takes the container's state-read share before it
+    /// charges any section it reads to the bulk class, and it waits for both.
+    pub(in crate::runtime) async fn install_materialized_stream_restore(
+        &self,
+        placement: &RuntimeStatePlacement,
+        schema: &StdArc<arrow_schema::Schema>,
+        source: RelayContainerSource<'_>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
         let restored = match opened {
@@ -2981,9 +3074,15 @@ impl Runtime {
                 return Err(error.change_context(failure));
             }
         };
+        let state = ReplicatedMaterializedRelayState::restored(
+            self.next_materialized_inspection_instance(),
+            placement.clone(),
+            schema.clone(),
+            restored,
+        );
         self.inner
             .restored_materialized_stream_states
-            .insert(placement.clone(), restored);
+            .insert(placement.clone(), Arc::new(state));
         Ok(())
     }
 
@@ -3004,12 +3103,11 @@ impl Runtime {
         local_node: Option<&ClusterNodeName>,
     ) -> MaterializedRelayStateAssignment {
         let roles = StateReplicationRoles::new(primary_node, replica_nodes, 0);
-        let restored = self
+        let prepared = self
             .inner
             .restored_materialized_stream_states
-            .remove(&placement)
-            .map(|(_, restored)| restored);
-        let state = if restored.is_none()
+            .remove(&placement);
+        let state = if prepared.is_none()
             && let Some(existing) = self
                 .inner
                 .replicated_materialized_stream_states
@@ -3017,12 +3115,14 @@ impl Runtime {
         {
             existing.clone()
         } else {
-            let state = Arc::new(ReplicatedMaterializedRelayState::restored(
-                self.next_materialized_inspection_instance(),
-                placement.clone(),
-                schema,
-                restored,
-            ));
+            let state = match prepared {
+                Some((_, prepared)) => prepared,
+                None => Arc::new(ReplicatedMaterializedRelayState::new(
+                    self.next_materialized_inspection_instance(),
+                    placement.clone(),
+                    schema,
+                )),
+            };
             self.inner
                 .replicated_materialized_stream_states
                 .insert(placement.clone(), state.clone());
@@ -3084,20 +3184,16 @@ impl Runtime {
                     .await
                     .change_context(RuntimePersistenceError::StorageAdmission)?;
                 executor
-                    .run_storage(
-                        nervix_execution::StorageClass::Filesystem,
-                        charge,
-                        move |charge, cancellation| {
-                            cancellation
-                                .check()
-                                .change_context(RuntimePersistenceError::Cancelled)?;
-                            Ok::<_, Report<RuntimePersistenceError>>(
-                                store
-                                    .select_latest_snapshot(&placement, limit)?
-                                    .map(|snapshot| (snapshot, charge)),
-                            )
-                        },
-                    )
+                    .run_blocking(charge, move |charge, cancellation| {
+                        cancellation
+                            .check()
+                            .change_context(RuntimePersistenceError::Cancelled)?;
+                        Ok::<_, Report<RuntimePersistenceError>>(
+                            store
+                                .select_latest_snapshot(&placement, limit)?
+                                .map(|snapshot| (snapshot, charge)),
+                        )
+                    })
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??
             }
@@ -3231,3 +3327,17 @@ mod inferencer_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod transferred_install_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod unit_restore_tests;

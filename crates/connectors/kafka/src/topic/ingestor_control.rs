@@ -17,7 +17,7 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass, StorageClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass};
 use nervix_primitives::{
     sync::{Semaphore, StdArc},
     task::JoinHandle,
@@ -109,20 +109,18 @@ impl KafkaControl {
                 "the control owner never closes its semaphore and this waiter owns a handle",
             );
             self.executor
-                .run_storage(
-                    StorageClass::Connector,
-                    charge,
-                    move |_charge, cancellation| {
-                        let _turn = turn;
-                        let budget = ControlBudget {
-                            deadline,
-                            bound,
-                            cancellation,
-                        };
-                        budget.remaining()?;
-                        operation(&consumer, &budget)
-                    },
-                )
+                .connector_blocking_permit()
+                .await
+                .run(charge, move |_charge, cancellation| {
+                    let _turn = turn;
+                    let budget = ControlBudget {
+                        deadline,
+                        bound,
+                        cancellation,
+                    };
+                    budget.remaining()?;
+                    operation(&consumer, &budget)
+                })
                 .await
                 .change_context(KafkaTopicIngestorError::ControlExecution)?
         };
@@ -163,9 +161,9 @@ impl KafkaControl {
                 .await
                 .change_context(KafkaTopicIngestorError::ControlAdmission)?;
             executor
-                .run_storage(StorageClass::Connector, charge, move |_charge, _| {
-                    request.commit(&consumer)
-                })
+                .connector_blocking_permit()
+                .await
+                .run(charge, move |_charge, _| request.commit(&consumer))
                 .await
                 .change_context(KafkaTopicIngestorError::ControlExecution)
         })

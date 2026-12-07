@@ -824,19 +824,15 @@ pub(super) mod tests {
             placement.unit,
         ));
         let captured = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    runtime.capture_backup_state_on_node(
-                        &placement.domain,
-                        true,
-                        nervix_models::DomainStatus::Stopped,
-                        &primaries,
-                        cancellation,
-                    )
-                },
-            )
+            .run_blocking(charge, move |_charge, cancellation| {
+                runtime.capture_backup_state_on_node(
+                    &placement.domain,
+                    true,
+                    nervix_models::DomainStatus::Stopped,
+                    &primaries,
+                    cancellation,
+                )
+            })
             .await
             .assured("capture runs")
             .assured("the superseded invalid value is not opened");

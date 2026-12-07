@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and graph are ready. SIGKILLs every Nervix
 # node at once, starts each from its own container, image and volume, and checks the committed
-# configuration, the label probe's complete label maps through every node, ownership against the
-# voter observation grace, and delivery of every accepted record. The evidence is process-crash
-# evidence: the host, its page cache and its disks survive.
+# configuration, the label probe's complete label maps through every node, that no owner lost its
+# work unless its run was recorded lost, and delivery of every accepted record. The evidence is
+# process-crash evidence: the host, its page cache and its disks survive.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
 
-# How long a leader's automatic scheduling waits after its process starts for gossip to observe
-# every voter before it fails over the work of a voter it has not heard from. This is the fixed
-# product bound of Planned Ownership Handoffs And Failover in the control-plane chapter; the result
-# records it beside the configured liveness settings.
-cluster_restart_voter_grace_ms=10000
 # External budgets, in seconds.
 cluster_restart_listener_bound=120
 cluster_restart_settle_bound=150
@@ -289,9 +284,8 @@ run_cluster_restart() {
           live_voters: $live}' >"${case_dir}/owners-after.json"
     "${script_dir}/verify-recovery-evidence.sh" ownership \
         --before "${case_dir}/owners-before.json" --after "${case_dir}/owners-after.json" \
-        --samples "${case_dir}/status-samples.ndjson" --starts "${case_dir}/node-starts.json" \
-        --grace-ms "${cluster_restart_voter_grace_ms}" --output "${case_dir}/ownership.json" \
-        || recovery_finding "${case_dir}" 'an owner observed within the voter observation grace lost its work in the restart'
+        --samples "${case_dir}/status-samples.ndjson" --output "${case_dir}/ownership.json" \
+        || recovery_finding "${case_dir}" 'an owner whose run was not recorded lost lost its work in the restart'
 
     for host in "${node_hosts[@]}"; do
         wait_for "committed configuration through ${host} after the restart" 60 \
@@ -364,7 +358,6 @@ run_cluster_restart() {
         --argjson listener_ms "${listener_ms}" \
         --argjson settled_ms "${settled_ms}" \
         --argjson delivery_ms "${delivery_ms}" \
-        --argjson grace_ms "${cluster_restart_voter_grace_ms}" \
         --argjson listener_bound "${cluster_restart_listener_bound}" \
         --argjson settle_bound "${cluster_restart_settle_bound}" \
         --argjson delivery_bound "${cluster_restart_delivery_bound}" \
@@ -385,7 +378,6 @@ run_cluster_restart() {
           configured_bounds: {
             deployment: $configured,
             parameters: $parameters[0],
-            voter_observation_grace_ms: $grace_ms,
             minimum_outage_seconds: $outage_seconds,
             listener_recovery_bound_seconds: $listener_bound,
             settlement_bound_seconds: $settle_bound,

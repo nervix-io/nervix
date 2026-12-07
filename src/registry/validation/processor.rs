@@ -41,12 +41,12 @@ use crate::registry::{
     error::RegistryError,
     graph::{ActiveNode, EdgeKind, expect_kind},
     validation::{
-        branching::relay_declared_branch_schema,
         expression::{
             LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
             rewrite_lookup_hash_map_program,
         },
         materialized_state::referenced_materialized_stream_bindings,
+        parametrization::relay_branch_schema,
         schema::{
             arrow_schema_for_internal_schema, ensure_equal_internal_schema,
             ensure_internal_schema_compatibility, readonly_binding_for_internal_schema,
@@ -253,41 +253,6 @@ pub(in crate::registry) fn ensure_window_processor_output_schemas(
             &route,
             &sketch_demands,
         )?;
-    }
-    Ok(())
-}
-
-/// Refuses a WASM processor whose input or output relay schema holds a `DURATION`, alone or as the
-/// element of a list, naming the first such field: the guest receives every one of those schemas,
-/// and its protocol has no `DURATION` type.
-pub(in crate::registry) fn ensure_wasm_processor_schemas_carry_no_duration(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    processor: &nervix_models::CreateWasmProcessor,
-    input_schemas: &[(&RelayName, &CreateSchema)],
-) -> Result<(), Report<RegistryError>> {
-    let refusal = |field: &SchemaField| {
-        Report::new(RegistryError::WasmDurationField {
-            domain: domain.clone(),
-            processor: identifier.clone(),
-            field: field.name.clone(),
-        })
-    };
-    for (_, schema) in input_schemas {
-        for field in &schema.fields {
-            if field.ty.holds_duration() {
-                return Err(refusal(field));
-            }
-        }
-    }
-    for output in processor.output_routes.outputs() {
-        let schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
-        for field in &schema.fields {
-            if field.ty.holds_duration() {
-                return Err(refusal(field));
-            }
-        }
     }
     Ok(())
 }
@@ -1774,7 +1739,7 @@ pub(in crate::registry) fn validate_generator_output(
         readonly_binding_for_internal_schema(&allowed_state_namespace, source_schema),
     ];
     if let Some(branch_schema) =
-        relay_declared_branch_schema(domain, identifier, models, &generator.materialized_relay)?
+        relay_branch_schema(domain, identifier, models, &generator.materialized_relay)?
     {
         bindings.push(readonly_binding_for_internal_schema(
             BRANCH_NAMESPACE,

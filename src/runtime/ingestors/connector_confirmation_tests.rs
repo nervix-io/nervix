@@ -119,10 +119,20 @@ impl IngestorConnector for ConfirmingIngestor {
 
     type Plan = ();
 
-    async fn open(_plan: &Self::Plan, _instance_index: u64) -> IngestorResult<Self> {
-        Err(Report::new(IngestorError::Open {
-            connector: "confirming",
-        }))
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
+        _host: &nervix_connector::IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Err(Report::new(IngestorError::Open {
+                connector: "confirming",
+            }))
+        }
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
@@ -138,6 +148,7 @@ impl BrokerIngestorConnector for ConfirmingIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &nervix_connector::IngestorHost,
         _request: IngestorBatchRequest,
         _cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
@@ -204,10 +215,12 @@ struct ConfirmingHost {
     record: Arc<Mutex<ConfirmationRecord>>,
 }
 
-impl nervix_connector::ConnectorEventProvider for ConfirmingHost {}
-
 #[async_trait]
-impl IngestorHostServices for ConfirmingHost {
+impl IngestorLoopServices for ConfirmingHost {
+    fn connector_host(&self) -> nervix_connector::IngestorHost {
+        nervix_connector_fake::FakeIngestorHost::default().host()
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
@@ -272,7 +285,7 @@ impl IngestorHostServices for ConfirmingHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, _error: &Report<IngestorError>, _retry_after: Duration) {
         self.record.lock().events.push(ConfirmationEvent::Transient);
     }
     fn clear_transient_error(&self) {
@@ -353,7 +366,7 @@ impl ConfirmationCheck {
     async fn run(self) -> (IngestorAckRootTrackers, Arc<Mutex<ConfirmationRecord>>) {
         run_ingestor_instance_with_retry(
             self.connector,
-            IngestorHost::new(self.host),
+            IngestorLoopHost::new(self.host),
             sequential_policy(PositionClass::Replayable),
             self.loop_shutdown,
             nervix_connector::RetryBackoffSettings::default(),
@@ -377,8 +390,10 @@ async fn a_failed_confirmation_is_a_transient_status_until_a_later_one_is_confir
     assert_eq!(
         record.lock().events,
         vec![
+            // The failure is shown as it happens, and again as the wait after it starts.
             ConfirmationEvent::Transient,
             ConfirmationEvent::Rejected(vec![1]),
+            ConfirmationEvent::Transient,
             ConfirmationEvent::Acknowledged(vec![1]),
             ConfirmationEvent::Cleared,
             ConfirmationEvent::Acknowledged(vec![2]),
@@ -402,10 +417,14 @@ async fn a_failed_rejection_is_a_transient_status_until_a_later_confirmation() {
     assert_eq!(
         record.lock().events,
         vec![
-            // The confirmation failed, and so did the rejection of the batch it settled.
+            // The confirmation failed, and so did the rejection of the batch it settled. The
+            // rejection is shown again as the wait after it starts.
             ConfirmationEvent::Transient,
             ConfirmationEvent::Transient,
-            // The loop's retry of that rejection failed before the ingestor was reestablished.
+            ConfirmationEvent::Transient,
+            // The loop's retry of that rejection failed before the ingestor was reestablished, and
+            // is shown again as its wait starts.
+            ConfirmationEvent::Transient,
             ConfirmationEvent::Transient,
             ConfirmationEvent::Rejected(vec![1]),
             ConfirmationEvent::Acknowledged(vec![1]),
@@ -480,7 +499,7 @@ async fn a_stop_before_a_batch_resolved_reports_its_positions_unconfirmed() {
 async fn individual_settlement_keeps_each_drain_guard_until_its_transport_confirmation() {
     let check = ConfirmationCheck::reading([]);
     let mut connector = check.connector;
-    let mut host = IngestorHost::new(check.host);
+    let mut host = IngestorLoopHost::new(check.host);
     let messages = (1..=3u64)
         .map(|position| ConfirmingDelivery {
             position,
@@ -492,10 +511,7 @@ async fn individual_settlement_keeps_each_drain_guard_until_its_transport_confir
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-            },
+            super::tests::settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(result, BatchDisposition::Accepted));

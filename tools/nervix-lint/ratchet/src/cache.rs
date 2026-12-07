@@ -175,12 +175,7 @@ fn qualify(root: &Path, target: &Path) -> Result<CacheRun> {
     Problem::MissingReportRecovery
         .require(recovered.complete && recovered.cache_namespace != first.cache_namespace)?;
     for _ in 0..2 {
-        process::output(
-            "just",
-            &["test-typed-ratchet-docs".into()],
-            root,
-            &runner.environment,
-        )?;
+        runner.just("test-typed-ratchet-docs")?;
     }
     Ok(CacheRun {
         root: root.into(),

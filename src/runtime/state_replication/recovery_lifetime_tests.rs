@@ -24,7 +24,7 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
     let domain = domain("default");
     let acme = string_branch_key("tenant", "acme");
     let mut node = wasm_processor_node();
-    runtime.install_schedule_state_identities(&DomainSchedule::new(
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
         domain.clone(),
         vec![node.clone()],
         Vec::new(),
@@ -38,8 +38,8 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
         .persist_latest_snapshot(&replaced, 9, &[7, 7])
         .expect("the replaced generation's guest state should persist");
 
-    node.begin_wasm_state_generation();
-    runtime.install_schedule_state_identities(&DomainSchedule::new(
+    node.placement.begin_wasm_state_generation();
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
         domain.clone(),
         vec![node],
         Vec::new(),
@@ -49,7 +49,8 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
 
     let recovered = runtime
         .forced_recovery_checkpoint(&current, &[], deadline)
-        .await;
+        .await
+        .expect("a recovery without live sources to wait for prepares within its budget");
     assert!(recovered.copy.is_none());
     assert_eq!(
         recovered.reset_cause,
@@ -57,7 +58,8 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
     );
     let stale = runtime
         .forced_recovery_checkpoint(&replaced, &[], deadline)
-        .await;
+        .await
+        .expect("a recovery without live sources to wait for prepares within its budget");
     assert_eq!(stale.copy.map(|copy| copy.lsm()), Some(9));
 }
 

@@ -1,9 +1,11 @@
 use super::*;
 
-/// A branch program that keys each output row by the quotient of its `amount` and `divisor`.
-fn quotient_branch_program(schema: &Arc<CompiledSchema>) -> CompiledBranchProgram {
+/// A parametrization program that keys each output row by the quotient of its `amount` and `divisor`.
+fn quotient_parametrization_program(
+    schema: &Arc<CompiledSchema>,
+) -> CompiledParametrizationProgram {
     let branch_schema = test_schema(&[("bucket", ParseAsType::I64)]);
-    let lowered = nervix_vm::lower_branch_construction(
+    let lowered = nervix_vm::lower_parametrization(
         &construction("SET bucket = message.amount / message.divisor").assignments,
         branch_schema.arrow_schema().as_ref(),
         schema.arrow_schema().as_ref(),
@@ -14,7 +16,7 @@ fn quotient_branch_program(schema: &Arc<CompiledSchema>) -> CompiledBranchProgra
         schema: schema.arrow_schema(),
         sensitivity: VmSchemaSensitivity::default(),
     };
-    bind_output_branch_program(
+    bind_parametrization_program(
         &named("bucket_source"),
         &lowered,
         vm_schema(schema),
@@ -24,11 +26,11 @@ fn quotient_branch_program(schema: &Arc<CompiledSchema>) -> CompiledBranchProgra
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
-    .expect("the branch program binds to the schemas it was lowered for")
+    .expect("the parametrization program binds to the schemas it was lowered for")
 }
 
 fn readings(schema: &Arc<CompiledSchema>, rows: &[(i64, i64)]) -> RelayRecordBatch {
@@ -51,10 +53,10 @@ fn readings(schema: &Arc<CompiledSchema>, rows: &[(i64, i64)]) -> RelayRecordBat
 #[nervix_primitives::test]
 async fn a_branch_key_that_fails_for_one_row_leaves_the_other_rows_their_keys() {
     let schema = test_schema(&[("amount", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
-    let program = quotient_branch_program(&schema);
+    let program = quotient_parametrization_program(&schema);
     let batch = readings(&schema, &[(10, 5), (4, 0), (9, 3)]);
 
-    let outcomes = evaluate_output_branch_program(
+    let outcomes = evaluate_parametrization_program(
         ProgramRun {
             executor: &Executor::default(),
             now: Timestamp::from_unix_nanos(1),
@@ -68,7 +70,7 @@ async fn a_branch_key_that_fails_for_one_row_leaves_the_other_rows_their_keys() 
         None,
     )
     .await
-    .expect("the branch program runs over the batch");
+    .expect("the parametrization program runs over the batch");
 
     let [divided, failed, last] = &outcomes[..] else {
         panic!("every input row has a branch outcome: {outcomes:?}");
@@ -78,23 +80,110 @@ async fn a_branch_key_that_fails_for_one_row_leaves_the_other_rows_their_keys() 
         Ok(r#"{"bucket":2}"#)
     );
     assert_eq!(last.as_ref().map(BranchKey::as_str), Ok(r#"{"bucket":3}"#));
-    let Err(BranchRowError::Set(error)) = failed else {
+    let Err(ParametrizationRowError::Assignment(error)) = failed else {
         panic!("dividing by zero fails only its own row: {failed:?}");
     };
     assert_eq!(error.code(), nervix_vm::ErrorCode::DivisionByZero);
-    let message = BranchRowError::Set(error.clone()).to_string();
+    let message = ParametrizationRowError::Assignment(error.clone()).to_string();
     assert!(
-        message
-            .starts_with("branch SET failed with division_by_zero: integer division by zero at "),
+        message.starts_with(
+            "parametrization failed with division_by_zero: integer division by zero at "
+        ),
         "{message}"
+    );
+    let raised = ParametrizationRowError::Assignment(error.clone())
+        .reingestor_message_error(&program, Timestamp::from_unix_nanos(1));
+    assert_eq!(raised.class, MessageErrorClass::EVALUATION);
+    assert_eq!(raised.operation, MessageErrorOperation::Parametrization);
+    assert_eq!(raised.operation_index, Some(0));
+    assert_eq!(
+        raised
+            .fields
+            .iter()
+            .map(FieldPath::as_str)
+            .collect::<Vec<_>>(),
+        ["branch.bucket", "output.amount", "output.divisor"],
     );
 }
 
-/// Branch construction checks that the batch it keys and its sidecars describe the same rows.
+#[test]
+fn bolero_parametrization_preserves_scalar_key_outcomes_in_a_batch() {
+    bolero::check!()
+        .with_iterations(64)
+        .with_max_len(8)
+        .for_each(|bytes: &[u8]| {
+            let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .assured("each property case runs on a local runtime");
+            let executor = Executor::default();
+            let ack_timing = SharedRemoteAckTiming::default();
+            let run = ProgramRun {
+                executor: &executor,
+                now: Timestamp::from_unix_nanos(1),
+                ack_timing: &ack_timing,
+            };
+            let schema =
+                test_schema(&[("amount", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
+            let program = quotient_parametrization_program(&schema);
+            let mut rows = vec![(10, 5), (4, 0), (i64::MIN, -1)];
+            let (operand_pairs, _) = bytes.as_chunks::<2>();
+            for &[amount, divisor] in operand_pairs {
+                let amount = i64::from(i8::from_ne_bytes([amount]));
+                let divisor = i64::from(i8::from_ne_bytes([divisor]));
+                rows.push((amount, divisor));
+            }
+            let evaluate = |rows: &[(i64, i64)]| {
+                let batch = readings(&schema, rows);
+                runtime
+                    .block_on(evaluate_parametrization_program(
+                        run,
+                        &program,
+                        &batch.batch,
+                        &batch.batch,
+                        &batch.keys,
+                        &HashMap::default(),
+                        None,
+                    ))
+                    .assured("each generated batch has the exact schemas and sidecars")
+            };
+            let outcomes = evaluate(&rows);
+            assert_eq!(outcomes.len(), rows.len());
+            for (row, outcome) in rows.iter().zip(outcomes) {
+                let single = evaluate(std::slice::from_ref(row));
+                assert_eq!(single.as_slice(), std::slice::from_ref(&outcome));
+                let (amount, divisor) = *row;
+                if let Some(bucket) = amount.checked_div(divisor) {
+                    let expected =
+                        BranchKey::from_fields([(named("bucket"), RuntimeValue::I64(bucket))])
+                            .assured("the reference key supplies its one required field");
+                    assert_eq!(outcome, Ok(expected));
+                } else {
+                    let Err(ParametrizationRowError::Assignment(error)) = outcome else {
+                        panic!(
+                            "a failed division must report a typed assignment error: {outcome:?}"
+                        );
+                    };
+                    let expected = if divisor == 0 {
+                        nervix_vm::SideErrorReason::DivisionByZero(
+                            nervix_vm::DivisionOperation::Division,
+                        )
+                    } else {
+                        nervix_vm::SideErrorReason::IntegerOverflow(
+                            nervix_vm::IntegerOperation::Division,
+                        )
+                    };
+                    assert_eq!(error.reason, expected);
+                }
+            }
+        });
+}
+
+/// Parametrization checks that the batch it keys and its sidecars describe the same rows.
 #[nervix_primitives::test]
-async fn branch_construction_refuses_inputs_and_keys_of_another_row_count() {
+async fn parametrization_refuses_inputs_and_keys_of_another_row_count() {
     let schema = test_schema(&[("amount", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
-    let program = quotient_branch_program(&schema);
+    let program = quotient_parametrization_program(&schema);
     let one_row = readings(&schema, &[(10, 5)]);
     let two_rows = readings(&schema, &[(10, 5), (9, 3)]);
     let run = ProgramRun {
@@ -103,7 +192,7 @@ async fn branch_construction_refuses_inputs_and_keys_of_another_row_count() {
         ack_timing: &SharedRemoteAckTiming::default(),
     };
 
-    let error = evaluate_output_branch_program(
+    let error = evaluate_parametrization_program(
         run,
         &program,
         &one_row.batch,
@@ -117,7 +206,7 @@ async fn branch_construction_refuses_inputs_and_keys_of_another_row_count() {
     assert_eq!(
         error.current_context(),
         &PlannedGeneralError::SidecarRowCount {
-            operation: MessageErrorOperation::BranchSet,
+            operation: MessageErrorOperation::Parametrization,
             sidecar: PlannedSidecar::Input,
             expected: 2,
             found: 1,
@@ -125,10 +214,10 @@ async fn branch_construction_refuses_inputs_and_keys_of_another_row_count() {
     );
     assert_eq!(
         error.to_string(),
-        "branch construction received 1 input rows for 2 records"
+        "parametrization received 1 input rows for 2 records"
     );
 
-    let error = evaluate_output_branch_program(
+    let error = evaluate_parametrization_program(
         run,
         &program,
         &two_rows.batch,
@@ -142,7 +231,7 @@ async fn branch_construction_refuses_inputs_and_keys_of_another_row_count() {
     assert_eq!(
         error.current_context(),
         &PlannedGeneralError::SidecarRowCount {
-            operation: MessageErrorOperation::BranchSet,
+            operation: MessageErrorOperation::Parametrization,
             sidecar: PlannedSidecar::BranchKeys,
             expected: 2,
             found: 1,
@@ -471,7 +560,7 @@ fn a_planned_failure_names_the_program_by_its_clause() {
         (MessageErrorOperation::FilterWhere, "FILTER WHERE"),
         (MessageErrorOperation::RouteWhere, "ROUTE WHERE"),
         (MessageErrorOperation::Set, "FILTER-MAP"),
-        (MessageErrorOperation::BranchSet, "branch construction"),
+        (MessageErrorOperation::Parametrization, "parametrization"),
         (MessageErrorOperation::Inferencer, "inferencer"),
     ] {
         assert_eq!(ProgramName::of(&operation).to_string(), name);

@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use nervix_interconnect::domain_stop::{
     StopDrainAction, StopDrainStatus, StopReportAnswer, StopWaitEntry, StopWaitKind,
 };
-use nervix_models::{StopCut, StopCutKind};
+use nervix_models::{StopCut, StopCutKind, StopCuts};
 
 use super::{domain_clock::DomainTaskState, *};
 
@@ -58,10 +58,10 @@ enum StopLedgerProgress {
     /// What the teardown cuts is recorded while the domain's tasks still run. The tasks are still
     /// ending: each emitter finishes what its client holds, and the final snapshot is being
     /// written.
-    Recorded(Vec<StopCut>),
+    Recorded(StopCuts),
     /// The teardown ended: every task ended and the final snapshot is written. Only now does the
     /// node report what it cut, so a stop answers once every node's teardown ended.
-    TornDown(Vec<StopCut>),
+    TornDown(StopCuts),
 }
 
 impl StopLedgerProgress {
@@ -92,10 +92,16 @@ struct StopViewEntries {
 }
 
 impl StopViewEntries {
+    /// Counts `items` more of `kind`, and lists nothing for none.
     fn add(&mut self, entity: Option<NodeRef>, kind: StopWaitKind, items: u64) {
-        if items == 0 {
-            return;
+        if items != 0 {
+            self.list(entity, kind, items);
         }
+    }
+
+    /// Lists `kind` with `items` more even when that leaves it counting none, because its entry
+    /// alone says that the entity is not at rest.
+    fn list(&mut self, entity: Option<NodeRef>, kind: StopWaitKind, items: u64) {
         let total = self.entries.entry((entity, kind)).or_insert(0);
         *total = total
             .checked_add(items)
@@ -141,38 +147,40 @@ impl StopTeardown {
     }
 
     /// The cut a teardown of this ending reports for one entry of the view it took as it began.
-    /// Work in motion appears in a completed stop's view only when it moved after its drain
-    /// rested, and an enforced stop cuts every kind of it; held work keeps its own kind either
-    /// way. A count of the whole domain names no entity and is no cut.
+    /// Each state of motion an enforced stop ends is cut under its own name. Work in motion appears
+    /// in a completed stop's view only when it moved after its drain rested. It is then cut as the
+    /// held work it has become, apart from a publish on the wire and a relay admitting a batch,
+    /// which are still in motion as the teardown reads them and are cut under their own names
+    /// either way. Held work keeps its own kind. A count of the whole domain names no entity and is
+    /// no cut.
     fn cut_of(self, entry: &StopWaitEntry) -> Option<StopCut> {
         let entity = entry.entity.as_ref()?;
         let kind = match entry.kind {
             StopWaitKind::AdmittingIngestor | StopWaitKind::ActiveGenerator => return None,
-            // A batch that entered the relay while the teardown's view read it is in that relay
-            // when the relay is cut.
-            StopWaitKind::AdmittingRelay if self.enforced => StopCutKind::Enforced,
-            StopWaitKind::AdmittingRelay => StopCutKind::RelayBatches,
+            StopWaitKind::PublishOnTheWire => StopCutKind::PublishOnTheWire,
+            // The batch the relay took can already be counted in the relay or in its consumer, so
+            // it is never added to either.
+            StopWaitKind::AdmittingRelay => StopCutKind::RelayAdmitting,
+            StopWaitKind::NodeWork if self.enforced => StopCutKind::NodeWorkInMotion,
+            StopWaitKind::RelayBatches if self.enforced => StopCutKind::RelayBatchesInMotion,
+            StopWaitKind::EmitterBuffer if self.enforced => StopCutKind::EmitterRecordsInMotion,
+            StopWaitKind::NodeWork | StopWaitKind::NodeWorkHeld => StopCutKind::NodeBatches,
+            StopWaitKind::RelayBatches | StopWaitKind::RelayBatchesHeld => {
+                StopCutKind::RelayBatches
+            }
+            StopWaitKind::EmitterBuffer | StopWaitKind::EmitterRetry => {
+                StopCutKind::EmitterUndelivered
+            }
             StopWaitKind::RequiredWait => StopCutKind::RequiredWaitMessages,
-            StopWaitKind::EmitterRetry => StopCutKind::EmitterUndelivered,
-            StopWaitKind::RelayBatchesHeld => StopCutKind::RelayBatches,
-            StopWaitKind::NodeWorkHeld => StopCutKind::NodeBatches,
             StopWaitKind::ProcessorHeld => match entity.kind {
                 nervix_models::ModelKind::Reorderer => StopCutKind::ReordererRows,
                 nervix_models::ModelKind::Correlator => StopCutKind::CorrelatorRecords,
                 nervix_models::ModelKind::WindowProcessor => StopCutKind::WindowAcknowledgements,
                 _ => StopCutKind::NodeBatches,
             },
-            StopWaitKind::PublishOnTheWire => StopCutKind::Enforced,
-            StopWaitKind::NodeWork if self.enforced => StopCutKind::Enforced,
-            StopWaitKind::RelayBatches if self.enforced => StopCutKind::Enforced,
-            StopWaitKind::EmitterBuffer if self.enforced => StopCutKind::Enforced,
-            StopWaitKind::NodeWork => StopCutKind::NodeBatches,
-            StopWaitKind::RelayBatches => StopCutKind::RelayBatches,
-            StopWaitKind::EmitterBuffer => StopCutKind::EmitterUndelivered,
         };
         Some(StopCut {
-            entity_kind: entity.kind,
-            entity: entity.identifier.clone(),
+            entity: entity.clone(),
             kind,
             items: entry.items,
         })
@@ -329,8 +337,13 @@ impl Runtime {
         }
     }
 
-    /// Each emitter's publish on the wire, and the records it buffers: held while a retry holds
-    /// them, and in motion while its next flush publishes them.
+    /// Each emitter's publish on the wire, and the records it holds that are neither delivered nor
+    /// rejected: held while a retry holds them, and in motion while its next flush publishes them.
+    ///
+    /// A record its connector confirmed leaves the count before the rest of its batch does. The
+    /// emitter is still in motion until it finished that batch, so its entry stays until then,
+    /// however few records are left to count: no drain sees it at rest before. What a retry holds
+    /// is no motion, so a retry that holds no such record has nothing to report.
     fn observe_stopping_emitters(&self, domain: &DomainName, view: &mut StopViewEntries) {
         for waits in self.inner.emitter_confirmation_waits.iter() {
             if &waits.key().entity.domain == domain {
@@ -352,16 +365,14 @@ impl Runtime {
                     .is_some_and(|failure| failure.retry.is_some()),
                 None => false,
             };
-            let kind = if retrying {
-                StopWaitKind::EmitterRetry
-            } else {
-                StopWaitKind::EmitterBuffer
-            };
-            view.add(
-                Some(entity_of(&messages.key().entity)),
-                kind,
-                count(messages.value().load(Ordering::Acquire)),
-            );
+            let entity = Some(entity_of(&messages.key().entity));
+            let held = messages.value().held();
+            let undelivered = count(messages.value().undelivered());
+            if retrying {
+                view.add(entity, StopWaitKind::EmitterRetry, undelivered);
+            } else if held != 0 {
+                view.list(entity, StopWaitKind::EmitterBuffer, undelivered);
+            }
         }
     }
 
@@ -370,6 +381,15 @@ impl Runtime {
     /// a stop or whose report is already committed, serves none.
     pub(in crate::runtime) fn stop_teardown(&self, domain: &DomainName) -> Option<StopTeardown> {
         self.inner.domains.get(domain)?.stop_teardown
+    }
+
+    /// How the parametrized routes of `domain` end when its execution stops: at once when an enforced
+    /// stop tears the domain down, and by finishing what they hold for every other teardown.
+    pub(in crate::runtime) fn domain_route_stop(&self, domain: &DomainName) -> RouteStop {
+        match self.stop_teardown(domain) {
+            Some(teardown) if teardown.enforced => RouteStop::Now,
+            Some(_) | None => RouteStop::Finish,
+        }
     }
 
     /// Records what the teardown of every domain whose stop `domains` ended is about to cut, while
@@ -463,17 +483,18 @@ impl Runtime {
 
     /// What the teardown of `domain` is about to cut: every entry of the domain's view as the
     /// teardown begins, as `teardown` reports it, and every payload an ingestor's quiesce buffer
-    /// still retains.
+    /// still retains. Units of one entity count what each holds, so the entity has one count for
+    /// each kind.
     pub(in crate::runtime) fn teardown_cuts(
         &self,
         domain: &DomainName,
         teardown: StopTeardown,
-    ) -> Vec<StopCut> {
+    ) -> StopCuts {
         let view = self.observe_stopping_domain(domain);
-        let mut cuts = Vec::new();
+        let mut cuts = StopCuts::default();
         for entry in &view.entries {
             if let Some(cut) = teardown.cut_of(entry) {
-                cuts.push(cut);
+                cuts.add(cut.entity, cut.kind, cut.items);
             }
         }
         for control in self.inner.ingestor_quiescence.iter() {
@@ -481,14 +502,11 @@ impl Runtime {
                 continue;
             }
             let retained = control.value().counters().buffered_records;
-            if retained != 0 {
-                cuts.push(StopCut {
-                    entity_kind: control.key().entity.kind(),
-                    entity: control.key().entity.identifier().clone(),
-                    kind: StopCutKind::IngestorPauseBuffer,
-                    items: count(retained),
-                });
-            }
+            cuts.add(
+                entity_of(&control.key().entity),
+                StopCutKind::IngestorPauseBuffer,
+                count(retained),
+            );
         }
         cuts
     }

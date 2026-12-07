@@ -13,7 +13,10 @@
 use std::borrow::Cow;
 
 use chumsky::{error::LabelError, prelude::*, util::MaybeRef};
-use delivery::{AcknowledgedPolicy, acknowledged_policy, request_policy, unconfirmed_policy};
+use delivery::{
+    AcknowledgedPolicy, LostInFlightClause, acknowledged_policy, lost_in_flight_actions,
+    request_policy, unconfirmed_policy,
+};
 use envelope::entity_envelope;
 use meticulous::OptionExt as _;
 use nervix_models::*;
@@ -31,12 +34,20 @@ pub fn show_emitters_parser<'src>()
         .then_ignore(tok(Token::Semicolon).or_not())
 }
 
-// Typed constructors share lexical patterns; each entity's closed enum owns its mode set.
+// Typed constructors share lexical patterns; each entity's closed enum owns its mode set. Each
+// policy reads `ON LOST IN FLIGHT` after its retry policy exactly where the entity declares that a
+// transfer can break partway in that mode, and refuses it by name elsewhere.
 macro_rules! broker_mode {
-    ($Mode:ident) => {
+    ($Mode:ident, $Entity:ty) => {
         choice((
-            unconfirmed_policy().map(|retry_policy| $Mode::NoAck { retry_policy }),
-            acknowledged_policy().map(
+            unconfirmed_policy(LostInFlightClause::of::<$Entity>(
+                EmitterPublishingModeKind::NoAck,
+            ))
+            .map(|retry_policy| $Mode::NoAck { retry_policy }),
+            acknowledged_policy(LostInFlightClause::of::<$Entity>(
+                EmitterPublishingModeKind::BrokerAck,
+            ))
+            .map(
                 |AcknowledgedPolicy {
                      window,
                      ack_timeout,
@@ -52,34 +63,42 @@ macro_rules! broker_mode {
     };
 }
 macro_rules! unconfirmed_mode {
-    ($Mode:ident) => {
-        unconfirmed_policy()
-            .map(|retry_policy| $Mode::NoAck { retry_policy })
-            .boxed()
+    ($Mode:ident, $Entity:ty) => {
+        unconfirmed_policy(LostInFlightClause::of::<$Entity>(
+            EmitterPublishingModeKind::NoAck,
+        ))
+        .map(|retry_policy| $Mode::NoAck { retry_policy })
+        .boxed()
     };
 }
 macro_rules! request_mode {
-    ($Mode:ident) => {
-        request_policy()
-            .map(|retry_policy| $Mode::Ack { retry_policy })
-            .boxed()
+    ($Mode:ident, $Entity:ty) => {
+        request_policy(LostInFlightClause::of::<$Entity>(
+            EmitterPublishingModeKind::RequestAck,
+        ))
+        .map(|retry_policy| $Mode::Ack { retry_policy })
+        .boxed()
     };
 }
+/// An acknowledged mode whose kind, `$Kind`, is the one the entity's mode enum declares for its
+/// `Ack` variant.
 macro_rules! consumer_mode {
-    ($Mode:ident) => {
-        acknowledged_policy()
-            .map(
-                |AcknowledgedPolicy {
-                     window,
-                     ack_timeout,
-                     retry_policy,
-                 }| $Mode::Ack {
-                    window,
-                    ack_timeout,
-                    retry_policy,
-                },
-            )
-            .boxed()
+    ($Mode:ident, $Entity:ty, $Kind:ident) => {
+        acknowledged_policy(LostInFlightClause::of::<$Entity>(
+            EmitterPublishingModeKind::$Kind,
+        ))
+        .map(
+            |AcknowledgedPolicy {
+                 window,
+                 ack_timeout,
+                 retry_policy,
+             }| $Mode::Ack {
+                window,
+                ack_timeout,
+                retry_policy,
+            },
+        )
+        .boxed()
     };
 }
 
@@ -107,25 +126,25 @@ mod zeromq;
 #[cfg(test)]
 mod kind_tests;
 
-fn clickhouse_value_expr<'src>()
+fn value_mapping_expression<'src>()
 -> impl Parser<'src, &'src [Token], nervix_models::Expression, extra::Err<ParseError<'src>>> + Clone
 {
     embedded_expression("value_expression")
 }
 
-fn clickhouse_value_mapping<'src>()
--> impl Parser<'src, &'src [Token], ClickHouseValueMapping, extra::Err<ParseError<'src>>> + Clone {
+fn value_mapping<'src>()
+-> impl Parser<'src, &'src [Token], EmitterValueMapping, extra::Err<ParseError<'src>>> + Clone {
     string_lit()
         .labelled("column_name")
         .then_ignore(tok(Token::Eq))
-        .then(clickhouse_value_expr())
-        .map(|(column, expression)| ClickHouseValueMapping { column, expression })
+        .then(value_mapping_expression())
+        .map(|(column, expression)| EmitterValueMapping { column, expression })
 }
 
-fn clickhouse_values<'src>()
--> impl Parser<'src, &'src [Token], Vec<ClickHouseValueMapping>, extra::Err<ParseError<'src>>> + Clone
+fn value_mappings<'src>()
+-> impl Parser<'src, &'src [Token], Vec<EmitterValueMapping>, extra::Err<ParseError<'src>>> + Clone
 {
-    clickhouse_value_mapping()
+    value_mapping()
         .separated_by(tok(Token::Comma))
         .at_least(1)
         .allow_trailing()
@@ -192,32 +211,57 @@ fn expected_label_error<'src>(
 
 fn on_conflict_phrase<'src>()
 -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
-    custom(|inp| {
+    whole_phrase(&[Identifier::On, Identifier::Conflict], "ON CONFLICT")
+}
+
+/// `ON LOST IN FLIGHT`, read as one unit where an alteration sets the action.
+fn on_lost_in_flight_phrase<'src>()
+-> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    whole_phrase(
+        &[
+            Identifier::On,
+            Identifier::Lost,
+            Identifier::In,
+            Identifier::Flight,
+        ],
+        "ON LOST IN FLIGHT",
+    )
+}
+
+/// Reads `words` as one unit labelled `label`. On any mismatch it consumes nothing and reports the
+/// label at the phrase's first word, so an alternative that shares its first words, such as an
+/// error arm after `SET ON`, keeps its own expectations, and completion offers the phrase as one
+/// item.
+fn whole_phrase<'src>(
+    words: &'static [Identifier],
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    custom(move |inp| {
         let before = inp.save();
         let start = inp.cursor();
         let first = inp.next_maybe();
         let first_span = inp.span_since(&start);
         let Some(first_token) = first.as_deref() else {
-            return Err(expected_label_error("ON CONFLICT", first, first_span));
+            return Err(expected_label_error(label, first, first_span));
         };
-
-        if !token_is_keyword(first_token, Identifier::On) {
-            inp.rewind(before);
-            return Err(expected_label_error("ON CONFLICT", first, first_span));
+        let (first_word, rest) = words
+            .split_first()
+            .assured("every phrase this parser reads names at least one word");
+        let mut matched = token_is_keyword(first_token, *first_word);
+        for word in rest {
+            if !matched {
+                break;
+            }
+            let next = inp.next_maybe();
+            matched = next
+                .as_deref()
+                .is_some_and(|token| token_is_keyword(token, *word));
         }
-
-        let second = inp.next_maybe();
-        let Some(second_token) = second.as_deref() else {
-            inp.rewind(before);
-            return Err(expected_label_error("ON CONFLICT", first, first_span));
-        };
-
-        if !token_is_keyword(second_token, Identifier::Conflict) {
-            inp.rewind(before);
-            return Err(expected_label_error("ON CONFLICT", first, first_span));
+        if matched {
+            return Ok(());
         }
-
-        Ok(())
+        inp.rewind(before);
+        Err(expected_label_error(label, first, first_span))
     })
 }
 
@@ -262,11 +306,15 @@ where
 /// Consumes nothing and succeeds unless the next words are exactly `words`, which it refuses with
 /// `refusal`. The refusal is a custom error recorded where this parser starts, so it wins over
 /// the other alternatives failing on the same word, and it never adds an expectation completion
-/// would offer: an entity that runs one instance neither offers `INSTANCES` nor accepts it.
-fn refused_words<'src>(
+/// would offer: an entity that runs one instance neither offers `INSTANCES` nor accepts it, and
+/// one whose transfers cannot break partway neither offers `ON LOST IN FLIGHT` nor accepts it.
+fn refused_words<'src, R>(
     words: &'static [Identifier],
-    refusal: SingleInstanceRefusal,
-) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    refusal: R,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone
+where
+    R: std::fmt::Display + Clone + 'src,
+{
     custom(move |inp| {
         let before = inp.save();
         let start = inp.cursor();
@@ -464,10 +512,13 @@ pub fn create_emitter_parser<'src>()
             .ignore_then(if_not_exists_clause())
             .then(declared_creation())
             .then(flush_each())
-            .then(message_error_policy())
+            .then(error_arms())
             .then(general_error_policy())
             .map(
-                |((((if_not_exists, declared), flush_policy), message), general)| {
+                |(
+                    (((if_not_exists, declared), flush_policy), error_arms),
+                    general_error_policy,
+                )| {
                     let parsed = declared.destination;
                     CreateStatement::new(
                         CreateEmitter {
@@ -483,7 +534,8 @@ pub fn create_emitter_parser<'src>()
                             construction: parsed.construction.unwrap_or_default(),
                             mode: declared.mode,
                             flush_policy,
-                            error_policies: ErrorPolicies { message, general },
+                            error_arms,
+                            general_error_policy,
                         },
                         if_not_exists,
                     )
@@ -597,8 +649,8 @@ fn input_operations<'src>() -> Vec<Operation<'src>> {
     vec![add_from.boxed(), drop_from.boxed(), alter_from.boxed()]
 }
 
-/// The operations every emitter accepts on how it collects, attaches, flushes and reports its
-/// general errors.
+/// The operations every emitter accepts on how it collects, attaches and flushes, and on what it
+/// does with the errors of its rows and its general errors.
 fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_collect = kw(Identifier::Set)
         .ignore_then(collect_for())
@@ -611,6 +663,8 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_flush = kw(Identifier::Set)
         .ignore_then(flush_each())
         .map(|flush_policy| AlterEmitterOperation::SetFlush { flush_policy });
+    let alter_error_arms = error_arms_alteration()
+        .map(|alteration| AlterEmitterOperation::AlterErrorArms { alteration });
     let set_general_error =
         set_general_error_policy().map(|policy| AlterEmitterOperation::SetGeneralError { policy });
     vec![
@@ -618,6 +672,7 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
         drop_collect.boxed(),
         set_attachment.boxed(),
         set_flush.boxed(),
+        alter_error_arms.boxed(),
         set_general_error.boxed(),
     ]
 }
@@ -625,6 +680,37 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
 /// The operations an emitter of `kind` accepts because its declaration admits them: its client,
 /// its codec, its batching, the clauses and properties of its envelope, and as much of its
 /// construction as its body form lets it write.
+/// `SET <leading> <words>`, which the entity refuses with `refusal`. The refusal starts at the
+/// first of `words`, after `SET` and the `leading` words another `SET` operation also reads, so
+/// every other `SET` operation fails on that word or before it: the merged error is the entity's
+/// reason, and completion never offers `words`.
+fn refused_set<'src, R>(
+    leading: &'static [Identifier],
+    words: &'static [Identifier],
+    refusal: R,
+) -> Operation<'src>
+where
+    R: std::fmt::Display + Clone + 'src,
+{
+    let mut head = kw(Identifier::Set).boxed();
+    for word in leading {
+        head = head.ignore_then(kw(*word)).boxed();
+    }
+    head.ignore_then(refused_words(words, refusal))
+        .ignore_then(empty().try_map(|(), span| {
+            Err(<ParseError<'src> as LabelError<
+                'src,
+                &'src [Token],
+                chumsky::error::RichPattern<'src, Token>,
+            >>::expected_found(
+                [chumsky::error::RichPattern::SomethingElse],
+                None,
+                span,
+            ))
+        }))
+        .boxed()
+}
+
 fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
     let capabilities = kind.capabilities();
     let mut choices = Vec::new();
@@ -635,24 +721,18 @@ fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
                 .map(|instances| AlterEmitterOperation::SetInstances { instances })
                 .boxed(),
         ),
-        // The refusal starts at the word after `SET`, where every other `SET` operation fails on
-        // `INSTANCES`, so the merged error is the entity's reason.
-        Some(refusal) => choices.push(
+        Some(refusal) => choices.push(refused_set(&[], &[Identifier::Instances], refusal)),
+    }
+    match capabilities.lost_in_flight.alteration_refusal(kind) {
+        None => choices.push(
             kw(Identifier::Set)
-                .ignore_then(refused_words(&[Identifier::Instances], refusal))
-                .ignore_then(empty().try_map(|(), span| {
-                    Err(<ParseError<'src> as LabelError<
-                        'src,
-                        &'src [Token],
-                        chumsky::error::RichPattern<'src, Token>,
-                    >>::expected_found(
-                        [chumsky::error::RichPattern::SomethingElse],
-                        None,
-                        span,
-                    ))
-                }))
+                .ignore_then(on_lost_in_flight_phrase())
+                .ignore_then(lost_in_flight_actions())
+                .map(|action| AlterEmitterOperation::SetLostInFlight { action })
                 .boxed(),
         ),
+        // An error arm's `SET ON <class>` also reads `ON`, so the refusal starts at `LOST`.
+        Some(refusal) => choices.push(refused_set(&[Identifier::On], &[Identifier::Lost], refusal)),
     }
     if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
         capabilities.reference
@@ -858,5 +938,7 @@ mod conformance_tests;
 
 #[cfg(test)]
 mod instances_tests;
+#[cfg(test)]
+mod lost_in_flight_tests;
 #[cfg(test)]
 mod tests;

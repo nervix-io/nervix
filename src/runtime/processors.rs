@@ -1,4 +1,4 @@
-//! Prepared processor programs and concrete branch execution.
+//! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
 //! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
@@ -12,10 +12,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, ErrorPolicies, FieldName, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, FieldPath, GeneralErrorPolicy, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
-    MessageErrorPolicy, ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError,
-    RelayName, ResourceName, RouteConstruction, Timestamp,
+    ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
+    ResourceName, RouteConstruction, Timestamp,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -29,12 +29,13 @@ use nervix_vm::{
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
+use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
     BranchStateReadError, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
     DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererRow, HeldRowsBudget,
-    PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
     ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
     RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
     WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
@@ -42,7 +43,7 @@ use super::{
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
-    registry::{BranchInstanceAckBoundary, BranchedProcessorNodeSpec},
+    registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
     runtime_ack::AckSet,
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
@@ -77,9 +78,9 @@ impl ProcessorPlanRevision {
 /// One fully bound node plan published as part of a complete domain routing revision.
 #[derive(Debug, Clone)]
 pub(super) struct PublishedProcessorPlan {
-    pub(super) source: Arc<BranchedProcessorNodeSpec>,
+    pub(super) source: Arc<ParametrizedProcessorNodeSpec>,
     pub(super) unit_revision: ProcessorUnitRevision,
-    pub(super) template: StdArc<BranchInstanceTemplate>,
+    pub(super) template: StdArc<BranchTemplate>,
 }
 
 /// The state lifetime of one unit, independent of the programs its logical node shares.
@@ -132,14 +133,14 @@ pub(super) struct WasmAckContext {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct BranchInstanceTemplate {
+pub(super) struct BranchTemplate {
     pub(super) revision: ProcessorPlanRevision,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
-    pub(super) branch_max_instances: Option<NonZeroUsize>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) branch_max_branches: Option<NonZeroUsize>,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
@@ -150,8 +151,8 @@ pub(super) struct BranchInstanceTemplate {
 
 #[derive(Debug, Clone)]
 pub(super) struct IngestorRouteTemplate {
-    pub(super) branch: BranchInstanceTemplate,
-    pub(super) ack_boundary: BranchInstanceAckBoundary,
+    pub(super) branch: BranchTemplate,
+    pub(super) ack_boundary: BranchAckBoundary,
     pub(super) flush_policy: RuntimeFlushPolicy,
 }
 
@@ -166,7 +167,7 @@ pub(super) struct RelayProcessorTemplate {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collect_policies: HashMap<RelayName, RuntimeInputCollectPolicy>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -256,7 +257,6 @@ pub(super) struct RelayProcessorOutputTemplate {
     pub(super) output_relay: RelayName,
     pub(super) construction: nervix_models::RouteConstruction,
     pub(super) flush_policy: Option<RuntimeFlushPolicy>,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
 }
 
@@ -267,7 +267,7 @@ pub(super) struct RelayProcessorNode {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collectors: HashMap<RelayName, RuntimeInputCollector>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -716,7 +716,6 @@ pub(super) struct RelayProcessorOutputNode {
     pub(super) relay: RelayName,
     pub(super) construction: nervix_models::RouteConstruction,
     pub(super) flush_policy: Option<RuntimeFlushPolicy>,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) pending: Vec<RelayRecordBatch>,
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
@@ -793,11 +792,18 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
+    /// What each `BY` part reports when it cannot be computed for a row.
+    pub(super) part_errors: KeyPartErrors,
 }
 
+/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledCorrelatorWhereProgram {
+    /// The correlator that compares, which a failed comparison names.
+    pub(super) processor: ModelName,
     pub(super) program: Arc<VmCompiledProgram>,
+    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
+    pub(super) fields: SortedSet<FieldPath>,
 }
 
 #[derive(Debug, Clone)]
@@ -1145,7 +1151,7 @@ pub(super) struct WindowBounds {
 pub(super) struct WindowFlushContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
@@ -1156,7 +1162,7 @@ pub(super) struct JunctionFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     /// Resolved when the junction admitted this batch; a junction flushes within the same
     /// execution, so its routes read that snapshot rather than resolving again.
@@ -1168,7 +1174,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) input_relays: &'a [RelayName],
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,
@@ -1181,7 +1187,7 @@ pub(super) struct WasmFlushContext<'a> {
 }
 
 /// The guest module of the one resource version a WASM processor pins, compiled once and shared
-/// by every branch instance of the processor.
+/// by every branch of the processor.
 #[derive(Clone)]
 pub(super) struct WasmCompiledBranchProcessor {
     pub(super) compiled: Arc<CompiledWasmProcessor>,
@@ -1209,8 +1215,8 @@ pub(super) struct PlannedMessageError {
 /// report, and nothing is formatted until the node's error policy reports the failure.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub(super) enum PlannedGeneralError {
-    #[error("reingestors cannot construct inherited branches")]
-    InheritedBranchConstruction,
+    #[error("reingestor route parametrization cannot compute an inherited branch key")]
+    InheritedReingestorParametrization,
     #[error(
         "{} received {found} {sidecar} rows for {expected} records",
         ProgramName::of(.operation)
@@ -1257,20 +1263,18 @@ pub(super) enum PlannedGeneralError {
     ProjectOutput { relay: RelayName },
     #[error("FILTER-MAP output schema does not match relay '{relay}'")]
     OutputSchemaMismatch { relay: RelayName },
-    #[error("failed to select the input rows of branch construction")]
-    SelectBranchInputs,
-    #[error("branch construction wrote '{field}', which is not a field name")]
+    #[error("failed to select the input rows of parametrization")]
+    SelectParametrizationInputs,
+    #[error("parametrization wrote '{field}', which is not a field name")]
     BranchFieldName { field: String },
-    #[error("branch construction wrote field '{field}' as a type no branch key holds")]
+    #[error("parametrization wrote field '{field}' as a type no branch key holds")]
     BranchFieldType { field: FieldName },
-    #[error("failed to read branch field '{field}'")]
+    #[error("failed to read branch field '{field}' from the parametrization output")]
     BranchFieldValue { field: FieldName },
-    #[error("branch field '{field}' is null")]
+    #[error("parametrization left branch field '{field}' null")]
     BranchFieldNull { field: FieldName },
-    #[error("branch construction wrote no branch key")]
+    #[error("parametrization wrote no branch key")]
     BranchKey,
-    #[error("branch construction failed for input row {row}")]
-    BranchRow { row: usize },
     #[error("failed to group output rows by their branch")]
     GroupByBranch,
     #[error("ordering group expression produced no ordering group column")]
@@ -1289,14 +1293,14 @@ impl PlannedGeneralError {
     /// The class of the batch-wide failure this names.
     ///
     /// A program that could not run over the batch (a UDF trap or watchdog, a `LOOKUP_HASH_MAP` key
-    /// expression, a column limit the whole batch exceeds) could not be computed; a branch key the
-    /// construction left empty or null, or a row whose branch construction failed, is data that
-    /// did not fit; every other step is Nervix's own planning, whose failure breaks its contract.
+    /// expression, a column limit the whole batch exceeds) could not be computed. A branch key
+    /// the parametrization left empty or null is data that did not fit. Every other step is
+    /// Nervix's own planning, whose failure breaks its contract.
     pub(super) fn class(&self) -> MessageErrorClass {
         match self {
-            Self::Execute { .. } | Self::BranchRow { .. } => MessageErrorClass::EVALUATION,
+            Self::Execute { .. } => MessageErrorClass::EVALUATION,
             Self::BranchFieldNull { .. } | Self::BranchKey => MessageErrorClass::VALIDATION,
-            Self::InheritedBranchConstruction
+            Self::InheritedReingestorParametrization
             | Self::SidecarRowCount { .. }
             | Self::SelectedRowCount { .. }
             | Self::SelectedRowOutOfBounds { .. }
@@ -1308,7 +1312,7 @@ impl PlannedGeneralError {
             | Self::OutputSchemaUnprepared { .. }
             | Self::ProjectOutput { .. }
             | Self::OutputSchemaMismatch { .. }
-            | Self::SelectBranchInputs
+            | Self::SelectParametrizationInputs
             | Self::BranchFieldName { .. }
             | Self::BranchFieldType { .. }
             | Self::BranchFieldValue { .. }
@@ -1354,7 +1358,6 @@ impl std::fmt::Display for ProgramName {
             MessageErrorOperation::FilterWhere => "FILTER WHERE",
             MessageErrorOperation::RouteWhere => "ROUTE WHERE",
             MessageErrorOperation::Set => "FILTER-MAP",
-            MessageErrorOperation::BranchSet => "branch construction",
             operation => operation.as_ref(),
         };
         formatter.write_str(name)

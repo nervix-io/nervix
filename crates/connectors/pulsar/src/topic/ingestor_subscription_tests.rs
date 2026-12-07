@@ -20,7 +20,7 @@ fn settings<'a>(
 ) -> PulsarTopicIngestorSettings<'a> {
     PulsarTopicIngestorSettings {
         assignment: None,
-        config,
+        config: Cow::Borrowed(config),
         topic,
         subscription: PulsarSubscription {
             name: PulsarSubscriptionName::try_from("readers")
@@ -145,4 +145,27 @@ fn an_invalid_service_address_cannot_decide_subscription_retirement() {
         let replacement = settings(&config, &topic);
         assert!(previous.reads_same_subscription(&replacement).is_err());
     }
+}
+
+#[test]
+fn owned_subscriptions_are_one_whatever_the_broker_address() {
+    let first = [entry("addr", "pulsar://broker-1:6650")];
+    let second = [
+        entry("addr", "pulsar://broker-2:6650"),
+        entry("namespace", "public/default"),
+    ];
+    let topic = PulsarTopicName::try_from("events").assured("the short topic is valid");
+    let qualified = PulsarTopicName::try_from("persistent://public/default/events")
+        .assured("the fully qualified topic is valid");
+    let other_topic = PulsarTopicName::try_from("orders").assured("the short topic is valid");
+
+    let removal = settings(&first, &topic).owned_subscription();
+    // Nothing says whether two addresses name one broker, so the ingestors of one topic's
+    // subscription own it together whatever address each of them was given.
+    assert_eq!(settings(&second, &qualified).owned_subscription(), removal);
+    assert_ne!(settings(&first, &other_topic).owned_subscription(), removal);
+    let mut renamed = settings(&first, &topic);
+    renamed.subscription.name = PulsarSubscriptionName::try_from("others")
+        .assured("the renamed subscription name is valid");
+    assert_ne!(renamed.owned_subscription(), removal);
 }

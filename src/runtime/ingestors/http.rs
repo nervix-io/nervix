@@ -1,26 +1,26 @@
-//! HTTP paced-ingestor runtime composition.
+//! HTTP request ingestor composition from its typed start plan.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the HTTP connector plan with the domain cadence the host polls it on.
-//! - **Depends on.** The connector ingestor contract, typed HTTP plans and pre-resolved runtime
-//!   handles.
-//! - **Must not know.** HTTP request or response details, Plexus parsing, registry validation, or
-//!   placement computation.
+//! - **Owns.** Converting the decided HTTP request plan to its connector's plan, under the
+//!   cluster's HTTP header limits.
+//! - **Depends on.** The composition path, the HTTP connector and the decided start plan.
+//! - **Must not know.** HTTP request or response details, how the host polls, Plexus parsing,
+//!   registry validation, or placement computation.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_http::{HttpRequestIngestor, HttpRequestIngestorPlan};
+use nervix_models::DomainClockPeriod;
 
 use super::{
     super::*,
-    IngestorConnectorStartError, IngestorStartError,
-    connector::{IngestorStart, PacedIngestorStart},
+    IngestorStartError,
+    composition::{ComposedUnit, IngestorComposition, PacedLoop, PolledIngestor},
 };
 
 const _: () = assert!(matches!(
@@ -28,44 +28,29 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request)
 ));
 
-impl HttpRequestIngestorStartPlan {
-    pub(super) async fn compose(
+impl PolledIngestor for HttpRequestIngestorStartPlan {
+    fn every(&self) -> DomainClockPeriod {
+        self.every
+    }
+}
+
+impl IngestorComposition for HttpRequestIngestorStartPlan {
+    type Connector = HttpRequestIngestor;
+    type Loop = PacedLoop;
+    type Client = ResolvedClientConfig;
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let HttpRequestIngestorStartPlan {
-            client,
-            method,
-            headers,
-            max_body_size,
-            every,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let Some(dns) = runtime.dns() else {
-            return Err(
-                ingestor.connector_start_failure(IngestorConnectorStartError::NodeDnsUnavailable)
-            );
-        };
-        PacedIngestorStart {
-            connector: HttpRequestIngestorPlan {
-                tls_policy: runtime.outward_tls().clone(),
-                config: resolved.entries,
-                dns: dns.clone(),
-                method,
-                headers,
-                header_limits: runtime.cluster_parameters().http_header_limits(),
-                max_body_size,
-            },
-            every,
-            cadence_start: DomainCadenceStart::Immediate,
-            // A poll answers at most one message, its response body.
-            intake_batch: NonZeroUsize::MIN,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<HttpRequestIngestor>(runtime, ingestor)
-        .await
+        unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<HttpRequestIngestorPlan, IngestorStartError> {
+        Ok(HttpRequestIngestorPlan {
+            config: client.entries,
+            method: self.method,
+            headers: self.headers,
+            header_limits: unit.runtime.cluster_parameters().http_header_limits(),
+            max_body_size: self.max_body_size,
+        })
     }
 }

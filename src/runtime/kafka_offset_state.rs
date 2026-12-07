@@ -1,8 +1,9 @@
 //! Native Kafka offset state and assignment-qualified access.
 //!
 //! Layer: data plane.
-//! - **Owns.** Partition offsets, conservative revisions, native
-//!   capture and conversion, replica installation, persistence state and quorum observation.
+//! - **Owns.** Partition offsets, conservative revisions, the handover of the originator a binding
+//!   issues to the unit it keeps running, native capture and conversion, replica installation,
+//!   persistence state and quorum observation.
 //! - **Depends on.** Placement vocabulary, assignment capabilities and execution primitives.
 //! - **Must not know.** Brokers, graph scheduling, Plexus or transfer framing.
 
@@ -11,31 +12,33 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_checkpoint_replication::{CheckpointReplication, ReplicaProgress};
-use nervix_connector_kafka::KafkaOffsetPosition;
-use nervix_models::ClusterNodeName;
+use nervix_connector::DomainOffsetPosition;
+use nervix_models::{ClusterNodeName, ConnectorKind};
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{
         Arc, StdArc,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Instant, timeout_at},
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::{
     BackupKafkaPartitionOffset, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
-    StateAssignmentToken, StateAuthorityError, StateCapability, StateReplicationRoles,
-    lsm_sequence::LsmSequence, state_replication::StateReplicationError,
+    StateAssignmentBinding, StateAssignmentToken, StateAuthorityError, StateCapability,
+    StateReplicationRoles, lsm_sequence::LsmSequence, state_replication::StateReplicationError,
 };
+
+mod unit_originator;
+pub(super) use unit_originator::{CommittedUnitOffset, UnitOffsetOriginator};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct KafkaOffsetEntrySnapshot {
@@ -64,7 +67,7 @@ const KAFKA_OFFSET_FORMAT: [u8; 16] = *b"NervixKafkaState";
 
 pub(super) fn encode_start_candidate(
     generation: u64,
-    positions: Vec<KafkaOffsetPosition>,
+    positions: Vec<DomainOffsetPosition>,
 ) -> error_stack::Result<Vec<u8>, RuntimePersistenceError> {
     let offsets = positions
         .into_iter()
@@ -87,7 +90,7 @@ pub(super) fn decode_start_positions(
     payload: &[u8],
     generation: u64,
     cancellation: &nervix_execution::Cancellation,
-) -> error_stack::Result<Vec<KafkaOffsetPosition>, RuntimePersistenceError> {
+) -> error_stack::Result<Vec<DomainOffsetPosition>, RuntimePersistenceError> {
     let snapshot = access_offset_snapshot(payload)?;
     let observed = snapshot
         .applied_start_generation
@@ -105,7 +108,7 @@ pub(super) fn decode_start_positions(
         cancellation
             .check()
             .change_context(RuntimePersistenceError::Cancelled)?;
-        positions.push(KafkaOffsetPosition {
+        positions.push(DomainOffsetPosition {
             topic: entry.topic.as_str().to_owned(),
             partition: entry.partition.to_native(),
             offset: entry.next_offset.to_native(),
@@ -117,13 +120,17 @@ pub(super) fn decode_start_positions(
 #[derive(Debug, thiserror::Error)]
 enum KafkaOffsetCheckpointError {
     #[error(
-        "Kafka offset checkpoint format signature does not match the current format; recreate the \
-         runtime state"
+        "{connector} offset checkpoint format signature does not match the current format; \
+         recreate the runtime state",
+        connector = ConnectorKind::Kafka
     )]
     FormatSignature,
     #[error("the ingestor layout is not a concrete instance within its declared count")]
     InstanceSelection,
-    #[error("Kafka start generation {expected} is no longer held (observed {observed:?})")]
+    #[error(
+        "{connector} start generation {expected} is no longer held (observed {observed:?})",
+        connector = ConnectorKind::Kafka
+    )]
     StartGeneration {
         expected: u64,
         observed: Option<u64>,
@@ -316,7 +323,7 @@ pub(super) struct CapturedKafkaOffsets {
     table: StdArc<KafkaOffsetTable>,
 }
 
-/// Authoritative access held by the Kafka ingestor for one concrete assignment generation.
+/// Authoritative access to the offsets for one concrete assignment generation.
 #[derive(Debug, Clone)]
 pub struct KafkaOffsetStateOriginator {
     read: KafkaOffsetStateRead,
@@ -327,35 +334,6 @@ pub struct KafkaOffsetStateOriginator {
 pub(super) enum KafkaStartApplication {
     Canonical,
     Unit,
-}
-
-/// The originator one running Kafka ingestor commits through. A reassignment that keeps the
-/// ingestor running on its node, such as one that replaces a replica of its offsets, rebinds the
-/// offsets to a new assignment generation; schedule application then hands the ingestor the
-/// originator that binding issued. An ingestor instance the schedule stopped keeps the originator
-/// it last held, which every later binding refuses.
-#[derive(Debug)]
-pub(super) struct KafkaOffsetOriginatorSlot {
-    /// Replaced only by schedule application, for as long as the ingestor instance runs.
-    originator: ArcSwap<KafkaOffsetStateOriginator>,
-}
-
-impl KafkaOffsetOriginatorSlot {
-    pub(super) fn new(originator: KafkaOffsetStateOriginator) -> Self {
-        Self {
-            originator: ArcSwap::from_pointee(originator),
-        }
-    }
-
-    /// The originator the ingestor's next operation acts under.
-    pub(super) fn current(&self) -> StdArc<KafkaOffsetStateOriginator> {
-        self.originator.load_full()
-    }
-
-    /// Hands the running ingestor the originator a reassignment's binding issued.
-    pub(super) fn replace(&self, originator: KafkaOffsetStateOriginator) {
-        self.originator.store(StdArc::new(originator));
-    }
 }
 
 /// Replica installation access held by one synchronization task for one assignment generation.
@@ -408,9 +386,39 @@ impl ReplicatedKafkaOffsetState {
         parallelism: usize,
     ) -> KafkaOffsetStateAssignment {
         let binding = state.assignment.rebind(roles, local_node, parallelism);
-        let read = KafkaOffsetStateRead {
-            state: state.clone(),
-        };
+        Self::issue(state, binding)
+    }
+
+    /// Bind the offsets to `roles` and hand `unit`, which keeps running on them here, the
+    /// originator the binding issues in place of the one it supersedes.
+    ///
+    /// The handover ends the critical section that supersedes the unit's originator, so a commit
+    /// this overtakes finds the successor there. A binding that takes the offsets from this node
+    /// issues no originator, and the unit keeps the superseded one.
+    pub(super) fn bind_running(
+        state: &Arc<Self>,
+        roles: StateReplicationRoles,
+        local_node: Option<&ClusterNodeName>,
+        parallelism: usize,
+        unit: &UnitOffsetOriginator,
+    ) -> KafkaOffsetStateAssignment {
+        let binding =
+            state
+                .assignment
+                .rebind_publishing(roles, local_node, parallelism, |binding| {
+                    if let Some(assignment) = binding.token_for(StateCapability::Originate) {
+                        unit.replace(KafkaOffsetStateOriginator {
+                            read: Self::read(state),
+                            assignment,
+                        });
+                    }
+                });
+        Self::issue(state, binding)
+    }
+
+    /// The access `binding` grants to the offsets.
+    fn issue(state: &Arc<Self>, binding: StateAssignmentBinding) -> KafkaOffsetStateAssignment {
+        let read = Self::read(state);
         KafkaOffsetStateAssignment {
             originator: binding
                 .token_for(StateCapability::Originate)
@@ -543,13 +551,6 @@ impl KafkaOffsetStateRead {
         &self.state.replication
     }
 
-    /// Whether enough of the assigned replicas reported holding revision `lsm`.
-    pub(super) fn replica_quorum_holds(&self, lsm: u64) -> bool {
-        self.state
-            .replication
-            .with_progress(|progress| self.quorum_holds(progress, lsm))
-    }
-
     /// Whether `progress` has at least the required number of the replicas assigned now holding
     /// revision `lsm`.
     fn quorum_holds(&self, progress: &ReplicaProgress, lsm: u64) -> bool {
@@ -557,32 +558,18 @@ impl KafkaOffsetStateRead {
         progress.holding(&roles.replica_nodes, lsm) >= roles.required_replica_acks
     }
 
-    /// Wait until enough assigned replicas report holding revision `lsm`, within the caller's
-    /// checkpoint-operation budget.
+    /// Wait until enough assigned replicas report holding revision `lsm`.
     ///
-    /// The wait registers for the next replica report before it reads what the replicas hold, so a
-    /// report that lands in between wakes it instead of leaving the commit to its deadline. The
-    /// replicas are the ones assigned when each report arrives.
-    pub(super) async fn wait_for_replica_quorum(
-        &self,
-        lsm: u64,
-        wait: Duration,
-    ) -> error_stack::Result<(), StateReplicationError> {
-        let deadline = Instant::now()
-            .checked_add(wait)
-            .assured("the bounded checkpoint operation fits a monotonic deadline");
-        let quorum = self
-            .state
+    /// A replica that is slow to report costs the commit latency, never failure: the commit waits
+    /// for as long as its replicas live, and a replica that leaves is replaced by one that catches
+    /// up and reports. The wait registers for the next replica report before it reads what the
+    /// replicas hold, so a report that lands in between wakes it. The replicas are the ones
+    /// assigned when each report arrives.
+    pub(super) async fn wait_for_replica_quorum(&self, lsm: u64) {
+        self.state
             .replication
-            .wait_until(|progress| self.quorum_holds(progress, lsm));
-        if timeout_at(deadline, quorum).await.is_ok() || self.replica_quorum_holds(lsm) {
-            return Ok(());
-        }
-        Err(Report::new(StateReplicationError::ReplicaQuorum {
-            placement: self.placement().clone(),
-            lsm,
-            required_acks: self.required_replica_acks(),
-        }))
+            .wait_until(|progress| self.quorum_holds(progress, lsm))
+            .await;
     }
 }
 
@@ -652,7 +639,7 @@ impl KafkaOffsetStateOriginator {
     pub(super) fn apply_start(
         &self,
         generation: u64,
-        offsets: Vec<KafkaOffsetPosition>,
+        offsets: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(u64, Vec<u8>), RuntimeStateOperationError> {
         self.apply_start_for(KafkaStartApplication::Unit, generation, offsets)
     }
@@ -660,7 +647,7 @@ impl KafkaOffsetStateOriginator {
     pub(super) fn apply_canonical_start(
         &self,
         generation: u64,
-        offsets: Vec<KafkaOffsetPosition>,
+        offsets: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(u64, Vec<u8>), RuntimeStateOperationError> {
         self.apply_start_for(KafkaStartApplication::Canonical, generation, offsets)
     }
@@ -669,7 +656,7 @@ impl KafkaOffsetStateOriginator {
         &self,
         application: KafkaStartApplication,
         generation: u64,
-        offsets: Vec<KafkaOffsetPosition>,
+        offsets: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(u64, Vec<u8>), RuntimeStateOperationError> {
         let state = &self.read.state;
         let encoded = state
@@ -716,7 +703,7 @@ impl KafkaOffsetStateOriginator {
     /// snapshot task does, on its interval.
     pub(super) fn apply_committed_offset(
         &self,
-        position: &KafkaOffsetPosition,
+        position: &DomainOffsetPosition,
     ) -> Result<u64, Report<StateAuthorityError>> {
         let state = &self.read.state;
         let moved =
@@ -836,7 +823,7 @@ impl KafkaOffsetStatePersistence {
 impl KafkaOffsetTable {
     /// A later initialization may have observed additional partitions while resolving the start.
     /// Keep every recorded slot, and install only starts the current table does not yet contain.
-    fn record_unrecorded_starts(&mut self, positions: Vec<KafkaOffsetPosition>) -> bool {
+    fn record_unrecorded_starts(&mut self, positions: Vec<DomainOffsetPosition>) -> bool {
         let mut changed = false;
         for position in positions {
             if self.slot(&position.topic, position.partition).is_none() {
@@ -848,7 +835,7 @@ impl KafkaOffsetTable {
     }
 
     /// A table recording `offsets`, each partition in a slot of its own.
-    fn from_offsets(offsets: Vec<KafkaOffsetPosition>) -> Self {
+    fn from_offsets(offsets: Vec<DomainOffsetPosition>) -> Self {
         let mut table = Self {
             applied_start_generation: None,
             topics: HashMap::default(),
@@ -1340,7 +1327,7 @@ impl KafkaOffsetTable {
         for _ in 0..arbitrary.entropy().count(3) {
             let topic = arbitrary.string();
             for _ in 0..arbitrary.entropy().count(3) {
-                positions.push(KafkaOffsetPosition {
+                positions.push(DomainOffsetPosition {
                     topic: topic.clone(),
                     partition: generated_partition(arbitrary),
                     offset: arbitrary.entropy().any_i64(),
@@ -1419,12 +1406,31 @@ pub(in crate::runtime) fn assert_offset_payload_decodes_typed(payload: &[u8]) {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use futures_util::FutureExt as _;
+    use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName};
     use nervix_primitives::sync::{Arc, oneshot};
 
     use super::*;
     use crate::runtime::{RuntimeState, StateReplicationRoles, native_checkpoint_properties};
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_checkpoint_and_start() {
+        assert_eq!(
+            KafkaOffsetCheckpointError::FormatSignature.to_string(),
+            "KAFKA offset checkpoint format signature does not match the current format; recreate \
+             the runtime state"
+        );
+        assert_eq!(
+            KafkaOffsetCheckpointError::StartGeneration {
+                expected: 5,
+                observed: Some(4),
+            }
+            .to_string(),
+            "KAFKA start generation 5 is no longer held (observed Some(4))"
+        );
+    }
 
     fn aligned(payload: &[u8]) -> rkyv::util::AlignedVec<16> {
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(payload.len());
@@ -1566,7 +1572,7 @@ mod tests {
             .originator
             .assured("the primary may commit offsets");
         let revision = originator
-            .apply_committed_offset(&KafkaOffsetPosition {
+            .apply_committed_offset(&DomainOffsetPosition {
                 topic: "events".into(),
                 partition: 0,
                 offset: 9,
@@ -1589,7 +1595,13 @@ mod tests {
         assert_eq!(first_report, revision);
         // The first report is lost before the primary receives it. A later poll asks for only
         // changes, so the primary has no checkpoint to send back.
-        assert!(!originator.read().replica_quorum_holds(revision));
+        assert!(
+            originator
+                .read()
+                .wait_for_replica_quorum(revision)
+                .now_or_never()
+                .is_none()
+        );
         assert!(
             originator
                 .read()
@@ -1603,57 +1615,14 @@ mod tests {
             .read()
             .replication()
             .record(&replica, repeated_report);
-        assert!(originator.read().replica_quorum_holds(revision));
-        assert_eq!(installer.read().next_offset("events", 0), Some(9));
-    }
-
-    #[test]
-    fn a_reissued_originator_commits_after_a_replica_change_that_fences_the_one_it_replaced() {
-        let owner = ClusterNodeName::parse("node-1").assured("the owner name is valid");
-        let lost = ClusterNodeName::parse("node-2").assured("the lost replica name is valid");
-        let promoted = ClusterNodeName::parse("node-3").assured("the new replica name is valid");
-        let position = |offset| KafkaOffsetPosition {
-            topic: "events".into(),
-            partition: 0,
-            offset,
-        };
-        let state = Arc::new(
-            ReplicatedKafkaOffsetState::new(offset_placement(), None)
-                .assured("an empty primary initializes"),
-        );
-        let started = ReplicatedKafkaOffsetState::bind(
-            &state,
-            StateReplicationRoles::new(Some(owner.clone()), vec![lost], 0),
-            Some(&owner),
-            2,
-        )
-        .originator
-        .assured("the primary may commit offsets");
-        let slot = KafkaOffsetOriginatorSlot::new(started.clone());
-        slot.current()
-            .apply_committed_offset(&position(4))
-            .assured("the ingestor commits under the binding it started with");
-
-        let reassigned = ReplicatedKafkaOffsetState::bind(
-            &state,
-            StateReplicationRoles::new(Some(owner.clone()), vec![promoted], 0),
-            Some(&owner),
-            2,
-        )
-        .originator
-        .assured("the primary still originates its offsets");
         assert!(
-            started.apply_committed_offset(&position(5)).is_err(),
-            "the replica change superseded the binding the ingestor started with"
+            originator
+                .read()
+                .wait_for_replica_quorum(revision)
+                .now_or_never()
+                .is_some()
         );
-        slot.replace(reassigned);
-        slot.current()
-            .apply_committed_offset(&position(6))
-            .assured("the kept ingestor commits under the binding the reassignment issued");
-        assert_eq!(
-            ReplicatedKafkaOffsetState::read(&state).next_offset("events", 0),
-            Some(6)
-        );
+        assert_eq!(installer.read().next_offset("events", 0), Some(9));
     }
 
     #[test]
@@ -1663,7 +1632,7 @@ mod tests {
                 .encode()
                 .assured("current positions encode")
         };
-        let position = |partition, offset| KafkaOffsetPosition {
+        let position = |partition, offset| DomainOffsetPosition {
             topic: "events".into(),
             partition,
             offset,
@@ -1743,12 +1712,12 @@ mod tests {
 
         let topic = format!("events-{}", "x".repeat(240));
         let positions = (0..4096)
-            .map(|partition| KafkaOffsetPosition {
+            .map(|partition| DomainOffsetPosition {
                 topic: topic.clone(),
                 partition,
                 offset: i64::from(partition) + 17,
             })
-            .chain([KafkaOffsetPosition {
+            .chain([DomainOffsetPosition {
                 topic: "other".into(),
                 partition: 7,
                 offset: 99,
@@ -1777,7 +1746,7 @@ mod tests {
         .assured("the owner can originate offsets");
         assert!(originator.read().capture_after(Some(7)).is_none());
         originator
-            .apply_committed_offset(&KafkaOffsetPosition {
+            .apply_committed_offset(&DomainOffsetPosition {
                 topic: topic.clone(),
                 partition: 0,
                 offset: 71,
@@ -1862,7 +1831,7 @@ mod tests {
         let topic = "events";
         let partition = 0;
         let offset = |next_offset| {
-            vec![KafkaOffsetPosition {
+            vec![DomainOffsetPosition {
                 topic: topic.to_string(),
                 partition,
                 offset: next_offset,
@@ -1933,7 +1902,7 @@ mod tests {
             .take()
             .assured("node-2 is assigned as the owner");
         originator
-            .apply_committed_offset(&KafkaOffsetPosition {
+            .apply_committed_offset(&DomainOffsetPosition {
                 topic: topic.to_string(),
                 partition,
                 offset: 9,
@@ -2122,7 +2091,7 @@ mod tests {
                         for partition in 0..partition_count {
                             let partition = i32::try_from(partition)
                                 .assured("there are at most twelve partitions");
-                            canonical.push(KafkaOffsetPosition {
+                            canonical.push(DomainOffsetPosition {
                                 topic: topic.to_owned(),
                                 partition,
                                 offset: 500,
@@ -2211,7 +2180,7 @@ mod tests {
                                     i64::try_from(arbitrary.entropy().boundary_biased(0..=1000))
                                         .assured("the generated position is at most one thousand");
                                 states[unit]
-                                    .apply_committed_offset(&KafkaOffsetPosition {
+                                    .apply_committed_offset(&DomainOffsetPosition {
                                         offset,
                                         ..position.clone()
                                     })
@@ -2312,7 +2281,7 @@ mod tests {
         .originator
         .assured("the local owner originates offsets");
         let starts = || {
-            vec![KafkaOffsetPosition {
+            vec![DomainOffsetPosition {
                 topic: "events".into(),
                 partition: 0,
                 offset: 0,
@@ -2322,7 +2291,7 @@ mod tests {
             .apply_start(3, starts())
             .assured("the first explicit start applies");
         let committed = originator
-            .apply_committed_offset(&KafkaOffsetPosition {
+            .apply_committed_offset(&DomainOffsetPosition {
                 topic: "events".into(),
                 partition: 0,
                 offset: 9,
@@ -2338,7 +2307,7 @@ mod tests {
             assert_eq!(decoded.next_offset("events", 0), Some(9));
         }
         let mut expanded = starts();
-        expanded.push(KafkaOffsetPosition {
+        expanded.push(DomainOffsetPosition {
             topic: "events".into(),
             partition: 1,
             offset: 5,
@@ -2352,7 +2321,7 @@ mod tests {
             .apply_start(4, starts())
             .assured("the next explicit generation resets offsets");
         originator
-            .apply_committed_offset(&KafkaOffsetPosition {
+            .apply_committed_offset(&DomainOffsetPosition {
                 topic: "events".into(),
                 partition: 1,
                 offset: 5,
@@ -2399,7 +2368,7 @@ mod tests {
 
         use super::{
             super::{KafkaOffsetTable, ReplicatedKafkaOffsetState},
-            KafkaOffsetPosition, StateReplicationRoles, offset_placement,
+            DomainOffsetPosition, StateReplicationRoles, offset_placement,
         };
 
         const SNAPSHOT_REVISION: InvariantId =
@@ -2407,8 +2376,8 @@ mod tests {
 
         const TOPIC: &str = "events";
 
-        fn position(offset: i64) -> KafkaOffsetPosition {
-            KafkaOffsetPosition {
+        fn position(offset: i64) -> DomainOffsetPosition {
+            DomainOffsetPosition {
                 topic: TOPIC.to_string(),
                 partition: 0,
                 offset,
@@ -2486,7 +2455,7 @@ mod tests {
                 .assured("the local coordinator originates");
                 let positions = [0, 1, 2]
                     .into_iter()
-                    .map(|partition| KafkaOffsetPosition {
+                    .map(|partition| DomainOffsetPosition {
                         topic: "events".to_owned(),
                         partition,
                         offset: 0,
@@ -2498,7 +2467,7 @@ mod tests {
                 let committing = thread::spawn({
                     let root = root.clone();
                     move || {
-                        root.apply_committed_offset(&KafkaOffsetPosition {
+                        root.apply_committed_offset(&DomainOffsetPosition {
                             topic: "events".to_owned(),
                             partition: 0,
                             offset: 11,
@@ -2536,7 +2505,7 @@ mod tests {
                     move || {
                         let later = positions
                             .into_iter()
-                            .map(|position| KafkaOffsetPosition {
+                            .map(|position| DomainOffsetPosition {
                                 offset: 99,
                                 ..position
                             })
@@ -2609,14 +2578,14 @@ mod tests {
                     instances.push(thread::spawn(move || {
                         let mut starts = [0, 1]
                             .into_iter()
-                            .map(|partition| KafkaOffsetPosition {
+                            .map(|partition| DomainOffsetPosition {
                                 topic: "events".into(),
                                 partition,
                                 offset: 0,
                             })
                             .collect::<Vec<_>>();
                         if partition == 1 {
-                            starts.push(KafkaOffsetPosition {
+                            starts.push(DomainOffsetPosition {
                                 topic: "events".into(),
                                 partition: 2,
                                 offset: 0,
@@ -2626,7 +2595,7 @@ mod tests {
                             .apply_start(7, starts)
                             .assured("the start is assignment-qualified");
                         originator
-                            .apply_committed_offset(&KafkaOffsetPosition {
+                            .apply_committed_offset(&DomainOffsetPosition {
                                 topic: "events".into(),
                                 partition,
                                 offset: i64::from(partition) + 1,
@@ -2647,9 +2616,9 @@ mod tests {
             });
         }
 
-        /// The owner commits a recorded partition's offset and checks its replica quorum while
+        /// The owner commits a recorded partition's offset and waits for its replica quorum while
         /// another thread holds the assignment barrier, which that thread releases only after both
-        /// have returned.
+        /// have returned. The replica reports holding the committed revision meanwhile.
         fn commit_under_a_held_barrier() {
             let node_1 = ClusterNodeName::parse("node-1")
                 .assured("the test node name satisfies the cluster-node grammar");
@@ -2661,7 +2630,7 @@ mod tests {
             );
             let mut assignment = ReplicatedKafkaOffsetState::bind(
                 &state,
-                StateReplicationRoles::new(Some(node_1.clone()), vec![node_2], 1),
+                StateReplicationRoles::new(Some(node_1.clone()), vec![node_2.clone()], 1),
                 Some(&node_1),
                 2,
             );
@@ -2672,7 +2641,7 @@ mod tests {
             // A partition's first commit records the partition itself; the commit after it only
             // moves that partition's offset.
             originator
-                .apply_committed_offset(&KafkaOffsetPosition {
+                .apply_committed_offset(&DomainOffsetPosition {
                     topic: "events".to_string(),
                     partition: 0,
                     offset: 1,
@@ -2688,7 +2657,7 @@ mod tests {
                             .send(())
                             .assured("the model keeps the receiver until the barrier is held");
                         release_rx.recv().assured(
-                            "the model releases the barrier once the commit and its quorum check \
+                            "the model releases the barrier once the commit and its quorum wait \
                              returned",
                         );
                     });
@@ -2698,14 +2667,28 @@ mod tests {
                 .recv()
                 .assured("the barrier thread reports once it holds the barrier");
 
-            // The barrier stays held until the commit and its quorum check return, so either one
+            // The barrier stays held until the commit and its quorum wait return, so either one
             // waiting for it would leave every thread blocked, which Shuttle reports as a deadlock.
-            let committed = originator.apply_committed_offset(&KafkaOffsetPosition {
+            let committed = originator.apply_committed_offset(&DomainOffsetPosition {
                 topic: "events".to_string(),
                 partition: 0,
                 offset: 2,
             });
-            let quorum_satisfied = originator.read().replica_quorum_holds(1);
+            let Ok(lsm) = committed else {
+                panic!("the commit was refused while the assignment barrier was held");
+            };
+            // The replica reports holding the committed revision while the barrier is still held,
+            // and the commit's quorum wait learns of it without queueing behind the barrier.
+            shuttle::future::block_on(async {
+                let reporting = nervix_primitives::task::spawn({
+                    let state = state.clone();
+                    async move {
+                        state.replication().record(&node_2, lsm);
+                    }
+                });
+                originator.read().wait_for_replica_quorum(lsm).await;
+                reporting.await.assured(MODEL_TASK_JOINS);
+            });
             release_tx
                 .send(())
                 .assured("the barrier thread waits for its release");
@@ -2713,18 +2696,9 @@ mod tests {
                 "Shuttle fails the whole execution when a model thread panics, so no join \
                  observes one",
             );
-
-            assert!(
-                committed.is_ok(),
-                "the commit was refused while the assignment barrier was held"
-            );
-            assert!(
-                !quorum_satisfied,
-                "no replica has acknowledged the committed revision"
-            );
         }
 
-        /// Encoding a snapshot holds the assignment barrier. A commit, or the replica quorum check
+        /// Encoding a snapshot holds the assignment barrier. A commit, or the replica quorum wait
         /// that follows it, that queued behind the barrier would hold the acknowledged partition
         /// for the whole encode.
         #[test]
@@ -2736,10 +2710,10 @@ mod tests {
             "Shuttle fails the whole execution when a model task panics, so no join observes one";
 
         /// The owner waits for its one replica to hold a committed revision while that replica
-        /// reports holding it. Shuttle never lets the wait's deadline pass unless a check triggers
-        /// it, so the wait completes only by learning of the report: a report that lands between
-        /// the wait's read of the replicas' progress and its registration for the next report
-        /// leaves every task blocked, which Shuttle reports as a deadlock.
+        /// reports holding it. The wait has no deadline, so it completes only by learning of the
+        /// report: a report that lands between the wait's read of the replicas' progress and its
+        /// registration for the next report would leave every task blocked, which Shuttle reports
+        /// as a deadlock.
         fn quorum_wait_racing_its_replica_acknowledgement() {
             shuttle::future::block_on(async {
                 let node_1 = ClusterNodeName::parse("node-1")
@@ -2761,7 +2735,7 @@ mod tests {
                     .take()
                     .assured("node-1 is assigned as the owner");
                 let lsm = originator
-                    .apply_committed_offset(&KafkaOffsetPosition {
+                    .apply_committed_offset(&DomainOffsetPosition {
                         topic: "events".to_string(),
                         partition: 0,
                         offset: 1,
@@ -2769,19 +2743,13 @@ mod tests {
                     .assured("the owner assignment is current");
                 let read = originator.read().clone();
                 let waiting = nervix_primitives::task::spawn(async move {
-                    read.wait_for_replica_quorum(lsm, Duration::from_secs(30))
-                        .await
+                    read.wait_for_replica_quorum(lsm).await;
                 });
                 let reporting = nervix_primitives::task::spawn(async move {
                     state.replication().record(&node_2, lsm);
                 });
                 reporting.await.assured(MODEL_TASK_JOINS);
-                let waited = waiting.await.assured(MODEL_TASK_JOINS);
-                assert!(
-                    waited.is_ok(),
-                    "the quorum wait ended at its deadline although its replica reported holding \
-                     the revision"
-                );
+                waiting.await.assured(MODEL_TASK_JOINS);
             });
         }
 

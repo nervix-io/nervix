@@ -12,14 +12,14 @@
 
 use ahash::RandomState;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
-use bytes::Bytes;
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{CpuClass, MemoryClass};
 use nervix_models::UserName;
 
 use super::*;
+use crate::runtime_schema::{Appended, UnfoldedSet};
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 pub(in crate::runtime) enum IngestGroupRecordOperation {
@@ -31,10 +31,10 @@ pub(in crate::runtime) enum IngestGroupRecordOperation {
     FilterBatch,
     #[strum(serialize = "concatenate transformed ingest rows")]
     ConcatenateTransformedRows,
-    #[strum(serialize = "concatenate branch output rows")]
+    #[strum(serialize = "concatenate output rows for parametrization")]
     ConcatenateBranchOutputs,
-    #[strum(serialize = "select branch input rows")]
-    SelectBranchInputs,
+    #[strum(serialize = "select input rows for parametrization")]
+    SelectParametrizationInputs,
     #[strum(serialize = "concatenate branch input batches")]
     ConcatenateBranchInputs,
     #[strum(serialize = "filter a branch input batch")]
@@ -58,98 +58,14 @@ pub(in crate::runtime) enum IngestGroupAdmittedOperation {
     PrepareBranchInput,
 }
 
-/// Why one ingested payload did not decode into its group's builder.
-#[derive(Debug)]
-pub(in crate::runtime) enum PayloadDecodeFailure {
-    /// The payload is not what the codec accepts. The codec's report is kept unchanged, so every
-    /// diagnostic built from it reads the codec's own chain.
-    Codec(Report<CodecError>),
-    /// The node's bounded execution did not take the payload's unfolding, so nothing judged the
-    /// payload and its sender may present it again.
-    NotAdmitted(Report<UnfoldingNotAdmitted>),
-}
-
-impl PayloadDecodeFailure {
-    /// What an unfolding job through `codec` that the executor did not complete means for its
-    /// payload. A panic is the unfolding's own defect, which presenting the payload again would
-    /// repeat, so it fails the payload's decode; every other outcome judged nothing.
-    fn from_unfolding_execution(codec: &CompiledCodec, error: Report<ExecutionError>) -> Self {
-        if let ExecutionError::JobPanicked { .. } = error.current_context() {
-            return Self::Codec(codec.unfolding_panicked(error));
-        }
-        Self::NotAdmitted(error.change_context(UnfoldingNotAdmitted))
-    }
-}
-
-/// The node's bounded execution did not take a payload's unfolding now.
-#[derive(Debug, Error)]
-#[error("the node's bounded execution did not unfold the payload")]
-pub(in crate::runtime) struct UnfoldingNotAdmitted;
-
-/// One payload of a batch an ingestor hands its host, and the entry that stays with it whatever its
-/// codec decides, such as the payload's metadata row.
-pub(in crate::runtime) struct BatchPayload<'p, T> {
-    pub(in crate::runtime) payload: &'p [u8],
-    pub(in crate::runtime) entry: T,
-}
-
-/// The entries of one batch's payloads, divided by whether their codec refused them.
-#[derive(Debug)]
-pub(in crate::runtime) struct SplitPayloads<T> {
-    /// The entries of the payloads that decoded, in batch order.
-    pub(in crate::runtime) decoded: Vec<T>,
-    /// The entries of the payloads their codec refused, in batch order.
-    pub(in crate::runtime) refused: Vec<RefusedEntry<T>>,
-}
-
-impl<T> SplitPayloads<T> {
-    /// The same division, with every entry replaced by what `entry` makes of it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies the projection of each payload's entry, such as the \
-                      metadata row its retained batch holds at its index"
-        )
-    )]
-    pub(in crate::runtime) fn map<U>(self, mut entry: impl FnMut(T) -> U) -> SplitPayloads<U> {
-        let mut decoded = Vec::with_capacity(self.decoded.len());
-        for kept in self.decoded {
-            decoded.push(entry(kept));
-        }
-        let mut refused = Vec::with_capacity(self.refused.len());
-        for refusal in self.refused {
-            refused.push(RefusedEntry {
-                entry: entry(refusal.entry),
-                report: refusal.report,
-            });
-        }
-        SplitPayloads { decoded, refused }
-    }
-}
-
-/// The entry of one payload its codec refused, and the codec's report of the refusal.
-#[derive(Debug)]
-pub(in crate::runtime) struct RefusedEntry<T> {
-    pub(in crate::runtime) entry: T,
-    pub(in crate::runtime) report: Report<CodecError>,
-}
-
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum IngestGroupError {
     #[error("the route cannot admit an inherited key before its topology resolves")]
     AwaitingPartitionTopology,
-    #[error("received {ack_sets} ACK sets for {metadata_rows} ingest metadata rows")]
-    PayloadSidecarCount {
-        metadata_rows: usize,
-        ack_sets: usize,
-    },
     #[error(
-        "received {metadata_rows} ingest metadata rows for {decoded_payloads} decoded payloads"
+        "accepted runs of {accepted} messages, but only {decoded} decoded rows wait for acceptance"
     )]
-    DecodedPayloadCount {
-        metadata_rows: usize,
-        decoded_payloads: usize,
-    },
+    UnacceptedRowCount { accepted: usize, decoded: usize },
     #[error("failed to {operation}")]
     Metadata { operation: IngestMetadataOperation },
     #[error("ingest group has {ack_sets} ACK sets and {ingest_timestamps} ingest timestamps")]
@@ -199,8 +115,8 @@ pub(in crate::runtime) enum IngestGroupError {
         received_domain: DomainName,
         received_ingestor: IngestorName,
     },
-    #[error("ingest group closed with {payloads} decoded payloads that were never accepted")]
-    UndispatchedPayloads { payloads: usize },
+    #[error("ingest group closed with {rows} decoded rows that were never accepted")]
+    UnacceptedRows { rows: usize },
     #[error(
         "branch input has {arrow_rows} Arrow rows, {metadata_rows} metadata rows, {branch_keys} \
          branch keys, and {ack_sets} ACK sets"
@@ -273,13 +189,13 @@ pub(in crate::runtime) enum IngestGroupError {
         ingestor: IngestorName,
         relay: RelayName,
     },
-    #[error("failed to evaluate branch construction for ingestor '{ingestor}' route '{relay}'")]
-    BranchProgram {
+    #[error("failed to evaluate parametrization for ingestor '{ingestor}' route '{relay}'")]
+    ParametrizationProgram {
         ingestor: IngestorName,
         relay: RelayName,
     },
-    #[error("ingestor '{ingestor}' route '{relay}' has no branch result for row {row}")]
-    MissingBranchResult {
+    #[error("ingestor '{ingestor}' route '{relay}' has no parametrization result for row {row}")]
+    MissingParametrizationResult {
         ingestor: IngestorName,
         relay: RelayName,
         row: usize,
@@ -338,7 +254,7 @@ pub(super) struct IngestorDependencies {
     /// Its `RATE LIMIT` clauses compiled for this node, which each execution unit's allowance
     /// charges. Absent for an ingestor that writes none.
     pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
-    pub(super) branched_templates: HashMap<RelayName, IngestorRouteTemplate>,
+    pub(super) parametrized_templates: HashMap<RelayName, IngestorRouteTemplate>,
     pub(super) metrics: MessageMetricsHandle,
 }
 
@@ -351,14 +267,15 @@ pub(super) struct IngestGroupContext {
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
 }
 
-/// The payloads an ingestor has decoded into its ingest group and is now accepting.
+/// The runs of messages an ingestor decoded into its ingest group and now accepts.
 ///
-/// The payloads have already been decoded into the group's record builder by
-/// [`IngestRouteCollector::decode_payload`], each as the zero or more messages it unfolded into;
-/// this call is what accepts them, by giving each payload the metadata row and ACK set that belong
-/// to it. An ingestor may contribute one poll batch or several consecutive single-record polls. The
-/// collector owns the actual group boundary: request-scoped ingestors flush at the end of the
-/// request, while streaming ingestors flush at the message or idle-time bound.
+/// The messages were decoded into the group's record builder by a [`BatchDecoding`], run by run in
+/// payload order; this call accepts them, by giving every message of a run the metadata row of
+/// the payload it came from and a share of the run's ACK set. An ingestor may contribute one batch
+/// or several consecutive single-payload polls. The collector owns the group boundary: a group
+/// closes at its row bound while a payload is still being decoded, and otherwise request-scoped
+/// ingestors flush at the end of the request, while streaming ingestors flush at the message or
+/// idle-time bound.
 pub(super) struct IngestGroupDispatch<'a> {
     pub(super) handles: &'a IngestTaskHandles,
     pub(super) domain: &'a DomainName,
@@ -366,16 +283,58 @@ pub(super) struct IngestGroupDispatch<'a> {
     pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
     pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
     pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    /// One entry per decoded payload, read from the borrowed ingestor messages and appended into the
-    /// group's own metadata builders once for every message the payload unfolded into.
-    pub(super) metadata: &'a [IngestMetadataRow<'a>],
-    /// Payload-aligned with `metadata`. Every message of a payload takes one share of its set, and
-    /// an empty share is replaced by a tracked ack root.
-    pub(super) acks: Vec<AckSet>,
+    /// The runs, in the order their messages were decoded into the group.
+    pub(super) runs: Vec<IngestRun<'a>>,
     pub(super) ingested_at: Timestamp,
-    /// Ingestors differ only in when they flush this group: stream ingestors use the
-    /// size/idle-time bounds, while request-scoped ingestors flush at request completion.
     pub(super) collector: &'a mut IngestRouteCollector,
+}
+
+/// One run of messages a payload decoded into one ingest group, with what each message takes.
+pub(super) struct IngestRun<'a> {
+    /// The metadata row of the payload, which every message of the run takes.
+    pub(super) metadata: IngestMetadataRow<'a>,
+    /// The set every message of the run takes a share of: a payload's own for its first run, and
+    /// a share attached to it for each later run in another group, so the payload's
+    /// acknowledgement waits for every message it produced.
+    pub(super) acks: AckSet,
+    /// How many messages the run holds.
+    pub(super) messages: usize,
+}
+
+/// The acknowledgement root of one payload whose messages are accepted run by run, possibly into
+/// several ingest groups.
+pub(super) struct PayloadRoot {
+    root: AckSet,
+    runs: usize,
+}
+
+impl PayloadRoot {
+    pub(super) fn new(root: AckSet) -> Self {
+        Self { root, runs: 0 }
+    }
+
+    /// The ACK set the payload's next run of messages takes. The first run of a payload that no
+    /// route sender takes takes the root itself, as the payload's messages always did; every other
+    /// run takes a share attached to the root, so the root resolves only once every message of
+    /// every run has, and once its own share resolves.
+    pub(super) fn next_run(&mut self, without_route_senders: bool) -> AckSet {
+        let acks = if self.runs == 0 && without_route_senders {
+            self.root.clone()
+        } else {
+            self.root.attached()
+        };
+        self.runs = self
+            .runs
+            .checked_add(1)
+            .assured("a payload unfolds into fewer runs than memory has bytes");
+        acks
+    }
+
+    /// The root, whose own share its owner resolves once the group that holds the payload's last
+    /// run was dispatched.
+    pub(super) fn into_root(self) -> AckSet {
+        self.root
+    }
 }
 
 pub(super) struct IngestGroupContribution<'a> {
@@ -385,8 +344,7 @@ pub(super) struct IngestGroupContribution<'a> {
     pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
     pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
     pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    pub(super) metadata: &'a [IngestMetadataRow<'a>],
-    pub(super) acks: Vec<AckSet>,
+    pub(super) runs: Vec<IngestRun<'a>>,
     pub(super) ingested_at: Timestamp,
 }
 
@@ -401,7 +359,7 @@ pub(super) struct ClientBatchDispatch<'a> {
     pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
     pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
     pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    pub(super) branched_senders: &'a HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) metrics: &'a MessageMetricsHandle,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
@@ -425,23 +383,6 @@ impl IngestMessageMetadata for ClientBatchMetadata<'_> {
     }
 }
 
-/// The payloads of one [`BufferedIngestPayload`] that decoded into their ingest group, which the
-/// group now accepts. None of them carries an acknowledgement of its own: each message takes a
-/// share of a root the group tracks.
-pub(super) struct RawIngestAcceptance<'a> {
-    pub(super) handles: &'a IngestTaskHandles,
-    pub(super) domain: &'a DomainName,
-    pub(super) ingestor: &'a IngestorName,
-    pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
-    pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
-    pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    /// One row for each payload that decoded, in the order they decoded.
-    pub(super) metadata: &'a [IngestMetadataRow<'a>],
-    /// When the payloads were observed.
-    pub(super) ingested_at: Timestamp,
-    pub(super) collector: &'a mut IngestRouteCollector,
-}
-
 /// Columnar ingest group state.
 ///
 /// Record columns and the shared ingest-metadata view are selected together. ACKs remain
@@ -462,10 +403,10 @@ pub(super) struct IngestGroupRows {
 /// columns rather than `n` single-row batches and a concatenation.
 ///
 /// Decoding and accepting are two steps, because a payload that fails to decode has to stay
-/// attributable to the message that carried it. `decode_payload` appends a payload's messages to
-/// the group's builder, all of them or none, and remembers how many there were; `append` then
-/// accepts the payloads that did decode, giving every message of each payload the payload's
-/// metadata row and a share of its ACK set.
+/// attributable to the message that carried it. A payload's messages are decoded into the group's
+/// builder run by run, and `accept_runs` then accepts them, giving every message of each run the
+/// metadata row of the payload it came from and a share of the run's ACK set. The rows decoded and
+/// not accepted yet are always the last rows of the builder.
 pub(super) struct PendingIngestGroup {
     /// Which declared metadata fields the ingestor's programs read, so its builders build those.
     pub(super) projection: Arc<IngestMetadataProjection>,
@@ -473,9 +414,6 @@ pub(super) struct PendingIngestGroup {
     pub(super) row_bound: usize,
     pub(super) records: Option<RuntimeRecordBatchBuilder>,
     decoder: JsonDecoder,
-    /// How many messages each decoded payload unfolded into, oldest first, for the payloads the
-    /// ingestor has not accepted yet.
-    pub(super) undispatched_payloads: VecDeque<usize>,
     pub(super) metadata: Option<IngestMetadataBuilders>,
     /// One ACK set per accepted message.
     pub(super) acks: Vec<AckSet>,
@@ -490,104 +428,123 @@ impl PendingIngestGroup {
             row_bound,
             records: None,
             decoder: JsonDecoder::default(),
-            undispatched_payloads: VecDeque::new(),
             metadata: None,
             acks: Vec::new(),
             ingested_at: Vec::new(),
         }
     }
 
-    /// Decodes one payload into the group's record builder, opened for the codec's schema on the
-    /// first payload the group decodes, and holds its messages until the ingestor accepts it.
-    /// `admission` says what an unfolding does when the node's extension workers have no room.
-    ///
-    /// A payload that fails to decode leaves the group's rows exactly as they were. When the group
-    /// then holds no row at all, its builder is dropped, so the rows a rejected payload abandoned do
-    /// not stay allocated while the group waits for a message it keeps.
-    pub(super) async fn decode_payload(
+    /// The group's record builder, opened for `codec`'s schema with the group's first message.
+    fn records(&mut self, codec: &CompiledCodec) -> &mut RuntimeRecordBatchBuilder {
+        let row_bound = self.row_bound;
+        self.records
+            .get_or_insert_with(|| codec.schema().batch_builder(row_bound))
+    }
+
+    /// Drops the record builder once a failed payload left it without any row, so the rows a
+    /// rejected payload abandoned do not stay allocated while the group waits for a message it
+    /// keeps.
+    fn drop_empty_records(&mut self) {
+        if self.decoded_rows() == 0 {
+            self.records = None;
+        }
+    }
+
+    /// Decodes one payload of a schemaful codec into the group's record builder, as the one message
+    /// it holds. A payload that fails to decode leaves the group's rows exactly as they were.
+    pub(super) fn decode_schemaful(
         &mut self,
-        executor: &Executor,
-        codec: &Arc<CompiledCodec>,
+        codec: &CompiledCodec,
         payload: &[u8],
-        unfold_limit: usize,
-    ) -> Result<(), PayloadDecodeFailure> {
+    ) -> error_stack::Result<(), CodecError> {
         let row_bound = self.row_bound;
         let records = self
             .records
             .get_or_insert_with(|| codec.schema().batch_builder(row_bound));
-        let decoded = decode_ingested_payload(
-            executor,
-            codec,
-            payload,
-            &mut self.decoder,
-            records,
-            unfold_limit,
-        )
-        .await;
-        match decoded {
-            Ok(messages) => {
-                self.undispatched_payloads.push_back(messages);
-                Ok(())
-            }
-            Err(error) => {
-                if self.decoded_rows() == 0 {
-                    self.records = None;
-                }
-                Err(error)
-            }
+        let decoded = decode_with_codec(codec, payload, &mut self.decoder, records);
+        if decoded.is_err() {
+            self.drop_empty_records();
         }
+        decoded
     }
 
-    /// Payloads the group has decoded but the ingestor has not accepted yet.
-    pub(super) fn undispatched_payloads(&self) -> usize {
-        self.undispatched_payloads.len()
+    /// Appends the messages of a set a payload's decoding produced to the group's record builder.
+    /// A message that does not fit the schema fails the payload there: the messages before it stay,
+    /// and none after it is appended.
+    pub(super) fn append_set(&mut self, codec: &CompiledCodec, set: &mut UnfoldedSet) -> Appended {
+        let appended = set.append_to(codec, self.records(codec));
+        if appended.failed.is_some() {
+            self.drop_empty_records();
+        }
+        appended
     }
 
-    fn decoded_rows(&self) -> usize {
+    /// Appends every message of a whole payload's set to the group's record builder, or none of
+    /// them.
+    pub(super) fn append_whole_set(
+        &mut self,
+        codec: &CompiledCodec,
+        set: &mut UnfoldedSet,
+    ) -> error_stack::Result<usize, CodecError> {
+        let appended = set.append_whole_to(codec, self.records(codec));
+        if appended.is_err() {
+            self.drop_empty_records();
+        }
+        appended
+    }
+
+    /// The rows the group's record builder holds, accepted or not.
+    pub(super) fn decoded_rows(&self) -> usize {
         match self.records.as_ref() {
             Some(records) => records.rows(),
             None => 0,
         }
     }
 
-    /// Drops the decoded payloads the caller could not accept, so the group keeps only the
-    /// messages it accepted.
-    pub(super) fn discard_undispatched_payloads(&mut self) {
-        self.undispatched_payloads.clear();
+    /// The rows decoded and not accepted yet.
+    pub(super) fn unaccepted_rows(&self) -> usize {
+        self.decoded_rows()
+            .checked_sub(self.acks.len())
+            .verified("every accepted message is a decoded row")
+    }
+
+    /// Drops the decoded rows the caller could not accept, so the group keeps only the messages it
+    /// accepted.
+    pub(super) fn discard_unaccepted(&mut self) {
         let accepted = self.acks.len();
         if let Some(records) = self.records.as_mut() {
             records.abandon_rows_after(accepted);
         }
+        self.drop_empty_records();
     }
 
-    /// Accepts the oldest decoded payloads, one for each metadata row and ACK set.
+    /// Accepts the rows decoded since the last acceptance, run by run in the order they were
+    /// decoded.
     ///
-    /// Every message a payload unfolded into takes the payload's metadata row and one share of its
-    /// ACK set, so the payload's acknowledgement resolves only once all of its messages have. A
-    /// payload that unfolded into no message has nothing left to wait for, so its share resolves
-    /// here.
-    pub(super) fn append(
+    /// Every message of a run takes the metadata row of its payload and one share of the run's ACK
+    /// set, so a payload's acknowledgement resolves only once all of its messages have. The runs
+    /// account for exactly the rows decoded and not accepted yet.
+    pub(super) fn accept_runs(
         &mut self,
-        metadata: &[IngestMetadataRow<'_>],
-        acks: Vec<AckSet>,
+        runs: Vec<IngestRun<'_>>,
         ingested_at: Timestamp,
     ) -> error_stack::Result<(), IngestGroupError> {
-        let payload_count = metadata.len();
-        if acks.len() != payload_count {
-            return Err(Report::new(IngestGroupError::PayloadSidecarCount {
-                metadata_rows: payload_count,
-                ack_sets: acks.len(),
+        let mut accepted = 0_usize;
+        for run in &runs {
+            accepted = accepted
+                .checked_add(run.messages)
+                .assured("runs hold fewer messages than memory has bytes");
+        }
+        let decoded = self.unaccepted_rows();
+        if accepted != decoded {
+            return Err(Report::new(IngestGroupError::UnacceptedRowCount {
+                accepted,
+                decoded,
             }));
         }
-        // Payloads are accepted in the order they decoded, and an ingestor may accept them one at a
-        // time, so a contribution may cover a prefix of what the group has decoded but never more.
-        if payload_count > self.undispatched_payloads.len() {
-            return Err(Report::new(IngestGroupError::DecodedPayloadCount {
-                metadata_rows: payload_count,
-                decoded_payloads: self.undispatched_payloads.len(),
-            }));
+        if runs.is_empty() {
+            return Ok(());
         }
-
         if self.metadata.is_none() {
             self.metadata = Some(IngestMetadataBuilders::new(
                 self.projection.clone(),
@@ -598,19 +555,20 @@ impl PendingIngestGroup {
             .metadata
             .as_mut()
             .verified("this group opens its metadata builders immediately above");
-        for (row, payload_acks) in metadata.iter().zip(acks) {
-            let messages = self
-                .undispatched_payloads
-                .pop_front()
-                .verified("the check above admits at most one metadata row per decoded payload");
+        for IngestRun {
+            metadata,
+            acks,
+            messages,
+        } in runs
+        {
             for _ in 0..messages {
                 builders
-                    .append(row, None)
+                    .append(&metadata, None)
                     .change_context(IngestGroupError::Metadata {
                         operation: IngestMetadataOperation::Append,
                     })?;
             }
-            payload_acks.split_into(messages, &mut self.acks);
+            acks.split_into(messages, &mut self.acks);
             self.ingested_at
                 .extend(std::iter::repeat_n(ingested_at, messages));
         }
@@ -778,8 +736,9 @@ pub(super) struct IngestorMessageError<'a> {
 /// Accumulates one ingestor's group before program execution, then holds its routed
 /// messages long enough to build one Arrow batch per (relay, branch key).
 ///
-/// An ingestor decodes each payload into the open group with `decode_payload` and accepts the payloads
-/// that decoded with `collect`, so the group's records, metadata and ACKs stay row-aligned. The
+/// An ingestor decodes its payloads into the open group through a [`BatchDecoding`] and accepts
+/// each run of messages with `collect`, so the group's records, metadata and ACKs stay
+/// row-aligned. The
 /// metadata projection is fixed when the ingestor binds its programs, so every group the collector
 /// opens builds the same columns.
 pub(super) struct IngestRouteCollector {
@@ -835,27 +794,40 @@ impl IngestRouteCollector {
         self.input_refused
     }
 
-    /// Decodes one ingestor payload into the group's record builder, its unfolding admitted to the
-    /// node's extension workers as `admission` says.
-    ///
-    /// The builder belongs to the group, so consecutive payloads share one set of Arrow columns,
-    /// and every message a payload unfolds into is appended there. A payload that fails to decode
-    /// leaves the group exactly as it was, and the error names that payload alone.
-    pub(super) async fn decode_payload(
+    /// Decodes one payload of a schemaful codec into the open group's record builder, as the one
+    /// message it holds. A payload that fails to decode leaves the group exactly as it was, and
+    /// the error names that payload alone.
+    pub(super) fn decode_schemaful(
         &mut self,
-        executor: &Executor,
-        codec: &Arc<CompiledCodec>,
+        codec: &CompiledCodec,
         payload: &[u8],
-        unfold_limit: usize,
-    ) -> Result<(), PayloadDecodeFailure> {
-        self.pending
-            .decode_payload(executor, codec, payload, unfold_limit)
-            .await
+    ) -> error_stack::Result<(), CodecError> {
+        self.pending.decode_schemaful(codec, payload)
     }
 
-    /// Drops decoded payloads a caller could not accept, so a failed dispatch leaves no stray row.
-    pub(super) fn discard_undispatched_payloads(&mut self) {
-        self.pending.discard_undispatched_payloads();
+    /// Appends the messages of a set a payload's decoding produced to the open group.
+    pub(super) fn append_set(&mut self, codec: &CompiledCodec, set: &mut UnfoldedSet) -> Appended {
+        self.pending.append_set(codec, set)
+    }
+
+    /// Appends every message of a whole payload's set to the open group, or none of them.
+    pub(super) fn append_whole_set(
+        &mut self,
+        codec: &CompiledCodec,
+        set: &mut UnfoldedSet,
+    ) -> error_stack::Result<usize, CodecError> {
+        self.pending.append_whole_set(codec, set)
+    }
+
+    /// The rows the open group holds, accepted or not: the group closes once they reach its row
+    /// bound.
+    pub(super) fn decoded_rows(&self) -> usize {
+        self.pending.decoded_rows()
+    }
+
+    /// Drops decoded rows a caller could not accept, so a failed dispatch leaves no stray row.
+    pub(super) fn discard_unaccepted(&mut self) {
+        self.pending.discard_unaccepted();
     }
 
     pub(super) fn collect(
@@ -869,17 +841,16 @@ impl IngestRouteCollector {
             timestamp_source,
             output_routes,
             filter_where,
-            metadata,
-            acks,
+            runs,
             ingested_at,
         } = contribution;
-        if metadata.is_empty() && self.pending.undispatched_payloads() == 0 {
+        if runs.is_empty() && self.pending.unaccepted_rows() == 0 {
             return Ok(());
         }
         if let Some(existing) = self.context.as_ref()
             && (existing.domain != *domain || existing.ingestor != *ingestor)
         {
-            self.pending.discard_undispatched_payloads();
+            self.pending.discard_unaccepted();
             return Err(Report::new(IngestGroupError::CollectorIdentity {
                 existing_domain: existing.domain.clone(),
                 existing_ingestor: existing.ingestor.clone(),
@@ -888,12 +859,12 @@ impl IngestRouteCollector {
             }));
         }
         let accepted_before = self.pending.len();
-        if let Err(error) = self.pending.append(metadata, acks, ingested_at) {
-            self.pending.discard_undispatched_payloads();
+        if let Err(error) = self.pending.accept_runs(runs, ingested_at) {
+            self.pending.discard_unaccepted();
             return Err(error);
         }
-        // Payloads that unfolded into no message leave nothing to deliver, so they neither open
-        // the group nor push its idle close back.
+        // Runs of no message leave nothing to deliver, so they neither open the group nor push its
+        // idle close back.
         if self.pending.len() == accepted_before {
             return Ok(());
         }
@@ -914,13 +885,13 @@ impl IngestRouteCollector {
     pub(super) fn take_pending(
         &mut self,
     ) -> error_stack::Result<Option<(IngestGroupContext, IngestGroupRows)>, IngestGroupError> {
-        // A decoded payload the ingestor never accepted would put the records out of step with the
+        // A decoded row the ingestor never accepted would put the records out of step with the
         // metadata and ACKs, so the group says so rather than closing over the mismatch.
-        let undispatched = self.pending.undispatched_payloads();
-        if undispatched != 0 {
-            self.pending.discard_undispatched_payloads();
-            return Err(Report::new(IngestGroupError::UndispatchedPayloads {
-                payloads: undispatched,
+        let unaccepted = self.pending.unaccepted_rows();
+        if unaccepted != 0 {
+            self.pending.discard_unaccepted();
+            return Err(Report::new(IngestGroupError::UnacceptedRows {
+                rows: unaccepted,
             }));
         }
         if self.pending.is_empty() {
@@ -977,9 +948,9 @@ impl IngestRouteCollector {
 
     /// The messages the open group has accepted.
     ///
-    /// Ingestors close the group once this reaches the configured row bound. It counts messages
-    /// rather than payloads, and a payload that unfolds past the remaining room overshoots the
-    /// bound rather than being split.
+    /// Ingestors close the group once its rows reach the configured row bound. It counts messages
+    /// rather than payloads: a payload's messages close a group as soon as they fill it, and the
+    /// rest of the payload goes on into the next group.
     pub(super) fn len(&self) -> usize {
         self.pending.len()
     }
@@ -1070,12 +1041,12 @@ pub(super) struct RoutedGroup {
 #[derive(Clone, Default)]
 pub(super) struct IngestorRouteRuntimes {
     pub(super) runtimes: Vec<Arc<IngestorRouteRuntime>>,
-    pub(super) senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
 }
 
-pub(super) type BranchedEntrypointInput = RelayRecordBatch;
+pub(super) type EntrypointInput = RelayRecordBatch;
 
-pub(super) struct BranchedEntrypointBatch {
+pub(super) struct EntrypointDispatchBatch {
     pub(super) batch: RuntimeRecordBatch,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) keys: Vec<Option<BranchKey>>,
@@ -1083,14 +1054,14 @@ pub(super) struct BranchedEntrypointBatch {
 }
 
 #[derive(Clone)]
-pub(super) struct BranchedBranchSelection {
+pub(super) struct RoutedBranchSelection {
     pub(super) key: Option<BranchKey>,
     pub(super) rows: Vec<usize>,
 }
 
-impl BranchedEntrypointBatch {
+impl EntrypointDispatchBatch {
     pub(super) fn from_inputs(
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
     ) -> Result<Self, IngestGroupFailure<Vec<AckSet>>> {
         if inputs.is_empty() {
             return Err(IngestGroupFailure::new(
@@ -1146,7 +1117,7 @@ impl BranchedEntrypointBatch {
 
     pub(super) fn branch_selections(
         &self,
-    ) -> error_stack::Result<Vec<BranchedBranchSelection>, IngestGroupError> {
+    ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
         let row_count = self.batch.batch().num_rows();
         if self.metadata.len() != row_count
             || self.keys.len() != row_count
@@ -1159,7 +1130,7 @@ impl BranchedEntrypointBatch {
                 ack_sets: self.acks.len(),
             }));
         }
-        let mut selections = Vec::<BranchedBranchSelection>::new();
+        let mut selections = Vec::<RoutedBranchSelection>::new();
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1175,7 +1146,7 @@ impl BranchedEntrypointBatch {
                 continue;
             }
             positions.insert(key.clone(), selections.len());
-            selections.push(BranchedBranchSelection {
+            selections.push(RoutedBranchSelection {
                 key,
                 rows: vec![index],
             });
@@ -1186,8 +1157,8 @@ impl BranchedEntrypointBatch {
 
     pub(super) fn filter_branch(
         &self,
-        selection: BranchedBranchSelection,
-        ack_boundary: BranchInstanceAckBoundary,
+        selection: RoutedBranchSelection,
+        ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
         let predicate = match self.branch_predicate(&selection) {
             Ok(predicate) => predicate,
@@ -1216,13 +1187,13 @@ impl BranchedEntrypointBatch {
         let mut acks = Vec::with_capacity(selected_rows.len());
         for row in selected_rows {
             acks.push(match ack_boundary {
-                BranchInstanceAckBoundary::Preserve => self.acks[row].clone(),
-                BranchInstanceAckBoundary::Reingestor(AckMode::Attached) => {
+                BranchAckBoundary::Preserve => self.acks[row].clone(),
+                BranchAckBoundary::Reingestor(AckMode::Attached) => {
                     let forwarded = self.acks[row].attached();
                     self.acks[row].ack_success();
                     forwarded
                 }
-                BranchInstanceAckBoundary::Reingestor(AckMode::Detached) => {
+                BranchAckBoundary::Reingestor(AckMode::Detached) => {
                     self.acks[row].ack_success();
                     AckSet::empty()
                 }
@@ -1241,7 +1212,7 @@ impl BranchedEntrypointBatch {
     /// selection rather than from a mask of the batch's length.
     pub(super) fn branch_predicate(
         &self,
-        selection: &BranchedBranchSelection,
+        selection: &RoutedBranchSelection,
     ) -> error_stack::Result<BooleanArray, IngestGroupError> {
         let row_count = self.batch.batch().num_rows();
         let mut selected = BooleanBufferBuilder::new(row_count);
@@ -1311,11 +1282,11 @@ impl AcknowledgementKeepalive for BranchInputAcknowledgements {
 /// rows together are the input's rows, and never more than one relay batch may decode into. It
 /// checks for cancellation before each branch it filters. A failure that stops the whole input
 /// preserves every acknowledgement it carried; a branch that fails preserves the input's.
-pub(super) async fn prepare_branched_entrypoint_input(
+pub(super) async fn prepare_parametrized_entrypoint_input(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
-    input: BranchedEntrypointInput,
-    ack_boundary: BranchInstanceAckBoundary,
+    input: EntrypointInput,
+    ack_boundary: BranchAckBoundary,
 ) -> Result<Vec<PreparedBranch>, IngestGroupFailure<Vec<AckSet>>> {
     let acks = BranchInputAcknowledgements::cloned(&input.acks);
     let decoded_limit = executor.limits().relay_decoded_bytes.as_u64();
@@ -1341,7 +1312,7 @@ pub(super) async fn prepare_branched_entrypoint_input(
         .keep_alive_while_pending(
             &acks,
             executor.run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                let batch = BranchedEntrypointBatch::from_inputs(vec![input])?;
+                let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
                 let selections = match batch.branch_selections() {
                     Ok(selections) => selections,
                     Err(error) => {
@@ -1373,74 +1344,6 @@ pub(super) async fn prepare_branched_entrypoint_input(
             acks.into_vec(),
         )),
     }
-}
-
-/// Decodes one payload into `builder` and answers how many messages it decoded into.
-///
-/// A schemaful codec decodes a payload into exactly one message, and a JAQ-backed codec unfolds it
-/// into zero or more. A JAQ program is operator-supplied code the node cannot bound, so the
-/// unfolding runs on the node's extension workers and hands back the messages the append consumes,
-/// charged twice the payload's bytes for the parsed document and the messages it unfolds into. The
-/// append itself always runs here, which keeps the builder on the task that owns it, and it keeps
-/// all of a payload's messages or none of them. When the extension workers have no room,
-/// `admission` decides: a payload whose sender can present it again is refused without being
-/// judged, and one the node keeps waits for a place.
-pub(super) async fn decode_ingested_payload(
-    executor: &Executor,
-    codec: &Arc<CompiledCodec>,
-    payload: &[u8],
-    decoder: &mut JsonDecoder,
-    builder: &mut RuntimeRecordBatchBuilder,
-    unfold_limit: usize,
-) -> Result<usize, PayloadDecodeFailure> {
-    if !codec.transforms_on_ingestion() {
-        return decode_with_codec(codec, payload, decoder, builder, unfold_limit)
-            .map_err(PayloadDecodeFailure::Codec);
-    }
-
-    // Only the unfolding leaves the task. The Arrow append that consumes its result stays here,
-    // with the batch builder the decoded rows join.
-    let decoded_limit = executor.limits().relay_decoded_bytes.as_u64();
-    let payload_bytes: u64 = payload.len().arch_into();
-    let charge = match payload_bytes.checked_mul(2) {
-        Some(bytes) => bytes.min(decoded_limit),
-        None => decoded_limit,
-    };
-    let reservation = match executor.reserve(MemoryClass::Relay, charge).await {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            return Err(PayloadDecodeFailure::NotAdmitted(
-                error.change_context(UnfoldingNotAdmitted),
-            ));
-        }
-    };
-    let unfolding_codec = codec.clone();
-    let payload = Bytes::copy_from_slice(payload);
-    let unfolded = executor
-        .run_cpu(
-            CpuClass::Extension,
-            reservation,
-            move |_charge, cancellation| {
-                if let Err(cancelled) = cancellation.check() {
-                    return Err(PayloadDecodeFailure::NotAdmitted(
-                        Report::new(cancelled).change_context(UnfoldingNotAdmitted),
-                    ));
-                }
-                unfolding_codec
-                    .unfold_on_ingestion(payload, unfold_limit)
-                    .map_err(PayloadDecodeFailure::Codec)
-            },
-        )
-        .await;
-    let unfolded = match unfolded {
-        Ok(unfolded) => unfolded?,
-        Err(error) => {
-            return Err(PayloadDecodeFailure::from_unfolding_execution(codec, error));
-        }
-    };
-    unfolded
-        .append_to(codec, builder)
-        .map_err(PayloadDecodeFailure::Codec)
 }
 
 impl Runtime {
@@ -1511,16 +1414,16 @@ impl Runtime {
     /// node's data workers the route task would pay per message.
     ///
     /// Every failure below is handled before it is returned: the affected acknowledgements go to
-    /// the ingestor's general error policy, which is what decides whether the messages are logged,
-    /// routed to a dead-letter relay, or dropped. The returned error is a second copy of the first
-    /// such failure, for callers that need to stop rather than continue collecting. A caller that
-    /// only continues is therefore right to discard it, and discarding it loses no report. Such
-    /// a caller names [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
+    /// the ingestor's general error policy, which is what decides whether the messages are logged
+    /// or dropped. The returned error is a second copy of the first such failure, for callers that
+    /// need to stop rather than continue collecting. A caller that only continues is therefore
+    /// right to discard it, and discarding it loses no report. Such a caller names
+    /// [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
     pub(in crate::runtime) async fn flush_ingest_collector(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
-        branched_senders: &HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+        parametrized_senders: &HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
         collector: &mut IngestRouteCollector,
     ) -> error_stack::Result<(), IngestGroupError> {
         if collector.is_empty() {
@@ -1556,7 +1459,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     group.messages.iter().map(|message| &message.acks),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1581,7 +1484,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1599,7 +1502,7 @@ impl Runtime {
                     self.handle_general_error_for_acks(
                         domain,
                         &NodeRef::new(ModelKind::Ingestor, ingestor),
-                        &ErrorPolicies::handled_by_log(),
+                        &GeneralErrorPolicy::Log,
                         acks.iter(),
                         // The ingestor's own routing failed, which breaks Nervix's contract.
                         MessageErrorClass::INTERNAL,
@@ -1609,7 +1512,7 @@ impl Runtime {
                     continue;
                 }
             };
-            let Some(sender) = branched_senders.get(&relay) else {
+            let Some(sender) = parametrized_senders.get(&relay) else {
                 let error = Report::new(IngestGroupError::BranchEntrypointMissing {
                     ingestor: ingestor.clone(),
                     relay: relay.clone(),
@@ -1617,7 +1520,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1635,7 +1538,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1666,8 +1569,7 @@ impl Runtime {
             timestamp_source,
             output_routes,
             filter_where,
-            metadata,
-            acks,
+            runs,
             ingested_at,
             collector,
         } = dispatch;
@@ -1684,8 +1586,7 @@ impl Runtime {
                 timestamp_source,
                 output_routes,
                 filter_where,
-                metadata,
-                acks,
+                runs,
                 ingested_at,
             })
             .change_context(IngestGroupError::Collect {
@@ -1786,23 +1687,21 @@ impl Runtime {
                         ..
                     } => {
                         keep.append(false);
-                        collector.input_refused |= output_routes.routes.iter().any(|output| {
-                            matches!(output.message_error_policy, MessageErrorPolicy::Log)
-                        });
                         let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-                        self.handle_ingestor_message_error(IngestorMessageError {
-                            routing,
-                            domain,
-                            ingestor,
-                            output_routes,
-                            record: &rows.row(row)?,
-                            ingest_metadata: rows.metadata_row(row),
-                            acks,
-                            error,
-                            materialized_state,
-                            execution_now,
-                        })
-                        .await;
+                        collector.input_refused |= self
+                            .handle_ingestor_message_error(IngestorMessageError {
+                                routing,
+                                domain,
+                                ingestor,
+                                output_routes,
+                                record: &rows.row(row)?,
+                                ingest_metadata: rows.metadata_row(row),
+                                acks,
+                                error,
+                                materialized_state,
+                                execution_now,
+                            })
+                            .await;
                     }
                 }
             }
@@ -1856,10 +1755,6 @@ impl Runtime {
                 if admitted.value(row) {
                     continue;
                 }
-                collector.input_refused |= output_routes
-                    .routes
-                    .iter()
-                    .any(|output| matches!(output.message_error_policy, MessageErrorPolicy::Log));
                 let missing = event_timestamps.is_null(row);
                 let error = raised_message_error(
                     execution_now,
@@ -1872,19 +1767,20 @@ impl Runtime {
                     error_fields.clone(),
                 );
                 let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-                self.handle_ingestor_message_error(IngestorMessageError {
-                    routing,
-                    domain,
-                    ingestor,
-                    output_routes,
-                    record: &rows.row(row)?,
-                    ingest_metadata: rows.metadata_row(row),
-                    acks,
-                    error,
-                    materialized_state: HashMap::default(),
-                    execution_now,
-                })
-                .await;
+                collector.input_refused |= self
+                    .handle_ingestor_message_error(IngestorMessageError {
+                        routing,
+                        domain,
+                        ingestor,
+                        output_routes,
+                        record: &rows.row(row)?,
+                        ingest_metadata: rows.metadata_row(row),
+                        acks,
+                        error,
+                        materialized_state: HashMap::default(),
+                        execution_now,
+                    })
+                    .await;
             }
         }
         rows.record_metadata = RecordMetadataColumns::from_timestamp_column(&event_timestamps);
@@ -1972,7 +1868,9 @@ impl Runtime {
                 })?;
             let mut route_keys = (0..rows.len()).map(|_| None).collect::<Vec<_>>();
             let mut branch_state_snapshot = HashMap::default();
-            if let Some((branch_program, partition_field)) = output.branch.construction() {
+            if let Some((parametrization_program, partition_field)) =
+                output.parametrization.construction()
+            {
                 let successful = outcomes
                     .iter()
                     .enumerate()
@@ -1997,7 +1895,7 @@ impl Runtime {
                     )?;
                     let input_batch = rows.batch.take(&input_rows).change_context(
                         IngestGroupError::RuntimeSchema {
-                            operation: IngestGroupRecordOperation::SelectBranchInputs,
+                            operation: IngestGroupRecordOperation::SelectParametrizationInputs,
                         },
                     )?;
                     let input_keys = vec![None; input_rows.len()];
@@ -2006,7 +1904,7 @@ impl Runtime {
                             routing,
                             domain,
                             &None,
-                            &branch_program.program.materialized_interest,
+                            &parametrization_program.program.materialized_interest,
                         )
                         .await
                         .change_context(IngestGroupError::RouteMaterializedState {
@@ -2052,13 +1950,13 @@ impl Runtime {
                         .remote_ack_timing()
                         .keep_alive_while_pending(
                             rows.acks.as_slice(),
-                            evaluate_output_branch_program(
+                            evaluate_parametrization_program(
                                 ProgramRun {
                                     executor: self.executor(),
                                     now: execution_now,
                                     ack_timing: context.handles.remote_ack_timing(),
                                 },
-                                branch_program,
+                                parametrization_program,
                                 &input_batch,
                                 &output_batch,
                                 &input_keys,
@@ -2067,7 +1965,7 @@ impl Runtime {
                             ),
                         )
                         .await
-                        .change_context(IngestGroupError::BranchProgram {
+                        .change_context(IngestGroupError::ParametrizationProgram {
                             ingestor: ingestor.clone(),
                             relay: output.relay.clone(),
                         })?;
@@ -2076,8 +1974,8 @@ impl Runtime {
                     }
                 }
             } else {
-                // An ingestor's input is unbranched, so a route that preserves the incoming
-                // branch leaves its records unbranched as well.
+                // An ingestor's input is unparametrized, so a route that preserves the incoming
+                // branch leaves its records unparametrized as well.
                 for (row, outcome) in outcomes.iter().enumerate() {
                     if let SingleRecordFilterMapOutcome::Output(_) = outcome {
                         route_keys[row] = Some(Ok(None));
@@ -2091,7 +1989,7 @@ impl Runtime {
                 match outcome {
                     SingleRecordFilterMapOutcome::Output(record) => {
                         let branch_result = route_keys[row].take().ok_or_else(|| {
-                            Report::new(IngestGroupError::MissingBranchResult {
+                            Report::new(IngestGroupError::MissingParametrizationResult {
                                 ingestor: ingestor.clone(),
                                 relay: output.relay.clone(),
                                 row,
@@ -2110,7 +2008,7 @@ impl Runtime {
                                         execution_now,
                                         MessageErrorClass::EVALUATION,
                                         error.to_string(),
-                                        MessageErrorOperation::Set,
+                                        MessageErrorOperation::Parametrization,
                                         None,
                                         std::iter::empty(),
                                     ),
@@ -2171,29 +2069,26 @@ impl Runtime {
                 let acks = ack_queue
                     .pop_front()
                     .verified("the queue above was filled with one ACK entry per route");
-                let output = &output_routes.routes[route_error.output_index];
-                if let MessageErrorPolicy::Log = output.message_error_policy {
-                    collector.input_refused = true;
-                }
-                self.handle_structured_message_error(MessageErrorHandling {
-                    routing: Some(routing),
-                    domain,
-                    node_kind: ModelKind::Ingestor,
-                    node: &ModelName::from(ingestor),
-                    source_route: Some(&output.relay),
-                    policy: &output.message_error_policy,
-                    message: RelayMessage {
-                        key: None,
-                        record: rows.row(row)?,
-                        acks,
-                    },
-                    error: route_error.error,
-                    partial_output: route_error.partial_output,
-                    materialized_state: route_error.materialized_state,
-                    ingest_metadata: rows.metadata_row(row),
-                    execution_now,
-                })
-                .await;
+                let outcome = self
+                    .handle_structured_message_error(MessageErrorHandling {
+                        routing: Some(routing),
+                        domain,
+                        node_kind: ModelKind::Ingestor,
+                        node: &ModelName::from(ingestor),
+                        arms: Some(ErrorArmsSite::Route(route_error.output_index)),
+                        message: RelayMessage {
+                            key: None,
+                            record: rows.row(row)?,
+                            acks,
+                        },
+                        error: route_error.error,
+                        partial_output: route_error.partial_output,
+                        materialized_state: route_error.materialized_state,
+                        ingest_metadata: rows.metadata_row(row),
+                        execution_now,
+                    })
+                    .await;
+                collector.input_refused |= outcome == MessageErrorOutcome::Refused;
             }
             for route_output in route_outputs {
                 let acks = ack_queue
@@ -2214,7 +2109,7 @@ impl Runtime {
     }
 
     /// Refuses every row whose message handed a field the ingestor's programs read a value that
-    /// field's type cannot hold, through every output route's message-error policy with code
+    /// field's type cannot hold, through every output route's error arms with class
     /// `validation` and operation `admit`, and returns the rows that remain. A group none of whose
     /// messages was refused returns as it came, without visiting a row.
     async fn refuse_unrepresentable_metadata(
@@ -2245,31 +2140,32 @@ impl Runtime {
                 [refusal.field_path()],
             );
             keep.append(false);
-            collector.input_refused |= output_routes
-                .routes
-                .iter()
-                .any(|output| matches!(output.message_error_policy, MessageErrorPolicy::Log));
             let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-            self.handle_ingestor_message_error(IngestorMessageError {
-                routing,
-                domain: &context.domain,
-                ingestor: &context.ingestor,
-                output_routes,
-                record: &rows.row(row)?,
-                ingest_metadata: rows.metadata_row(row),
-                acks,
-                error,
-                materialized_state: HashMap::default(),
-                execution_now,
-            })
-            .await;
+            collector.input_refused |= self
+                .handle_ingestor_message_error(IngestorMessageError {
+                    routing,
+                    domain: &context.domain,
+                    ingestor: &context.ingestor,
+                    output_routes,
+                    record: &rows.row(row)?,
+                    ingest_metadata: rows.metadata_row(row),
+                    acks,
+                    error,
+                    materialized_state: HashMap::default(),
+                    execution_now,
+                })
+                .await;
         }
         rows.select(&keep.finish())
     }
 
-    /// Fans an ingestor-wide message error out to every output route's error policy, splitting
-    /// ACKs the same way a routed message would have.
-    pub(super) async fn handle_ingestor_message_error(&self, handling: IngestorMessageError<'_>) {
+    /// Fans an ingestor-wide message error out to every output route's error arms, splitting
+    /// ACKs the same way a routed message would have, and returns whether a route refused the row:
+    /// its arms rethrew the error or none handled it.
+    pub(super) async fn handle_ingestor_message_error(
+        &self,
+        handling: IngestorMessageError<'_>,
+    ) -> bool {
         let IngestorMessageError {
             routing,
             domain,
@@ -2285,44 +2181,46 @@ impl Runtime {
         let route_count = output_routes.routes.len();
         if route_count == 0 {
             acks.no_ack(error.message);
-            return;
+            return false;
         }
         let mut ack_queue = VecDeque::with_capacity(route_count);
         for _ in 1..route_count {
             ack_queue.push_back(acks.attached());
         }
         ack_queue.push_front(acks);
-        for output in &output_routes.routes {
-            let acks = ack_queue
-                .pop_front()
-                .verified("the queue above was filled with one ACK entry per route");
-            self.handle_structured_message_error(MessageErrorHandling {
-                routing: Some(routing),
-                domain,
-                node_kind: ModelKind::Ingestor,
-                node: &ModelName::from(ingestor),
-                source_route: Some(&output.relay),
-                policy: &output.message_error_policy,
-                message: RelayMessage {
-                    key: None,
-                    record: record.clone(),
-                    acks,
-                },
-                error: error.clone(),
-                partial_output: None,
-                materialized_state: materialized_state.clone(),
-                ingest_metadata: ingest_metadata.clone(),
-                execution_now,
-            })
-            .await;
+        let mut refused = false;
+        for (route, acks) in ack_queue.into_iter().enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            let outcome = self
+                .handle_structured_message_error(MessageErrorHandling {
+                    routing: Some(routing),
+                    domain,
+                    node_kind: ModelKind::Ingestor,
+                    node: &ModelName::from(ingestor),
+                    arms: Some(ErrorArmsSite::Route(route)),
+                    message: RelayMessage {
+                        key: None,
+                        record: record.clone(),
+                        acks,
+                    },
+                    error: error.clone(),
+                    partial_output: None,
+                    materialized_state: materialized_state.clone(),
+                    ingest_metadata: ingest_metadata.clone(),
+                    execution_now,
+                })
+                .await;
+            refused |= outcome == MessageErrorOutcome::Refused;
         }
+        refused
     }
 
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
     /// the routed rows to their branch entrypoints.
     ///
     /// Like [`Self::flush_ingest_collector`], every failure after the rows entered the group is
-    /// handled by the ingestor's error policies before it is returned.
+    /// handled by the ingestor's general error policy or its routes' error arms before it is
+    /// returned.
     pub(super) async fn dispatch_client_batch(
         &self,
         dispatch: ClientBatchDispatch<'_>,
@@ -2335,7 +2233,7 @@ impl Runtime {
             timestamp_source,
             output_routes,
             filter_where,
-            branched_senders,
+            parametrized_senders,
             metrics,
             batch,
             payload_bytes,
@@ -2393,91 +2291,8 @@ impl Runtime {
                 })?;
         self.execute_ingest_group(&routing, &context, rows, &mut collector)
             .await?;
-        self.flush_ingest_collector(domain, ingestor, branched_senders, &mut collector)
+        self.flush_ingest_collector(domain, ingestor, parametrized_senders, &mut collector)
             .await
-    }
-
-    /// Decodes every one of `payloads` into `collector`'s open group, and divides their entries by
-    /// whether the codec refused the payload.
-    ///
-    /// Each unfolding waits for a place on the node's extension workers rather than being refused,
-    /// because nothing can present a payload a source handed over again. A payload its codec
-    /// refuses leaves the group exactly as it was while the payloads around it still decode,
-    /// because the refusal is the codec's judgement of that payload alone and would repeat. An
-    /// unfolding the node no longer admits at all, once its executor stops, was judged by nothing,
-    /// so the batch is delivered together or not at all: that refusal takes the payloads decoded
-    /// before it back out of the group, and its caller ends its intake as stopped. A caller that
-    /// drops this future before it completes discards what it decoded itself.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller's payload iterator selects the messages of one admitted batch"
-        )
-    )]
-    pub(in crate::runtime) async fn decode_raw_ingest_payload<'p, T>(
-        &self,
-        collector: &mut IngestRouteCollector,
-        codec: &Arc<CompiledCodec>,
-        payloads: impl IntoIterator<Item = BatchPayload<'p, T>>,
-    ) -> Result<SplitPayloads<T>, Report<UnfoldingNotAdmitted>> {
-        let payloads = payloads.into_iter();
-        let mut decoded = Vec::with_capacity(payloads.size_hint().0);
-        let mut refused = Vec::new();
-        for BatchPayload { payload, entry } in payloads {
-            nervix_primitives::task::consume_budget().await;
-            let outcome = collector
-                .decode_payload(
-                    self.executor(),
-                    codec,
-                    payload,
-                    usize::try_from(self.cluster_parameters().payload_unfold_limit())
-                        .assured("the validated payload bound fits usize"),
-                )
-                .await;
-            match outcome {
-                Ok(()) => decoded.push(entry),
-                Err(PayloadDecodeFailure::Codec(report)) => {
-                    refused.push(RefusedEntry { entry, report });
-                }
-                Err(PayloadDecodeFailure::NotAdmitted(refusal)) => {
-                    collector.discard_undispatched_payloads();
-                    return Err(refusal);
-                }
-            }
-        }
-        Ok(SplitPayloads { decoded, refused })
-    }
-
-    /// Accepts payloads that decoded into their group, giving every message the metadata row of
-    /// the payload it came from.
-    pub(in crate::runtime) async fn accept_raw_ingest_payload(
-        &self,
-        acceptance: RawIngestAcceptance<'_>,
-    ) -> error_stack::Result<(), IngestGroupError> {
-        let RawIngestAcceptance {
-            handles,
-            domain,
-            ingestor,
-            timestamp_source,
-            output_routes,
-            filter_where,
-            metadata,
-            ingested_at,
-            collector,
-        } = acceptance;
-        self.dispatch_ingested_records(IngestGroupDispatch {
-            handles,
-            collector,
-            domain,
-            ingestor,
-            timestamp_source,
-            output_routes,
-            filter_where,
-            metadata,
-            ingested_at,
-            acks: vec![AckSet::empty(); metadata.len()],
-        })
-        .await
     }
 }
 

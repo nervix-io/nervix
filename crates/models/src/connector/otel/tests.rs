@@ -276,6 +276,33 @@ fn every_otel_protocol_declares_a_required_export_deadline() {
 }
 
 #[test]
+fn every_otel_emitter_declares_one_outcome_for_each_named_otlp_status() {
+    use std::collections::BTreeSet;
+
+    let mut named = BTreeSet::new();
+    for declared in OTEL_EXPORT_STATUS_CODES.outcomes {
+        let ExternalResponseCode::Number(number) = declared.answer else {
+            panic!("an OTLP status is a number, not {:?}", declared.answer);
+        };
+        assert!(
+            (0..=16).contains(&number) || (100..=599).contains(&number),
+            "{number} is neither a gRPC status code nor an HTTP status"
+        );
+        assert!(
+            named.insert(number),
+            "status {number} is declared twice, so its second outcome is never read"
+        );
+    }
+    for capabilities in [
+        OtelLogsEmitter::CAPABILITIES,
+        OtelTracesEmitter::CAPABILITIES,
+        OtelMetricsEmitter::CAPABILITIES,
+    ] {
+        assert_eq!(capabilities.external_code, Some(OTEL_EXPORT_STATUS_CODES));
+    }
+}
+
+#[test]
 fn every_otel_field_has_one_exact_type_presence_and_constraint() {
     use std::collections::BTreeSet;
 

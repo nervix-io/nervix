@@ -25,6 +25,7 @@ use nervix_interconnect::{
     IngestorUnitSelection, KafkaStartAction, KafkaStartRequest, KafkaStartResponse,
     StateCheckpointRead, StateSnapshotEnvelope,
 };
+use nervix_models::ConnectorKind;
 use nervix_primitives::{collections::DashMap, publication::ArcSwapOption};
 
 use super::{
@@ -149,15 +150,15 @@ impl Drop for KafkaStartOfferLease {
 
 #[derive(Debug, Error)]
 enum KafkaStartError {
-    #[error("the Kafka intake unit is frozen for ownership capture")]
+    #[error("the {connector} intake unit is frozen for ownership capture", connector = ConnectorKind::Kafka)]
     Frozen,
-    #[error("the Kafka start candidate identity space is exhausted")]
+    #[error("the {connector} start candidate identity space is exhausted", connector = ConnectorKind::Kafka)]
     IdentityExhausted,
-    #[error("the Kafka start candidate exceeds the admitted allocation range")]
+    #[error("the {connector} start candidate exceeds the admitted allocation range", connector = ConnectorKind::Kafka)]
     Bounds,
-    #[error("the selected Kafka start candidate is no longer offered")]
+    #[error("the selected {connector} start candidate is no longer offered", connector = ConnectorKind::Kafka)]
     OfferEnded,
-    #[error("the Kafka start reply does not identify a current canonical cut")]
+    #[error("the {connector} start reply does not identify a current canonical cut", connector = ConnectorKind::Kafka)]
     Reply,
 }
 
@@ -254,16 +255,16 @@ impl Runtime {
             .executions
             .get(&placement.domain)
             .ok_or_else(stale)?;
+        let ingestor = NodeRef::new(placement.kind, placement.identifier.clone());
+        let ownership = execution
+            .revision
+            .ownership_base(&NodeUnitRef::new(ingestor.clone(), placement.unit));
         if execution.start_version != request.generation
-            || execution.revision.ownership_handoff_fingerprint != request.ownership_fingerprint
+            || ownership != request.ownership_fingerprint
         {
             return Err(stale());
         }
-        let node = execution
-            .revision
-            .nodes
-            .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            .ok_or_else(stale)?;
+        let node = execution.revision.nodes.get(&ingestor).ok_or_else(stale)?;
         if !node
             .ownership_state_components
             .contains(&OwnershipStateComponent::KafkaOffsets)
@@ -346,27 +347,9 @@ impl Runtime {
             reason = "one bounded start request admits a driver before its recurring polls"
         )
     )]
+    /// Answer a Kafka start once its admission, freeze and durable record are done: the requester
+    /// waits for the answer for as long as this node lives.
     pub(crate) async fn answer_kafka_start(
-        &self,
-        request: KafkaStartRequest,
-    ) -> error_stack::Result<KafkaStartResponse, StateReplicationError> {
-        let timeout = StateReplicationError::KafkaStartDeadline {
-            domain: request.placement.domain.clone(),
-            ingestor: request.placement.identifier.clone(),
-            unit: request.placement.unit,
-        };
-        nervix_primitives::time::timeout(
-            <KafkaStartRequest as nervix_interconnect::InterconnectRequest>::DEADLINE.resolve(
-                self.inner.interconnect_request_timeout,
-                nervix_interconnect::InterconnectLiveness::default(),
-            ),
-            self.answer_kafka_start_within_deadline(request),
-        )
-        .await
-        .change_context(timeout)?
-    }
-
-    async fn answer_kafka_start_within_deadline(
         &self,
         request: KafkaStartRequest,
     ) -> error_stack::Result<KafkaStartResponse, StateReplicationError> {
@@ -475,8 +458,8 @@ impl Runtime {
             assignment: state.assignment_token(),
         };
         if *durable != Some(expected) {
-            let checkpoint = self
-                .capture_kafka_start_checkpoint(state.read(), None)
+            let (checkpoint, _charge) = self
+                .capture_kafka_start_checkpoint(&self.inner.executor, state.read(), None)
                 .await?;
             self.persist_kafka_offset_snapshot(
                 &state.persistence(),
@@ -493,7 +476,12 @@ impl Runtime {
             return Ok(KafkaStartResponse::Current { generation });
         }
         let seed = self
-            .kafka_start_seed_copy(state.placement(), generation, admission.selection)
+            .kafka_start_seed_copy(
+                &self.inner.executor,
+                state.placement(),
+                generation,
+                admission.selection,
+            )
             .await?;
         let snapshot = super::state_checkpoint_transfer::envelope_of(seed.metadata());
         self.kafka_start_still_admitted(&request, &admission)?;
@@ -503,11 +491,18 @@ impl Runtime {
         })
     }
 
+    /// Capture `state`'s start checkpoint, or the seed of one of its instances, charging its working
+    /// memory through `executor`, which may draw from its caller's allowance. The checkpoint comes
+    /// back with the part of that charge that covers its payload.
     async fn capture_kafka_start_checkpoint(
         &self,
+        executor: &nervix_execution::Executor,
         state: &KafkaOffsetStateRead,
         seed: Option<(u64, IngestorUnitSelection)>,
-    ) -> error_stack::Result<PersistedRuntimeStateEntry, StateReplicationError> {
+    ) -> error_stack::Result<
+        (PersistedRuntimeStateEntry, nervix_execution::Reservation),
+        StateReplicationError,
+    > {
         let failure = || StateReplicationError::Capture {
             placement: state.placement().clone(),
         };
@@ -521,32 +516,37 @@ impl Runtime {
         let capacity = encoded_capacity
             .checked_add(scratch)
             .ok_or_else(|| Report::new(KafkaStartError::Bounds).change_context(failure()))?;
-        let reservation = self
-            .inner
-            .executor
+        let reservation = executor
             .reserve(MemoryClass::RestoreMetadata, capacity)
             .await
             .change_context_lazy(failure)?;
-        self.inner
-            .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+        executor
+            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;
-                match seed {
+                let checkpoint = match seed {
                     Some((generation, selection)) => {
                         captured.start_seed(generation, selection, || {
                             cancellation
                                 .check()
                                 .change_context(RuntimePersistenceError::Cancelled)
-                        })
+                        })?
                     }
                     None => captured.snapshot(|| {
                         cancellation
                             .check()
                             .change_context(RuntimePersistenceError::Cancelled)
-                    }),
-                }
+                    })?,
+                };
+                // The working memory goes back; the payload keeps its own charge.
+                let (payload_charge, _working) = charge
+                    .split(
+                        u64::try_from(checkpoint.payload.len())
+                            .assured("a payload length fits u64"),
+                    )
+                    .change_context(RuntimePersistenceError::StorageAdmission)?;
+                Ok::<_, Report<RuntimePersistenceError>>((checkpoint, payload_charge))
             })
             .await
             .change_context_lazy(failure)?
@@ -561,7 +561,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         snapshot: PersistedRuntimeStateEntry,
         generation: u64,
-    ) -> error_stack::Result<Vec<KafkaOffsetPosition>, StateReplicationError> {
+    ) -> error_stack::Result<Vec<DomainOffsetPosition>, StateReplicationError> {
         let length =
             u64::try_from(snapshot.payload.len()).assured("a native payload length fits u64");
         let failure = || StateReplicationError::Capture {
@@ -599,11 +599,8 @@ impl Runtime {
             .executions
             .get(&placement.domain)
             .ok_or_else(stale)?;
-        let node = execution
-            .revision
-            .nodes
-            .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            .ok_or_else(stale)?;
+        let ingestor = NodeRef::new(placement.kind, placement.identifier.clone());
+        let node = execution.revision.nodes.get(&ingestor).ok_or_else(stale)?;
         let coordinator_unit = node.units.get(&Unit::FIRST_INSTANCE).ok_or_else(stale)?;
         let coordinator = coordinator_unit.primary_node.clone().ok_or_else(stale)?;
         let request = KafkaStartRequest {
@@ -613,7 +610,9 @@ impl Runtime {
                 dispatcher.local_node_incarnation(),
             ),
             generation,
-            ownership_fingerprint: execution.revision.ownership_handoff_fingerprint,
+            ownership_fingerprint: execution
+                .revision
+                .ownership_base(&NodeUnitRef::new(ingestor, placement.unit)),
             action,
         };
         drop(execution);
@@ -621,11 +620,7 @@ impl Runtime {
             self.answer_kafka_start(request).await?
         } else {
             dispatcher
-                .request_with_timeout(
-                    &coordinator,
-                    request,
-                    dispatcher.request_deadline::<KafkaStartRequest>(),
-                )
+                .request(&coordinator, request)
                 .await
                 .change_context(StateReplicationError::Request {
                     target: coordinator.clone(),
@@ -688,40 +683,41 @@ impl Runtime {
                 unit: state.placement().unit,
                 count,
             };
+            let failure = || StateReplicationError::Capture {
+                placement: root.clone(),
+            };
             // The seed and its decoding are one share of restore metadata, which the unit waits
             // for while holding nothing of the class, so the decoding never waits for room while
-            // the fetched seed holds part of it.
-            let metadata = self
+            // the fetched seed holds part of it. A seed this node keeps is captured within the same
+            // share, from its whole table, so a capture that needs more is made again within a
+            // share that holds it.
+            let share = start_checkpoint_share(snapshot.length).change_context_lazy(failure)?;
+            let coordinator = &exchange.coordinator;
+            let kept_by = &root;
+            let described = &snapshot;
+            let (positions, charge) = self
                 .inner
                 .executor
-                .reserve_allowance(
-                    MemoryClass::RestoreMetadata,
-                    start_checkpoint_share(snapshot.length).change_context_lazy(|| {
-                        StateReplicationError::Capture {
-                            placement: root.clone(),
-                        }
-                    })?,
-                )
+                .within_allowance(MemoryClass::RestoreMetadata, share, |metadata| async move {
+                    let (seed, charge) = self
+                        .fetch_state_checkpoint_charged(
+                            &metadata,
+                            coordinator,
+                            kept_by,
+                            described,
+                            StateCheckpointRead::KafkaStartSeed {
+                                generation: start_generation,
+                                selection,
+                            },
+                        )
+                        .await?;
+                    let positions = self
+                        .decode_kafka_start_positions(&metadata, kept_by, seed, start_generation)
+                        .await?;
+                    Ok::<_, Report<StateReplicationError>>((positions, charge))
+                })
                 .await
-                .change_context_lazy(|| StateReplicationError::Capture {
-                    placement: root.clone(),
-                })?;
-            let (seed, charge) = self
-                .fetch_state_checkpoint_charged(
-                    &metadata,
-                    &exchange.coordinator,
-                    &root,
-                    &snapshot,
-                    StateCheckpointRead::KafkaStartSeed {
-                        generation: start_generation,
-                        selection,
-                    },
-                )
-                .await?;
-            let positions = self
-                .decode_kafka_start_positions(&metadata, &root, seed, start_generation)
-                .await?;
-            drop(metadata);
+                .change_context_lazy(failure)??;
             let has_seeds = !positions.is_empty();
             let needs_positions = state.read().applied_start_generation() != Some(start_generation)
                 || positions.iter().any(|position| {
@@ -783,7 +779,7 @@ impl Runtime {
         &self,
         state: &KafkaOffsetStateOriginator,
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(), StateReplicationError> {
         let failure = || StateReplicationError::Capture {
             placement: state.placement().clone(),
@@ -807,14 +803,19 @@ impl Runtime {
             .reserve(MemoryClass::RestoreMetadata, capacity)
             .await
             .change_context_lazy(failure)?;
-        let payload = self
+        let (payload, charge) = self
             .inner
             .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;
-                encode_start_candidate(generation, positions)
+                let payload = encode_start_candidate(generation, positions)?;
+                // The working memory goes back; the payload keeps its own charge.
+                let (payload_charge, _working) = charge
+                    .split(u64::try_from(payload.len()).assured("a payload length fits u64"))
+                    .change_context(RuntimePersistenceError::StorageAdmission)?;
+                Ok::<_, Report<RuntimePersistenceError>>((payload, payload_charge))
             })
             .await
             .change_context_lazy(failure)?
@@ -832,7 +833,7 @@ impl Runtime {
             .write_held_copy(
                 state.placement(),
                 PersistedRuntimeStateEntry { lsm: id, payload },
-                self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                charge,
             )
             .await
             .change_context_lazy(failure)?;
@@ -864,7 +865,7 @@ impl Runtime {
         &self,
         state: &KafkaOffsetStateOriginator,
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(), StateReplicationError> {
         let freeze = self.kafka_start_freeze(state.placement());
         let _initializing = state
@@ -929,9 +930,11 @@ impl Runtime {
 
     /// The pending seed of `selection` this coordinator offers for `generation`, written to its
     /// store the first time it is described and read from there by every fetch until the unit
-    /// acknowledges it.
+    /// acknowledges it. A seed captured here is captured through `executor`, which may draw from
+    /// its caller's allowance.
     pub(super) async fn kafka_start_seed_copy(
         &self,
+        executor: &nervix_execution::Executor,
         placement: &RuntimeStatePlacement,
         generation: u64,
         selection: IngestorUnitSelection,
@@ -943,8 +946,8 @@ impl Runtime {
         {
             return Ok(seed.copy.clone());
         }
-        let checkpoint = self
-            .capture_kafka_start_checkpoint(state.read(), Some((generation, selection)))
+        let (checkpoint, charge) = self
+            .capture_kafka_start_checkpoint(executor, state.read(), Some((generation, selection)))
             .await?;
         let current = self.kafka_start_seed_originator(placement, selection)?;
         if !state.same_assignment(&current) {
@@ -961,11 +964,7 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| Report::new(failure()))?;
         let copy = store
-            .write_held_copy(
-                state.placement(),
-                checkpoint,
-                self.inner.executor.charge_nothing(MemoryClass::Bulk),
-            )
+            .write_held_copy(state.placement(), checkpoint, charge)
             .await
             .change_context_lazy(failure)?;
         coordination.seeds.insert(
@@ -1079,7 +1078,7 @@ mod shuttle_checks {
                             originator
                                 .apply_canonical_start(
                                     7,
-                                    vec![KafkaOffsetPosition {
+                                    vec![DomainOffsetPosition {
                                         topic: "events".to_owned(),
                                         partition: 0,
                                         offset: 31,

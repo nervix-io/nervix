@@ -154,16 +154,12 @@ impl Runtime {
         let executor = self.executor();
         let charge = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
         executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(RuntimePersistenceError::Cancelled)?;
-                    runtime.discard_forced_recovery_unit(&request)
-                },
-            )
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                runtime.discard_forced_recovery_unit(&request)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)
             .change_context(OwnershipHandoffError::Persistence)?
@@ -223,4 +219,11 @@ pub(super) struct ForcedRecoveryCheckpoint {
     /// The surviving copy selected for the recovery, held in this node's store.
     pub(super) copy: Option<HeldCopy>,
     pub(super) reset_cause: OwnershipStateResetCause,
+}
+
+/// One surviving copy a forced recovery may select: its description, and the node that holds it,
+/// or `None` for this node's own store.
+pub(super) struct RecoveryCandidate {
+    pub(super) source: Option<ClusterNodeName>,
+    pub(super) descriptor: nervix_interconnect::StateSnapshotEnvelope,
 }

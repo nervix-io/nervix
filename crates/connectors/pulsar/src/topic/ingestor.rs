@@ -1,14 +1,15 @@
-//! Pulsar ingestor transport.
+//! Pulsar topic ingestor and its subscription operations.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Topic qualification, the consumer of the declared subscription type each instance
-//!   reads through and the name it registers under, the check that a provisioned subscription
-//!   exists, the removal of a subscription its ingestor owned, checked message metadata and ordered
-//!   properties, acknowledgements the broker answers, redelivery requests, and the classification
-//!   of a join, an acknowledgement or a redelivery request that did not take effect.
-//! - **Depends on.** The connector contract, typed client configuration entries, `error-stack`,
-//!   the recovery vocabulary, Tokio and `pulsar`.
+//! - **Owns.** The ingestor's resolved plan and local client preparation in `open`. On `resume`
+//!   it connects, resolves assigned partition topics and joins the declared subscription as the
+//!   instance's consumer. It also owns the provisioned-subscription check, the removal of an owned
+//!   subscription, checked message metadata and ordered properties, broker-confirmed
+//!   acknowledgements, redelivery requests and their typed outcomes.
+//! - **Depends on.** The connector contract and ingestor host handle, the shared Pulsar client
+//!   builder and topic qualification, typed client entries, the recovery vocabulary,
+//!   `error-stack`, Tokio and `pulsar`.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, why an
 //!   ingestor's subscription is removed, or Plexus.
 
@@ -23,24 +24,35 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        tls_policy,
+        reason = "the Pulsar topic ingestor connects its client under its node's outward TLS \
+                  policy"
+    )
+)]
 
-use std::{collections::BTreeMap, fmt, io, num::NonZeroUsize, time::Duration};
+use std::{
+    borrow::Cow, collections::BTreeMap, fmt, future::Future, io, num::NonZeroUsize, time::Duration,
+};
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
-use futures_util::{FutureExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
-    IngestorError, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
-    client_config_value,
+    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
+    IngestorResume, client_config_value,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, PulsarSubscription, PulsarSubscriptionName,
-    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalPartition, ExternalPartitionRead, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName,
+    Timestamp,
 };
-use nervix_primitives::time::{Instant, sleep_until, timeout};
+use nervix_primitives::time::{Instant, sleep_until, timeout_at};
 use nervix_recovery::Reported as _;
 use pulsar::{
     ConnectionRetryOptions as PulsarConnectionRetryOptions, Consumer as PulsarConsumer,
@@ -54,7 +66,7 @@ use pulsar::{
 use thiserror::Error;
 use url::Url;
 
-use super::connection::{PulsarClientConnection, PulsarRefusal};
+use super::connection::{PreparedPulsarClient, PulsarClientConnection, PulsarRefusal};
 
 const PULSAR: &str = "pulsar";
 
@@ -207,7 +219,8 @@ pub enum PulsarTopicIngestorError {
     /// to it; the client's error is the cause beneath.
     #[error("the {connector} broker did not unsubscribe the subscription", connector = ConnectorKind::Pulsar)]
     Unsubscribe,
-    /// The removal did not finish within its budget, such as while the broker cannot be reached.
+    /// The removal did not finish within its budget, such as while the broker cannot be reached, or
+    /// while a removal the broker refused had no time left to try again.
     #[error(
         "{connector} subscription removal exceeded its connection budget of {budget:?}",
         connector = ConnectorKind::Pulsar
@@ -234,14 +247,6 @@ impl PulsarTopicIngestorError {
             return Report::new(Self::AcknowledgementUnconfirmed { unresolved });
         }
         Report::new(error).change_context(Self::Acknowledge)
-    }
-
-    /// Whether this failure is a refusal a later join of the same subscription can pass.
-    fn holds_only_for_now(&self) -> bool {
-        match self {
-            Self::SubscriptionRefused { refusal, .. } => refusal.holds_only_for_now(),
-            _ => false,
-        }
     }
 
     /// What a failed redelivery request means: a request the consumer could not confirm sending,
@@ -283,14 +288,14 @@ impl PulsarAckReceipts {
 /// subscription it joins with who owns it and its type, the name its consumers register under, and
 /// whether acknowledging waits for the broker.
 pub struct PulsarTopicIngestorSettings<'a> {
-    pub config: &'a [ClientConfigEntry],
+    pub config: Cow<'a, [ClientConfigEntry]>,
     pub topic: &'a PulsarTopicName,
     pub subscription: PulsarSubscription,
     /// Each instance's consumer registers under this name suffixed with `-` and its instance
     /// index.
     pub consumer_name: String,
     pub ack_receipts: PulsarAckReceipts,
-    pub assignment: Option<nervix_models::ExternalPartitionRead>,
+    pub assignment: Option<ExternalPartitionRead>,
 }
 
 impl PulsarTopicIngestorSettings<'_> {
@@ -304,15 +309,23 @@ impl PulsarTopicIngestorSettings<'_> {
             == next.host_str().map(str::to_ascii_lowercase);
         let same_broker =
             previous.scheme() == next.scheme() && same_host && previous.port() == next.port();
-        let previous_topic = super::qualified_topic(self.config, self.topic);
-        let next_topic = super::qualified_topic(replacement.config, replacement.topic);
+        let previous_topic = super::qualified_topic(&self.config, self.topic);
+        let next_topic = super::qualified_topic(&replacement.config, replacement.topic);
         Ok(same_broker
             && previous_topic == next_topic
             && self.subscription.name == replacement.subscription.name)
     }
 
+    /// The subscription these settings declare, as removals of one subscription name it.
+    pub fn owned_subscription(&self) -> PulsarOwnedSubscription {
+        PulsarOwnedSubscription {
+            topic: super::qualified_topic(&self.config, self.topic),
+            name: self.subscription.name.clone(),
+        }
+    }
+
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
-        let addr = client_config_value(self.config, "addr", ConnectorKind::Pulsar.into())
+        let addr = client_config_value(&self.config, "addr", ConnectorKind::Pulsar)
             .change_context(PulsarTopicIngestorError::ClientConfig)?;
         let mut url = Url::parse(&addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
         let default_port = match url.scheme() {
@@ -331,25 +344,16 @@ impl PulsarTopicIngestorSettings<'_> {
     }
 }
 
-/// One Pulsar ingestor's client and the subscription every instance consumes from.
-///
-/// The client is connected once and shared by the instances, which each open their own consumer.
-#[derive(Clone)]
+/// The resolved configuration of a Pulsar ingestor and the subscription its unit reads.
 pub struct PulsarTopicIngestorPlan {
-    client: Pulsar<TokioExecutor>,
-    topic: String,
-    subscription: PulsarSubscription,
-    consumer_name: String,
-    ack_receipts: PulsarAckReceipts,
-    assigned_topics: Option<Vec<(u32, String)>>,
-    assignment: Option<nervix_models::ExternalPartitionRead>,
+    config: Vec<ClientConfigEntry>,
+    subscription: PulsarIngestorSubscription,
+    assignment: Option<ExternalPartitionRead>,
 }
 
 impl PulsarTopicIngestorPlan {
-    pub async fn connect(
-        settings: PulsarTopicIngestorSettings<'_>,
-        tls_policy: &nervix_connector::OutwardTlsPolicy,
-    ) -> PulsarTopicIngestorResult<Self> {
+    /// Converts the resolved settings to the unit's connector plan.
+    pub fn new(settings: PulsarTopicIngestorSettings<'_>) -> Self {
         let PulsarTopicIngestorSettings {
             config,
             topic,
@@ -358,63 +362,37 @@ impl PulsarTopicIngestorPlan {
             ack_receipts,
             assignment,
         } = settings;
-        let client = PulsarClientConnection::new(config, None, tls_policy)
-            .open()
-            .await
-            .change_context(PulsarTopicIngestorError::Connect)?;
-        let topic = super::qualified_topic(config, topic);
-        let assigned_topics = match assignment {
-            Some(_) => {
-                let topics = client
-                    .lookup_partitioned_topic(topic.clone())
-                    .await
-                    .change_context(PulsarTopicIngestorError::Subscribe {
-                        topic: topic.clone(),
-                    })?;
-                Some(
-                    topics
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (topic, _))| {
-                            let index = u32::try_from(index)
-                                .verified("the driver enumerates a u32 partition count");
-                            (index, topic)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }
-            None => None,
-        };
-        Ok(Self {
-            client,
-            topic,
-            subscription,
-            consumer_name,
-            ack_receipts,
-            assigned_topics,
+        let topic = super::qualified_topic(&config, topic);
+        Self {
+            config: config.into_owned(),
+            subscription: PulsarIngestorSubscription {
+                topic,
+                subscription,
+                consumer_name,
+                ack_receipts,
+            },
             assignment,
-        })
+        }
     }
+}
 
-    fn is_idle(&self, instance_index: u64) -> bool {
-        self.assignment.is_some_and(|assignment| {
-            self.assigned_topics.as_ref().is_some_and(|topics| {
-                !topics.iter().any(|(index, _)| {
-                    assignment.contains(
-                        instance_index,
-                        nervix_models::ExternalPartition::new(*index),
-                    )
-                })
-            })
-        })
-    }
+/// The qualified topic and subscription settings used by consumers and subscription removal.
+struct PulsarIngestorSubscription {
+    topic: String,
+    subscription: PulsarSubscription,
+    consumer_name: String,
+    ack_receipts: PulsarAckReceipts,
+}
 
+impl PulsarIngestorSubscription {
     /// The consumer instance `instance_index` reads through. An instance of a provisioned
     /// subscription first checks that the subscription exists, because joining an absent one
     /// would create it. The subscription can still disappear between that check and the join, in
     /// which case the join creates it as an owned subscription's join does.
     async fn consumer(
         &self,
+        client: &Pulsar<TokioExecutor>,
+        assigned_topics: Option<&[String]>,
         instance_index: u64,
     ) -> PulsarTopicIngestorResult<PulsarConsumer<Vec<u8>, TokioExecutor>> {
         let consumer_name = format!("{}-{instance_index}", self.consumer_name);
@@ -422,13 +400,13 @@ impl PulsarTopicIngestorPlan {
             self.subscription.ownership,
             PulsarSubscriptionOwnership::Provisioned
         ) {
-            self.verify_provisioned(instance_index, &consumer_name)
+            self.verify_provisioned(client, assigned_topics, &consumer_name)
                 .await?;
         }
         let options = PulsarConsumerOptions::default()
             .with_initial_position(self.initial_position())
             .with_ack_receipt_enabled(self.ack_receipts.enabled());
-        self.consumer_builder(instance_index, consumer_name, options)
+        self.consumer_builder(client, assigned_topics, consumer_name, options)
             .build()
             .await
             .map_err(|error| self.join_failure(error))
@@ -437,7 +415,7 @@ impl PulsarTopicIngestorPlan {
     /// What a failed join means: the refusal the broker answered with, or a failure this ingestor
     /// does not classify, which keeps the client's error beneath it.
     fn join_failure(&self, error: PulsarError) -> Report<PulsarTopicIngestorError> {
-        if let Some(refusal) = PulsarRefusal::of_join(&error) {
+        if let Some(refusal) = PulsarRefusal::of_request(&error) {
             return Report::new(PulsarTopicIngestorError::SubscriptionRefused {
                 subscription: self.subscription.name.clone(),
                 topic: self.topic.clone(),
@@ -447,23 +425,6 @@ impl PulsarTopicIngestorPlan {
         Report::new(error).change_context(PulsarTopicIngestorError::Subscribe {
             topic: self.topic.clone(),
         })
-    }
-
-    /// The consumer an instance of an owned subscription opens with, absent when the broker refused
-    /// the join for what holds right now. The instance joins again in its first resume, where the
-    /// refusal is the ingestor's transient status rather than a failure that keeps it from starting.
-    async fn consumer_at_open(
-        &self,
-        instance_index: u64,
-    ) -> PulsarTopicIngestorResult<Option<PulsarConsumer<Vec<u8>, TokioExecutor>>> {
-        if self.is_idle(instance_index) {
-            return Ok(None);
-        }
-        match self.consumer(instance_index).await {
-            Ok(consumer) => Ok(Some(consumer)),
-            Err(failure) if failure.current_context().holds_only_for_now() => Ok(None),
-            Err(failure) => Err(failure),
-        }
     }
 
     /// The creation position shared by data consumers and the durable removal consumer.
@@ -483,24 +444,15 @@ impl PulsarTopicIngestorPlan {
     /// type, registered under `consumer_name`.
     fn consumer_builder(
         &self,
-        instance_index: u64,
+        client: &Pulsar<TokioExecutor>,
+        assigned_topics: Option<&[String]>,
         consumer_name: String,
         options: PulsarConsumerOptions,
     ) -> PulsarConsumerBuilder<TokioExecutor> {
-        let builder = self.client.consumer();
-        let builder = match (&self.assigned_topics, self.assignment) {
-            (Some(topics), Some(assignment)) => builder.with_topics(
-                topics
-                    .iter()
-                    .filter(|(index, _)| {
-                        assignment.contains(
-                            instance_index,
-                            nervix_models::ExternalPartition::new(*index),
-                        )
-                    })
-                    .map(|(_, topic)| topic),
-            ),
-            _ => builder.with_topic(self.topic.as_str()),
+        let builder = client.consumer();
+        let builder = match assigned_topics {
+            Some(topics) => builder.with_topics(topics),
+            None => builder.with_topic(self.topic.as_str()),
         };
         builder
             .with_consumer_name(consumer_name)
@@ -526,12 +478,13 @@ impl PulsarTopicIngestorPlan {
     /// probe removes again, so the check never creates the subscription it asks about.
     async fn verify_provisioned(
         &self,
-        instance_index: u64,
+        client: &Pulsar<TokioExecutor>,
+        assigned_topics: Option<&[String]>,
         consumer_name: &str,
     ) -> PulsarTopicIngestorResult<()> {
         let options = PulsarConsumerOptions::default().durable(false);
         let probe = self
-            .consumer_builder(instance_index, consumer_name.to_string(), options)
+            .consumer_builder(client, assigned_topics, consumer_name.to_string(), options)
             .build::<Vec<u8>>()
             .await;
         let mut probe = match probe {
@@ -566,67 +519,32 @@ impl PulsarTopicIngestorPlan {
         let Some(PulsarRefusal {
             error: Some(PulsarServerError::NotAllowedError),
             reason: Some(reason),
-        }) = PulsarRefusal::of_join(error)
+        }) = PulsarRefusal::of_request(error)
         else {
             return false;
         };
         reason.starts_with(DURABLE_SUBSCRIPTION_EXISTS)
     }
 
-    /// Removes the subscription an ingestor owned, once every consumer of that ingestor
-    /// has closed.
-    ///
-    /// A durable consumer joins the subscription and unsubscribes it, and the broker removes the
-    /// subscription with its backlog. The broker refuses while another consumer is still connected
-    /// to the subscription, and an absent subscription is created by the join and removed again.
-    /// The driver's connection timeout bounds the whole removal: connecting the client, joining
-    /// and unsubscribing.
-    pub async fn remove_subscription(
-        settings: PulsarTopicIngestorSettings<'_>,
-        tls_policy: &nervix_connector::OutwardTlsPolicy,
-    ) -> PulsarTopicIngestorResult<()> {
-        let budget = PulsarConnectionRetryOptions::default().connection_timeout;
-        Self::remove_subscription_within(settings, budget, tls_policy).await
-    }
-
-    async fn remove_subscription_within(
-        settings: PulsarTopicIngestorSettings<'_>,
-        budget: Duration,
-        tls_policy: &nervix_connector::OutwardTlsPolicy,
-    ) -> PulsarTopicIngestorResult<()> {
-        let removal = PulsarTopicIngestorError::RemoveSubscription {
-            subscription: settings.subscription.name.clone(),
-            topic: super::qualified_topic(settings.config, settings.topic),
-        };
-        let removed = timeout(budget, async {
-            let mut settings = settings;
-            // Retirement removes the complete owned subscription after all its intake units end.
-            settings.assignment = None;
-            let plan = Self::connect(settings, tls_policy).await?;
-            plan.unsubscribe().await
-        })
-        .await;
-        let Ok(removed) = removed else {
-            return Err(
-                Report::new(PulsarTopicIngestorError::RemovalDeadline { budget })
-                    .change_context(removal),
-            );
-        };
-        removed.change_context(removal)
-    }
-
     /// Joins the subscription with a durable consumer and unsubscribes it.
-    async fn unsubscribe(&self) -> PulsarTopicIngestorResult<()> {
+    async fn unsubscribe(&self, client: &Pulsar<TokioExecutor>) -> Result<(), UnsubscribeFailure> {
         let consumer_name = format!("{}-removal", self.consumer_name);
         let options =
             PulsarConsumerOptions::default().with_initial_position(self.initial_position());
-        let mut consumer = self
-            .consumer_builder(0, consumer_name, options)
+        let joined = self
+            .consumer_builder(client, None, consumer_name, options)
             .build::<Vec<u8>>()
-            .await
-            .map_err(|error| {
-                Report::new(error).change_context(PulsarTopicIngestorError::JoinSubscription)
-            })?;
+            .await;
+        let mut consumer = match joined {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                let busy = PulsarRefusal::of_request(&error)
+                    .is_some_and(|refusal| refusal.holds_only_for_now());
+                let failure =
+                    Report::new(error).change_context(PulsarTopicIngestorError::JoinSubscription);
+                return Err(UnsubscribeFailure::of(failure, busy));
+            }
+        };
         let unsubscribed = consumer.unsubscribe().await;
         let Err(error) = unsubscribed else {
             return Ok(());
@@ -637,7 +555,211 @@ impl PulsarTopicIngestorPlan {
             .close()
             .await
             .reported("closing the consumer of a refused Pulsar unsubscribe");
-        Err(Report::new(error).change_context(PulsarTopicIngestorError::Unsubscribe))
+        let refused = PulsarRefusal::of_request(&error).is_some();
+        let failure = Report::new(error).change_context(PulsarTopicIngestorError::Unsubscribe);
+        Err(UnsubscribeFailure::of(failure, refused))
+    }
+}
+
+/// Why a removal did not unsubscribe its subscription.
+enum UnsubscribeFailure {
+    /// The broker answered, and it answers differently once nothing else is connected to the
+    /// subscription: it refused to unsubscribe it, or to let another consumer join it for now.
+    Refused(Report<PulsarTopicIngestorError>),
+    /// Anything else, which another attempt would not change.
+    Failed(Report<PulsarTopicIngestorError>),
+}
+
+impl UnsubscribeFailure {
+    fn of(failure: Report<PulsarTopicIngestorError>, refused: bool) -> Self {
+        if refused {
+            Self::Refused(failure)
+        } else {
+            Self::Failed(failure)
+        }
+    }
+}
+
+/// One subscription of one topic, which several ingestors may own.
+///
+/// The broker address is not part of it. One broker cluster answers at several addresses, and a
+/// node cannot tell which of them name the same one. Two ingestors that own a subscription of one
+/// name on two clusters share the name and nothing else, and their removals run at once.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PulsarOwnedSubscription {
+    topic: String,
+    name: PulsarSubscriptionName,
+}
+
+/// The time one removal has, from the moment its client starts to connect, and the subscription it
+/// removes.
+#[derive(Debug)]
+struct PulsarRemovalBudget {
+    subscription: PulsarOwnedSubscription,
+    budget: Duration,
+    deadline: Instant,
+}
+
+impl PulsarRemovalBudget {
+    /// The context a failed removal reports.
+    fn failure(&self) -> PulsarTopicIngestorError {
+        PulsarTopicIngestorError::RemoveSubscription {
+            subscription: self.subscription.name.clone(),
+            topic: self.subscription.topic.clone(),
+        }
+    }
+
+    /// The failure of a removal that did not finish within its time.
+    fn deadline_passed(&self) -> Report<PulsarTopicIngestorError> {
+        Report::new(PulsarTopicIngestorError::RemovalDeadline {
+            budget: self.budget,
+        })
+        .change_context(self.failure())
+    }
+}
+
+/// The removal of a subscription its ingestor owned, whose client is connected.
+pub struct PulsarSubscriptionRemoval {
+    client: Pulsar<TokioExecutor>,
+    subscription: PulsarIngestorSubscription,
+    time: PulsarRemovalBudget,
+}
+
+/// What one attempt of a removal came to.
+enum RemovalAttempt {
+    /// The broker unsubscribed the subscription.
+    Removed,
+    /// The broker refused for now. The removal keeps its connection, and `refusal` is what the
+    /// broker answered.
+    Refused {
+        removal: Box<PulsarSubscriptionRemoval>,
+        refusal: Report<PulsarTopicIngestorError>,
+    },
+}
+
+impl PulsarSubscriptionRemoval {
+    /// Connects the client that removes an owned subscription after its ingestor stops. The
+    /// driver's connection timeout covers the connection, join, unsubscribe and any second try.
+    pub async fn connect(
+        settings: PulsarTopicIngestorSettings<'_>,
+        host: &IngestorHost,
+    ) -> PulsarTopicIngestorResult<Self> {
+        let budget = PulsarConnectionRetryOptions::default().connection_timeout;
+        Self::connect_within(settings, budget, &host.tls_policy()).await
+    }
+
+    async fn connect_within(
+        settings: PulsarTopicIngestorSettings<'_>,
+        budget: Duration,
+        tls_policy: &nervix_connector::OutwardTlsPolicy,
+    ) -> PulsarTopicIngestorResult<Self> {
+        let time = PulsarRemovalBudget {
+            subscription: settings.owned_subscription(),
+            budget,
+            deadline: Instant::now() + budget,
+        };
+        let connection = PulsarClientConnection::new(&settings.config, None, tls_policy);
+        let connected = timeout_at(time.deadline, connection.open()).await;
+        let Ok(connected) = connected else {
+            return Err(time.deadline_passed());
+        };
+        let client = connected
+            .change_context(PulsarTopicIngestorError::Connect)
+            .change_context_lazy(|| time.failure())?;
+        let subscription = PulsarIngestorSubscription {
+            topic: time.subscription.topic.clone(),
+            subscription: settings.subscription,
+            consumer_name: settings.consumer_name,
+            ack_receipts: settings.ack_receipts,
+        };
+        Ok(Self {
+            client,
+            subscription,
+            time,
+        })
+    }
+
+    /// Removes one subscription for every ingestor that owned it, as each of `connecting` connects
+    /// its client, and answers what each came to, in that order.
+    ///
+    /// They all connect and try at once, so a broker that does not answer one holds up no other.
+    /// The broker removes a subscription with its backlog. It refuses to while another consumer is
+    /// connected, which is how it refuses one of several removals of one subscription; a refused
+    /// removal tries again, one at a time, once every other one has ended. The broker says who else
+    /// is connected, so that holds whatever address each client reached it through. An absent
+    /// subscription is created by the join and removed again.
+    pub async fn remove_each<C>(connecting: Vec<C>) -> Vec<PulsarTopicIngestorResult<()>>
+    where
+        C: Future<Output = PulsarTopicIngestorResult<Self>>,
+    {
+        let alone = connecting.len() == 1;
+        let mut attempts = connecting
+            .into_iter()
+            .enumerate()
+            .map(|(index, connecting)| async move {
+                let attempt = async { connecting.await?.attempt().await }.await;
+                (index, attempt)
+            })
+            .collect::<FuturesUnordered<_>>();
+        let mut ended = Vec::new();
+        let mut refused = Vec::new();
+        while let Some((index, attempt)) = attempts.next().await {
+            nervix_primitives::task::consume_budget().await;
+            match attempt {
+                Ok(RemovalAttempt::Removed) => ended.push((index, Ok(()))),
+                Ok(RemovalAttempt::Refused { removal, refusal }) => {
+                    refused.push((index, removal, refusal));
+                }
+                Err(failure) => ended.push((index, Err(failure))),
+            }
+        }
+        // Every other removal has ended, and with it whatever the broker refused for, unless it is a
+        // consumer of someone else's.
+        refused.sort_by_key(|(index, ..)| *index);
+        for (index, removal, refusal) in refused {
+            nervix_primitives::task::consume_budget().await;
+            let tried_again = if alone {
+                Err(refusal.change_context(removal.time.failure()))
+            } else {
+                removal.attempt_again().await
+            };
+            ended.push((index, tried_again));
+        }
+        ended.sort_by_key(|(index, _)| *index);
+        ended.into_iter().map(|(_, outcome)| outcome).collect()
+    }
+
+    /// Joins the subscription with a durable consumer and unsubscribes it, within what is left of
+    /// this removal's time.
+    async fn attempt(self) -> PulsarTopicIngestorResult<RemovalAttempt> {
+        let attempted = timeout_at(
+            self.time.deadline,
+            self.subscription.unsubscribe(&self.client),
+        )
+        .await;
+        let Ok(attempted) = attempted else {
+            return Err(self.time.deadline_passed());
+        };
+        match attempted {
+            Ok(()) => Ok(RemovalAttempt::Removed),
+            Err(UnsubscribeFailure::Refused(refusal)) => Ok(RemovalAttempt::Refused {
+                removal: Box::new(self),
+                refusal,
+            }),
+            Err(UnsubscribeFailure::Failed(failure)) => {
+                Err(failure.change_context(self.time.failure()))
+            }
+        }
+    }
+
+    /// The last attempt of a removal the broker refused: a refusal now is its failure.
+    async fn attempt_again(self) -> PulsarTopicIngestorResult<()> {
+        match self.attempt().await? {
+            RemovalAttempt::Removed => Ok(()),
+            RemovalAttempt::Refused { removal, refusal } => {
+                Err(refusal.change_context(removal.time.failure()))
+            }
+        }
     }
 }
 
@@ -819,20 +941,99 @@ impl IngestorMessage for PulsarTopicIngestorMessage {
     }
 }
 
-/// One Pulsar ingestor instance: its consumer on the subscription, absent while suspended.
+/// One Pulsar ingestor instance and the transport it acquires on resume.
 pub struct PulsarTopicIngestor {
-    plan: PulsarTopicIngestorPlan,
+    subscription: PulsarIngestorSubscription,
     instance_index: u64,
+    connection: PulsarIngestorConnection,
+    /// The subscription consumer. Suspending it leaves the client and its selected topics ready
+    /// for the next join.
     consumer: Option<PulsarConsumer<Vec<u8>, TokioExecutor>>,
     pending_read_error: Option<Report<PulsarTopicIngestorError>>,
 }
 
+/// A prepared client, a unit with no assigned topics, or a connected client that retains its
+/// partition selection across consumer suspension and resume.
+enum PulsarIngestorConnection {
+    Prepared {
+        client: PreparedPulsarClient,
+        assignment: Option<ExternalPartitionRead>,
+    },
+    Idle,
+    Connected {
+        client: Pulsar<TokioExecutor>,
+        /// Absent when the consumer reads the whole topic.
+        assigned_topics: Option<Vec<String>>,
+    },
+}
+
+impl PulsarIngestorConnection {
+    async fn connect(
+        prepared: &PreparedPulsarClient,
+        topic: &str,
+        assignment: Option<ExternalPartitionRead>,
+        instance_index: u64,
+    ) -> PulsarTopicIngestorResult<Self> {
+        let client = prepared
+            .open()
+            .await
+            .change_context(PulsarTopicIngestorError::Connect)?;
+        let assigned_topics = if let Some(assignment) = assignment {
+            let topics = client
+                .lookup_partitioned_topic(topic.to_owned())
+                .await
+                .change_context_lazy(|| PulsarTopicIngestorError::Subscribe {
+                    topic: topic.to_owned(),
+                })?;
+            let mut assigned = Vec::new();
+            for (index, (topic, _)) in topics.into_iter().enumerate() {
+                let index =
+                    u32::try_from(index).verified("the driver enumerates a u32 partition count");
+                if assignment.contains(instance_index, ExternalPartition::new(index)) {
+                    assigned.push(topic);
+                }
+            }
+            if assigned.is_empty() {
+                return Ok(Self::Idle);
+            }
+            Some(assigned)
+        } else {
+            None
+        };
+        Ok(Self::Connected {
+            client,
+            assigned_topics,
+        })
+    }
+}
+
 impl PulsarTopicIngestor {
+    fn prepare(
+        plan: PulsarTopicIngestorPlan,
+        tls_policy: &nervix_connector::OutwardTlsPolicy,
+        instance_index: u64,
+        operation_timeout: Option<Duration>,
+    ) -> IngestorResult<Self> {
+        let client = PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy)
+            .prepare()
+            .change_context(IngestorError::Open { connector: PULSAR })?;
+        Ok(Self {
+            subscription: plan.subscription,
+            instance_index,
+            connection: PulsarIngestorConnection::Prepared {
+                client,
+                assignment: plan.assignment,
+            },
+            consumer: None,
+            pending_read_error: None,
+        })
+    }
+
     /// Closes the consumer, after taking off its receive queue every message already in it.
     ///
     /// The driver's engine hands each message the broker delivers into a bounded receive queue and
     /// answers a close only after that hand-over, so a queue the ingestor stopped reading, such as
-    /// while a payload waited for the node's extension workers, would hold the close forever. The
+    /// while a payload waited for a data-path permit, would hold the close forever. The
     /// messages taken off here were never taken in or acknowledged, so the subscription delivers
     /// them again to whoever reads it next.
     async fn close_consumer(&mut self) -> PulsarTopicIngestorResult<()> {
@@ -857,27 +1058,27 @@ impl IngestorConnector for PulsarTopicIngestor {
 
     type Plan = PulsarTopicIngestorPlan;
 
-    /// An instance of an owned subscription joins it here. An instance of a provisioned one joins
-    /// in its first resume instead, where a subscription the operator has not provisioned yet is
-    /// the ingestor's transient status rather than a failure that keeps the ingestor from starting.
-    async fn open(plan: &Self::Plan, instance_index: u64) -> IngestorResult<Self> {
-        let consumer = match plan.subscription.ownership {
-            PulsarSubscriptionOwnership::Ingestor { .. } => plan
-                .consumer_at_open(instance_index)
-                .await
-                .change_context(IngestorError::Open { connector: PULSAR })?,
-            PulsarSubscriptionOwnership::Provisioned => None,
-        };
-        Ok(Self {
-            plan: plan.clone(),
+    /// Prepares the client from the resolved settings. The host connects and joins the subscription
+    /// when it resumes the installed ingestor.
+    fn open(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        std::future::ready(Self::prepare(
+            plan,
+            &host.tls_policy(),
             instance_index,
-            consumer,
-            pending_read_error: None,
-        })
+            None,
+        ))
     }
 
     fn needs_resume(&mut self) -> bool {
-        self.consumer.is_none() && !self.plan.is_idle(self.instance_index)
+        match &self.connection {
+            PulsarIngestorConnection::Prepared { .. } => true,
+            PulsarIngestorConnection::Idle => false,
+            PulsarIngestorConnection::Connected { .. } => self.consumer.is_none(),
+        }
     }
 
     /// Suspension disconnects the consumer, and the durable subscription redelivers what it held
@@ -888,17 +1089,29 @@ impl IngestorConnector for PulsarTopicIngestor {
             .change_context(IngestorError::Suspend { connector: PULSAR })
     }
 
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
-        if self.plan.is_idle(self.instance_index) {
-            return Ok(IngestorResume::Ready);
+    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
+        if let PulsarIngestorConnection::Prepared { client, assignment } = &self.connection {
+            self.connection = PulsarIngestorConnection::connect(
+                client,
+                &self.subscription.topic,
+                *assignment,
+                self.instance_index,
+            )
+            .await
+            .change_context(IngestorError::Resume { connector: PULSAR })?;
         }
-        if self.consumer.is_none() {
-            let consumer = self
-                .plan
-                .consumer(self.instance_index)
+        if let PulsarIngestorConnection::Connected {
+            client,
+            assigned_topics,
+        } = &self.connection
+            && self.consumer.is_none()
+        {
+            let subscribed = self
+                .subscription
+                .consumer(client, assigned_topics.as_deref(), self.instance_index)
                 .await
                 .change_context(IngestorError::Resume { connector: PULSAR })?;
-            self.consumer = Some(consumer);
+            self.consumer = Some(subscribed);
         }
         Ok(IngestorResume::Ready)
     }
@@ -917,10 +1130,11 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
-        if self.plan.is_idle(self.instance_index) {
+        if let PulsarIngestorConnection::Idle = self.connection {
             return Ok(
                 match cancellation
                     .unless_cancelled(nervix_primitives::time::sleep(

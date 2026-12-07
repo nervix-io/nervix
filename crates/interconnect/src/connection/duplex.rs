@@ -44,7 +44,7 @@ use nervix_primitives::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Instant, timeout},
+    time::Instant,
 };
 
 use super::{
@@ -270,7 +270,6 @@ impl FrameReader {
 /// Writes whole frames into one direction of a duplex stream.
 struct FrameWriter {
     stream: SendStream<Bytes>,
-    progress_timeout: Duration,
     send_progress: DuplexSendProgress,
 }
 
@@ -281,22 +280,28 @@ struct OpenedDuplexStream {
 }
 
 impl FrameWriter {
-    fn new(stream: SendStream<Bytes>, progress_timeout: Duration) -> Self {
+    fn new(stream: SendStream<Bytes>) -> Self {
         Self {
             stream,
-            progress_timeout,
             send_progress: DuplexSendProgress::new(),
         }
     }
 
-    async fn send_frame(&mut self, payload: ChargedBytes) -> Result<(), Report<TransportError>> {
+    async fn send_frame(
+        &mut self,
+        payload: ChargedBytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
         let length = u32::try_from(payload.len()).map_err(|_| {
             Report::new(TransportError::Encode(
                 "duplex frame exceeds u32 bytes".to_string(),
             ))
         })?;
-        self.send_all(Bytes::copy_from_slice(&length.to_be_bytes()))
-            .await?;
+        self.send_all(
+            Bytes::copy_from_slice(&length.to_be_bytes()),
+            end_stream && payload.is_empty(),
+        )
+        .await?;
         let mut offset = 0;
         while offset < payload.len() {
             nervix_primitives::task::consume_budget().await;
@@ -311,51 +316,48 @@ impl FrameWriter {
                 .slice(offset, end)
                 .verified("the slice bounds were checked against the frame payload");
             offset = end;
-            self.send_all(Bytes::from_owner(chunk)).await?;
+            self.send_all(Bytes::from_owner(chunk), end_stream && end == payload.len())
+                .await?;
         }
         Ok(())
     }
 
-    async fn send_all(&mut self, mut body: Bytes) -> Result<(), Report<TransportError>> {
+    async fn send_all(
+        &mut self,
+        mut body: Bytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
         while !body.is_empty() {
             nervix_primitives::task::consume_budget().await;
             self.stream.reserve_capacity(body.len());
-            // Only a nonzero grant restarts the idle bound. A large frame may span many such
-            // bounds while its receiver keeps reading; zero-capacity notifications do not help it.
-            let capacity = async {
-                loop {
-                    let assigned = poll_fn(|context| self.stream.poll_capacity(context))
-                        .await
-                        .ok_or_else(|| {
-                            Report::new(TransportError::Decode(
-                                "HTTP/2 stream closed while assigning send capacity".to_string(),
-                            ))
-                        })?
-                        .map_err(TransportError::from)?;
-                    if assigned > 0 {
-                        break Ok::<_, Report<TransportError>>(assigned);
-                    }
-                    nervix_primitives::task::consume_budget().await;
+            // A receiver that grants no capacity is applying backpressure: the frame waits for it
+            // for as long as the connection lives. Zero-capacity notifications are no grant.
+            let assigned = loop {
+                let assigned = poll_fn(|context| self.stream.poll_capacity(context))
+                    .await
+                    .ok_or_else(|| {
+                        Report::new(TransportError::Decode(
+                            "HTTP/2 stream closed while assigning send capacity".to_string(),
+                        ))
+                    })?
+                    .map_err(TransportError::from)?;
+                if assigned > 0 {
+                    break assigned;
                 }
-            };
-            let assigned = match timeout(self.progress_timeout, capacity).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    self.stream.send_reset(Reason::CANCEL);
-                    return Err(Report::new(TransportError::ProgressTimeout {
-                        timeout: self.progress_timeout,
-                    }));
-                }
+                nervix_primitives::task::consume_budget().await;
             };
             let ready = assigned.min(body.len());
+            let data = body.split_to(ready);
             self.stream
-                .send_data(body.split_to(ready), false)
+                .send_data(data, end_stream && body.is_empty())
                 .map_err(TransportError::from)?;
             // Capacity is assigned only once the peer's flow-control window has room for these
             // bytes, so this records the peer accepting them rather than this side wanting to send.
             self.send_progress.record_accepted();
         }
-        self.stream.reserve_capacity(0);
+        if !end_stream {
+            self.stream.reserve_capacity(0);
+        }
         Ok(())
     }
 
@@ -517,7 +519,7 @@ impl<M: InterconnectDuplexRequest> DuplexSender<M> {
         let bytes = u64::try_from(frame.len())
             .assured("supported targets have a pointer width no larger than u64");
         self.writer
-            .send_frame(frame)
+            .send_frame(frame, false)
             .await
             .map_err(|error| RequestError::stream_with_cause(error, self.node.clone(), M::NAME))?;
         Ok(bytes)
@@ -681,7 +683,8 @@ impl ClientConnection {
         path: &str,
         class: PoolClass,
         opening: ChargedBytes,
-        setup_timeout: Duration,
+        end_with_opening: bool,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<OpenedDuplexStream, Report<TransportError>> {
         if self.closed.is_cancelled() {
             return Err(Report::new(TransportError::Closed(
@@ -719,8 +722,8 @@ impl ClientConnection {
                     .send_request(request, false)
                     .map_err(TransportError::from)?
             };
-            let mut writer = FrameWriter::new(stream, state.options.progress_timeout);
-            writer.send_frame(opening).await?;
+            let mut writer = FrameWriter::new(stream);
+            writer.send_frame(opening, end_with_opening).await?;
             let response = response.await.map_err(TransportError::from)?;
             let status = response.status();
             if !status.is_success() {
@@ -732,7 +735,6 @@ impl ClientConnection {
                     &state.executor,
                     class.memory_class(),
                     declared,
-                    state.options.progress_timeout,
                     response.into_body(),
                 )
                 .await?;
@@ -746,11 +748,11 @@ impl ClientConnection {
                 body: response.into_body(),
             })
         };
-        match timeout(setup_timeout, operation).await {
+        match crate::settings::within(deadline, operation).await {
             Ok(result) => result,
-            Err(_) => Err(Report::new(TransportError::RequestTimeout {
+            Err(deadline) => Err(Report::new(TransportError::DeadlinePassed {
                 peer: self.key.node_id.clone(),
-                timeout: setup_timeout,
+                deadline,
             })),
         }
     }
@@ -766,19 +768,27 @@ impl TransportState {
             class,
             subquota,
             body,
-            timeout: setup_timeout,
+            end_with_opening,
+            setup,
             admission,
         } = request;
-        let deadline = Instant::now().checked_add(setup_timeout).ok_or_else(|| {
-            TransportError::InvalidOptions {
-                reason: "duplex setup deadline exceeds the monotonic clock range".to_string(),
-            }
-        })?;
+        // A link bound to dialing opens within the connection-setup budget, the liveness of
+        // dialing; any other waits for its peer while the peer lives.
+        let deadline = match setup {
+            Some(setup) => Some(crate::ExchangeDeadline::Protocol(
+                Instant::now().checked_add(setup).ok_or_else(|| {
+                    TransportError::InvalidOptions {
+                        reason: "duplex setup deadline exceeds the monotonic clock range"
+                            .to_string(),
+                    }
+                })?,
+            )),
+            None => None,
+        };
         let lease = self.lease(node_id, class, subquota, deadline).await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
         let OpenedDuplexStream { writer, body } = lease
             .connection
-            .open_duplex_raw(self, DUPLEX_PATH, class, body, remaining)
+            .open_duplex_raw(self, DUPLEX_PATH, class, body, end_with_opening, deadline)
             .await?;
         let frame_limit = class.payload_limit(&self.executor);
         let reader =
@@ -833,7 +843,6 @@ impl TransportState {
                 &mut respond,
                 StatusCode::BAD_REQUEST,
                 "duplex stream ended before its opening frame",
-                self.options.progress_timeout,
             )
             .await?;
             return Ok(());
@@ -852,8 +861,7 @@ impl TransportState {
             Ok(Some(opening)) => opening,
             Ok(None) => return Ok(()),
             Err(error) => {
-                send_decode_refusal(&mut respond, class, error, self.options.progress_timeout)
-                    .await?;
+                send_decode_refusal(&mut respond, class, error).await?;
                 return Ok(());
             }
         };
@@ -863,13 +871,7 @@ impl TransportState {
         let (opening, opening_reservation) = opening.into_parts();
         drop(opening_reservation);
         if opening.class != class {
-            send_static_error(
-                &mut respond,
-                StatusCode::FORBIDDEN,
-                "wrong pool class",
-                self.options.progress_timeout,
-            )
-            .await?;
+            send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
             return Ok(());
         }
         let handled = nervix_primitives::select! {
@@ -889,13 +891,7 @@ impl TransportState {
         let handled = match handled {
             Ok(handled) => handled,
             Err(error) => {
-                send_static_error(
-                    &mut respond,
-                    error.status(),
-                    &error.to_string(),
-                    self.options.progress_timeout,
-                )
-                .await?;
+                send_static_error(&mut respond, error.status(), &error.to_string()).await?;
                 return Ok(());
             }
         };
@@ -911,7 +907,6 @@ impl TransportState {
             respond
                 .send_response(headers, false)
                 .map_err(TransportError::from)?,
-            self.options.progress_timeout,
         );
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -935,7 +930,7 @@ impl TransportState {
                     return Err(TransportError::with_cause(error, TransportError::Decode));
                 }
             };
-            writer.send_frame(frame).await?;
+            writer.send_frame(frame, false).await?;
         }
         writer.finish()?;
         Ok(())

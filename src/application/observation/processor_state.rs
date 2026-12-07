@@ -13,39 +13,42 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    RowBranch, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
+    RowParametrization, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
     StateInspectionResult, StateInspectionSection, StateInspectionUnit, StateRowsEncoder,
 };
-use nervix_execution::MemoryClass;
 use nervix_interconnect::{
     ProcessorStatePageDescriptor, ProcessorStateRunTransfer, ProcessorStateSectionTransfer,
     ReadProcessorStatePage, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterSchedule, CreateCorrelator,
-    CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, CreateWindowProcessor,
-    DomainName, DomainNodeRef, DomainSchedule, Expression, FieldScope, ModelKind, NodeRef,
-    ParseAsType, ProcessorStateSection, ResolvedBranching, ResolvedStateBranchSelection,
-    ScheduledNode, SchemaField, ShowProcessorState, StateInspectedProcessor,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionPosition, StateInspectionRejection, StateInspectionStage, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    ClusterSchedule, CreateCorrelator, CreateDeduplicator, CreateRelay, CreateReorderer,
+    CreateSchema, CreateWindowProcessor, DomainName, DomainNodeRef, DomainSchedule, Expression,
+    FieldScope, ModelKind, NodeRef, NodeSchedule, ParseAsType, ProcessorStateSection,
+    ResolvedParametrization, ResolvedStateBranchSelection, ScheduledDomain, ScheduledNode,
+    SchemaField, ShowProcessorState, StateInspectedProcessor, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRejection, StateInspectionStage, Unit,
 };
 use nervix_primitives::time::timeout;
 
 use super::inspection_pages::{
-    InspectionGrowth, add_counts, distinct_field, grow_inspection, inspection_owner,
-    inspection_refusal, rendered_inspection, resume_position,
+    InspectionGrowth, ReadAttempt, ReadMemory, add_counts, distinct_field, grow_inspection,
+    inspection_owner, inspection_refusal, owner_page_refusal, rendered_inspection, resume_position,
+    within_owner_page_shares, within_read_memory,
 };
 use crate::{
     application::{AppError, command_result::CommandResult, session_service::SessionServiceImpl},
     client_row::{ArrowRowBatch, write_runtime_value},
     runtime::{
-        BranchKey, ProcessorStatePageBounds, ProcessorStatePageError, ProcessorStatePageRead,
-        ProcessorStateSelection,
+        BranchKey, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
+        ProcessorStatePageRead, ProcessorStateSelection,
         state_inspection_exchange::{
             ProcessorPageSection, ReceivedProcessorPage, receive_processor_page,
             stream_processor_page,
@@ -69,7 +72,7 @@ struct SectionLayout {
 
 /// The configuration an inspection of one processor reads at one committed control cut.
 struct ProcessorLayout {
-    node: ScheduledNode,
+    scheduled: NodeSchedule,
     sections: Vec<SectionLayout>,
     moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
     _metadata: Option<nervix_execution::Reservation>,
@@ -214,27 +217,28 @@ fn relay_schema_fields(
 }
 
 fn branch_fields(node: &ScheduledNode) -> Vec<SchemaField> {
-    match &node.resolved_branching {
+    match &node.resolved_parametrization {
         Some(
-            ResolvedBranching::Branched { schema, .. }
-            | ResolvedBranching::AwaitingTopology { schema, .. },
+            ResolvedParametrization::Parametrized { schema, .. }
+            | ResolvedParametrization::AwaitingTopology { schema, .. },
         ) => schema.fields.clone(),
-        Some(ResolvedBranching::Unbranched) | None => Vec::new(),
+        Some(ResolvedParametrization::Unparametrized) | None => Vec::new(),
     }
 }
 
 /// The scheduled processor an inspection names, with the sections its state is read as.
 fn processor_layout(
-    schedule: &DomainSchedule,
+    scheduled: &ScheduledDomain,
     processor: &NodeRef,
 ) -> Result<ProcessorLayout, StateInspectionRejection> {
+    let schedule = &scheduled.schedule;
     let mut layout = match processor.kind {
         ModelKind::Reorderer => {
-            let reorderer = schedule
+            let reorderer = scheduled
                 .scheduled::<CreateReorderer>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let payload = relay_schema_fields(schedule, reorderer.config.from.relays())?;
-            let branch = branch_fields(reorderer.node);
+            let branch = branch_fields(reorderer.placed.node);
             let sensitive_keys = reorderer
                 .config
                 .order_by
@@ -242,7 +246,7 @@ fn processor_layout(
                 .map(|expression| reads_sensitive_field(expression, &payload, &branch))
                 .collect();
             Ok(ProcessorLayout {
-                node: reorderer.node.clone(),
+                scheduled: reorderer.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
@@ -253,13 +257,13 @@ fn processor_layout(
             })
         }
         ModelKind::Correlator => {
-            let correlator = schedule
+            let correlator = scheduled
                 .scheduled::<CreateCorrelator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let left = relay_schema_fields(schedule, correlator.config.left.relays())?;
             let right = relay_schema_fields(schedule, correlator.config.right.relays())?;
             Ok(ProcessorLayout {
-                node: correlator.node.clone(),
+                scheduled: correlator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![
@@ -277,11 +281,11 @@ fn processor_layout(
             })
         }
         ModelKind::Deduplicator => {
-            let deduplicator = schedule
+            let deduplicator = scheduled
                 .scheduled::<CreateDeduplicator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let payload = relay_schema_fields(schedule, deduplicator.config.from.relays())?;
-            let branch = branch_fields(deduplicator.node);
+            let branch = branch_fields(deduplicator.placed.node);
             let sensitive_keys = deduplicator
                 .config
                 .deduplicate_on
@@ -289,7 +293,7 @@ fn processor_layout(
                 .map(|expression| reads_sensitive_field(expression, &payload, &branch))
                 .collect();
             Ok(ProcessorLayout {
-                node: deduplicator.node.clone(),
+                scheduled: deduplicator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
@@ -299,15 +303,15 @@ fn processor_layout(
                 }],
             })
         }
-        ModelKind::WindowProcessor => window_layout(schedule, processor),
+        ModelKind::WindowProcessor => window_layout(scheduled, processor),
         _ => Err(StateInspectionRejection::UnknownEntity),
     }?;
     if let ModelKind::Deduplicator | ModelKind::WindowProcessor = processor.kind
-        && let Some(ResolvedBranching::Branched {
+        && let Some(ResolvedParametrization::Parametrized {
             parametrizer,
             partitions,
             ..
-        }) = &layout.node.resolved_branching
+        }) = &layout.scheduled.node.resolved_parametrization
         && schedule.partition_transition_of(parametrizer).is_some()
     {
         layout.moving_partitions = Some(*partitions);
@@ -316,10 +320,11 @@ fn processor_layout(
 }
 
 fn window_layout(
-    schedule: &DomainSchedule,
+    scheduled: &ScheduledDomain,
     processor: &NodeRef,
 ) -> Result<ProcessorLayout, StateInspectionRejection> {
-    let window = schedule
+    let schedule = &scheduled.schedule;
+    let window = scheduled
         .scheduled::<CreateWindowProcessor>(processor.identifier.clone())
         .ok_or(StateInspectionRejection::UnknownEntity)?;
     let payload = relay_schema_fields(schedule, window.config.from.relays())?;
@@ -372,7 +377,7 @@ fn window_layout(
         });
     }
     Ok(ProcessorLayout {
-        node: window.node.clone(),
+        scheduled: window.placed.cloned(),
         moving_partitions: None,
         _metadata: None,
         sections,
@@ -405,7 +410,7 @@ struct ProcessorInspectionPlan {
     processor: NodeRef,
     layout: ProcessorLayout,
     control_revision: u64,
-    branch: Option<RowBranch>,
+    branch: Option<RowParametrization>,
     selection: StateInspectionBranchSelection,
     rows: usize,
     sections: usize,
@@ -516,7 +521,7 @@ fn unit_replicas(
     placement: &nervix_models::ScheduledUnit,
     owner: &nervix_models::ClusterNodeName,
 ) -> Vec<nervix_models::ClusterNodeName> {
-    if node.config.executes_on_every_cluster_node() {
+    if node.executes_on_every_cluster_node() {
         return Vec::new();
     }
     placement
@@ -551,37 +556,36 @@ fn cursor_reads_this_state(
     cursor: &StateInspectionCursor,
     domain: &DomainName,
     processor: &NodeRef,
-    node: &ScheduledNode,
+    scheduled: &NodeSchedule,
     revision: u64,
     selection: StateInspectionBranchSelection,
 ) -> bool {
-    let unit = match &cursor.position {
-        StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. } => {
-            unit
-        }
-    };
+    let (StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. }) =
+        &cursor.position;
     cursor.domain == *domain
         && cursor.entity == *processor
-        && cursor.schema == node.schema_fingerprint
+        && cursor.schema == scheduled.node.schema_fingerprint
         && cursor.control_revision == revision
         && cursor.selection == selection
-        && node.units.contains_key(unit)
+        && scheduled.placement.unit(*unit).is_some()
 }
 
-/// The branch selector a `SHOW ... STATE` names, resolved against the processor's branching.
+/// The branch selector a `SHOW ... STATE` names, resolved against the processor's parametrization.
 fn resolve_selection(
     show: &ShowProcessorState,
-    branching: &ResolvedBranching,
+    parametrization: &ResolvedParametrization,
 ) -> Result<StateInspectionBranchSelection, StateInspectionRejection> {
     let Some(selection) = &show.selection else {
         return Ok(StateInspectionBranchSelection::All);
     };
     let resolved = selection
-        .resolve(branching)
+        .resolve(parametrization)
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::InvalidSelection))?;
     Ok(match resolved {
         ResolvedStateBranchSelection::AllBranches => StateInspectionBranchSelection::All,
-        ResolvedStateBranchSelection::Unbranched => StateInspectionBranchSelection::Unbranched,
+        ResolvedStateBranchSelection::Unparametrized => {
+            StateInspectionBranchSelection::Unparametrized
+        }
         ResolvedStateBranchSelection::Branch { fingerprint, .. } => {
             StateInspectionBranchSelection::Branch(fingerprint)
         }
@@ -594,7 +598,9 @@ pub(in crate::application) struct OwnerSection {
     section: ProcessorStateSection,
     fields: Vec<SchemaField>,
     rows: u64,
-    batch: Option<RecordBatch>,
+    /// The section's returned rows, in row order across the batches they arrived in; empty when
+    /// the page returned none of them.
+    batches: Vec<RecordBatch>,
 }
 
 /// A run of consecutive returned rows of one section and one branch, in the unit's row order.
@@ -609,21 +615,25 @@ pub(in crate::application) struct OwnerPage {
     descriptor: ProcessorStatePageDescriptor,
     runs: Vec<OwnerRun>,
     sections: Vec<OwnerSection>,
-    /// Retains the published reader's allocation admission through projection and encoding.
-    _memory: Option<crate::runtime::ProcessorStatePageMemory>,
+    /// Retains the published reader's allocation admission through projection and encoding, with
+    /// what a page read for another node set aside for its reply.
+    memory: Option<crate::runtime::ProcessorStatePageMemory>,
 }
 
 impl SessionServiceImpl {
+    /// The layout of `processor`'s sections. An inferencer's is charged to `class`, taken through
+    /// `executor`.
     async fn prepared_processor_layout(
         &self,
         executor: &nervix_execution::Executor,
+        class: nervix_execution::MemoryClass,
         schedule: ClusterSchedule,
         domain: &DomainName,
         processor: &NodeRef,
     ) -> Result<ProcessorLayout, StateInspectionRejection> {
         match processor.kind {
             ModelKind::Inferencer => {
-                inferencer::prepare(executor, schedule, domain, processor).await
+                inferencer::prepare(executor, class, schedule, domain, processor).await
             }
             ModelKind::Deduplicator | ModelKind::WindowProcessor => {
                 let charge = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
@@ -677,11 +687,14 @@ impl SessionServiceImpl {
                 Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
             },
         };
-        rendered_inspection(state, show.format)
+        rendered_inspection(state, show.format, &self.inner.session_limits)
     }
 
+    /// The plan of a read, whose layout the read keeps from one unit's page to the next: what it
+    /// keeps is charged to the state-read class, taken through `executor`.
     async fn processor_inspection_plan(
         &self,
+        executor: &nervix_execution::Executor,
         domain: &DomainName,
         show: &ShowProcessorState,
     ) -> Result<ProcessorInspectionPlan, StateInspectionRejection> {
@@ -689,32 +702,34 @@ impl SessionServiceImpl {
         let state = self.inner.consensus.current_runtime_state().await;
         let layout = self
             .prepared_processor_layout(
-                self.inner.runtime.inspection_executor(),
+                executor,
+                nervix_execution::MemoryClass::StateRead,
                 state.schedule,
                 domain,
                 &processor,
             )
             .await?;
-        let branching = layout
+        let parametrization = layout
+            .scheduled
             .node
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
-        let selection = resolve_selection(show, branching)?;
-        let branch = match branching {
-            ResolvedBranching::Unbranched => None,
-            ResolvedBranching::Branched {
+        let selection = resolve_selection(show, parametrization)?;
+        let branch = match parametrization {
+            ResolvedParametrization::Unparametrized => None,
+            ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
                 ..
             }
-            | ResolvedBranching::AwaitingTopology {
+            | ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
             } => Some(
-                RowBranch::new(parametrizer.clone(), schema.fields.clone()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::NotReady)
-                })?,
+                RowParametrization::new(parametrizer.clone(), schema.fields.clone()).map_err(
+                    |error| inspection_refusal(error, StateInspectionRejection::NotReady),
+                )?,
             ),
         };
         let limits = self.inner.session_limits;
@@ -749,7 +764,7 @@ impl SessionServiceImpl {
                 cursor,
                 domain,
                 &processor,
-                &layout.node,
+                &layout.scheduled,
                 state.revision,
                 selection,
             )
@@ -780,19 +795,55 @@ impl SessionServiceImpl {
         domain: &DomainName,
         show: &ShowProcessorState,
     ) -> Result<StateInspectionPage, StateInspectionRejection> {
-        let plan = self.processor_inspection_plan(domain, show).await?;
+        let executor = self.inner.runtime.inspection_executor();
+        within_read_memory(executor, |memory| {
+            self.read_processor_state(memory, domain, show)
+        })
+        .await
+    }
+
+    /// One attempt at a whole read, within `memory`.
+    async fn read_processor_state(
+        &self,
+        memory: ReadMemory,
+        domain: &DomainName,
+        show: &ShowProcessorState,
+    ) -> Result<ReadAttempt<StateInspectionPage>, StateInspectionRejection> {
+        let ReadMemory { pages, census } = memory;
+        let plan = self.processor_inspection_plan(&pages, domain, show).await?;
         let incarnations = self.live_node_incarnations().await;
-        let partitions = self
-            .capture_partition_inspection(&plan, &incarnations)
+        let captured = self
+            .capture_partition_inspection(&pages, census, &plan, &incarnations)
             .await?;
+        match captured {
+            partition::CensusCapture::Captured(partitions) => {
+                let page = self
+                    .read_processor_units(&pages, plan, partitions, &incarnations)
+                    .await?;
+                Ok(ReadAttempt::Finished(page))
+            }
+            partition::CensusCapture::Short { needed } => Ok(ReadAttempt::CensusShort { needed }),
+        }
+    }
+
+    /// The page of the units `plan` selects, read one after another up to the reply's bounds, each
+    /// without the copies of a moving branch `partitions` finds elsewhere. The pages this node
+    /// serves itself take their charges through `pages`.
+    async fn read_processor_units(
+        &self,
+        pages: &nervix_execution::Executor,
+        plan: ProcessorInspectionPlan,
+        partitions: Option<partition::PartitionInspection>,
+        incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Result<StateInspectionPage, StateInspectionRejection> {
         let local = self.inner.consensus.local_node_id();
-        let mut units = plan.layout.node.units.iter().collect::<Vec<_>>();
-        units.sort_by_key(|(unit, _)| **unit);
+        let scheduled = &plan.layout.scheduled;
+        let units = &scheduled.placement.units;
         let mut output = Vec::new();
         let mut counts = StateInspectionCounts::default();
         let mut fingerprint = nervix_crypto::digest::Sha256::new();
         fingerprint.update(b"nervix/state-inspection/processor-owners");
-        fingerprint.update(plan.layout.node.schema_fingerprint.as_digest());
+        fingerprint.update(scheduled.node.schema_fingerprint.as_digest());
         let mut budget = InspectionBudget {
             rows: plan.rows,
             sections: plan.sections,
@@ -803,40 +854,41 @@ impl SessionServiceImpl {
             more: false,
             position: plan.cursor.as_ref().map(|cursor| cursor.position.clone()),
         };
-        for (unit, placement) in &units {
-            let owner = inspection_owner(&plan.layout.node, **unit, local)?;
+        for (&unit, placement) in units {
+            let owner = inspection_owner(scheduled, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
                 .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-            let (skip, after) = resume_position(plan.cursor.as_ref(), **unit);
+            let (skip, after) = resume_position(plan.cursor.as_ref(), unit);
             let allowed = budget.allowed_rows(progress.closed, skip);
             let partition_exclusions = match &partitions {
-                Some(partitions) => Some(partitions.exclusions(**unit)?),
+                Some(partitions) => Some(partitions.exclusions(unit)?),
                 None => None,
             };
             let request = ReadProcessorStatePage {
-                domain: domain.clone(),
+                domain: plan.domain.clone(),
                 processor: plan.processor.clone(),
-                unit: **unit,
+                unit,
                 control_revision: plan.control_revision,
-                schema: plan.layout.node.schema_fingerprint,
+                schema: scheduled.node.schema_fingerprint,
                 selection: plan.selection,
                 partition_exclusions,
                 after,
                 max_rows: u64::try_from(allowed).assured("a row limit fits u64"),
-                max_bytes: u64::try_from(budget.bytes).assured("the session byte limit fits u64"),
+                max_bytes: u32::try_from(budget.bytes).assured("the session byte limit fits u32"),
+                preferred_body_bytes: 0,
                 target: ClusterNodeIdentity::new(owner.clone(), incarnation),
             };
-            let page = self.processor_unit_page(request, &plan).await?;
+            let page = self.processor_unit_page(pages, request, &plan).await?;
             if let Some(partitions) = &partitions {
-                partitions.validate(**unit, &page.descriptor.partition_catalog)?;
+                partitions.validate(unit, &page.descriptor.partition_catalog)?;
             }
-            let replicas = unit_replicas(&plan.layout.node, placement, &owner);
+            let replicas = unit_replicas(&scheduled.node, placement, &owner);
             let descriptor = &page.descriptor;
             digest_unit_identity(
                 &mut fingerprint,
-                **unit,
+                unit,
                 &owner,
                 &replicas,
                 &descriptor.origin,
@@ -858,7 +910,7 @@ impl SessionServiceImpl {
             if progress.closed || skip || (supplied == 0 && !metadata) {
                 let unit_more = descriptor.more;
                 output.push(StateInspectionUnit {
-                    unit: **unit,
+                    unit,
                     owner,
                     replicas,
                     origin: descriptor.origin.clone(),
@@ -866,15 +918,15 @@ impl SessionServiceImpl {
                     sections: Vec::new(),
                     wasm: None,
                 });
-                progress.passed_without_rows(**unit, skip, unit_more);
+                progress.passed_without_rows(unit, skip, unit_more);
                 continue;
             }
             let encoded = self.encode_owner_page(&plan, page, budget.bytes).await?;
             budget.spend(&encoded)?;
             let unit_more = encoded.more || encoded.rows < supplied;
-            progress.passed_with_rows(**unit, after, &encoded, unit_more)?;
+            progress.passed_with_rows(unit, after, &encoded, unit_more)?;
             output.push(StateInspectionUnit {
-                unit: **unit,
+                unit,
                 owner,
                 replicas,
                 origin: encoded.origin,
@@ -899,7 +951,7 @@ impl SessionServiceImpl {
                 StateInspectionCursor {
                     domain: plan.domain,
                     entity: plan.processor,
-                    schema: plan.layout.node.schema_fingerprint,
+                    schema: plan.layout.scheduled.node.schema_fingerprint,
                     control_revision: plan.control_revision,
                     generations,
                     selection: plan.selection,
@@ -922,15 +974,22 @@ impl SessionServiceImpl {
         })
     }
 
-    /// One unit's owner page: read here when this node owns the unit, otherwise received from the
-    /// owner through the bounded page operation.
+    /// One unit's owner page: read here when this node owns the unit, its charges taken through
+    /// `pages`, otherwise received from the owner through the bounded page operation.
     async fn processor_unit_page(
         &self,
-        request: ReadProcessorStatePage,
+        pages: &nervix_execution::Executor,
+        mut request: ReadProcessorStatePage,
         plan: &ProcessorInspectionPlan,
     ) -> Result<OwnerPage, StateInspectionRejection> {
         if request.target.node_id() == self.inner.consensus.local_node_id() {
-            return self.native_processor_state_page(request).await;
+            return self
+                .native_processor_state_page(pages, request, PageReply::Local)
+                .await;
+        }
+        if request.max_rows != 0 {
+            request.preferred_body_bytes =
+                PageReply::preferred_body_bytes(self.inner.runtime.inspection_executor());
         }
         let deadline = *self
             .inner
@@ -938,11 +997,18 @@ impl SessionServiceImpl {
             .state_inspection_settings()
             .read_timeout
             .value();
+        let read_deadline = nervix_primitives::time::Instant::now()
+            .checked_add(deadline)
+            .assured("the inspection read deadline is a bounded setting");
         let target = request.target.clone();
         let stream = match self
             .inner
             .interconnect
-            .request_stream_with_timeout(request.target.node_id(), request.clone(), deadline)
+            .request_stream_by(
+                request.target.node_id(),
+                request.clone(),
+                nervix_interconnect::ExchangeDeadline::Caller(read_deadline),
+            )
             .await
         {
             Ok(stream) => stream,
@@ -964,6 +1030,7 @@ impl SessionServiceImpl {
             stream,
             &request,
             &payload,
+            read_deadline,
         )
         .await
         {
@@ -999,14 +1066,14 @@ impl SessionServiceImpl {
                 section: section.section,
                 fields: section.fields,
                 rows: section.rows,
-                batch: section.batch,
+                batches: section.batches,
             })
             .collect();
         Ok(OwnerPage {
             descriptor: received.descriptor,
             runs,
             sections,
-            _memory: None,
+            memory: received.memory,
         })
     }
 
@@ -1034,52 +1101,35 @@ impl SessionServiceImpl {
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
     }
 
-    /// Reads one page of a local unit's reorderer or correlator state and projects its columns
-    /// into the sections' complete fields.
-    /// Read this node's page of a processor unit's state, within allowances of the state-read,
-    /// restore metadata and bulk classes the read draws every charge from. A read that runs short
-    /// of its shares, however it answered, is made again within the shares it needed.
-    pub(in crate::application) async fn native_processor_state_page(
+    /// Reads one page of a local unit's processor state within the allowances it draws every
+    /// charge from ([`within_owner_page_shares`]), taken through `executor`, and projects its
+    /// columns into the sections' complete fields. `reply` says how the page reaches its reader.
+    async fn native_processor_state_page(
         &self,
+        executor: &nervix_execution::Executor,
         request: ReadProcessorStatePage,
+        reply: PageReply,
     ) -> Result<OwnerPage, StateInspectionRejection> {
         let request = &request;
-        let outcome = self
-            .inner
-            .runtime
-            .inspection_executor()
-            .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
-                state_read
-                    .within_allowance(MemoryClass::RestoreMetadata, 0, |metadata| async move {
-                        metadata
-                            .within_allowance(MemoryClass::Bulk, 1, |bulk| async move {
-                                Ok::<_, Report<nervix_execution::AdmissionError>>(
-                                    self.native_processor_state_page_with(&bulk, request).await,
-                                )
-                            })
-                            .await?
-                    })
-                    .await?
-            })
-            .await;
-        match outcome {
-            Ok(Ok(page)) => page,
-            Ok(Err(failure)) => Err(inspection_refusal(
-                failure,
-                StateInspectionRejection::NotReady,
-            )),
-            Err(refusal) => Err(inspection_refusal(
-                refusal,
-                StateInspectionRejection::NotReady,
-            )),
+        let share = reply.initial_share(executor, request.max_rows, u64::from(request.max_bytes));
+        let read = within_owner_page_shares(executor, share, |page_executor| async move {
+            self.native_processor_state_page_with(&page_executor, request, reply)
+                .await
+        })
+        .await;
+        match read {
+            Ok(page) => page,
+            Err(refusal) => Err(owner_page_refusal(refusal)),
         }
     }
 
-    /// One read of this node's page, drawing every charge through `executor`.
+    /// One attempt at this node's page of a processor unit's state, every charge drawn through
+    /// `executor`, the page's allowance.
     async fn native_processor_state_page_with(
         &self,
         executor: &nervix_execution::Executor,
         request: &ReadProcessorStatePage,
+        reply: PageReply,
     ) -> Result<OwnerPage, StateInspectionRejection> {
         let local = ClusterNodeIdentity::new(
             self.inner.consensus.local_node_id().clone(),
@@ -1095,15 +1145,20 @@ impl SessionServiceImpl {
         let layout = self
             .prepared_processor_layout(
                 executor,
+                nervix_execution::MemoryClass::Bulk,
                 state.schedule,
                 &request.domain,
                 &request.processor,
             )
             .await?;
-        if layout.node.schema_fingerprint != request.schema {
+        if layout.scheduled.node.schema_fingerprint != request.schema {
             return Err(StateInspectionRejection::StaleContinuation);
         }
-        if !layout.node.unit_executes_on(request.unit, local.node_id()) {
+        if !layout
+            .scheduled
+            .placed()
+            .unit_executes_on(request.unit, local.node_id())
+        {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let settings = self.inner.runtime.state_inspection_settings();
@@ -1126,10 +1181,11 @@ impl SessionServiceImpl {
                     after: request.after,
                     bounds: ProcessorStatePageBounds {
                         rows,
-                        bytes: request.max_bytes.min(
+                        bytes: u64::from(request.max_bytes).min(
                             u64::try_from(SessionLimits::DEFAULT.transfer_bytes())
                                 .assured("session limits fit u64"),
                         ),
+                        reply,
                     },
                 },
             )
@@ -1188,7 +1244,7 @@ impl SessionServiceImpl {
                     section: section.section,
                     rows: section.rows,
                     fields: section.fields.clone(),
-                    body: None,
+                    bodies: Vec::new(),
                 })
                 .collect(),
         };
@@ -1196,7 +1252,7 @@ impl SessionServiceImpl {
             descriptor,
             runs,
             sections,
-            _memory: page.memory,
+            memory: page.memory,
         })
     }
 
@@ -1221,7 +1277,7 @@ impl SessionServiceImpl {
         &self,
         request: ReadProcessorStatePage,
     ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
-        let max_bytes = request.max_bytes.min(
+        let max_bytes = u64::from(request.max_bytes).min(
             u64::try_from(SessionLimits::DEFAULT.transfer_bytes())
                 .assured("session limits fit u64"),
         );
@@ -1232,60 +1288,44 @@ impl SessionServiceImpl {
             .read_timeout
             .value();
         let executor = self.inner.runtime.inspection_executor();
-        // The read and its stream are one attempt within allowances of the state-read, restore
-        // metadata and bulk classes: the stream encodes while the read page holds its charges, so
-        // both draw from the shares, and an attempt that runs short is made again within the
-        // shares it needed.
+        // The page travels to another node, so admitting its rows also sets aside its reply. The
+        // read and its stream are one attempt within the page's allowances: the stream encodes
+        // while the page holds its charges, so both draw from the shares.
+        let reply = PageReply::remote(executor, request.preferred_body_bytes);
+        let share = reply.initial_share(executor, request.max_rows, max_bytes);
         let request = &request;
         let answered = timeout(
             deadline,
-            executor.within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
-                state_read
-                    .within_allowance(MemoryClass::RestoreMetadata, 0, |metadata| async move {
-                        metadata
-                            .within_allowance(MemoryClass::Bulk, 1, |bulk| async move {
-                                let read =
-                                    self.native_processor_state_page_with(&bulk, request).await;
-                                let mut memory = None;
-                                let result = match read {
-                                    Ok(page) => {
-                                        memory = page._memory;
-                                        Ok((
-                                            page.descriptor,
-                                            page.sections
-                                                .into_iter()
-                                                .map(|section| ProcessorPageSection {
-                                                    batch: section.batch,
-                                                })
-                                                .collect::<Vec<_>>(),
-                                        ))
-                                    }
-                                    Err(reason) => Err(reason),
-                                };
-                                let response =
-                                    stream_processor_page(&bulk, result, max_bytes).await;
-                                drop(memory);
-                                response
-                            })
-                            .await
-                            .map_err(StreamHandlerError::with_cause)?
-                    })
-                    .await
-                    .map_err(StreamHandlerError::with_cause)?
+            within_owner_page_shares(executor, share, |page_executor| async move {
+                let read = self
+                    .native_processor_state_page_with(&page_executor, request, reply)
+                    .await;
+                let mut memory = None;
+                let result = match read {
+                    Ok(page) => {
+                        memory = page.memory;
+                        Ok((
+                            page.descriptor,
+                            page.sections
+                                .into_iter()
+                                .map(|section| ProcessorPageSection {
+                                    batches: section.batches,
+                                })
+                                .collect::<Vec<_>>(),
+                        ))
+                    }
+                    Err(reason) => Err(reason),
+                };
+                stream_processor_page(&page_executor, result, max_bytes, memory).await
             }),
         )
         .await;
-        match answered {
-            Ok(Ok(response)) => response,
-            Ok(Err(refusal)) => {
-                let rejection = inspection_refusal(refusal, StateInspectionRejection::NotReady);
-                stream_processor_page(executor, Err(rejection), max_bytes).await
-            }
-            Err(_) => {
-                stream_processor_page(executor, Err(StateInspectionRejection::Deadline), max_bytes)
-                    .await
-            }
-        }
+        let refusal = match answered {
+            Ok(Ok(streamed)) => return streamed,
+            Ok(Err(refusal)) => owner_page_refusal(refusal),
+            Err(_) => StateInspectionRejection::Deadline,
+        };
+        stream_processor_page(executor, Err(refusal), max_bytes, None).await
     }
 
     /// The `branches:`, `rows:` and `state bytes:` lines `DESCRIBE` reports for each unit of a
@@ -1294,24 +1334,22 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         processor: NodeRef,
-        node: &ScheduledNode,
+        scheduled: &NodeSchedule,
     ) -> Vec<String> {
         let state = self.inner.consensus.current_runtime_state().await;
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
         let settings = self.inner.runtime.state_inspection_settings();
-        let partitioned = node.is_partitioned();
-        let mut units = node.units.keys().copied().collect::<Vec<_>>();
-        units.sort();
+        let partitioned = scheduled.placement.is_partitioned();
         let mut lines = Vec::new();
-        for unit in units {
+        for &unit in scheduled.placement.units.keys() {
             nervix_primitives::task::consume_budget().await;
             let prefix = if partitioned {
                 format!("{} ", unit.label_suffix().trim_start())
             } else {
                 String::new()
             };
-            let counts = match inspection_owner(node, unit, local) {
+            let counts = match inspection_owner(scheduled, unit, local) {
                 Ok(owner) => match incarnations.get(&owner).copied() {
                     Some(incarnation) => {
                         let request = ReadProcessorStatePage {
@@ -1319,12 +1357,13 @@ impl SessionServiceImpl {
                             processor: processor.clone(),
                             unit,
                             control_revision: state.revision,
-                            schema: node.schema_fingerprint,
+                            schema: scheduled.node.schema_fingerprint,
                             selection: StateInspectionBranchSelection::All,
                             partition_exclusions: None,
                             after: None,
                             max_rows: 0,
                             max_bytes: 0,
+                            preferred_body_bytes: 0,
                             target: ClusterNodeIdentity::new(owner, incarnation),
                         };
                         match timeout(
@@ -1367,7 +1406,10 @@ impl SessionServiceImpl {
         request: ReadProcessorStatePage,
     ) -> Result<StateInspectionCounts, StateInspectionRejection> {
         if request.target.node_id() == self.inner.consensus.local_node_id() {
-            let page = self.native_processor_state_page(request).await?;
+            let executor = self.inner.runtime.inspection_executor();
+            let page = self
+                .native_processor_state_page(executor, request, PageReply::Local)
+                .await?;
             return Ok(page.descriptor.counts);
         }
         let deadline = *self
@@ -1376,10 +1418,17 @@ impl SessionServiceImpl {
             .state_inspection_settings()
             .read_timeout
             .value();
+        let read_deadline = nervix_primitives::time::Instant::now()
+            .checked_add(deadline)
+            .assured("the inspection read deadline is a bounded setting");
         let stream = self
             .inner
             .interconnect
-            .request_stream_with_timeout(request.target.node_id(), request.clone(), deadline)
+            .request_stream_by(
+                request.target.node_id(),
+                request.clone(),
+                nervix_interconnect::ExchangeDeadline::Caller(read_deadline),
+            )
             .await
             .map_err(|error| {
                 inspection_refusal(error, StateInspectionRejection::OwnerUnavailable)
@@ -1389,6 +1438,7 @@ impl SessionServiceImpl {
             stream,
             &request,
             &[],
+            read_deadline,
         )
         .await
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::OwnerUnavailable))??;
@@ -1410,6 +1460,7 @@ impl From<&ProcessorStatePageError> for StateInspectionRejection {
             ProcessorStatePageError::Unrestored
             | ProcessorStatePageError::Admission
             | ProcessorStatePageError::Columns => Self::NotReady,
+            ProcessorStatePageError::TooLarge => Self::ReplyTooLarge,
         }
     }
 }
@@ -1445,7 +1496,7 @@ fn project_sections(
                 section: section.section,
                 fields: Vec::new(),
                 rows: section.rows,
-                batch: None,
+                batches: Vec::new(),
             });
             continue;
         }
@@ -1465,7 +1516,7 @@ fn project_sections(
             section: section.section,
             fields,
             rows: section.rows,
-            batch: Some(batch),
+            batches: vec![batch],
         });
     }
     Ok(projected)
@@ -1486,7 +1537,7 @@ struct EncodedOwnerPage {
 /// the first row whose frame no longer fits the reply.
 fn encode_page(
     page: OwnerPage,
-    branch: Option<&RowBranch>,
+    branch: Option<&RowParametrization>,
     limits: &SessionLimits,
     byte_limit: usize,
     cancellation: &nervix_execution::Cancellation,
@@ -1495,7 +1546,7 @@ fn encode_page(
         descriptor,
         runs,
         sections,
-        _memory,
+        memory: _memory,
     } = page;
     let mut schemas = Vec::with_capacity(sections.len());
     for section in &sections {
@@ -1504,19 +1555,11 @@ fn encode_page(
             branch: branch.cloned(),
         });
     }
-    let mut columns = Vec::with_capacity(sections.len());
+    let mut section_rows = Vec::with_capacity(sections.len());
     for (section, schema) in sections.iter().zip(&schemas) {
-        columns.push(match &section.batch {
-            Some(batch) => {
-                Some(ArrowRowBatch::new(schema, batch).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::NotReady)
-                })?)
-            }
-            None => None,
-        });
+        section_rows.push(SectionRows::new(schema, &section.batches)?);
     }
     let mut frames = vec![Vec::new(); sections.len()];
-    let mut next_row = vec![0_usize; sections.len()];
     let mut frame_bytes = 0_usize;
     let mut rows = 0_usize;
     let mut last_branch = None;
@@ -1526,21 +1569,21 @@ fn encode_page(
             return Err(StateInspectionRejection::NotReady);
         };
         let key = &run.branch;
-        let columns = columns[index]
-            .as_ref()
-            .ok_or(StateInspectionRejection::NotReady)?;
         for _ in 0..run.rows {
             cancellation
                 .check()
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
-            let row = next_row[index];
+            let returned = &mut section_rows[index];
+            let Some((columns, row)) = returned.next() else {
+                return Err(StateInspectionRejection::NotReady);
+            };
             let mut encoder = match (branch, key) {
-                (None, None) => StateRowsEncoder::unbranched(limits),
+                (None, None) => StateRowsEncoder::unparametrized(limits),
                 (Some(branch), Some(key)) => {
                     key.conform_to(branch.fields()).map_err(|error| {
                         inspection_refusal(error, StateInspectionRejection::NotReady)
                     })?;
-                    StateRowsEncoder::branched(limits, |writer| {
+                    StateRowsEncoder::parametrized(limits, |writer| {
                         for field in branch.fields() {
                             if field.sensitive {
                                 writer.push_redacted()?;
@@ -1579,9 +1622,7 @@ fn encode_page(
             };
             frame_bytes = total;
             frames[index].push(frame);
-            next_row[index] = row
-                .checked_add(1)
-                .assured("a section's rows are counted by an addressable batch");
+            section_rows[index].advance();
             if !run.section.is_metadata() {
                 rows = rows
                     .checked_add(1)
@@ -1616,6 +1657,72 @@ fn encode_page(
         more: descriptor.more || full,
         last_branch,
     })
+}
+
+/// One section's returned rows in Row presentation, in the batches they arrived in, read in
+/// order.
+struct SectionRows<'a> {
+    batches: Vec<SectionBatch<'a>>,
+    /// The batch holding the section's next row, and that row's index in it.
+    batch: usize,
+    row: usize,
+}
+
+/// One batch of a section's returned rows and how many rows it holds.
+struct SectionBatch<'a> {
+    columns: ArrowRowBatch<'a>,
+    rows: usize,
+}
+
+impl<'a> SectionRows<'a> {
+    fn new(
+        schema: &'a RowSchema,
+        batches: &'a [RecordBatch],
+    ) -> Result<Self, StateInspectionRejection> {
+        let mut presented = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let columns = ArrowRowBatch::new(schema, batch)
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+            presented.push(SectionBatch {
+                columns,
+                rows: batch.num_rows(),
+            });
+        }
+        Ok(Self {
+            batches: presented,
+            batch: 0,
+            row: 0,
+        })
+    }
+
+    /// The section's next row, as its batch's columns and its index there, moving on to the next
+    /// batch once one is written out; `None` once every returned row is written.
+    fn next(&mut self) -> Option<(&ArrowRowBatch<'a>, usize)> {
+        loop {
+            let current = self.batches.get(self.batch)?;
+            if self.row < current.rows {
+                break;
+            }
+            self.batch = self
+                .batch
+                .checked_add(1)
+                .assured("a section holds fewer batches than usize::MAX");
+            self.row = 0;
+        }
+        let current = self
+            .batches
+            .get(self.batch)
+            .verified("the loop above stopped at the batch holding the row");
+        Some((&current.columns, self.row))
+    }
+
+    /// Records the row [`Self::next`] returned as written.
+    fn advance(&mut self) {
+        self.row = self
+            .row
+            .checked_add(1)
+            .assured("a section's rows are counted by addressable batches");
+    }
 }
 
 #[cfg(test)]

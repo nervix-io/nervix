@@ -60,9 +60,8 @@ pub(super) fn otel_literal_expression(expression: &nervix_models::Expression) ->
 }
 
 pub(super) fn otel_resource_values<'src>()
--> impl Parser<'src, &'src [Token], Vec<ClickHouseValueMapping>, extra::Err<ParseError<'src>>> + Clone
-{
-    clickhouse_values().try_map(|values, span| {
+-> impl Parser<'src, &'src [Token], Vec<OtelValueMapping>, extra::Err<ParseError<'src>>> + Clone {
+    value_mappings().try_map(|values, span| {
         if values
             .iter()
             .all(|mapping| otel_literal_expression(&mapping.expression))
@@ -111,10 +110,10 @@ fn metric_locator<'src>()
 fn mappings<'src>()
 -> impl Parser<'src, &'src [Token], OtelMappings, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Values)
-        .ignore_then(clickhouse_values())
+        .ignore_then(value_mappings())
         .then(
             kw(Identifier::Attributes)
-                .ignore_then(clickhouse_values())
+                .ignore_then(value_mappings())
                 .or_not(),
         )
         .then(
@@ -133,7 +132,7 @@ fn mappings<'src>()
 }
 pub(super) fn logs_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelLogsPublishingMode, extra::Err<ParseError<'src>>> + Clone {
-    request_mode!(OtelLogsPublishingMode)
+    request_mode!(OtelLogsPublishingMode, OtelLogsEmitter)
 }
 pub(super) fn logs_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelLogsEmitter>, extra::Err<ParseError<'src>>>
@@ -153,7 +152,7 @@ pub(super) fn logs_body<'src>()
 pub(super) fn traces_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelTracesPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelTracesPublishingMode)
+    request_mode!(OtelTracesPublishingMode, OtelTracesEmitter)
 }
 pub(super) fn traces_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelTracesEmitter>, extra::Err<ParseError<'src>>>
@@ -173,7 +172,7 @@ pub(super) fn traces_body<'src>()
 pub(super) fn metrics_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelMetricsPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelMetricsPublishingMode)
+    request_mode!(OtelMetricsPublishingMode, OtelMetricsEmitter)
 }
 pub(super) fn metrics_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelMetricsEmitter>, extra::Err<ParseError<'src>>>
@@ -198,7 +197,7 @@ pub(super) fn metrics_body<'src>()
 fn mapping_change<'src>()
 -> impl Parser<'src, &'src [Token], OtelMappingChange, extra::Err<ParseError<'src>>> + Clone {
     let attributes = kw(Identifier::Attributes)
-        .ignore_then(clickhouse_values())
+        .ignore_then(value_mappings())
         .map(OtelMappingChange::Attributes);
     let resource = kw(Identifier::Resource)
         .ignore_then(otel_resource_values())
@@ -322,7 +321,7 @@ mod tests {
                 "CREATE OTEL {signal} EMITTER outgoing FROM events TO collector {metric} MODE ACK \
                  RETRY POLICY BACKOFF 1s MAX 30s VALUES {{ {} }} ATTRIBUTES {{'nested' = [true, \
                  false]}} RESOURCE {{'service.name' = 'nervix'}} SCOPE 'nervix' VERSION '1' FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+                 IMMEDIATE ON GENERAL ERROR LOG;",
                 values.join(", ")
             );
             let emitter = crate::emitter::parse_create_emitter(&text)

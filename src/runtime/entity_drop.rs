@@ -31,18 +31,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_interconnect::entity_drop::DropReportAnswer;
+use nervix_interconnect::entity_drop::{DropReportAnswer, DroppedRelayMessages, NodeDropReport};
 use nervix_models::{DiscardedWork, DiscardedWorkKind, NodeRef};
 
 use super::{relay_repartition::InstalledRegistrations, scheduled_node::PlacementTasks, *};
 use crate::emitter_execution_plan::EmitterInputUnits;
-
-/// What destroying a dropped ingestor's units on this node released, and whether what it kept at
-/// its broker for this node was given up.
-struct IngestorDestruction {
-    released: DiscardedWorkCounts,
-    retirement: error_stack::Result<(), RuntimeError>,
-}
 
 /// What one dropped entity's runtime on this node released as done when it was destroyed,
 /// counted by kind. A kind it held nothing of is absent.
@@ -99,7 +92,7 @@ impl DiscardedWorkCounts {
 #[derive(Debug, Clone)]
 struct DropLedgerEntry {
     revision: u64,
-    discarded: Vec<DiscardedWork>,
+    discarded: NodeDropReport,
     /// Whether a coordinator collected this entry. A collected entry stays for the coordinator's
     /// retries until the domain's next drop replaces it.
     collected: bool,
@@ -109,6 +102,31 @@ struct DropLedgerEntry {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DomainDropLedger {
     entries: Vec<DropLedgerEntry>,
+    /// The newest report that gave way to a later drop. A range at or before this point may be
+    /// missing work, so this run cannot vouch for its total.
+    forgotten_through: Option<u64>,
+}
+
+impl DomainDropLedger {
+    fn record(&mut self, revision: u64, discarded: NodeDropReport) {
+        let mut forgotten_through = self.forgotten_through;
+        self.entries.retain(|entry| {
+            if !entry.collected {
+                return true;
+            }
+            forgotten_through = Some(match forgotten_through {
+                Some(previous) => previous.max(entry.revision),
+                None => entry.revision,
+            });
+            false
+        });
+        self.forgotten_through = forgotten_through;
+        self.entries.push(DropLedgerEntry {
+            revision,
+            discarded,
+            collected: false,
+        });
+    }
 }
 
 /// The runtime revisions this run of the node applied: the first tells a report for an earlier
@@ -147,19 +165,15 @@ impl Runtime {
         &self,
         domain: &DomainName,
         revision: u64,
-        discarded: Vec<DiscardedWork>,
+        discarded: NodeDropReport,
     ) {
         let mut ledger = self.inner.drop_ledgers.entry(domain.clone()).or_default();
-        ledger.entries.retain(|entry| !entry.collected);
-        ledger.entries.push(DropLedgerEntry {
-            revision,
-            discarded,
-            collected: false,
-        });
+        ledger.record(revision, discarded);
     }
 
-    /// What this node discarded for `domain` in every revision from `revision` on: pending until
-    /// this node applied `revision`, and unknown when an earlier run of the node applied it.
+    /// What this node discarded for `domain` from `revision` through the optional end. The answer
+    /// is pending until this run reaches the first revision, and unknown when the requested
+    /// history no longer belongs to the retained ledger.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -167,7 +181,12 @@ impl Runtime {
             reason = "the drop's coordinator collects what this node discarded"
         )
     )]
-    pub(crate) fn drop_report(&self, domain: &DomainName, revision: u64) -> DropReportAnswer {
+    pub(crate) fn drop_report(
+        &self,
+        domain: &DomainName,
+        revision: u64,
+        through_revision: Option<u64>,
+    ) -> DropReportAnswer {
         let applied = *self.inner.applied_runtime_revisions.borrow();
         let (Some(first), Some(latest)) = (applied.first, applied.latest) else {
             return DropReportAnswer::Pending;
@@ -178,14 +197,29 @@ impl Runtime {
         if revision < first {
             return DropReportAnswer::Unknown;
         }
-        let mut discarded = Vec::new();
+        let mut discarded = NodeDropReport::default();
         if let Some(mut ledger) = self.inner.drop_ledgers.get_mut(domain) {
+            if let Some(forgotten) = ledger.forgotten_through
+                && forgotten >= revision
+            {
+                return DropReportAnswer::Unknown;
+            }
             for entry in &mut ledger.entries {
                 if entry.revision < revision {
                     continue;
                 }
+                if let Some(through) = through_revision
+                    && entry.revision > through
+                {
+                    continue;
+                }
                 entry.collected = true;
-                discarded.extend(entry.discarded.iter().cloned());
+                discarded
+                    .counts
+                    .extend(entry.discarded.counts.iter().cloned());
+                discarded
+                    .relay_messages
+                    .extend(entry.discarded.relay_messages.iter().cloned());
             }
         }
         DropReportAnswer::Reported(discarded)
@@ -231,6 +265,14 @@ impl Runtime {
             return Ok(());
         }
         dropped.sort_by_key(|entity| entity.kind == ModelKind::Relay);
+        for entity in &dropped {
+            if entity.kind == ModelKind::Relay {
+                let key = DomainNodeRef::new(domain.clone(), entity.clone());
+                if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
+                    fanout.held_messages().capture_departures();
+                }
+            }
+        }
         info!(
             domain = domain.as_str(),
             entities = dropped.len(),
@@ -238,7 +280,7 @@ impl Runtime {
         );
         let unchanged = BTreeSet::new();
         let registrations = InstalledRegistrations::new(Some(installed.as_ref()), &unchanged);
-        let mut discarded = Vec::new();
+        let mut discarded = NodeDropReport::default();
         for entity in &dropped {
             nervix_primitives::task::consume_budget().await;
             let released = match entity.kind {
@@ -246,32 +288,29 @@ impl Runtime {
                     self.destroy_dropped_emitter(domain, &installed, entity, &registrations)
                         .await
                 }
-                ModelKind::Ingestor => {
-                    let destroyed = self.destroy_dropped_ingestor(domain, desired, entity).await;
-                    if let Err(error) = destroyed.retirement {
-                        // A retirement that failed is retried with the revision, which destroys
-                        // nothing twice: what this attempt discarded is recorded now.
-                        discarded.extend(destroyed.released.into_discarded(entity));
-                        if let Some(revision) = revision {
-                            self.record_drop(domain, revision, discarded);
-                        }
-                        return Err(error);
-                    }
-                    destroyed.released
-                }
+                ModelKind::Ingestor => self.destroy_dropped_ingestor(domain, desired, entity).await,
                 ModelKind::Reingestor => {
                     self.destroy_dropped_reingestor(domain, &installed, entity, &registrations)
                         .await
                 }
                 ModelKind::Generator => self.destroy_dropped_generator(domain, entity).await,
-                ModelKind::Relay => self.destroy_dropped_relay(domain, entity).await,
+                ModelKind::Relay => {
+                    let spans = self.destroy_dropped_relay(domain, entity).await;
+                    if !spans.is_empty() {
+                        discarded.relay_messages.push(DroppedRelayMessages {
+                            relay: entity.identifier.clone(),
+                            spans,
+                        });
+                    }
+                    DiscardedWorkCounts::default()
+                }
                 ModelKind::Lookup => self.destroy_dropped_lookup(domain, entity),
                 _ => {
                     self.destroy_dropped_processor(domain, &installed, entity, &registrations)
                         .await
                 }
             };
-            discarded.extend(released.into_discarded(entity));
+            discarded.counts.extend(released.into_discarded(entity));
             self.stop_message_error_routes_of_node(domain, entity).await;
             self.forget_dropped_entity(domain, entity);
         }
@@ -414,7 +453,7 @@ impl Runtime {
             tasks
         };
         for task in tasks {
-            match task.discard(self.task_stop_grace()).await {
+            match task.discard(self.graceful_task_stop()).await {
                 Some(unit_released) => released.merge(unit_released),
                 None => warn!(
                     domain = domain.as_str(),
@@ -457,27 +496,19 @@ impl Runtime {
             }
             (
                 tasks,
-                execution.branched_entrypoints.remove(&entity.identifier),
+                execution
+                    .parametrized_entrypoints
+                    .remove(&entity.identifier),
             )
         };
         let tasks = tasks.unwrap_or_default();
         let released = self
-            .discard_reingestor_tasks(domain, entity, tasks.len())
+            .discard_reingestor_tasks(domain, entity, tasks, self.graceful_task_stop())
             .await;
-        for mut task in tasks {
-            nervix_primitives::task::consume_budget().await;
-            if nervix_primitives::time::timeout(self.task_stop_grace(), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                task.join_after_shutdown("dropped reingestor").await;
-            }
-        }
         // The reingestor's routes publish what they already built, as an entry point's routes do
-        // when it ends.
+        // when it ends, with no limit of their own.
         for route in routes.into_iter().flatten() {
-            route.shutdown(self.task_stop_grace()).await;
+            route.stop(RouteStop::Finish).await;
         }
         released
     }
@@ -508,6 +539,7 @@ impl Runtime {
         // A generator's records come from no source, so ending it leaves no share to release.
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
+            let task = task.into_task();
             task.abort();
             task.join_after_shutdown("dropped generator").await;
         }
@@ -519,7 +551,7 @@ impl Runtime {
         domain: &DomainName,
         desired: &ExecutionRevision,
         entity: &NodeRef,
-    ) -> IngestorDestruction {
+    ) -> DiscardedWorkCounts {
         let mut released = DiscardedWorkCounts::default();
         let ingestor = IngestorName::from(&entity.identifier);
         let dispatcher = self.inner.remote_dispatcher.load_full();
@@ -547,7 +579,12 @@ impl Runtime {
                     control.counters().buffered_records.arch_into(),
                 );
             }
-            if let Err(error) = self.stop_ingestor_unit(domain, &ingestor, unit).await {
+            // What the unit already admitted travels on: its routes finish with no limit of their
+            // own.
+            if let Err(error) = self
+                .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+                .await
+            {
                 warn!(
                     domain = domain.as_str(),
                     ingestor = ingestor.as_str(),
@@ -557,43 +594,32 @@ impl Runtime {
                 );
             }
         }
-        let settled = Box::pin(self.settle_mqtt_session_retirements_for_rebuild(
-            domain,
-            Some(desired),
-            local_node_id,
-        ))
-        .await;
-        let retirement = match (settled, retirement) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Some(retirement)) => Box::pin(self.retire_ingestor_input(retirement)).await,
-            (Ok(()), None) => Ok(()),
-        };
-        IngestorDestruction {
-            released,
-            retirement,
+        if let Some(retirement) = retirement {
+            Box::pin(self.retire_ingestor_input(retirement)).await;
         }
+        released
     }
 
     async fn destroy_dropped_relay(
         &self,
         domain: &DomainName,
         entity: &NodeRef,
-    ) -> DiscardedWorkCounts {
-        let mut released = DiscardedWorkCounts::default();
+    ) -> Vec<RelayMessageSpan> {
         let relay = RelayName::from(&entity.identifier);
         let fanout = DomainNodeRef::new(domain.clone(), entity.clone());
-        if let Some((_, fanout)) = self.inner.relay_boundary_fanouts.remove(&fanout) {
-            released.add(
-                DiscardedWorkKind::RelayMessages,
-                fanout.outstanding_work_len().arch_into(),
-            );
+        let discarded = if let Some((_, fanout)) = self.inner.relay_boundary_fanouts.remove(&fanout)
+        {
+            let spans = fanout.held_messages().discard();
             // The relay no longer exists, so its session subscriptions end here, as they end
             // when a rebuild finds a relay no longer declared.
             fanout.subscriptions().withdraw();
-        }
+            spans
+        } else {
+            Vec::new()
+        };
         let (owner_tasks, state_tasks, placements, services) = {
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                return released;
+                return discarded;
             };
             let owner_tasks = execution.take_relay_owner_tasks(&relay);
             let state_tasks = execution.take_relay_state_tasks(&relay);
@@ -613,9 +639,13 @@ impl Runtime {
             execution.routing.relay_transitions.remove(&relay);
             (owner_tasks, state_tasks, placements, services)
         };
+        // A drop is a hard operation: everything the relay held is already discarded and counted
+        // above, its services count a late batch as done, and its consumers left its fan-outs
+        // with their own drop, so its owner and state tasks hold nothing the drop waits for. They
+        // end at once, wherever they are, as an enforced stop ends them.
         for task in owner_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(self.branch_task_stop_timeout()).await {
+            if let Err(error) = task.stop(TaskStopWait::Now).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
@@ -626,7 +656,7 @@ impl Runtime {
         }
         for task in state_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(self.task_stop_grace()).await {
+            if let Err(error) = task.stop(TaskStopWait::Now).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
@@ -641,7 +671,7 @@ impl Runtime {
         if let Some(services) = services {
             services.retire_channels();
         }
-        released
+        discarded
     }
 
     fn destroy_dropped_lookup(&self, domain: &DomainName, entity: &NodeRef) -> DiscardedWorkCounts {
@@ -711,6 +741,13 @@ mod tests {
         ModelName::parse(name).assured("the test entity name is valid")
     }
 
+    fn report_with(work: DiscardedWork) -> NodeDropReport {
+        NodeDropReport {
+            counts: vec![work],
+            ..NodeDropReport::default()
+        }
+    }
+
     #[test]
     fn counts_merge_by_kind_and_skip_kinds_that_held_nothing() {
         let mut counts = DiscardedWorkCounts::default();
@@ -751,44 +788,80 @@ mod tests {
             kind: DiscardedWorkKind::UndeliveredRecords,
             items: 2,
         };
-        assert_eq!(runtime.drop_report(&domain, 3), DropReportAnswer::Pending);
+        assert_eq!(
+            runtime.drop_report(&domain, 3, None),
+            DropReportAnswer::Pending
+        );
 
         runtime.record_applied_runtime_revision(3);
         assert_eq!(
-            runtime.drop_report(&domain, 3),
-            DropReportAnswer::Reported(Vec::new()),
+            runtime.drop_report(&domain, 3, None),
+            DropReportAnswer::Reported(NodeDropReport::default()),
             "a node that ran none of the dropped entities discarded nothing"
         );
         assert_eq!(
-            runtime.drop_report(&domain, 2),
+            runtime.drop_report(&domain, 2, None),
             DropReportAnswer::Unknown,
             "an earlier run of the node applied that revision"
         );
-        assert_eq!(runtime.drop_report(&domain, 4), DropReportAnswer::Pending);
+        assert_eq!(
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Pending
+        );
 
-        runtime.record_drop(&domain, 4, vec![held.clone()]);
+        runtime.record_drop(&domain, 4, report_with(held.clone()));
         runtime.record_applied_runtime_revision(4);
         assert_eq!(
-            runtime.drop_report(&domain, 4),
-            DropReportAnswer::Reported(vec![held.clone()])
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Reported(report_with(held.clone()))
         );
         assert_eq!(
-            runtime.drop_report(&domain, 4),
-            DropReportAnswer::Reported(vec![held]),
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Reported(report_with(held)),
             "a coordinator's retry reads the same report"
         );
 
         // The domain's next drop replaces the collected report.
-        runtime.record_drop(&domain, 5, Vec::new());
+        runtime.record_drop(&domain, 5, NodeDropReport::default());
         runtime.record_applied_runtime_revision(5);
         assert_eq!(
-            runtime.drop_report(&domain, 4),
-            DropReportAnswer::Reported(Vec::new())
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Unknown,
+            "a collected and superseded report cannot confirm that nothing was dropped"
         );
         runtime.forget_drop_ledger(&domain);
         assert_eq!(
-            runtime.drop_report(&domain, 5),
-            DropReportAnswer::Reported(Vec::new())
+            runtime.drop_report(&domain, 5, None),
+            DropReportAnswer::Reported(NodeDropReport::default())
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_drop_report_excludes_work_discarded_by_a_subsequent_drop() {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("dropping").assured("the test domain name is valid");
+        let first = DiscardedWork {
+            entity_kind: ModelKind::Emitter,
+            entity: named("published"),
+            kind: DiscardedWorkKind::UndeliveredRecords,
+            items: 2,
+        };
+        let later = DiscardedWork {
+            items: 5,
+            ..first.clone()
+        };
+        runtime.record_applied_runtime_revision(3);
+        // This node installed the first drop at 5, one revision after the transaction published it.
+        runtime.record_drop(&domain, 5, report_with(first.clone()));
+        runtime.record_drop(&domain, 8, report_with(later.clone()));
+        runtime.record_applied_runtime_revision(8);
+        assert_eq!(
+            runtime.drop_report(&domain, 4, Some(6)),
+            DropReportAnswer::Reported(report_with(first)),
+        );
+        assert_eq!(
+            runtime.drop_report(&domain, 8, Some(9)),
+            DropReportAnswer::Reported(report_with(later)),
         );
     }
 

@@ -20,7 +20,7 @@ Feature: NATS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_nats_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_addr}}'
@@ -31,10 +31,9 @@ Feature: NATS ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_nats_notifications
+        PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -83,7 +82,7 @@ Feature: NATS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_nats_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_addr}}'
@@ -93,10 +92,9 @@ Feature: NATS ingestion
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_nats_notifications
+        PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -147,7 +145,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_controlled_addr}}'
@@ -157,9 +155,8 @@ Feature: NATS ingestion
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -181,10 +178,9 @@ Feature: NATS ingestion
       """
       transient error: expected INFO, got nothing
       """
-    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
-      """
-      reconnect backoff: 8s
-      """
+    # The wait only grows while the endpoint stays down, so an observer that misses one of its values
+    # still sees that it passed eight seconds.
+    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node reports a reconnect backoff of at least "8s"
     When the controlled NATS endpoint forwards everything
     Then within "30s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
       """
@@ -236,7 +232,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -247,9 +243,8 @@ Feature: NATS ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -311,7 +306,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -321,17 +316,15 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -362,7 +355,8 @@ Feature: NATS ingestion
       | 3            | 1             |
 
   # Nervix creates no stream: an ingestor whose stream an operator has not provisioned reports the
-  # stream by name and keeps reporting it while it retries.
+  # stream by name as misconfigured, and keeps reporting it while it retries at its retry policy's
+  # MAX.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose stream does not exist reports the stream by name
     Given NATS is running
@@ -376,7 +370,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -386,15 +380,18 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS stream 'absent_{{test_id}}' does not exist
+      misconfigured: NATS stream 'absent_{{test_id}}' does not exist
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 1s
       """
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
@@ -404,7 +401,7 @@ Feature: NATS ingestion
       | 3            |
 
   # Nervix creates no consumer either: an ingestor whose consumer an operator has not provisioned on
-  # an existing stream reports the consumer and its stream by name.
+  # an existing stream reports the consumer by name as misconfigured.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose consumer does not exist reports the consumer by name
     Given NATS is running
@@ -419,7 +416,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -429,15 +426,14 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS consumer 'missing_{{test_id}}' of stream 'unconsumed_{{test_id}}' does not exist
+      misconfigured: NATS consumer 'missing_{{test_id}}' does not exist
       """
     And NATS JetStream stream "unconsumed_{{test_id}}" holds no consumer "missing_{{test_id}}"
 
@@ -468,7 +464,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE WIRE JSON CODEC notification_codec_v2 FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -478,9 +474,8 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -522,6 +517,54 @@ Feature: NATS ingestion
       | 1            |
       | 3            |
 
+  @nats_stream_ingestion @nats_stream_release_deadline
+  Scenario Outline: A stalled NATS STREAM pull release reports the client deadline and lets STOP finish
+    Given NATS is running
+    And a stallable endpoint "nats_release_peer" stands in front of "nats_addr"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "release_{{test_id}}" exists for subject "release_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "release_{{test_id}}"
+    And client "observer" is connected to the leader node
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG {
+        'addr' = '{{nats_release_peer}}', 'timeout_ms' = 500
+      };
+      CREATE NATS STREAM INGESTOR nats_orders
+        FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "release_{{test_id}}" has a waiting pull request
+    When the stallable endpoint "nats_release_peer" is paused
+    And these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "10s" client "observer" receives a runtime error containing "releasing the NATS JetStream pull did not finish within timeout_ms 500ms"
+    And within "10s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}'
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # An in-place alteration writes only the parts it names: the ingestor moves to another stream and
   # another delivery mode and keeps its consumer and quiesce mode. Its next deliveries come from the
   # consumer of the stream it now names, and the consumer it left keeps its position, with what is
@@ -544,7 +587,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -554,9 +597,8 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -633,7 +675,7 @@ Feature: NATS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
       };
@@ -643,17 +685,15 @@ Feature: NATS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       DESCRIBE INGESTOR nats_orders;

@@ -20,7 +20,7 @@ Feature: Pulsar ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_pulsar_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -30,10 +30,9 @@ Feature: Pulsar ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_pulsar_notifications
+        PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -76,7 +75,7 @@ Feature: Pulsar ingestion
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_main
       CONFIG {
         'addr' = '{{pulsar_addr}}'
@@ -86,9 +85,8 @@ Feature: Pulsar ingestion
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -141,7 +139,7 @@ Feature: Pulsar ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_pulsar_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -151,10 +149,9 @@ Feature: Pulsar ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_pulsar_notifications
+        PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -182,6 +179,59 @@ Feature: Pulsar ingestion
       | 1            | 0             |
       | 3            | 1             |
 
+  @pulsar_offline_start @deloxide_stress
+  Scenario Outline: A Pulsar ingestor can be added to a running graph while its broker is unreachable
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG {'addr' = '{{pulsar_stallable_addr}}'};
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And the stallable endpoint "pulsar" is paused
+    And these Plexus commands are executed on the active session
+      """
+      CREATE PULSAR TOPIC INGESTOR waiting
+        FROM pulsar_ingress TOPIC 'while_unreachable_{{test_id}}'
+        SUBSCRIPTION 'while_unreachable_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    Then within "45s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: timeout connecting to the Pulsar server
+      """
+    When Pulsar message is published to topic "while_unreachable_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    And the stallable endpoint "pulsar" is resumed
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # The ingestor reads through a scenario-owned stallable endpoint in front of the shared broker,
   # so pausing that endpoint keeps an acknowledgement from reaching the broker while every other
   # scenario's traffic flows. The emitter's stall holds the batch's acknowledgement tree until the
@@ -204,7 +254,7 @@ Feature: Pulsar ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
       };
@@ -218,9 +268,8 @@ Feature: Pulsar ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'confirmed_acks_out_{{test_id}}'
@@ -228,7 +277,6 @@ Feature: Pulsar ingestion
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -293,7 +341,7 @@ Feature: Pulsar ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
       };
@@ -307,9 +355,8 @@ Feature: Pulsar ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'unsent_redeliveries_out_{{test_id}}'
@@ -317,7 +364,6 @@ Feature: Pulsar ingestion
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

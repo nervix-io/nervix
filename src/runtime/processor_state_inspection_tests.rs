@@ -28,8 +28,9 @@ use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
+    runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY,
     runtime_ack::AckSet,
-    runtime_schema::{RuntimeValue, test_runtime_row},
+    runtime_schema::{RuntimeRecordMetadata, RuntimeValue, test_runtime_row},
 };
 
 /// One batch of `rows` rows whose sequences, and order keys, continue at `first`, each with a note
@@ -238,14 +239,29 @@ fn held_reorderer_branch(key: Option<BranchKey>, sequences: &[u64], held: u64) -
     }
 }
 
+fn gathered_fixture(pending: usize, left: usize, right: usize, runs: usize) -> AdmittedRows {
+    AdmittedRows {
+        rows: HeldSectionRows {
+            pending,
+            left,
+            right,
+        },
+        runs,
+        ..AdmittedRows::default()
+    }
+}
+
 #[test]
 fn reorderer_sections_keep_row_order_in_branch_runs_with_typed_keys_and_deadlines() {
     let east = string_branch_key("region", "east");
     let west = string_branch_key("region", "west");
-    let gathered = reorderer_sections(vec![
-        held_reorderer_branch(east.clone(), &[3, 1], 4),
-        held_reorderer_branch(west.clone(), &[2], 2),
-    ])
+    let gathered = reorderer_sections(
+        vec![
+            held_reorderer_branch(east.clone(), &[3, 1], 4),
+            held_reorderer_branch(west.clone(), &[2], 2),
+        ],
+        &gathered_fixture(3, 0, 0, 2),
+    )
     .assured("the copies hold their order keys in the key program's type");
     let runs = gathered
         .runs
@@ -330,15 +346,18 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             timeout_at: Timestamp::from_unix_nanos(at + 100),
         });
     }
-    let gathered = correlator_sections(vec![CopiedBranch {
-        key: tenant.clone(),
-        held: HeldBranchRows {
-            rows: 5,
-            bytes: 0,
-            copied_bytes: 0,
-            kind: HeldRowsKind::Correlator { left: 3, rows },
-        },
-    }])
+    let gathered = correlator_sections(
+        vec![CopiedBranch {
+            key: tenant.clone(),
+            held: HeldBranchRows {
+                rows: 5,
+                bytes: 0,
+                copied_bytes: 0,
+                kind: HeldRowsKind::Correlator { left: 3, rows },
+            },
+        }],
+        &gathered_fixture(0, 2, 1, 2),
+    )
     .assured("correlator copies gather by side");
     let runs = gathered
         .runs
@@ -399,7 +418,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
 
 /// A reorderer unit task that answers an inspection's branch selection as the production one does,
 /// through the production answer from its own registry, which holds `branch` live as its
-/// unbranched state, while its restore is pending or once it has installed that branch.
+/// unparametrized state, while its restore is pending or once it has installed that branch.
 fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> ScheduledNodeTask {
     let mut instances = ProcessorBranches::new();
     instances.insert_restored(
@@ -408,21 +427,25 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         7,
         ProcessorBranchSlot::Live(branch),
     );
-    let (commands, mut requests) = mpsc::channel(1);
+    let (commands, held_commands) = mpsc::channel(1);
+    let (reads, mut requests) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
     let task = nervix_primitives::task::spawn(async move {
-        while let Some(command) = requests.recv().await {
+        // The unit holds its commands as a production unit does; an inspection sends it none.
+        let _held_commands = held_commands;
+        while let Some(read) = requests.recv().await {
             nervix_primitives::task::consume_budget().await;
-            let ProcessorNodeCommand::SelectStateBranches {
+            let ProcessorUnitRead::SelectStateBranches {
                 selection,
                 response,
-            } = command
-            else {
-                panic!("an inspection asks its unit only for the branches it reads");
-            };
+            } = read;
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
-    ScheduledNodeTask { commands, task }
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
 }
 
 /// A unit whose restore is pending refuses its owner page as unrestored without asking any branch
@@ -446,6 +469,7 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
     let bounds = || ProcessorStatePageBounds {
         rows: 10,
         bytes: u64::MAX,
+        reply: PageReply::Local,
     };
 
     let (branch, mut branch_commands) = branch_channels();
@@ -490,10 +514,10 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
         .node_tasks
         .remove(&unit)
         .assured("the restoring unit is installed");
-    drop(restoring.commands);
+    drop(restoring.reads);
     timeout(ANSWERS_WITHIN, restoring.task)
         .await
-        .assured("the unit ends once nothing can send it a command")
+        .assured("the unit ends once nothing can read it")
         .assured("the unit task ends without a panic");
     let asked = timeout(ANSWERS_WITHIN, branch_commands.recv())
         .await
@@ -559,6 +583,406 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
     );
 }
 
+/// The bytes of every note a wide fixture row carries.
+const ROW_NOTE: usize = 1024 * 1024;
+
+/// The byte bound a session transfer gives every page, as a page read at the default limit has.
+const TRANSFER_BOUND: u64 = 64 * 1024 * 1024;
+
+/// One batch of `rows` rows whose sequences, and order keys, continue at `first`, each with a note
+/// of `width` bytes after its sequence.
+fn wide_batch(
+    first: u64,
+    rows: u64,
+    width: usize,
+) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+    let schema = test_schema(&[
+        ("sequence", ParseAsType::U64),
+        ("note", ParseAsType::String),
+    ]);
+    let mut messages = Vec::new();
+    let mut order = Vec::new();
+    for sequence in first..first + rows {
+        messages.push(RelayMessage {
+            key: None,
+            record: test_runtime_row([
+                ("sequence".to_string(), RuntimeValue::U64(sequence)),
+                (
+                    "note".to_string(),
+                    RuntimeValue::String(format!("{sequence:08}{}", "n".repeat(width))),
+                ),
+            ]),
+            acks: AckSet::empty(),
+        });
+        order.push(ReordererRowOrder {
+            key: vec![ReorderKeyPart::UInt64(sequence)],
+            arrival_sequence: sequence,
+        });
+    }
+    let batch = RelayRecordBatch::from_messages(schema, messages)
+        .assured("every fixture row matches the fixture schema");
+    (batch, Arc::new(order))
+}
+
+/// A buffer holding `rows` rows of `width`-byte notes, one batch each, whose sequences run on from
+/// zero.
+fn wide_buffer(rows: u64, width: usize) -> ReordererOutputBuffer {
+    let mut buffer = ReordererOutputBuffer::default();
+    for sequence in 0..rows {
+        let (batch, order) = wide_batch(sequence, 1, width);
+        buffer.push(batch, order, Timestamp::from_unix_nanos(1_000));
+    }
+    buffer
+}
+
+/// Answers every read its branch is asked with the production bounded copy of `buffer`, as a
+/// reorderer branch task copies what it holds, until the branch's commands close.
+fn answer_reads(
+    buffer: ReordererOutputBuffer,
+    mut commands: mpsc::Receiver<ProcessorBranchCommand>,
+) -> nervix_primitives::task::JoinHandle<()> {
+    nervix_primitives::task::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            nervix_primitives::task::consume_budget().await;
+            let ProcessorBranchCommand::Inspect { read, response } = command else {
+                panic!("an inspection asks its branch only for the rows it holds");
+            };
+            let (copied, budget) = copy(&buffer, read);
+            answer_branch_state(
+                response,
+                7,
+                HandledEvents::default(),
+                Ok(HeldBranchRows {
+                    rows: buffer.held_rows(),
+                    bytes: buffer.estimated_bytes(),
+                    copied_bytes: budget.copied_bytes,
+                    kind: HeldRowsKind::Reorderer {
+                        key_fields: vec![StdArc::new(Field::new(
+                            "order_key",
+                            DataType::UInt64,
+                            false,
+                        ))],
+                        rows: copied,
+                    },
+                }),
+            );
+        }
+    })
+}
+
+/// A running reorderer unit of `runtime` whose one unparametrized branch holds what `buffer` holds.
+struct HoldingReorderer {
+    domain: DomainName,
+    processor: NodeRef,
+    answering: nervix_primitives::task::JoinHandle<()>,
+}
+
+impl HoldingReorderer {
+    fn install(runtime: &Runtime, name: &str, buffer: ReordererOutputBuffer) -> Self {
+        let domain = domain(name);
+        install_test_domain_execution(
+            runtime,
+            &domain,
+            Vec::new(),
+            DomainRoutingSnapshot::default(),
+        );
+        let processor = NodeRef::new(
+            ModelKind::Reorderer,
+            named::<ModelName>("held_notifications"),
+        );
+        let (branch, branch_commands) = branch_channels();
+        runtime
+            .inner
+            .executions
+            .get_mut(&domain)
+            .assured("the test installed the domain's execution")
+            .node_tasks
+            .insert(
+                NodeUnitRef::new(processor.clone(), Unit::SINGLE),
+                selecting_unit(branch, false),
+            );
+        Self {
+            domain,
+            processor,
+            answering: answer_reads(buffer, branch_commands),
+        }
+    }
+
+    /// One page of the unit's held rows at the default row bound and a session's transfer bound,
+    /// for the reader `reply` names.
+    async fn page(
+        &self,
+        runtime: &Runtime,
+        after: Option<(Option<BranchKeyFingerprint>, u64)>,
+        reply: PageReply,
+    ) -> error_stack::Result<ProcessorStatePage, ProcessorStatePageError> {
+        timeout(
+            ANSWERS_WITHIN,
+            runtime.local_processor_state_page(
+                runtime.inspection_executor(),
+                crate::runtime::ProcessorStatePageRead {
+                    domain: &self.domain,
+                    processor: &self.processor,
+                    unit: Unit::SINGLE,
+                    selection: StateInspectionBranchSelection::All.into(),
+                    after,
+                    bounds: ProcessorStatePageBounds {
+                        rows: 1024,
+                        bytes: TRANSFER_BOUND,
+                        reply,
+                    },
+                },
+            ),
+        )
+        .await
+        .assured("an owner page of held rows answers within the inspection deadline")
+    }
+
+    /// Ends the unit, and with it the branch it answered for.
+    async fn end(self, runtime: &Runtime) {
+        let unit = runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the test installed the domain's execution")
+            .node_tasks
+            .remove(&NodeUnitRef::new(self.processor.clone(), Unit::SINGLE))
+            .assured("the test installed the unit");
+        drop(unit.reads);
+        timeout(ANSWERS_WITHIN, unit.task)
+            .await
+            .assured("the unit ends once nothing can read it")
+            .assured("the unit task ends without a panic");
+        timeout(ANSWERS_WITHIN, self.answering)
+            .await
+            .assured("the branch ends once its unit has ended")
+            .assured("the branch answered every read without a panic");
+    }
+}
+
+/// The sequences of the held rows a reorderer page returned, in page order.
+fn returned_sequences(page: &ProcessorStatePage) -> Vec<u64> {
+    let [section] = page.sections.as_slice() else {
+        panic!("a reorderer page carries its one held-row section");
+    };
+    match section.payload.first() {
+        Some(sequence) => sequence.as_primitive::<UInt64Type>().values().to_vec(),
+        None => Vec::new(),
+    }
+}
+
+#[test]
+fn gathering_nested_columns_charges_selected_values_and_their_offsets() {
+    use arrow_array::builder::{FixedSizeListBuilder, ListBuilder, StringBuilder};
+
+    let mut nested = FixedSizeListBuilder::new(ListBuilder::new(StringBuilder::new()), 2);
+    for text in [
+        "east".repeat(300),
+        "other".repeat(20_000),
+        "west".repeat(300),
+    ] {
+        nested.values().values().append_value(&text);
+        nested.values().append(true);
+        nested.values().append(true);
+        nested.append(true);
+    }
+    let column: ArrayRef = StdArc::new(nested.finish());
+    let schema = StdArc::new(arrow_schema::Schema::new(vec![Field::new(
+        "tags",
+        column.data_type().clone(),
+        false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![column])
+        .assured("the nested column matches its schema");
+    let batch = Arc::new(
+        RuntimeRecordBatch::from_record_batch(schema, batch)
+            .assured("the fixture holds the Arrow batch"),
+    );
+    let first = RuntimeRow::new(batch.clone(), 0, RuntimeRecordMetadata::test())
+        .assured("fixture has an east row");
+    let last =
+        RuntimeRow::new(batch, 2, RuntimeRecordMetadata::test()).assured("fixture has a west row");
+    let admitted = memory::payload_row(&first, true).assured("first row charge")
+        + memory::payload_row(&last, false).assured("second row charge");
+    let columns =
+        payload_columns([&first, &last].into_iter()).assured("gathering copies two nested rows");
+    let section = ProcessorStateSectionColumns {
+        section: ProcessorStateSection::Pending,
+        rows: 2,
+        payload: columns,
+        appended: Vec::new(),
+        key_fields: Vec::new(),
+    };
+    assert_eq!(section.payload[0].len(), 2);
+    memory::assert_buffers(&[section], admitted);
+    assert!(
+        admitted < 100_000,
+        "the unselected string never joins the output charge"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_reorderer_page_charges_its_payload_order_keys_and_timing_columns() {
+    let runtime = Runtime::default();
+    let reorderer = HoldingReorderer::install(&runtime, "charged", wide_buffer(3, 101));
+    let page = reorderer
+        .page(&runtime, None, PageReply::Local)
+        .await
+        .assured("the owner presents the complete page");
+    assert_eq!(returned_sequences(&page), [0, 1, 2]);
+    let section = &page.sections[0];
+    let buffers: usize = section
+        .payload
+        .iter()
+        .chain(&section.appended)
+        .map(|column| column.get_buffer_memory_size())
+        .sum();
+    let runs = page.runs.capacity() * std::mem::size_of::<ProcessorStateRun>();
+    let memory = page.memory.as_ref().assured("the page carries its charge");
+    assert!(
+        memory._reservation.bytes()
+            >= u64::try_from(buffers + runs).assured("the page allocations fit u64")
+    );
+    drop(page);
+    reorderer.end(&runtime).await;
+}
+
+/// A reorderer page whose copied rows the bulk class cannot hold whole ends before the row it can
+/// no longer hold, with complete counts and a continuation, and the pages that follow return every
+/// other held row once, in order. The read is never refused while a row can be returned.
+#[nervix_primitives::test]
+async fn a_reorderer_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest_follow() {
+    let runtime = Runtime::default();
+    let capacity = runtime.inner.executor.snapshot().bulk_memory.capacity_bytes;
+    let note = u64::try_from(ROW_NOTE).assured("a fixture note fits u64");
+    // Rows of 1 MiB notes, eight more of them than the whole bulk class holds.
+    let held = capacity / note + 8;
+    let reorderer = HoldingReorderer::install(&runtime, "paged", wide_buffer(held, ROW_NOTE));
+    let mut after = None;
+    let mut sequences = Vec::new();
+    let mut pages = 0_usize;
+    loop {
+        let page = reorderer
+            .page(&runtime, after, PageReply::Local)
+            .await
+            .assured("a page the bulk class cannot hold whole ends early instead of being refused");
+        assert_eq!(
+            page.counts.rows, held,
+            "every page reports the complete counts"
+        );
+        let returned = returned_sequences(&page);
+        assert!(!returned.is_empty(), "every page returns at least one row");
+        sequences.extend(returned);
+        pages += 1;
+        if !page.more {
+            break;
+        }
+        after = Some((page.last_branch, page.offset));
+    }
+    assert!(pages > 1, "the bulk class holds no page of every row");
+    assert_eq!(
+        sequences,
+        (0..held).collect::<Vec<_>>(),
+        "the pages return every held row once, in order"
+    );
+    reorderer.end(&runtime).await;
+}
+
+/// A reorderer page another node reads sets aside, as it admits its rows, the bound on its
+/// descriptor, its one section body's framing and every returned row's body, beside the charge of
+/// the rows' columns, which it keeps until its rows are carried. It therefore ends before the page
+/// its owner presents under the same bulk class.
+#[nervix_primitives::test]
+async fn a_reorderer_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
+    let runtime = Runtime::default();
+    let capacity = runtime.inner.executor.snapshot().bulk_memory.capacity_bytes;
+    let note = u64::try_from(ROW_NOTE).assured("a fixture note fits u64");
+    // Rows of 1 MiB notes filling five eighths of the bulk class: its owner presents them in one
+    // page, while their bodies as well do not fit.
+    let held = capacity / note * 5 / 8;
+    let reorderer = HoldingReorderer::install(&runtime, "remote", wide_buffer(held, ROW_NOTE));
+    let local = reorderer
+        .page(&runtime, None, PageReply::Local)
+        .await
+        .assured("the owner presents a first page");
+    let local_rows = returned_sequences(&local).len();
+    assert_eq!(
+        u64::try_from(local_rows).assured("a bounded row count fits u64"),
+        held,
+        "the owner presents every held row in one page"
+    );
+    let local_memory = local
+        .memory
+        .as_ref()
+        .assured("a page keeps the charge of the columns it gathered");
+    assert!(
+        local_memory.reply.is_none(),
+        "a page its owner presents sets nothing aside for a reply"
+    );
+    drop(local);
+    let reply = PageReply::remote(&runtime.inner.executor, u32::MAX);
+    let PageReply::Remote {
+        descriptor,
+        framing,
+        ..
+    } = reply
+    else {
+        panic!("a reply to another node sets memory aside");
+    };
+    let mut remote = reorderer
+        .page(&runtime, None, reply)
+        .await
+        .assured("the owner answers another node with a first page");
+    let remote_rows = returned_sequences(&remote).len();
+    assert!(remote_rows > 0, "the first page returns at least one row");
+    assert!(
+        remote_rows < local_rows,
+        "a page another node reads ends sooner ({remote_rows} rows) than one its owner presents \
+         ({local_rows} rows)"
+    );
+    // Every returned row's body: its payload, and its route, order key and two deadlines.
+    let appended = u64::try_from(
+        std::mem::size_of::<u32>() + std::mem::size_of::<u64>() + 2 * std::mem::size_of::<i64>(),
+    )
+    .assured("fixed widths fit u64");
+    let [section] = remote.sections.as_slice() else {
+        panic!("a reorderer page carries its one held-row section");
+    };
+    let rows = arrow_array::RecordBatch::try_new(
+        StdArc::new(arrow_schema::Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("note", DataType::Utf8, false),
+        ])),
+        section.payload.clone(),
+    )
+    .assured("the payload columns are the fixture's");
+    let mut bodies = framing;
+    for row in 0..rows.num_rows() {
+        let payload = crate::runtime_schema::batch_payload_bytes(&rows.slice(row, 1));
+        bodies = bodies + payload + appended;
+    }
+    let memory = remote
+        .memory
+        .as_mut()
+        .assured("a page another node reads keeps its memory with the rows");
+    let set_aside = memory
+        .take_reply()
+        .assured("a page another node reads sets its reply aside");
+    assert_eq!(
+        set_aside.descriptor.bytes(),
+        descriptor,
+        "the page sets aside the bound on one descriptor"
+    );
+    assert_eq!(
+        set_aside.bodies.bytes(),
+        bodies,
+        "the page sets aside its section's framing and every returned row's body"
+    );
+    assert_eq!(set_aside.framing, framing);
+    drop(remote);
+    reorderer.end(&runtime).await;
+}
+
 #[test]
 fn a_key_part_outside_its_column_type_fails_the_section() {
     let mut copy = held_reorderer_branch(None, &[1], 1);
@@ -566,7 +990,7 @@ fn a_key_part_outside_its_column_type_fails_the_section() {
         panic!("a reorderer copy");
     };
     rows[0].key = vec![ReorderKeyPart::UInt64(u64::from(u32::MAX) + 1)];
-    let error = reorderer_sections(vec![copy])
+    let error = reorderer_sections(vec![copy], &gathered_fixture(1, 0, 0, 1))
         .err()
         .assured("a part no u32 holds was never this column's part");
     assert!(matches!(

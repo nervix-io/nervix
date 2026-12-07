@@ -41,7 +41,7 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use indexmap::IndexMap;
 use meticulous::OptionExt as _;
 use nervix_models::{DiscardedWorkKind, RelayName, Unit};
-use nervix_primitives::sync::{Arc, mpsc, watch};
+use nervix_primitives::sync::{Arc, CancellationToken, mpsc, watch};
 use thiserror::Error;
 
 use super::{
@@ -82,6 +82,16 @@ impl RelayInteractionError {
             | Self::CollectionTiming => false,
         }
     }
+}
+
+/// How a command handles the input already held by its consumer's relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayCommandDrain {
+    Skip,
+    Ready,
+    /// Capture the cut now and wait until the consumer can handle it. An empty cut can finish
+    /// immediately.
+    Deferred,
 }
 
 /// A relay interaction that failed after it accepted input, together with the acknowledgements of
@@ -140,6 +150,8 @@ pub(super) enum RelayInteractionStop {
     InputsClosed,
     CommandsClosed,
     ForceFlushClosed,
+    /// The task's own stop was requested, while its domain keeps running.
+    TaskStopped,
 }
 
 #[derive(Debug)]
@@ -710,6 +722,8 @@ pub(super) struct RelayInteraction<C> {
     drain_shutdown_rx: watch::Receiver<bool>,
     force_flush: Option<DomainForceFlushParticipant>,
     commands: Option<mpsc::Receiver<C>>,
+    /// The task's own stop, apart from its domain's shutdown, when the task has one.
+    stop: Option<CancellationToken>,
     quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
     drain: Option<RelayInteractionDrain<C>>,
     suppress_shutdown: bool,
@@ -717,13 +731,43 @@ pub(super) struct RelayInteraction<C> {
 }
 
 impl RelayInteraction<NoRelayInteractionCommand> {
+    /// An interaction that ends only with its domain, which only the tests of the interaction
+    /// itself need: every task the node runs can also be stopped on its own.
+    #[cfg(test)]
     pub(super) fn new(
         inputs: Vec<RelayInteractionInput>,
         shutdown_rx: watch::Receiver<bool>,
         force_flush: Option<DomainForceFlushParticipant>,
         quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
     ) -> error_stack::Result<Self, RelayInteractionError> {
-        Self::build(inputs, shutdown_rx, force_flush, quiesce_counters, None)
+        Self::build(
+            inputs,
+            shutdown_rx,
+            force_flush,
+            quiesce_counters,
+            None,
+            None,
+        )
+    }
+
+    /// An interaction of a task that takes no commands and can be stopped on its own: once `stop`
+    /// is cancelled it drains the input cut it holds, as its domain's shutdown does, and then
+    /// reports the task stopped.
+    pub(super) fn with_stop(
+        inputs: Vec<RelayInteractionInput>,
+        shutdown_rx: watch::Receiver<bool>,
+        force_flush: Option<DomainForceFlushParticipant>,
+        quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
+        stop: CancellationToken,
+    ) -> error_stack::Result<Self, RelayInteractionError> {
+        Self::build(
+            inputs,
+            shutdown_rx,
+            force_flush,
+            quiesce_counters,
+            None,
+            Some(stop),
+        )
     }
 }
 
@@ -741,6 +785,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             force_flush,
             quiesce_counters,
             Some(commands),
+            None,
         )
     }
 
@@ -750,6 +795,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         force_flush: Option<DomainForceFlushParticipant>,
         quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
         commands: Option<mpsc::Receiver<C>>,
+        stop: Option<CancellationToken>,
     ) -> error_stack::Result<Self, RelayInteractionError> {
         let (drain_shutdown_tx, drain_shutdown_rx) = watch::channel(false);
         Ok(Self {
@@ -759,6 +805,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             drain_shutdown_rx,
             force_flush,
             commands,
+            stop,
             quiesce_counters,
             drain: None,
             suppress_shutdown: false,
@@ -801,6 +848,29 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         wake: RuntimeWake,
         receive_input: bool,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
+        self.next_with_command_drain(wake, receive_input, |command| {
+            if command.drain_inputs_before_handling() {
+                RelayCommandDrain::Ready
+            } else {
+                RelayCommandDrain::Skip
+            }
+        })
+        .await
+    }
+
+    /// Lets a consumer keep a command's finite cut queued while it cannot handle that input.
+    /// The consumer can resume it on a later call. Dropping this wait keeps the original cut.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the relay interaction calls its consumer's policy for the \
+                                   ready command; local callback bodies remain checked")
+    )]
+    pub(super) async fn next_with_command_drain(
+        &mut self,
+        wake: RuntimeWake,
+        receive_input: bool,
+        command_drain: impl Fn(&C) -> RelayCommandDrain,
+    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
         if self.drain.is_none() {
             self.suppress_shutdown = false;
             self.terminal_drain = false;
@@ -809,12 +879,15 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             nervix_primitives::task::consume_budget().await;
 
             if self.drain.is_some() {
+                if self.drain_waits_for_input(&command_drain) {
+                    return self.wait_for_deferred_drain(&wake).await;
+                }
                 return self.next_drain_work().await;
             }
 
             match self.ready_command() {
                 ReadyCommand::Command(command) => {
-                    if command.drain_inputs_before_handling() {
+                    if command_drain(&command) != RelayCommandDrain::Skip {
                         self.begin_drain(DrainFinish::Command(command), true);
                         continue;
                     }
@@ -834,6 +907,12 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 self.begin_drain(DrainFinish::Stop(RelayInteractionStop::Shutdown), true);
                 continue;
             }
+            if let Some(stop) = &self.stop
+                && stop.is_cancelled()
+            {
+                self.begin_drain(DrainFinish::Stop(RelayInteractionStop::TaskStopped), true);
+                continue;
+            }
 
             if let Some(completion) = self.force_flush_changed() {
                 self.begin_drain(DrainFinish::ForceFlush(completion), receive_input);
@@ -848,12 +927,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             match wake.is_reached() {
                 Ok(true) => return Ok(self.work(RelayInteractionEvent::Wake)),
                 Ok(false) => {}
-                Err(error) => {
-                    return Err(RelayInteractionFailure {
-                        error: error.change_context(RelayInteractionError::WakeTiming),
-                        acks: self.inputs.pending_acks(),
-                    });
-                }
+                Err(error) => return self.wake_work(Err(error)),
             }
             let work = self.begin_work();
             if let Some((relay, batch)) = self
@@ -871,6 +945,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 changed = self.shutdown_rx.changed() => {
                     Selected::Shutdown(changed.map_err(|_| ()))
                 }
+                () = cancelled_optional_stop(&self.stop) => Selected::TaskStopped,
                 changed = changed_optional_force_flush(&mut self.force_flush) => {
                     Selected::ForceFlush(changed)
                 }
@@ -884,7 +959,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             };
             match selected {
                 Selected::Command(Some(command)) => {
-                    if command.drain_inputs_before_handling() {
+                    if command_drain(&command) != RelayCommandDrain::Skip {
                         self.begin_drain(DrainFinish::Command(command), true);
                     } else {
                         return Ok(self.work(RelayInteractionEvent::Command(command)));
@@ -899,6 +974,9 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                         self.begin_drain(DrainFinish::Stop(RelayInteractionStop::Shutdown), true);
                     }
                 }
+                Selected::TaskStopped => {
+                    self.begin_drain(DrainFinish::Stop(RelayInteractionStop::TaskStopped), true);
+                }
                 Selected::ForceFlush(Ok(completion)) => {
                     self.begin_drain(DrainFinish::ForceFlush(completion), receive_input);
                 }
@@ -906,13 +984,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                     DrainFinish::Stop(RelayInteractionStop::ForceFlushClosed),
                     true,
                 ),
-                Selected::Wake(Ok(())) => return Ok(self.work(RelayInteractionEvent::Wake)),
-                Selected::Wake(Err(error)) => {
-                    return Err(RelayInteractionFailure {
-                        error: error.change_context(RelayInteractionError::WakeTiming),
-                        acks: self.inputs.pending_acks(),
-                    });
-                }
+                Selected::Wake(result) => return self.wake_work(result),
                 Selected::CollectionDue(Ok(())) => {}
                 Selected::CollectionDue(Err(error)) => {
                     return Err(RelayInteractionFailure {
@@ -939,6 +1011,19 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
 
     fn work(&self, event: RelayInteractionEvent<C>) -> RelayInteractionWork<C> {
         self.work_with(event, self.begin_work())
+    }
+
+    fn wake_work(
+        &self,
+        result: BranchBufferTimingResult<()>,
+    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
+        match result {
+            Ok(()) => Ok(self.work(RelayInteractionEvent::Wake)),
+            Err(error) => Err(RelayInteractionFailure {
+                error: error.change_context(RelayInteractionError::WakeTiming),
+                acks: self.inputs.pending_acks(),
+            }),
+        }
     }
 
     fn begin_work(&self) -> Option<NodeQuiesceWorkGuard> {
@@ -1001,6 +1086,41 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the consumer's policy decides whether its cut can run now; \
+                                   local callback bodies remain checked")
+    )]
+    fn drain_waits_for_input(&self, command_drain: &impl Fn(&C) -> RelayCommandDrain) -> bool {
+        self.drain.as_ref().is_some_and(|drain| {
+            matches!(&drain.finish, DrainFinish::Command(command)
+                if command_drain(command) == RelayCommandDrain::Deferred)
+                && (drain.remaining.iter().any(|&remaining| remaining > 0)
+                    || self
+                        .inputs
+                        .sources
+                        .iter()
+                        .any(|source| source.collection.pending_batches > 0))
+        })
+    }
+
+    async fn wait_for_deferred_drain(
+        &mut self,
+        wake: &RuntimeWake,
+    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
+        let stop = nervix_primitives::select! {
+            biased;
+            () = wait_for_shutdown(&mut self.shutdown_rx) => RelayInteractionStop::Shutdown,
+            () = cancelled_optional_stop(&self.stop) => RelayInteractionStop::TaskStopped,
+            result = wake.wait() => return self.wake_work(result),
+        };
+        // A terminal stop takes its own cut at shutdown, including input admitted since the
+        // deferred command captured its cut.
+        self.drain = None;
+        self.begin_drain(DrainFinish::Stop(stop), true);
+        self.next_drain_work().await
+    }
+
     async fn next_drain_work(
         &mut self,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
@@ -1050,6 +1170,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
 enum Selected<C> {
     Command(Option<C>),
     Shutdown(Result<(), ()>),
+    TaskStopped,
     ForceFlush(Result<DomainForceFlushCompletion, ()>),
     Wake(BranchBufferTimingResult<()>),
     CollectionDue(BranchBufferTimingResult<()>),
@@ -1067,6 +1188,20 @@ struct ReceivedBatch {
 async fn recv_optional_command<C>(commands: &mut Option<mpsc::Receiver<C>>) -> Option<C> {
     match commands {
         Some(commands) => commands.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    // A closed watch also calls for the terminal drain and holds no guard.
+    if let Ok(stopped) = shutdown.wait_for(|stopped| *stopped).await {
+        drop(stopped);
+    }
+}
+
+async fn cancelled_optional_stop(stop: &Option<CancellationToken>) {
+    match stop {
+        Some(stop) => stop.cancelled().await,
         None => pending().await,
     }
 }
@@ -1516,7 +1651,7 @@ mod tests {
         assert!(accepted.is_none(), "the batch must remain collected");
         let deadlines = interaction.inputs.collection_deadlines();
         let [(clock, deadline)] = deadlines.as_slice() else {
-            panic!("one collected unbranched batch must have one collection deadline");
+            panic!("one collected unparametrized batch must have one collection deadline");
         };
         wait_for_branch_buffer_deadline(clock, deadline.clone())
             .await
@@ -1739,7 +1874,7 @@ mod tests {
             broadcast
                 .broadcast(batch_with(value, branch(tenant), AckSet::empty()))
                 .await
-                .expect("branched batch must queue");
+                .expect("parametrized batch must queue");
         }
         let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
         let (force_flush, force_participant) = force_flush_participant(None);
@@ -2101,6 +2236,90 @@ mod tests {
         assert!(matches!(
             event(&mut interaction, RuntimeWake::never()).await,
             RelayInteractionEvent::Command(TestCommand::Stop)
+        ));
+    }
+
+    #[nervix_primitives::test]
+    async fn a_deferred_command_keeps_its_cut_across_a_maintenance_wake() {
+        let (input, broadcast) = source("events", 2, None);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (commands, command_rx) = mpsc::channel(1);
+        let mut interaction =
+            RelayInteraction::with_commands(vec![input], shutdown_rx, None, None, command_rx)
+                .expect("interaction must build");
+        broadcast
+            .broadcast(batch(1))
+            .await
+            .expect("first batch queues");
+        commands
+            .send(TestCommand::Stop)
+            .await
+            .expect("the command queues");
+
+        let (woke, _) = interaction
+            .next_with_command_drain(wake_now(), false, |_| RelayCommandDrain::Deferred)
+            .await
+            .expect("maintenance can wake while the input waits")
+            .into_parts();
+        assert!(matches!(woke, RelayInteractionEvent::Wake));
+        broadcast
+            .broadcast(batch(2))
+            .await
+            .expect("second batch queues");
+
+        let RelayInteractionEvent::Batch { batch, .. } =
+            event(&mut interaction, RuntimeWake::never()).await
+        else {
+            panic!("the original cut can now deliver its batch");
+        };
+        assert_eq!(value(&batch), 1);
+        assert!(matches!(
+            event(&mut interaction, RuntimeWake::never()).await,
+            RelayInteractionEvent::Command(TestCommand::Stop)
+        ));
+        let RelayInteractionEvent::Batch { batch, .. } =
+            event(&mut interaction, RuntimeWake::never()).await
+        else {
+            panic!("the later input stayed in its relay outside the command's cut");
+        };
+        assert_eq!(value(&batch), 2);
+    }
+
+    #[nervix_primitives::test]
+    async fn shutdown_interrupts_a_deferred_command_and_drains_input() {
+        let (input, broadcast) = source("events", 1, None);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (commands, command_rx) = mpsc::channel(1);
+        let mut interaction =
+            RelayInteraction::with_commands(vec![input], shutdown_rx, None, None, command_rx)
+                .expect("interaction must build");
+        broadcast
+            .broadcast(batch(1))
+            .await
+            .expect("the batch queues");
+        commands
+            .send(TestCommand::Stop)
+            .await
+            .expect("the command queues");
+
+        let (received, _) = {
+            let waiting = interaction.next_with_command_drain(RuntimeWake::never(), false, |_| {
+                RelayCommandDrain::Deferred
+            });
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            shutdown
+                .send(true)
+                .expect("shutdown changes while the cut waits");
+            waiting
+                .await
+                .expect("shutdown wakes the drain")
+                .into_parts()
+        };
+        assert!(matches!(received, RelayInteractionEvent::Batch { .. }));
+        assert!(matches!(
+            event(&mut interaction, RuntimeWake::never()).await,
+            RelayInteractionEvent::Stopped(RelayInteractionStop::Shutdown)
         ));
     }
 

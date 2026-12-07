@@ -10,7 +10,7 @@ use super::*;
 impl ReadPlan {
     fn prepare(
         operation: &RelayProcessorOperationTemplate,
-        memory: &mut GrowingCharge,
+        memory: &mut Reservation,
         cancellation: &Cancellation,
     ) -> ReadResult<Self> {
         let plan = match operation {
@@ -23,13 +23,7 @@ impl ReadPlan {
                     .key_column_offset
                     .checked_add(program.key_count)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-                reserve_bytes(
-                    memory,
-                    u64::try_from(program.key_count)
-                        .assured("a prepared key count fits u64")
-                        .checked_mul(256)
-                        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?,
-                )?;
+                reserve_bytes(memory, page_memory::slots::<FieldRef>(program.key_count)?)?;
                 let fields = program
                     .program
                     .output_schema
@@ -103,7 +97,7 @@ struct CaptureSelection {
 struct CapturedPage {
     branches: Vec<CapturedBranch>,
     plan: ReadPlan,
-    memory: GrowingCharge,
+    memory: Reservation,
     partition_catalog: nervix_models::StateInspectionKeyCatalog,
 }
 
@@ -111,11 +105,12 @@ impl CapturedPage {
     fn new(
         mut branches: Vec<CapturedBranch>,
         plan: ReadPlan,
-        mut memory: GrowingCharge,
+        mut memory: Reservation,
         excluded: Option<&BTreeSet<nervix_models::BranchKeyFingerprint>>,
         cancellation: &Cancellation,
     ) -> ReadResult<Self> {
-        branches.sort_by(|left, right| BranchKey::canonical_order(&left.key, &right.key));
+        // The selected unit registers at most one publication per typed branch key.
+        branches.sort_unstable_by(|left, right| BranchKey::canonical_order(&left.key, &right.key));
         let partition_catalog = match excluded {
             Some(excluded) => {
                 let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
@@ -164,9 +159,9 @@ impl CaptureSelection {
 }
 
 impl Runtime {
-    /// Read one page of a deduplicator's or window processor's published state, taking every
-    /// charge through `executor`. The page holds what it captured while it opens window layouts
-    /// and builds its rows, so its caller runs it within allowances of the classes it draws from.
+    /// Reads one page of a deduplicator's or window processor's published state, drawing every
+    /// charge through `executor`, the allowance its caller runs the read within: the page holds
+    /// what it captured while it opens window layouts and builds its rows.
     pub(crate) async fn local_published_processor_state_page(
         &self,
         executor: &Executor,
@@ -207,7 +202,7 @@ impl Runtime {
             .now();
         let executor = executor.clone();
         let memory = executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(ProcessorStatePageError::Admission)?;
         let runtime = self.clone();
@@ -217,8 +212,7 @@ impl Runtime {
             selection,
         };
         let captured = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                let mut memory = GrowingCharge::new(memory);
+            .run_cpu(CpuClass::Bulk, memory, move |mut memory, cancellation| {
                 let installed = routing
                     .processor_plans
                     .get(&NodeUnitRef::new(processor.clone(), unit))
@@ -240,7 +234,7 @@ impl Runtime {
                             if !selection.includes(placement) {
                                 continue;
                             }
-                            reserve_item::<CapturedBranch>(&mut memory)?;
+                            page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
                             let generation = entry.value().generations.load();
                             captured.push(CapturedBranch {
                                 key: placement.branch_key.clone(),
@@ -261,7 +255,7 @@ impl Runtime {
                             if !selection.includes(placement) {
                                 continue;
                             }
-                            reserve_item::<CapturedBranch>(&mut memory)?;
+                            page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
                             let generation = entry.value().generations.load();
                             captured.push(CapturedBranch {
                                 key: placement.branch_key.clone(),
@@ -291,9 +285,10 @@ impl Runtime {
             mut memory,
             partition_catalog,
         } = captured;
-        for _ in &captured {
-            reserve_item::<OpenBranch>(&mut memory)?;
-        }
+        reserve_bytes(
+            &mut memory,
+            page_memory::slots::<OpenBranch>(captured.len())?,
+        )?;
         let mut opened = Vec::with_capacity(captured.len());
         for branch in captured {
             nervix_primitives::task::consume_budget().await;
@@ -306,28 +301,16 @@ impl Runtime {
                             input, arguments, ..
                         },
                     ) => {
-                        let (generation, admitted) = WindowCheckpointLayout::open_owned(
+                        let decoded = open_sealed_window(
                             &executor,
                             generation,
-                            sealed_publication,
-                            WindowSnapshotLifetime::Recorded,
-                        )
-                        .await
-                        .change_context(ProcessorStatePageError::Columns)?;
-                        let admitted = admitted
-                            .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
-                        let payload = sealed_publication(&generation)
-                            .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-                        let mut decoded = decode_window_processor_layout(
-                            payload,
-                            &executor,
                             WindowSnapshotSchemas { input, arguments },
-                            admitted.layout,
                         )
-                        .await
-                        .change_context(ProcessorStatePageError::Columns)?;
-                        decoded.metadata = Some(admitted._memory);
-                        reserve_item::<AdmittedWindowSnapshot>(&mut memory)?;
+                        .await?;
+                        reserve_bytes(
+                            &mut memory,
+                            page_memory::slots::<AdmittedWindowSnapshot>(1)?,
+                        )?;
                         OpenState::Window(WindowRead::Decoded(Box::new(decoded)))
                     }
                     _ => OpenState::Window(WindowRead::Published(generation)),
@@ -341,26 +324,51 @@ impl Runtime {
             });
         }
         executor
-            .run_cpu(
-                CpuClass::Bulk,
-                executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, cancellation| {
-                    let mut page = PublishedPage::build(
-                        opened,
-                        plan,
-                        now,
-                        after,
-                        bounds,
-                        memory,
-                        cancellation,
-                    )?;
-                    page.partition_catalog = partition_catalog;
-                    Ok::<_, Report<ProcessorStatePageError>>(page)
-                },
-            )
+            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
+                let mut page =
+                    PublishedPage::build(opened, plan, now, after, bounds, memory, cancellation)?;
+                page.partition_catalog = partition_catalog;
+                Ok::<_, Report<ProcessorStatePageError>>(page)
+            })
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }
+}
+
+/// Opens the sealed window of `generation`, whose metadata and rows stay charged for as long as the
+/// page reads them.
+pub(super) async fn open_sealed_window(
+    executor: &Executor,
+    generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+    schemas: WindowSnapshotSchemas<'_>,
+) -> ReadResult<AdmittedWindowSnapshot> {
+    let (generation, admitted) = WindowCheckpointLayout::open_owned(
+        executor,
+        generation,
+        sealed_publication,
+        WindowSnapshotLifetime::Recorded,
+    )
+    .await
+    .map_err(unopened_window)?;
+    let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
+    let payload = sealed_publication(&generation)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+    let mut decoded = decode_window_processor_layout(payload, executor, schemas, admitted.layout)
+        .await
+        .map_err(unopened_window)?;
+    decoded.metadata = Some(admitted._memory);
+    Ok(decoded)
+}
+
+/// Why a page could not open a sealed window. A window larger than a whole memory class is one this
+/// node could never read, whatever the page waits for. A window the page's own share lacks room for
+/// is no answer: the page gives everything back and runs again within a larger share.
+fn unopened_window(refusal: Report<WindowSnapshotError>) -> Report<ProcessorStatePageError> {
+    let failure = match refusal.downcast_ref::<AdmissionError>() {
+        Some(AdmissionError::ExceedsBudget { .. }) => ProcessorStatePageError::TooLarge,
+        _ => ProcessorStatePageError::Columns,
+    };
+    refusal.change_context(failure)
 }
 
 fn sealed_publication(
@@ -375,6 +383,7 @@ fn sealed_publication(
 #[cfg(test)]
 mod tests {
     use arrow_schema::DataType;
+    use nervix_execution::ADMISSION_TOKEN_BYTES;
 
     use super::*;
     use crate::{
@@ -403,7 +412,7 @@ mod tests {
         let excluded = BTreeSet::from([first.fingerprint()]);
         let expected_catalog = BTreeSet::from([first.fingerprint(), second.fingerprint()]);
         let memory = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("bounded fixture admission");
         let captured = executor
             .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
@@ -431,7 +440,7 @@ mod tests {
                         ))],
                         max_time: std::time::Duration::from_secs(3600),
                     },
-                    GrowingCharge::new(memory),
+                    memory,
                     Some(&excluded),
                     cancellation,
                 )

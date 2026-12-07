@@ -206,7 +206,8 @@ pub(super) fn apply(
     command: &crate::ConsensusCommand,
 ) -> crate::AppliedConsensusCommand {
     use crate::{
-        AppliedConsensusCommand, ConsensusCommand, ConsensusConflict, StateMachineChanges,
+        AppliedConsensusCommand, CommandExecution, CommandExecutionEffect, ConsensusCommand,
+        ConsensusConflict, LicensingCommandOutcome, StateMachineChanges,
     };
 
     if matches!(
@@ -236,17 +237,35 @@ pub(super) fn apply(
     // measures no usage a grace period could protect.
     let usage = UsageSnapshot::default();
     let result = match command {
-        ConsensusCommand::ActivateLicense { binding, decision } => record
-            .accept(
-                &identity,
+        ConsensusCommand::ActivateLicense { reference } => {
+            let Some(CommandExecutionEffect::ActivateLicense {
                 binding,
                 decision,
-                None,
-                &state.licensing_environment,
-            )
-            .and_then(|accepted| {
-                accepted.assess_decision(record, &identity, usage, &state.licensing_environment)
-            }),
+                outcome,
+            }) = state
+                .command_executions
+                .get(reference)
+                .and_then(CommandExecution::effect)
+            else {
+                return AppliedConsensusCommand::conflict(ConsensusConflict::LicenseDecision {
+                    reason: LicenseDecisionError::ActivationExecutionMissing,
+                });
+            };
+            if outcome.is_some() {
+                return AppliedConsensusCommand::applied(StateMachineChanges::default());
+            }
+            record
+                .accept(
+                    &identity,
+                    binding,
+                    decision,
+                    None,
+                    &state.licensing_environment,
+                )
+                .and_then(|accepted| {
+                    accepted.assess_decision(record, &identity, usage, &state.licensing_environment)
+                })
+        }
         ConsensusCommand::ApplyLicenseDecision {
             decision,
             expected_revision,
@@ -299,7 +318,7 @@ pub(super) fn apply(
     };
     state.licensing_verification = accepted.verify(&identity, &state.licensing_environment);
     state.licensing = Some(Arc::new(accepted));
-    if matches!(command, ConsensusCommand::ActivateLicense { .. }) {
+    if let ConsensusCommand::ActivateLicense { reference } = command {
         let mut identity = state
             .cluster_identity
             .as_ref()
@@ -308,6 +327,7 @@ pub(super) fn apply(
             .clone();
         identity.mark_activated();
         state.cluster_identity = Some(Arc::new(identity));
+        state.record_licensing_command_outcome(reference, LicensingCommandOutcome::Applied);
     }
     AppliedConsensusCommand::applied(StateMachineChanges::default())
 }
@@ -315,15 +335,11 @@ pub(super) fn apply(
 impl crate::Proposer {
     pub async fn activate_license(
         &self,
-        binding: ActivationBinding,
-        decision: ReceivedLicenseDecision,
+        reference: nervix_models::CommandExecutionReference,
     ) -> error_stack::Result<(), crate::ConsensusError> {
         let response = self
             .inner
-            .client_write(crate::ConsensusCommand::ActivateLicense {
-                binding: Box::new(binding),
-                decision: Box::new(decision),
-            })
+            .client_write(crate::ConsensusCommand::ActivateLicense { reference })
             .await?;
         Self::applied_response(response.data)
     }

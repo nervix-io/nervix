@@ -1876,12 +1876,12 @@ static int run_endpoints(nx_session *session, const char *domain) {
     const uint8_t *fingerprint = NULL;
     size_t fingerprint_len = 0;
     nx_delivery_source_relay(delivery, &relay, &relay_len);
-    bool branched = nx_delivery_branch_fingerprint(delivery, &fingerprint, &fingerprint_len);
+    bool parametrized = nx_delivery_branch_fingerprint(delivery, &fingerprint, &fingerprint_len);
     copy identity = delivery_identity(delivery);
     copy reference = delivery_reference(delivery);
     printf("DELIVERY relay=%.*s members=%" PRIu32 " branch=", (int)relay_len, (const char *)relay,
            nx_delivery_members(delivery));
-    if (branched) {
+    if (parametrized) {
         printf("%zu", fingerprint_len);
     } else {
         printf("none");
@@ -1949,7 +1949,7 @@ static int run_endpoints(nx_session *session, const char *domain) {
     nx_batch_release(retained_batch);
     print_outcome(producer, first);
 
-    /* An application rejection finishes the batch through the emitter's message error policy. */
+    /* An application rejection finishes the batch through the emitter's error arms. */
     row second_row = plain_row(10, "beta");
     nx_batch *second_batch = build_batch(input_schema, &second_row, 1);
     uint64_t second = submit(producer, second_batch);

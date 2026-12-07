@@ -2,10 +2,11 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser-local route construction, branch keys, flush and message error selections,
-//!   shared by processor and emitter forms, the set-only shape of window, correlator, generator,
-//!   inferencer and WASM processor routes, and conversion to current semantic Models.
-//! - **Depends on.** Typed route Models, expression parsing, and selected browser references.
+//! - **Owns.** Browser-local route construction, branch keys and flush selections, shared by
+//!   processor and emitter forms, the set-only shape of window, correlator, generator, inferencer
+//!   and WASM processor routes, and conversion to current semantic Models.
+//! - **Depends on.** Typed route Models, error arm drafts, expression parsing, and selected browser
+//!   references.
 //! - **Must not know.** Relay execution, registry state, or connector acknowledgements.
 
 #![cfg_attr(
@@ -16,13 +17,13 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BuiltinFunctionName, FieldName,
-    FlushPolicy, Inheritance, InheritedField, Invocation, MessageErrorPolicy, ModelKind, NodeRef,
-    OutputBranch, ParametrizerName, ProcessorOutput, RelayName, RouteConstruction,
+    FlushPolicy, Inheritance, InheritedField, Invocation, ModelKind, NodeRef, ParametrizerName,
+    ProcessorOutput, RelayName, RouteConstruction, RouteParametrization,
 };
 use nervix_plexus::parse_expression;
 use thiserror::Error;
 
-use super::SelectedReference;
+use super::{SelectedReference, error_arms_draft::ErrorArmsDraft};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AssignmentDraft {
@@ -272,35 +273,35 @@ impl InheritDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) enum RouteBranchDraft {
+pub(super) enum RouteParametrizationDraft {
     #[default]
     Unselected,
-    Unbranched,
-    Branched {
+    Unparametrized,
+    Parametrized {
         parametrizer: Option<SelectedReference<ParametrizerName>>,
         assignments: Vec<AssignmentDraft>,
     },
 }
 
-impl RouteBranchDraft {
-    pub(super) fn choose_unbranched(&mut self) {
-        *self = Self::Unbranched;
+impl RouteParametrizationDraft {
+    pub(super) fn choose_unparametrized(&mut self) {
+        *self = Self::Unparametrized;
     }
 
-    pub(super) fn choose_branched(&mut self) {
-        if !matches!(self, Self::Branched { .. }) {
-            *self = Self::Branched {
+    pub(super) fn choose_parametrized(&mut self) {
+        if !matches!(self, Self::Parametrized { .. }) {
+            *self = Self::Parametrized {
                 parametrizer: None,
                 assignments: Vec::new(),
             };
         }
     }
 
-    pub(super) fn select_branch(&mut self, node: &NodeRef) {
+    pub(super) fn select_parametrizer(&mut self, node: &NodeRef) {
         if node.kind != ModelKind::Parametrizer {
             return;
         }
-        if let Self::Branched {
+        if let Self::Parametrized {
             parametrizer,
             assignments,
         } = self
@@ -320,7 +321,7 @@ impl RouteBranchDraft {
     }
 
     pub(super) fn current_parametrizer(&self) -> Option<&ParametrizerName> {
-        let Self::Branched {
+        let Self::Parametrized {
             parametrizer: Some(parametrizer),
             ..
         } = self
@@ -331,13 +332,13 @@ impl RouteBranchDraft {
     }
 
     pub(super) fn add_assignment(&mut self, field: FieldName) {
-        if let Self::Branched { assignments, .. } = self {
+        if let Self::Parametrized { assignments, .. } = self {
             assignments.push(AssignmentDraft::selected(field));
         }
     }
 
     pub(super) fn invalidate(&mut self) {
-        if let Self::Branched {
+        if let Self::Parametrized {
             parametrizer,
             assignments,
         } = self
@@ -351,19 +352,19 @@ impl RouteBranchDraft {
         }
     }
 
-    fn build(&self) -> error_stack::Result<OutputBranch, IngestRouteDraftError> {
+    fn build(&self) -> error_stack::Result<RouteParametrization, IngestRouteDraftError> {
         match self {
-            Self::Unselected => Err(Report::new(IngestRouteDraftError::Branching)),
-            Self::Unbranched => Ok(OutputBranch::Unbranched),
-            Self::Branched {
+            Self::Unselected => Err(Report::new(IngestRouteDraftError::Parametrization)),
+            Self::Unparametrized => Ok(RouteParametrization::Unparametrized),
+            Self::Parametrized {
                 parametrizer,
                 assignments,
             } => {
                 let parametrizer = match parametrizer {
                     Some(parametrizer) => parametrizer
                         .current_name()
-                        .ok_or_else(|| Report::new(IngestRouteDraftError::BranchChanged))?,
-                    None => return Err(Report::new(IngestRouteDraftError::Branch)),
+                        .ok_or_else(|| Report::new(IngestRouteDraftError::ParametrizerChanged))?,
+                    None => return Err(Report::new(IngestRouteDraftError::Parametrizer)),
                 };
                 if assignments.is_empty() {
                     return Err(Report::new(IngestRouteDraftError::BranchKeyAssignments));
@@ -372,7 +373,7 @@ impl RouteBranchDraft {
                 for assignment in assignments {
                     built.push(assignment.build()?);
                 }
-                Ok(OutputBranch::BranchedBy {
+                Ok(RouteParametrization::ParametrizedBy {
                     parametrizer: parametrizer.clone(),
                     assignments: built,
                 })
@@ -416,84 +417,6 @@ impl FlushDraft {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) enum MessageErrorDraft {
-    #[default]
-    Unselected,
-    Ignore,
-    Log,
-    SendTo {
-        relay: Option<SelectedReference<RelayName>>,
-        assignments: Vec<AssignmentDraft>,
-    },
-}
-
-impl MessageErrorDraft {
-    pub(super) fn select_relay(&mut self, node: &NodeRef) {
-        if node.kind != ModelKind::Relay {
-            return;
-        }
-        if let Self::SendTo { relay, assignments } = self {
-            let selected = RelayName::from(&node.identifier);
-            if relay.as_ref().and_then(SelectedReference::current_name) != Some(&selected) {
-                for assignment in assignments {
-                    assignment.invalidate();
-                }
-            }
-            *relay = Some(SelectedReference::chosen(selected));
-        }
-    }
-
-    pub(super) fn current_relay(&self) -> Option<&RelayName> {
-        let Self::SendTo {
-            relay: Some(relay), ..
-        } = self
-        else {
-            return None;
-        };
-        relay.current_name()
-    }
-
-    pub(super) fn invalidate(&mut self) {
-        if let Self::SendTo { relay, assignments } = self {
-            if let Some(relay) = relay {
-                relay.invalidate();
-            }
-            for assignment in assignments {
-                assignment.invalidate();
-            }
-        }
-    }
-
-    pub(super) fn build(&self) -> error_stack::Result<MessageErrorPolicy, IngestRouteDraftError> {
-        match self {
-            Self::Unselected => Err(Report::new(IngestRouteDraftError::MessageError)),
-            Self::Ignore => Ok(MessageErrorPolicy::Ignore),
-            Self::Log => Ok(MessageErrorPolicy::Log),
-            Self::SendTo { relay, assignments } => {
-                let relay = match relay {
-                    Some(relay) => relay
-                        .current_name()
-                        .ok_or_else(|| Report::new(IngestRouteDraftError::ErrorRelayChanged))?,
-                    None => return Err(Report::new(IngestRouteDraftError::ErrorRelay)),
-                };
-                // `SEND TO` constructs its error record with `SET` alone, so it needs one.
-                if assignments.is_empty() {
-                    return Err(Report::new(IngestRouteDraftError::ErrorAssignments));
-                }
-                let mut built = Vec::new();
-                for assignment in assignments {
-                    built.push(assignment.build()?);
-                }
-                Ok(MessageErrorPolicy::Dlq {
-                    relay: relay.clone(),
-                    assignments: built,
-                })
-            }
-        }
-    }
-}
-
 /// When a set-only route emits: on the flush policy it declares, as a correlator, generator or
 /// inferencer route does; on its window's `WIDTH` and `STEP`, as a window route does instead of
 /// declaring a flush; or when its WASM guest returns output, which owns the cadence instead.
@@ -511,9 +434,9 @@ pub(super) struct IngestRouteDraft {
     pub(super) assignments: Vec<AssignmentDraft>,
     pub(super) where_clause: String,
     pub(super) invocations: Vec<InvocationDraft>,
-    pub(super) branch: RouteBranchDraft,
+    pub(super) parametrization: RouteParametrizationDraft,
     pub(super) flush: FlushDraft,
-    pub(super) message_error: MessageErrorDraft,
+    pub(super) error_arms: ErrorArmsDraft,
 }
 
 impl IngestRouteDraft {
@@ -548,22 +471,22 @@ impl IngestRouteDraft {
         for assignment in &mut self.assignments {
             assignment.invalidate();
         }
-        self.branch.invalidate();
-        self.message_error.invalidate();
+        self.parametrization.invalidate();
+        self.error_arms.invalidate();
     }
 
     pub(super) fn build(&self) -> error_stack::Result<ProcessorOutput, IngestRouteDraftError> {
-        self.build_with_branch(Some(self.branch.build()?))
+        self.build_with_parametrization(Some(self.parametrization.build()?))
     }
 
     pub(super) fn build_preserving(
         &self,
     ) -> error_stack::Result<ProcessorOutput, IngestRouteDraftError> {
-        self.build_with_branch(None)
+        self.build_with_parametrization(None)
     }
 
     /// A set-only route of a window, correlator, generator, inferencer or WASM processor, which
-    /// node-wide branching keeps on its source's branch. Such a route constructs every output
+    /// node-wide parametrization keeps on its source's branch. Such a route constructs every output
     /// field with `SET` and may filter with `WHERE`, so it reads neither an inheritance nor
     /// invocations.
     pub(super) fn build_set_only(
@@ -591,9 +514,9 @@ impl IngestRouteDraft {
                 where_clause,
                 invocations: Vec::new(),
             },
-            branch: None,
+            parametrization: None,
             flush_policy,
-            message_error_policy: self.message_error.build()?,
+            error_arms: self.error_arms.build()?,
         })
     }
 
@@ -617,9 +540,9 @@ impl IngestRouteDraft {
         Ok(Some(where_clause))
     }
 
-    fn build_with_branch(
+    fn build_with_parametrization(
         &self,
-        branch: Option<OutputBranch>,
+        parametrization: Option<RouteParametrization>,
     ) -> error_stack::Result<ProcessorOutput, IngestRouteDraftError> {
         let relay = self.current_route_relay()?;
         let mut assignments = Vec::new();
@@ -639,9 +562,9 @@ impl IngestRouteDraft {
                 where_clause,
                 invocations,
             },
-            branch,
+            parametrization,
             flush_policy: Some(self.flush.build()?),
-            message_error_policy: self.message_error.build()?,
+            error_arms: self.error_arms.build()?,
         })
     }
 }
@@ -670,12 +593,12 @@ pub(super) enum IngestRouteDraftError {
     InvocationFunction,
     #[error("Enter a valid invocation argument expression")]
     InvocationArgument,
-    #[error("Choose UNBRANCHED or a parametrizer")]
-    Branching,
+    #[error("Choose UNPARAMETRIZED or a parametrizer")]
+    Parametrization,
     #[error("Choose a parametrizer")]
-    Branch,
-    #[error("The selected branch belongs to a changed context; select it again")]
-    BranchChanged,
+    Parametrizer,
+    #[error("The selected parametrizer belongs to a changed context; select it again")]
+    ParametrizerChanged,
     #[error("Add at least one branch key assignment")]
     BranchKeyAssignments,
     #[error("Choose FLUSH IMMEDIATE or FLUSH EACH")]
@@ -684,8 +607,12 @@ pub(super) enum IngestRouteDraftError {
     FlushInterval,
     #[error("Enter the FLUSH EACH maximum batch size")]
     FlushSize,
-    #[error("Choose an ON MESSAGE ERROR policy")]
-    MessageError,
+    #[error("Choose the class of error each error arm handles")]
+    ErrorArmClass,
+    #[error("Enter a valid error arm WHERE expression")]
+    ErrorArmWhere,
+    #[error("Add an action or RETHROW to each error arm")]
+    ErrorArmActions,
     #[error("Choose an error relay")]
     ErrorRelay,
     #[error("The selected error relay belongs to a changed context; select it again")]
@@ -703,12 +630,12 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         BinaryOperator, Expression, FieldName, FieldReference, FieldScope, FlushPolicy, Literal,
-        MessageErrorPolicy, ModelKind, ModelName, NodeRef, OutputBranch, ParametrizerName,
+        ModelKind, ModelName, NodeRef, ParametrizerName, RelayName, RouteParametrization,
     };
 
     use super::{
-        AssignmentDraft, FlushDraft, IngestRouteDraft, IngestRouteDraftError, InheritDraft,
-        InvocationDraft, MessageErrorDraft, RouteBranchDraft, SetOnlyEmission,
+        FlushDraft, IngestRouteDraft, IngestRouteDraftError, InheritDraft, InvocationDraft,
+        RouteParametrizationDraft, SetOnlyEmission,
     };
 
     fn node(kind: ModelKind, name: &str) -> NodeRef {
@@ -730,33 +657,35 @@ mod tests {
         route.add_assignment(FieldName::parse("message").assured("valid field"));
         route.assignments[0].expression = "message.message".into();
         route.where_clause = "message.message != ''".into();
-        route.branch.choose_branched();
+        route.parametrization.choose_parametrized();
         route
-            .branch
-            .select_branch(&node(ModelKind::Parametrizer, "by_user"));
+            .parametrization
+            .select_parametrizer(&node(ModelKind::Parametrizer, "by_user"));
         route
-            .branch
+            .parametrization
             .add_assignment(FieldName::parse("user").assured("valid field"));
-        if let RouteBranchDraft::Branched { assignments, .. } = &mut route.branch {
+        if let RouteParametrizationDraft::Parametrized { assignments, .. } =
+            &mut route.parametrization
+        {
             assignments[0].expression = "message.message".into();
         }
         route.flush = FlushDraft::Each {
             interval: "1s".into(),
             max_batch_size: "1MiB".into(),
         };
-        route.message_error = MessageErrorDraft::SendTo {
-            relay: None,
-            assignments: Vec::new(),
-        };
+        route.error_arms.start_send();
         route
-            .message_error
+            .error_arms
             .select_relay(&node(ModelKind::Relay, "errors"));
-        if let MessageErrorDraft::SendTo { assignments, .. } = &mut route.message_error {
-            assignments.push(AssignmentDraft::selected(
-                FieldName::parse("reason").assured("valid field"),
-            ));
-            assignments[0].expression = "error.message".into();
-        }
+        route
+            .error_arms
+            .add_assignment(FieldName::parse("reason").assured("valid field"));
+        route
+            .error_arms
+            .active_record_mut()
+            .assured("the added SEND TO is being edited")
+            .assignments[0]
+            .expression = "error.message".into();
 
         let output = route.build().assured("complete route builds");
         assert_eq!(output.relay.as_str(), "out");
@@ -769,12 +698,17 @@ mod tests {
             })
         );
         assert!(
-            matches!(output.branch, Some(OutputBranch::BranchedBy { ref parametrizer, ref assignments })
+            matches!(output.parametrization, Some(RouteParametrization::ParametrizedBy { ref parametrizer, ref assignments })
             if parametrizer == &ParametrizerName::parse("by_user").assured("valid branch") && assignments.len() == 1)
         );
-        assert!(
-            matches!(output.message_error_policy, MessageErrorPolicy::Dlq { ref assignments, .. }
-            if assignments.len() == 1)
+        assert_eq!(
+            output
+                .error_arms
+                .send_relays()
+                .into_iter()
+                .map(RelayName::as_str)
+                .collect::<Vec<_>>(),
+            ["errors"]
         );
     }
 
@@ -790,9 +724,8 @@ mod tests {
             function: "notify".into(),
             arguments: vec![r"'e\\f'".into()],
         });
-        route.branch.choose_unbranched();
+        route.parametrization.choose_unparametrized();
         route.flush = FlushDraft::Immediate;
-        route.message_error = MessageErrorDraft::Log;
 
         let construction = route.build().assured("complete route builds").construction;
         assert_eq!(construction.assignments[0].value, string(r"a\nb"));
@@ -822,7 +755,6 @@ mod tests {
         };
         let mut route = IngestRouteDraft::default();
         route.select_relay(&node(ModelKind::Relay, "out"));
-        route.message_error = MessageErrorDraft::Log;
         for emission in [SetOnlyEmission::WindowCadence, SetOnlyEmission::Flushed] {
             assert_eq!(
                 refusal(&route, emission),
@@ -839,12 +771,12 @@ mod tests {
             .assured("a window route needs no flush");
         assert_eq!(window.relay.as_str(), "out");
         assert_eq!(window.flush_policy, None);
-        assert_eq!(window.branch, None);
+        assert_eq!(window.parametrization, None);
         assert_eq!(window.construction.inherit, None);
         assert!(window.construction.invocations.is_empty());
         assert_eq!(window.construction.assignments.len(), 1);
         assert!(window.construction.where_clause.is_some());
-        assert_eq!(window.message_error_policy, MessageErrorPolicy::Log);
+        assert!(window.error_arms.is_empty());
 
         assert_eq!(
             refusal(&route, SetOnlyEmission::Flushed),
@@ -866,43 +798,14 @@ mod tests {
     }
 
     #[test]
-    fn an_error_relay_needs_an_assignment_to_construct_its_record() {
-        let mut policy = MessageErrorDraft::SendTo {
-            relay: None,
-            assignments: Vec::new(),
-        };
-        policy.select_relay(&node(ModelKind::Relay, "errors"));
-        assert_eq!(
-            policy
-                .build()
-                .err()
-                .assured("an error record needs an assignment")
-                .current_context(),
-            &IngestRouteDraftError::ErrorAssignments
-        );
-        if let MessageErrorDraft::SendTo { assignments, .. } = &mut policy {
-            assignments.push(AssignmentDraft::selected(
-                FieldName::parse("reason").assured("valid field"),
-            ));
-            assignments[0].expression = "error.message".into();
-        }
-        assert!(matches!(
-            policy.build().assured("the error record is constructed"),
-            MessageErrorPolicy::Dlq { ref assignments, .. } if assignments.len() == 1
-        ));
-    }
-
-    #[test]
-    fn route_requires_explicit_branch_flush_and_message_policy() {
+    fn a_route_requires_its_branch_and_flush_and_needs_no_error_arm() {
         let mut route = IngestRouteDraft::default();
         route.select_relay(&node(ModelKind::Relay, "out"));
         route.inherit = InheritDraft::None;
         assert!(route.build().is_err());
-        route.branch.choose_unbranched();
+        route.parametrization.choose_unparametrized();
         assert!(route.build().is_err());
         route.flush = FlushDraft::Immediate;
-        assert!(route.build().is_err());
-        route.message_error = MessageErrorDraft::Log;
         assert!(route.build().is_ok());
         route.invalidate_references();
         assert!(route.build().is_err());

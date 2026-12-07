@@ -16,7 +16,8 @@ use leptos::prelude::*;
 
 use super::{
     ChoiceControl, CreateSignals, RequestSender, choice_group::ChoiceGroup, event_target_value,
-    processor_draft::ProcessorFamily, processor_node_branch_editor::ProcessorNodeBranch,
+    processor_draft::ProcessorFamily,
+    processor_node_parametrization_editor::ProcessorNodeParametrization,
 };
 
 #[component]
@@ -30,8 +31,8 @@ pub(super) fn ProcessorGeneratorEditor(
     let section = view! {
         <section class="create-generator-source">
             <h3>"Materialized state and cadence"</h3>
-            <p>"A generator reads the materialized state of one relay on exactly its own branch, and generates for each concrete branch on the domain clock: the first occurrence is immediate and later ones stay on the EACH schedule. Each route releases what it generates on its own declared flush."</p>
-            <ProcessorNodeBranch family=ProcessorFamily::Generator signals=signals request_tx=request_tx session_generation=session_generation />
+            <p>"A generator reads the materialized state of one relay on exactly its own branch, and generates for each branch on the domain clock: the first occurrence is immediate and later ones stay on the EACH schedule. Each route releases what it generates on its own declared flush."</p>
+            <ProcessorNodeParametrization family=ProcessorFamily::Generator signals=signals request_tx=request_tx session_generation=session_generation />
             <ChoiceGroup class_name="create-generator-relay" label="Materialized relay"
                 control=ChoiceControl::GeneratorRelay signals=signals request_tx=request_tx
                 session_generation=session_generation show_detail=true />
@@ -39,7 +40,7 @@ pub(super) fn ProcessorGeneratorEditor(
                 Some(generator) => generator.relay_changed(),
                 None => false,
             } fallback=|| ()>
-                <p class="create-reference-invalid" role="alert">"The selected domain or branch changed. Select the materialized relay again."</p>
+                <p class="create-reference-invalid" role="alert">"The selected domain or parametrizer changed. Select the materialized relay again."</p>
             </Show>
             <label class="create-field"><span>"EACH domain-clock period, such as 100ms"</span>
                 <input class="create-generator-each" type="text" autocomplete="off" spellcheck="false"

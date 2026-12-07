@@ -16,7 +16,7 @@ Feature: NATS emission
       CREATE SCHEMA notification ( id STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -25,15 +25,14 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'stream_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'orders_{{test_id}}' SUBJECT 'orders_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec MESSAGE ID input.id
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "stream_group_{{test_id}}" eventually has 1 consumers
@@ -74,8 +73,12 @@ Feature: NATS emission
       | 1            |
       | 3            |
 
+  # The emitter's stream and subject are the same for every message, so a subject its stream does
+  # not capture holds every message: no stream answers the publish. The emitter keeps what it holds,
+  # shows the server's answer as misconfigured, looks its stream up again before each attempt, and
+  # delivers once an operator makes its stream capture the subject.
   @nats_stream_expected_stream
-  Scenario Outline: A NATS STREAM emitter rejects a subject its named stream does not capture
+  Scenario Outline: A NATS STREAM emitter holds what it publishes while its stream does not capture its subject and delivers it once the stream does
     Given Kafka is running
     And NATS is running
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -89,11 +92,11 @@ Feature: NATS emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification ( id STRING );
-      CREATE SCHEMA rejection ( error_code STRING, operation STRING, error_message STRING );
+      CREATE SCHEMA rejection ( error_code STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY rejections SCHEMA rejection UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejection UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -102,7 +105,7 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'outside_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
@@ -110,8 +113,7 @@ Feature: NATS emission
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejections
-          SET error_code = error.class, operation = error.operation, error_message = error.message
+        ON ANY ERROR SEND TO rejections SET error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejections_output TO rejections;
       START;
@@ -121,12 +123,163 @@ Feature: NATS emission
       """
       {"id":"outside"}
       """
-    Then within "10s" the relay subscription receives payloads containing all fragments
+    # No stream answers a subject none captures, so no JetStream error code names the refusal.
+    Then within "30s" DESCRIBE EMITTER "stream_output" on the leader node contains
       """
-      "error_code":"refused" | "operation":"publish" | nats JetStream rejected record
+      misconfigured: NATS stream 'captured_{{test_id}}' does not take what is published to subject 'outside_{{test_id}}': no stream found for given subject
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 1s
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And within "2s" Kafka consumer group "outside_group_{{test_id}}" next offset for topic "outside_in_{{test_id}}" partition 0 is "below 1"
+    When NATS JetStream stream "captured_{{test_id}}" is changed to capture subject "outside_{{test_id}}" too
+    Then NATS JetStream stream "captured_{{test_id}}" eventually contains a payload on subject "outside_{{test_id}}"
+      """
+      {"id":"outside"}
       """
     And within "10s" Kafka consumer group "outside_group_{{test_id}}" next offset for topic "outside_in_{{test_id}}" partition 0 is "at least 1"
-    And NATS JetStream stream "captured_{{test_id}}" holds exactly 0 messages
+    And within "30s" DESCRIBE EMITTER "stream_output" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Another stream than the emitter's captures the subject, so JetStream refuses every message with
+  # error code 10060, "expected stream does not match". The emitter keeps each one and shows the
+  # refusal as misconfigured, and once GIVE UP AFTER passes it gives the message up with the
+  # server's code.
+  @nats_stream_expected_stream
+  Scenario Outline: A NATS STREAM emitter holds what another stream captures and gives it up with the server's JetStream error code
+    Given NATS is running
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "named_{{test_id}}" exists for subject "named_in_{{test_id}}"
+    And NATS JetStream stream "other_{{test_id}}" exists for subject "other_in_{{test_id}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification ( id STRING );
+      CREATE SCHEMA rejection (
+        id STRING, error_code STRING, operation STRING, external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejection UNPARAMETRIZED;
+      CREATE VHOST edge nats-mismatch-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS STREAM EMITTER stream_output FROM notifications
+        TO nats_main STREAM 'named_{{test_id}}' SUBJECT 'other_in_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 3s
+          ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejections
+          SET id = input.id, error_code = error.class, operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION rejections_output TO rejections;
+      START;
+      """
+    And http payload is posted to host "nats-mismatch-{{test_id}}.example.com" path "/notifications"
+      """
+      [{"id":"mismatched"}]
+      """
+    Then within "30s" DESCRIBE EMITTER "stream_output" on the leader node contains
+      """
+      misconfigured: NATS stream 'named_{{test_id}}' does not take what is published to subject 'other_in_{{test_id}}'
+      """
+    And the last command output contains
+      """
+      error code 10060
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "id":"mismatched" | "error_code":"unavailable" | "operation":"publish" | "external_code":"10060"
+      """
+    And NATS JetStream stream "other_{{test_id}}" holds exactly 0 messages
+    And NATS JetStream stream "named_{{test_id}}" holds exactly 0 messages
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A stream can take smaller messages than its server's max_payload. JetStream refuses a larger one
+  # with error code 10054, which rejects that message alone as larger than its destination takes,
+  # and the emitter publishes the rest.
+  @nats_stream_message_maximum
+  Scenario Outline: A NATS STREAM emitter rejects a message larger than its stream takes with the server's JetStream error code
+    Given NATS is running
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "bounded_{{test_id}}" exists for subject "bounded_in_{{test_id}}" and takes messages of at most 256 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification ( id STRING, copies I64 );
+      CREATE SCHEMA rejection (
+        id STRING, error_code STRING, operation STRING, external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string, copies integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejection UNPARAMETRIZED;
+      CREATE VHOST edge nats-bounded-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS STREAM EMITTER stream_output FROM notifications
+        TO nats_main STREAM 'bounded_{{test_id}}' SUBJECT 'bounded_in_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING notification_codec
+        INHERIT ALL EXCEPT id
+        SET id = repeat(input.id, input.copies)
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejections
+          SET id = input.id, error_code = error.class, operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION rejections_output TO rejections;
+      START;
+      """
+    # The second message grows to 600 bytes, which the server's max_payload takes and the stream
+    # does not.
+    And http payload is posted to host "nats-bounded-{{test_id}}.example.com" path "/notifications"
+      """
+      [{"id":"small","copies":1},{"id":"large-","copies":100}]
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "id":"large-" | "error_code":"destination_limit" | "operation":"publish" | "external_code":"10054"
+      """
+    And NATS JetStream stream "bounded_{{test_id}}" eventually contains a payload on subject "bounded_in_{{test_id}}"
+      """
+      {"id":"small","copies":1}
+      """
 
     Examples:
       | cluster_size |
@@ -151,7 +304,7 @@ Feature: NATS emission
       CREATE SCHEMA notification ( id STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -160,14 +313,14 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'lost_ack_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'lost_ack_{{test_id}}' SUBJECT 'lost_ack_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec MESSAGE ID input.id
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "lost_ack_group_{{test_id}}" eventually has 1 consumers
@@ -212,7 +365,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC core_loss_input_codec TO SCHEMA core_loss_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
-      CREATE RELAY core_loss_events SCHEMA core_loss_input UNBRANCHED;
+      CREATE RELAY core_loss_events SCHEMA core_loss_input UNPARAMETRIZED;
       CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
@@ -220,9 +373,8 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING core_loss_input_codec
         TO core_loss_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT core_loss_out CONFIG {
         'addr' = '{{nats_controlled_addr}}',
@@ -230,12 +382,11 @@ Feature: NATS emission
       };
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
         TO core_loss_out SUBJECT 'core_loss_out_{{test_id}}'
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING core_loss_codec
         INHERIT ALL
         SET padding = repeat('x', 1000)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -273,7 +424,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC core_loss_input_codec TO SCHEMA core_loss_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
-      CREATE RELAY core_loss_events SCHEMA core_loss_event UNBRANCHED;
+      CREATE RELAY core_loss_events SCHEMA core_loss_event UNPARAMETRIZED;
       CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
@@ -282,9 +433,8 @@ Feature: NATS emission
         TO core_loss_events
           INHERIT ALL
           SET padding = repeat('x', 1000)
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT core_loss_out CONFIG {
         'addr' = '{{nats_controlled_addr}}',
@@ -293,10 +443,9 @@ Feature: NATS emission
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
         TO core_loss_out SUBJECT 'core_loss_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          ENCODE USING core_loss_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING core_loss_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -371,7 +520,7 @@ Feature: NATS emission
 
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY columnar_events SCHEMA columnar_event BRANCHED BY by_tenant CAPACITY 64;
+      CREATE RELAY columnar_events SCHEMA columnar_event PARAMETRIZED BY by_tenant CAPACITY 64;
 
       CREATE NATS CLIENT nats_main
         CONFIG {
@@ -384,10 +533,9 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING columnar_event_codec
         TO columnar_events
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 16MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE NATS SUBJECT EMITTER columnar_events_out
@@ -395,13 +543,12 @@ Feature: NATS emission
         ATTACHED
         TO nats_main SUBJECT 'columnar_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING columnar_event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING columnar_event_codec
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret)
         INVOKE write_header("route", "primary"),
                write_header("route", "columnar")
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -475,7 +622,7 @@ Feature: NATS emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -486,19 +633,17 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_addr}}'
         };
-        CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -557,7 +702,7 @@ Feature: NATS emission
         FROM WIRE SCHEMA narrow_event_wire
         TO SCHEMA narrow_event;
 
-      CREATE RELAY narrow_events SCHEMA narrow_event UNBRANCHED CAPACITY 64;
+      CREATE RELAY narrow_events SCHEMA narrow_event UNPARAMETRIZED CAPACITY 64;
 
       CREATE NATS CLIENT nats_main
         CONFIG {
@@ -570,9 +715,8 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING narrow_event_codec
         TO narrow_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 1s MAX BATCH SIZE 64MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE NATS SUBJECT EMITTER narrow_events_out
@@ -581,11 +725,10 @@ Feature: NATS emission
         ATTACHED
         TO nats_main SUBJECT 'narrow_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING narrow_event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING narrow_event_codec
         INHERIT ALL
         INVOKE write_header("route", "narrow")
         FLUSH EACH 100ms MAX BATCH SIZE 64MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -640,7 +783,7 @@ Feature: NATS emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -652,10 +795,9 @@ Feature: NATS emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER nats_jetstream FROM notifications
@@ -666,7 +808,6 @@ Feature: NATS emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -678,11 +819,11 @@ Feature: NATS emission
     Then within "2s" Kafka consumer group "jetstream_boundary_group_{{test_id}}" next offset for topic "jetstream_in_{{test_id}}" partition 0 is "below 1"
     And within "10s" DESCRIBE EMITTER "nats_jetstream" on the leader node contains
       """
-      NATS stream 'notifications_{{test_id}}' does not exist
+      misconfigured: NATS stream 'notifications_{{test_id}}' does not exist
       """
     And the last command output contains
       """
-      reconnect backoff:
+      reconnect backoff: 500ms
       """
     When NATS JetStream stream "notifications_{{test_id}}" is provisioned for subject "jetstream_out_{{test_id}}"
     Then NATS JetStream stream "notifications_{{test_id}}" eventually contains a payload on subject "jetstream_out_{{test_id}}"
@@ -729,16 +870,15 @@ Feature: NATS emission
       CREATE WIRE JSON CODEC window_record_codec
         FROM WIRE SCHEMA window_record_wire
         TO SCHEMA window_record;
-      CREATE RELAY window_records SCHEMA window_input UNBRANCHED;
+      CREATE RELAY window_records SCHEMA window_input UNPARAMETRIZED;
       CREATE NATS CLIENT nats_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR window_in
         FROM nats_in SUBJECT 'window_in_{{test_id}}' QUEUE GROUP 'window_in_group_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING window_input_codec
         TO window_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_out CONFIG { 'addr' = '{{nats_controlled_addr}}' };
       CREATE NATS STREAM EMITTER window_out FROM window_records
@@ -749,7 +889,6 @@ Feature: NATS emission
         INHERIT ALL
         SET padding = repeat('x', 1000)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -800,7 +939,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC held_events_codec TO SCHEMA held_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-nats-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -809,9 +948,8 @@ Feature: NATS emission
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT held_nats CONFIG {
         'addr' = '{{nats_controlled_addr}}',
@@ -820,10 +958,9 @@ Feature: NATS emission
       CREATE NATS SUBJECT EMITTER held_output FROM held_events
         TO held_nats SUBJECT 'held_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING held_event_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING held_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

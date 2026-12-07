@@ -102,6 +102,7 @@ nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-client-ffi = { workspace = true }
 nervix-client-host = { workspace = true }
 nervix-client-wire = { workspace = true, features = ["grpc"] }
+nervix-connector-fake = { workspace = true }
 nervix-connector-kafka = { workspace = true }
 nervix-consensus = { workspace = true }
 # The scenarios read the deadlock evidence diagnostic nodes record.
@@ -140,11 +141,16 @@ ort = { workspace = true, features = [
   "webgpu",
 ] }
 otel-prost = { workspace = true }
+# The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
+# connector reads one with.
+otel-tonic = { workspace = true }
+otel-tonic-types = { workspace = true }
 playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }
 rcgen = { workspace = true }
-redis = { workspace = true }
+# The harness creates scenario-scoped users through the driver's typed ACL rules.
+redis = { workspace = true, features = ["acl"] }
 reqwest = { workspace = true, features = [
   "json",
   "rustls",

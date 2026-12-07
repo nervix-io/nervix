@@ -182,6 +182,7 @@ raft.current_leader: node-1
 raft.current_term: 2
 raft.state: Leader
 raft.cordoned_nodes: (none)
+raft.lost_nodes: node-2 incarnation=1790000000123456789 since=2026-09-21T14:13:20.123456789Z leader_term=2, node-4 incarnation=7 since=2026-09-21T14:13:21Z leader_term=2
 raft.last_log_index: 192
 raft.last_applied: 191
 raft.membership:
@@ -210,7 +211,12 @@ jq -e '
     and .last_log_index == 192 and .last_applied == 191
     and .live == ["node-1", "node-3"] and .voters == ["node-1", "node-2", "node-3"]
     and .owners == {ingestor: "node-1", relay: "node-3", emitter: "node-3"}
+    and .lost == ["node-2", "node-4"]
 ' "${tmp_dir}/status-record.json" >/dev/null || fail "a node status was parsed incorrectly: $(cat "${tmp_dir}/status-record.json")"
+sed 's/^raft.lost_nodes: .*/raft.lost_nodes: (none)/' "${tmp_dir}/status.txt" >"${tmp_dir}/status-none-lost.txt"
+status_record "${tmp_dir}/status-none-lost.txt" nervix-1 1000 >"${tmp_dir}/status-none-lost.json"
+jq -e '.answered and .lost == []' "${tmp_dir}/status-none-lost.json" >/dev/null \
+    || fail "a status without lost nodes was parsed incorrectly: $(cat "${tmp_dir}/status-none-lost.json")"
 status_record "${tmp_dir}/status.txt" nervix-2 1000 >"${tmp_dir}/misattributed.json"
 jq -e '.answered == false' "${tmp_dir}/misattributed.json" >/dev/null \
     || fail 'a status that names another node was attributed to the probed node'
@@ -353,48 +359,52 @@ expect_rejected 'no admission after healing' "${verify}" admission \
 jq -e '.failures == ["admitted", "admitted_after_boundary"]' "${tmp_dir}/admission-none.json" >/dev/null \
     || fail 'a missing admission was not reported'
 
-# Ownership after a whole-cluster restart follows the voter observation grace.
+# After a whole-cluster restart an owner keeps its work unless its run was recorded lost.
 jq -n '{owners:{ingestor:"node-1",relay:"node-2",emitter:"node-3"},voters:["node-1","node-2","node-3"]}' \
     >"${tmp_dir}/owners-before.json"
 jq -n '{owners:{ingestor:"node-1",relay:"node-2",emitter:"node-3"},live_voters:["node-1","node-2","node-3"]}' \
     >"${tmp_dir}/owners-kept.json"
 jq '.owners.emitter = "node-1"' "${tmp_dir}/owners-kept.json" >"${tmp_dir}/owners-moved.json"
-jq -n '{"node-1":1000000000000,"node-2":1000100000000,"node-3":1000200000000}' >"${tmp_dir}/starts.json"
 {
     jq -nc '{host:"nervix-3",at_ns:1000300000000,answered:false}'
-    jq -nc '{host:"nervix-1",node:"node-1",at_ns:1000500000000,answered:true,state:"Leader",live:["node-1"]}'
-    jq -nc '{host:"nervix-2",node:"node-2",at_ns:1001000000000,answered:true,state:"Follower",live:["node-1","node-2"]}'
-    jq -nc '{host:"nervix-1",node:"node-1",at_ns:1002000000000,answered:true,state:"Leader",live:["node-1","node-2","node-3"]}'
-} >"${tmp_dir}/samples-prompt.ndjson"
-sed 's/1002000000000/1012000000000/' "${tmp_dir}/samples-prompt.ndjson" >"${tmp_dir}/samples-late.ndjson"
+    jq -nc '{host:"nervix-1",node:"node-1",at_ns:1000500000000,answered:true,state:"Leader",lost:[]}'
+    jq -nc '{host:"nervix-2",node:"node-2",at_ns:1001000000000,answered:true,state:"Follower",lost:[]}'
+    jq -nc '{host:"nervix-1",node:"node-1",at_ns:1012000000000,answered:true,state:"Leader",lost:[]}'
+} >"${tmp_dir}/samples-none-lost.ndjson"
+{
+    cat "${tmp_dir}/samples-none-lost.ndjson"
+    jq -nc '{host:"nervix-2",node:"node-2",at_ns:1013000000000,answered:true,state:"Follower",lost:["node-3"]}'
+    jq -nc '{host:"nervix-1",node:"node-1",at_ns:1012500000000,answered:true,state:"Leader",lost:["node-3"]}'
+} >"${tmp_dir}/samples-lost.ndjson"
 "${verify}" ownership --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-kept.json" \
-    --samples "${tmp_dir}/samples-prompt.ndjson" --starts "${tmp_dir}/starts.json" --grace-ms 10000 \
-    --output "${tmp_dir}/ownership.json"
-jq -e '.verdict == "pass" and .contract == "owners keep their work"
-    and .leaders_observed[0].voters_observed_ns == {"node-1":1000500000000,"node-2":1002000000000,"node-3":1002000000000}' \
-    "${tmp_dir}/ownership.json" >/dev/null || fail 'owners kept within the grace did not pass'
-expect_rejected 'an owner observed within the grace lost its work' "${verify}" ownership \
+    --samples "${tmp_dir}/samples-none-lost.ndjson" --output "${tmp_dir}/ownership.json"
+jq -e '.verdict == "pass" and .contract == "owners keep their work" and .leaders_observed == ["node-1"]
+    and .recorded_lost_ns == {}' "${tmp_dir}/ownership.json" >/dev/null || fail 'kept owners did not pass'
+expect_rejected 'an owner whose run was not recorded lost lost its work' "${verify}" ownership \
     --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-moved.json" \
-    --samples "${tmp_dir}/samples-prompt.ndjson" --starts "${tmp_dir}/starts.json" --grace-ms 10000 \
-    --output "${tmp_dir}/ownership-moved.json"
-jq -e '.failures == ["owners_kept_within_grace"] and .moved == [{entity:"emitter",from:"node-3",to:"node-1"}]' \
+    --samples "${tmp_dir}/samples-none-lost.ndjson" --output "${tmp_dir}/ownership-moved.json"
+jq -e '.failures == ["owners_kept_unless_recorded_lost"]
+    and .moved == [{entity:"emitter",from:"node-3",to:"node-1",first_reported_lost_ns:null}]' \
     "${tmp_dir}/ownership-moved.json" >/dev/null || fail 'a lost owner was not reported'
 "${verify}" ownership --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-moved.json" \
-    --samples "${tmp_dir}/samples-late.ndjson" --starts "${tmp_dir}/starts.json" --grace-ms 10000 \
-    --output "${tmp_dir}/ownership-late.json"
-jq -e '.verdict == "pass" and .contract == "failover permitted"' "${tmp_dir}/ownership-late.json" >/dev/null \
-    || fail 'failover of a voter observed after the grace was rejected'
+    --samples "${tmp_dir}/samples-lost.ndjson" --output "${tmp_dir}/ownership-lost.json"
+jq -e '.verdict == "pass" and .contract == "failover of lost runs permitted"
+    and .moved[0].first_reported_lost_ns == 1012500000000' "${tmp_dir}/ownership-lost.json" >/dev/null \
+    || fail 'failover of a run recorded lost was rejected'
+jq '.owners.relay = "node-1"' "${tmp_dir}/owners-moved.json" >"${tmp_dir}/owners-moved-too-many.json"
+expect_rejected 'a verdict about one node excused the move of another' "${verify}" ownership \
+    --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-moved-too-many.json" \
+    --samples "${tmp_dir}/samples-lost.ndjson" --output "${tmp_dir}/ownership-too-many.json"
 jq '.live_voters = ["node-1", "node-2"]' "${tmp_dir}/owners-kept.json" >"${tmp_dir}/owners-dead.json"
 expect_rejected 'an owner on a node that is not live' "${verify}" ownership \
     --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-dead.json" \
-    --samples "${tmp_dir}/samples-late.ndjson" --starts "${tmp_dir}/starts.json" --grace-ms 10000 \
-    --output "${tmp_dir}/ownership-dead.json"
+    --samples "${tmp_dir}/samples-lost.ndjson" --output "${tmp_dir}/ownership-dead.json"
 : >"${tmp_dir}/samples-none.ndjson"
-"${verify}" ownership --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-moved.json" \
-    --samples "${tmp_dir}/samples-none.ndjson" --starts "${tmp_dir}/starts.json" --grace-ms 10000 \
-    --output "${tmp_dir}/ownership-unobserved.json"
-jq -e '.contract == "failover permitted" and .leaders_observed == []' "${tmp_dir}/ownership-unobserved.json" \
-    >/dev/null || fail 'a restart without an observed leader was judged against the grace'
+expect_rejected 'an unobserved restart excused a moved owner' "${verify}" ownership \
+    --before "${tmp_dir}/owners-before.json" --after "${tmp_dir}/owners-moved.json" \
+    --samples "${tmp_dir}/samples-none.ndjson" --output "${tmp_dir}/ownership-unobserved.json"
+jq -e '.leaders_observed == [] and .failures == ["owners_kept_unless_recorded_lost"]' \
+    "${tmp_dir}/ownership-unobserved.json" >/dev/null || fail 'a restart without samples was not judged'
 
 # The label probe: each node's typed inspections become one map per owner, and the judge requires
 # every node to report every owner, the same map on every node, and every acknowledged edit in it.

@@ -20,6 +20,8 @@ use crate::{BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, Unit};
 pub enum StateInspectionEntity {
     DomainNode(DomainNodeRef),
     ClusterLicense,
+    /// Every operation of the cluster that waits.
+    ClusterOperations,
 }
 
 impl From<DomainNodeRef> for StateInspectionEntity {
@@ -32,7 +34,7 @@ impl StateInspectionEntity {
     pub fn domain_node(&self) -> Option<&DomainNodeRef> {
         match self {
             Self::DomainNode(entity) => Some(entity),
-            Self::ClusterLicense => None,
+            Self::ClusterLicense | Self::ClusterOperations => None,
         }
     }
 }
@@ -52,7 +54,7 @@ impl StateInspectionEntity {
     RkyvDeserialize,
 )]
 pub struct StateInspectionCounts {
-    /// Concrete branched keys in the selection; an unbranched row adds no branch.
+    /// Branch keys in the selection. An unparametrized row adds no branch.
     pub branches: u64,
     pub rows: u64,
     /// The inspected state owner's byte charge: logical payloads or bounded live window state.
@@ -306,18 +308,18 @@ fn metadata_field(name: &str, ty: crate::ParseAsType, optional: bool) -> crate::
 )]
 pub enum StateInspectionBranchSelection {
     All,
-    Unbranched,
+    Unparametrized,
     Branch(BranchKeyFingerprint),
 }
 
 impl StateInspectionBranchSelection {
-    /// Whether this selector admits the execution `branch` names; `None` is the unbranched
+    /// Whether this selector admits the execution `branch` names; `None` is the unparametrized
     /// execution.
     pub fn admits(&self, branch: Option<&BranchKeyFingerprint>) -> bool {
         match (self, branch) {
-            (Self::All, _) | (Self::Unbranched, None) => true,
+            (Self::All, _) | (Self::Unparametrized, None) => true,
             (Self::Branch(selected), Some(branch)) => selected == branch,
-            (Self::Unbranched, Some(_)) | (Self::Branch(_), None) => false,
+            (Self::Unparametrized, Some(_)) | (Self::Branch(_), None) => false,
         }
     }
 }

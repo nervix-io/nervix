@@ -6,12 +6,14 @@
 //! - **Owns.** One loopback listener on a port drawn from the harness pool, each connection it
 //!   accepted with its client's address, when it accepted it and when it stopped serving it, the
 //!   connections it forwards to its dependency or holds unanswered, the gate that pauses both
-//!   directions of every forwarded one, resetting them, and rewriting the broker address a Pulsar
-//!   topic lookup answers with, and when a ready producer-creation reply reached its client.
+//!   directions of every forwarded one, resetting them, cutting the connection that carries a
+//!   client's byte past an armed count, and rewriting the broker address a Pulsar topic lookup
+//!   answers with, and when a ready producer-creation reply or a broker's close of a producer
+//!   reached its client.
 //! - **Depends on.** Tokio's TCP sockets and codecs, the primitives boundary's watch channel and
 //!   cancellation, the harness port pool, and the Pulsar frame codec.
 //! - **Must not know.** DNS, Nervix, or the protocol a forwarded connection carries beyond Pulsar's
-//!   lookup and producer-creation answers.
+//!   lookup and producer-creation answers and a broker's close of a producer.
 //!
 //! # Why the port comes from the pool
 //!
@@ -56,8 +58,54 @@ pub(crate) struct StallableTcpProxy {
     paused: watch::Sender<bool>,
     /// Signalled to reset every connection the proxy forwards at that moment.
     resets: watch::Sender<()>,
+    /// How many more bytes clients may write before the proxy cuts the connection that carries
+    /// the next one, counted across every connection it forwards.
+    cut: watch::Sender<CutState>,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
+}
+
+/// Whether the proxy cuts a connection once clients have written a number of bytes through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutState {
+    /// No cut is armed: the proxy forwards every byte.
+    Unarmed,
+    /// The proxy forwards `remaining` more client bytes, then cuts the connection carrying the
+    /// next one.
+    Armed { remaining: usize },
+    /// The armed cut ended a connection. Later connections are forwarded as before.
+    Fired,
+}
+
+/// What the proxy does with the bytes one read from a client returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutAdmission {
+    /// Forward every byte of the read.
+    Forward,
+    /// Forward the first `forwarded` bytes of the read, then cut the connection.
+    Cut { forwarded: usize },
+}
+
+impl CutState {
+    /// Take `read` client bytes from the armed budget: forward them while it lasts, and cut the
+    /// connection at the first byte past it.
+    fn admit(&mut self, read: usize) -> CutAdmission {
+        let Self::Armed { remaining } = *self else {
+            return CutAdmission::Forward;
+        };
+        match remaining.checked_sub(read) {
+            Some(left) => {
+                *self = Self::Armed { remaining: left };
+                CutAdmission::Forward
+            }
+            None => {
+                *self = Self::Fired;
+                CutAdmission::Cut {
+                    forwarded: remaining,
+                }
+            }
+        }
+    }
 }
 
 /// One connection the proxy accepted: from which client address, when, and when it ended.
@@ -69,6 +117,8 @@ pub(crate) struct AcceptedConnection {
     pub(crate) ended_at: Option<Instant>,
     /// The ready producer-creation reply was flushed to this client at this instant.
     pub(crate) pulsar_producer_ready_at: Option<Instant>,
+    /// The broker's close of a producer was flushed to this client at this instant.
+    pub(crate) pulsar_producer_closed_at: Option<Instant>,
 }
 
 /// Records when the proxy stops forwarding or holding one accepted connection, however its task
@@ -84,6 +134,17 @@ impl ConnectionEnd {
         self.accepted.send_modify(|accepted| {
             if let Some(connection) = accepted.get_mut(self.ordinal) {
                 connection.pulsar_producer_ready_at.get_or_insert(ready_at);
+            }
+        });
+    }
+
+    fn record_pulsar_producer_closed(&self) {
+        let closed_at = Instant::now();
+        self.accepted.send_modify(|accepted| {
+            if let Some(connection) = accepted.get_mut(self.ordinal) {
+                connection
+                    .pulsar_producer_closed_at
+                    .get_or_insert(closed_at);
             }
         });
     }
@@ -108,11 +169,14 @@ impl Drop for ConnectionEnd {
 }
 
 /// What ended one connection the proxy forwarded.
+#[derive(Debug)]
 enum ForwardingEnd {
     /// Both directions ended: a peer closed or failed its side, or the proxy stopped.
     Finished,
     /// The scenario asked the proxy to reset the connections it forwards.
     ResetRequested,
+    /// The client wrote a byte past the armed cut, which the proxy did not forward.
+    Cut,
 }
 
 #[derive(Clone, Copy)]
@@ -124,11 +188,14 @@ enum ForwardingProtocol {
 /// What the proxy does with a connection it accepted.
 #[derive(Clone)]
 enum ProxyTarget {
-    /// Forward it to the dependency at `host` and `port`, speaking `protocol`.
+    /// Forward it to the dependency at `host` and `port`, speaking `protocol`. While the dependency
+    /// refuses connections, the proxy keeps trying for `refused_within`, or closes the client's
+    /// connection at once where that is absent.
     Dependency {
         host: String,
         port: u16,
         protocol: ForwardingProtocol,
+        refused_within: Option<Duration>,
     },
     /// Hold it unanswered until the proxy resets its connections or stops.
     Silent,
@@ -140,6 +207,24 @@ impl StallableTcpProxy {
             host: target_host,
             port: target_port,
             protocol: ForwardingProtocol::Tcp,
+            refused_within: None,
+        })
+        .await
+    }
+
+    /// A proxy whose dependency may be restarting: a client it accepts while the dependency
+    /// refuses connections waits, up to `refused_within`, until the dependency accepts one, so the
+    /// client sees a slow connection rather than one closed before it wrote anything.
+    pub(crate) async fn start_waiting_for_dependency(
+        target_host: String,
+        target_port: u16,
+        refused_within: Duration,
+    ) -> io::Result<Self> {
+        Self::listen(ProxyTarget::Dependency {
+            host: target_host,
+            port: target_port,
+            protocol: ForwardingProtocol::Tcp,
+            refused_within: Some(refused_within),
         })
         .await
     }
@@ -150,6 +235,7 @@ impl StallableTcpProxy {
             host: target_host,
             port: target_port,
             protocol: ForwardingProtocol::Pulsar,
+            refused_within: None,
         })
         .await
     }
@@ -173,9 +259,11 @@ impl StallableTcpProxy {
         let (accepted, _) = watch::channel(Vec::new());
         let (paused, paused_rx) = watch::channel(false);
         let (resets, resets_rx) = watch::channel(());
+        let (cut, _) = watch::channel(CutState::Unarmed);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let task_accepted = accepted.clone();
+        let task_cut = cut.clone();
         let task = nervix_primitives::task::spawn(async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -199,6 +287,7 @@ impl StallableTcpProxy {
                         peer,
                         ended_at: None,
                         pulsar_producer_ready_at: None,
+                        pulsar_producer_closed_at: None,
                     });
                 });
                 let ended = ConnectionEnd {
@@ -210,19 +299,32 @@ impl StallableTcpProxy {
                         host,
                         port,
                         protocol,
+                        refused_within,
                     } => {
+                        let cut = task_cut.clone();
                         nervix_primitives::task::spawn(async move {
-                            let Ok(mut upstream) = TcpStream::connect((host.as_str(), port)).await
-                            else {
-                                return;
+                            let mut upstream = match connect_dependency(&host, port, refused_within)
+                                .await
+                            {
+                                Ok(upstream) => upstream,
+                                Err(error) => {
+                                    tracing::info!(
+                                        %peer, %host, port, %error,
+                                        "stallable endpoint closed a connection it could not forward"
+                                    );
+                                    return;
+                                }
                             };
                             let mut downstream = downstream;
                             let end = forward_through_stall_gate(
                                 &mut downstream,
                                 &mut upstream,
-                                paused,
-                                resets,
-                                connection_cancellation,
+                                ForwardingGates {
+                                    paused,
+                                    resets,
+                                    cut,
+                                    cancellation: connection_cancellation,
+                                },
                                 ForwardingContext {
                                     protocol,
                                     local_addr,
@@ -230,16 +332,29 @@ impl StallableTcpProxy {
                                 },
                             )
                             .await;
-                            if let ForwardingEnd::ResetRequested = end {
-                                // An abortive close: both peers see the connection reset at once
-                                // instead of an orderly end of stream, and anything still buffered
-                                // is discarded.
-                                downstream.set_zero_linger().discarded(
-                                    "a socket that cannot be reset still closes when dropped",
-                                );
-                                upstream.set_zero_linger().discarded(
-                                    "a socket that cannot be reset still closes when dropped",
-                                );
+                            tracing::info!(%peer, end = ?end, "stallable endpoint ended a connection");
+                            match end {
+                                ForwardingEnd::ResetRequested => {
+                                    // An abortive close: both peers see the connection reset at
+                                    // once instead of an orderly end of stream, and anything still
+                                    // buffered is discarded.
+                                    downstream.set_zero_linger().discarded(
+                                        "a socket that cannot be reset still closes when dropped",
+                                    );
+                                    upstream.set_zero_linger().discarded(
+                                        "a socket that cannot be reset still closes when dropped",
+                                    );
+                                }
+                                ForwardingEnd::Cut => {
+                                    // The client sees its connection reset in the middle of what
+                                    // it writes. The dependency already received the bytes before
+                                    // the cut and an orderly end of stream after them, so nothing
+                                    // the proxy forwarded is discarded.
+                                    downstream.set_zero_linger().discarded(
+                                        "a socket that cannot be reset still closes when dropped",
+                                    );
+                                }
+                                ForwardingEnd::Finished => {}
                             }
                         });
                     }
@@ -257,6 +372,7 @@ impl StallableTcpProxy {
             accepted,
             paused,
             resets,
+            cut,
             cancellation,
             task,
         })
@@ -377,6 +493,28 @@ impl StallableTcpProxy {
         Ok(())
     }
 
+    /// Waits until a broker's close of a producer has reached a client that is still connected.
+    pub(crate) async fn pulsar_producer_closed(&self, within: Duration) -> io::Result<()> {
+        let mut accepted = self.accepted.subscribe();
+        nervix_primitives::time::timeout(
+            within,
+            accepted.wait_for(|connections| {
+                connections.iter().any(|connection| {
+                    connection.ended_at.is_none() && connection.pulsar_producer_closed_at.is_some()
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no close of a Pulsar producer reached its client within {within:?}"),
+            )
+        })?
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+
     /// End a scenario's timed dependency fault while another action runs. The returned future
     /// owns its controls, so the action can borrow the scenario independently.
     pub(crate) fn resume_after(
@@ -403,47 +541,124 @@ impl StallableTcpProxy {
     pub(crate) fn reset_connections(&self) {
         self.resets.send_replace(());
     }
+
+    /// Forward `bytes` more bytes clients write, counted across every connection, then cut the
+    /// connection that carries the next one: the proxy forwards none of that connection's later
+    /// bytes and resets it, as a connection that breaks partway through a transfer. The cut
+    /// fires once, and connections opened after it are forwarded as before.
+    pub(crate) fn cut_after(&self, bytes: usize) {
+        self.cut.send_replace(CutState::Armed { remaining: bytes });
+    }
+
+    /// Wait until the armed cut has ended a connection.
+    pub(crate) async fn cut_fired(&self, within: Duration) -> io::Result<()> {
+        let mut cut = self.cut.subscribe();
+        nervix_primitives::time::timeout(within, cut.wait_for(|state| *state == CutState::Fired))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no client wrote past the armed cut within {within:?}"),
+                )
+            })?
+            .map_err(|_| io::Error::other("the proxy ended before its cut fired"))?;
+        Ok(())
+    }
 }
 
-/// Forward one accepted connection in both directions through the stall gate until it ends or a
-/// reset is requested.
+/// Connect to the dependency at `host` and `port`. While it refuses connections, try again until
+/// `refused_within` passes, where it is set; any other failure ends the attempt at once.
+async fn connect_dependency(
+    host: &str,
+    port: u16,
+    refused_within: Option<Duration>,
+) -> io::Result<TcpStream> {
+    let deadline = refused_within.map(|within| Instant::now() + within);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let error = match TcpStream::connect((host, port)).await {
+            Ok(upstream) => return Ok(upstream),
+            Err(error) => error,
+        };
+        let Some(deadline) = deadline else {
+            return Err(error);
+        };
+        if error.kind() != io::ErrorKind::ConnectionRefused || Instant::now() >= deadline {
+            return Err(error);
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The controls one forwarded connection follows: the pause gate, resets, the armed cut and the
+/// proxy's end.
+struct ForwardingGates {
+    paused: watch::Receiver<bool>,
+    resets: watch::Receiver<()>,
+    cut: watch::Sender<CutState>,
+    cancellation: CancellationToken,
+}
+
+/// Forward one accepted connection in both directions through the stall gate until it ends, a
+/// reset is requested or its client writes past the armed cut.
 async fn forward_through_stall_gate(
     downstream: &mut TcpStream,
     upstream: &mut TcpStream,
-    paused: watch::Receiver<bool>,
-    mut resets: watch::Receiver<()>,
-    cancellation: CancellationToken,
+    gates: ForwardingGates,
     context: ForwardingContext<'_>,
 ) -> ForwardingEnd {
+    let ForwardingGates {
+        paused,
+        mut resets,
+        cut,
+        cancellation,
+    } = gates;
+    // Cancelled once the client writes past the armed cut, which ends both directions at once.
+    let cut_reached = cancellation.child_token();
     let (downstream_read, downstream_write) = downstream.split();
     let (upstream_read, upstream_write) = upstream.split();
-    let upstream_copy = copy_through_stall_gate(
-        downstream_read,
-        upstream_write,
-        paused.clone(),
-        cancellation.clone(),
-    );
+    let upstream_paused = paused.clone();
+    let upstream_cancellation = cancellation.clone();
+    let upstream_copy = async {
+        let copied = copy_through_stall_gate(
+            downstream_read,
+            upstream_write,
+            upstream_paused,
+            upstream_cancellation,
+            Some(&cut),
+        )
+        .await;
+        if let Ok(CopyEnd::Cut) = copied {
+            cut_reached.cancel();
+        }
+        copied
+    };
     let downstream_copy = async {
         match context.protocol {
             ForwardingProtocol::Tcp => {
-                copy_through_stall_gate(upstream_read, downstream_write, paused, cancellation).await
+                copy_through_stall_gate(upstream_read, downstream_write, paused, cancellation, None)
+                    .await
             }
-            ForwardingProtocol::Pulsar => {
-                forward_pulsar_responses(
-                    upstream_read,
-                    downstream_write,
-                    paused,
-                    cancellation,
-                    context.local_addr,
-                    context.connection,
-                )
-                .await
-            }
+            ForwardingProtocol::Pulsar => forward_pulsar_responses(
+                upstream_read,
+                downstream_write,
+                paused,
+                cancellation,
+                context.local_addr,
+                context.connection,
+            )
+            .await
+            .map(|()| CopyEnd::Ended),
         }
     };
     let both_directions = async { tokio::join!(upstream_copy, downstream_copy) };
     nervix_primitives::select! {
+        biased;
+        _ = cut_reached.cancelled() => ForwardingEnd::Cut,
         (upstream_copied, downstream_copied) = both_directions => {
+            if let Ok(CopyEnd::Cut) = upstream_copied {
+                return ForwardingEnd::Cut;
+            }
             upstream_copied.discarded("a forwarded connection ends with whichever side failed");
             downstream_copied.discarded("a forwarded connection ends with whichever side failed");
             ForwardingEnd::Finished
@@ -454,6 +669,15 @@ async fn forward_through_stall_gate(
             Err(_) => ForwardingEnd::Finished,
         },
     }
+}
+
+/// How one direction of a forwarded connection stopped copying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyEnd {
+    /// Its reader ended or the proxy stopped.
+    Ended,
+    /// The client wrote a byte past the armed cut, which was not forwarded.
+    Cut,
 }
 
 /// Hold one connection a silent proxy accepted, reading nothing and writing nothing, until a reset
@@ -487,12 +711,15 @@ impl Drop for StallableTcpProxy {
     }
 }
 
+/// Copy one direction of a forwarded connection. Only the client's direction passes `cut`, so
+/// only bytes a client writes count against an armed cut.
 async fn copy_through_stall_gate<Reader, Writer>(
     mut reader: Reader,
     mut writer: Writer,
     mut paused: watch::Receiver<bool>,
     cancellation: CancellationToken,
-) -> io::Result<()>
+    cut: Option<&watch::Sender<CutState>>,
+) -> io::Result<CopyEnd>
 where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
@@ -503,7 +730,7 @@ where
         wait_for_proxy_resume(&mut paused, &cancellation).await?;
         let read = nervix_primitives::select! {
             biased;
-            _ = cancellation.cancelled() => return Ok(()),
+            _ = cancellation.cancelled() => return Ok(CopyEnd::Ended),
             changed = paused.changed() => {
                 changed.map_err(io::Error::other)?;
                 continue;
@@ -512,10 +739,26 @@ where
         };
         if read == 0 {
             writer.shutdown().await?;
-            return Ok(());
+            return Ok(CopyEnd::Ended);
         }
         wait_for_proxy_resume(&mut paused, &cancellation).await?;
-        writer.write_all(&buffer[..read]).await?;
+        let mut admission = CutAdmission::Forward;
+        if let Some(cut) = cut {
+            cut.send_if_modified(|state| {
+                let before = *state;
+                admission = state.admit(read);
+                *state != before
+            });
+        }
+        match admission {
+            CutAdmission::Forward => writer.write_all(&buffer[..read]).await?,
+            CutAdmission::Cut { forwarded } => {
+                writer.write_all(&buffer[..forwarded]).await?;
+                // The dependency reads every forwarded byte, then the end of the stream.
+                writer.shutdown().await?;
+                return Ok(CopyEnd::Cut);
+            }
+        }
     }
 }
 
@@ -559,10 +802,14 @@ where
             .producer_success
             .as_ref()
             .is_some_and(|reply| reply.producer_ready.unwrap_or(true));
+        let producer_closed = message.command.close_producer.is_some();
         wait_for_proxy_resume(&mut paused, &cancellation).await?;
         writer.send(message).await.map_err(io::Error::other)?;
         if producer_ready {
             connection.record_pulsar_producer_ready();
+        }
+        if producer_closed {
+            connection.record_pulsar_producer_closed();
         }
     }
 }

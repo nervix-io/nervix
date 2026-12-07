@@ -289,13 +289,13 @@ mod tests {
                                 .into(),
                             )
                         } else {
-                            nervix_models::BranchKeyFields::Unbranched
+                            nervix_models::BranchKeyFields::Unparametrized
                         };
-                        let branch = if branch.is_branched() && arbitrary.entropy().flag() {
+                        let branch = if branch.is_parametrized() && arbitrary.entropy().flag() {
                             let (fields, _) = branch
                                 .into_parts()
-                                .assured("a branched identity has fields");
-                            nervix_models::BranchKeyFields::branched(
+                                .assured("a parametrized identity has fields");
+                            nervix_models::BranchKeyFields::parametrized(
                                 fields,
                                 Some(nervix_models::InheritedPartitionOrigin {
                                     partition: nervix_models::ExternalPartition::new(u32::from(

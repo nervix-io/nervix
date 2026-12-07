@@ -13,6 +13,7 @@ default = []
 shuttle = [
   "dep:shuttle",
   "nervix-connector/shuttle",
+  "nervix-connector-fake/shuttle",
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
@@ -30,6 +31,7 @@ nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
+rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde_json = { workspace = true }
 shuttle = { workspace = true, optional = true }
@@ -48,8 +50,10 @@ url = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 nervix-arbitrary = { workspace = true }
+nervix-connector-fake = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-primitives = { workspace = true, features = ["test-util"] }
 nervix-test-environment = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+tokio-rustls = { workspace = true }

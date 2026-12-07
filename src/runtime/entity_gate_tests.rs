@@ -10,15 +10,16 @@ use std::time::Duration;
 
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction,
-    CreateRelay, DomainSchedule, EmitterEntity, EmitterName, ErrorPolicies, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeRef, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutputs, RelayBranching, RelayName, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+    AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
+    EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode, IngestorName, ModelKind,
+    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
+    ZeroMqPushEmitter,
 };
 use nervix_primitives::{
     sync::{
         Arc, StdArc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         watch,
     },
     time::Instant,
@@ -157,7 +158,10 @@ fn domain_drain_status_reports_structured_emitter_publishing_state() {
                 ModelKind::Emitter,
                 emitter.clone(),
             )),
-            Arc::new(AtomicUsize::new(pending_messages)),
+            Arc::new(EmitterHeldMessages::counting(
+                pending_messages,
+                pending_messages,
+            )),
         );
     }
 
@@ -281,7 +285,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
         key.clone(),
         IngestorRuntime {
             shutdown: shutdown_tx,
-            branched: Vec::new(),
+            parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,
         },
@@ -386,6 +390,243 @@ async fn entity_gate_operation_releases_when_its_lease_deadline_expires() {
     assert!(!gate.is_closed());
 }
 
+/// Engages the hold of a planned move on one relay, which ends at its deadline unless it is taken
+/// up, and returns the relay's gate.
+async fn engage_ownership_hold(
+    runtime: &Runtime,
+    coordination: &CoordinationIdentity,
+    domain: &DomainName,
+    relay: &RelayName,
+    deadline: Instant,
+) -> Arc<RelayDispatchGate> {
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let gate = fanout.dispatch_gate();
+    runtime.inner.relay_boundary_fanouts.insert(
+        DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
+        fanout,
+    );
+    runtime
+        .engage_entity_gate_operation(
+            coordination,
+            domain,
+            std::slice::from_ref(relay),
+            &EntityGateTargets::Entities(Vec::new()),
+            EntityGatePurpose::OwnershipHandoff,
+            EntityGateLease {
+                deadline,
+                reason: "a planned move",
+            },
+        )
+        .await
+        .assured("the planned move's hold engages");
+    gate
+}
+
+/// Reads the drain of the hold `coordination` keeps on one relay, as its coordinator does.
+fn read_ownership_drain(
+    runtime: &Runtime,
+    coordination: &CoordinationIdentity,
+    domain: &DomainName,
+    relay: &RelayName,
+) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
+    runtime.entity_gate_operation_drain_status(
+        coordination,
+        domain,
+        std::slice::from_ref(relay),
+        &EntityGateTargets::Entities(Vec::new()),
+        EntityGatePurpose::OwnershipHandoff,
+    )
+}
+
+/// The coordinator of a planned move takes its hold up once it reads it drained, and from then on no
+/// deadline ends it, however long the move takes. Its release ends the hold and the task that waits
+/// for its end.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_planned_moves_hold_outlasts_its_deadline_once_its_coordinator_takes_it_up() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let coordination = coordination("leader-a", 7, 1);
+    let gate = engage_ownership_hold(
+        &runtime,
+        &coordination,
+        &domain,
+        &relay,
+        Instant::now() + Duration::from_millis(25),
+    )
+    .await;
+
+    read_ownership_drain(&runtime, &coordination, &domain, &relay)
+        .assured("the coordinator reads the drain of the hold it engaged");
+    nervix_primitives::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+    for _ in 0..16 {
+        nervix_primitives::task::yield_now().await;
+    }
+
+    assert!(runtime.entity_gate_operation_is_held(&coordination));
+    assert!(gate.is_closed());
+    read_ownership_drain(&runtime, &coordination, &domain, &relay)
+        .assured("the coordinator still has the hold it took up");
+
+    runtime
+        .release_entity_gate_operation(&coordination, &domain)
+        .await
+        .assured("the coordinator releases its hold");
+    assert!(!gate.is_closed());
+    nervix_primitives::time::timeout(Duration::from_secs(1), async {
+        while !runtime.inner.entity_gate_tasks.tracker.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the task that waits for the hold's end goes with it");
+}
+
+/// An engagement whose coordinator gave its move up, such as a request that arrived after its
+/// release, ends at its deadline, and its drain can no longer be read.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_planned_moves_hold_nobody_takes_up_ends_at_its_deadline() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let coordination = coordination("leader-a", 7, 1);
+    runtime
+        .release_entity_gate_operation(&coordination, &domain)
+        .await
+        .assured("the release of a hold this node does not keep is idempotent");
+    let gate = engage_ownership_hold(
+        &runtime,
+        &coordination,
+        &domain,
+        &relay,
+        Instant::now() + Duration::from_millis(25),
+    )
+    .await;
+    assert!(gate.is_closed());
+
+    nervix_primitives::time::timeout(Duration::from_secs(1), async {
+        while runtime.entity_gate_operation_is_held(&coordination) {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the hold ends at its deadline");
+
+    assert!(!gate.is_closed());
+    let refusal = read_ownership_drain(&runtime, &coordination, &domain, &relay)
+        .expect_err("an ended hold has no drain to read");
+    assert!(
+        matches!(
+            refusal.current_context(),
+            EntityGateOperationError::NotHeld { .. }
+        ),
+        "the drain of an ended hold reads {refusal:?}"
+    );
+}
+
+/// The end of a hold is asked for once. The hold then stays until it is released, no deadline ends
+/// it, and its coordinator can neither read its drain nor engage it again.
+#[nervix_primitives::test(start_paused = true)]
+async fn an_ending_hold_stays_until_its_release_and_is_not_taken_up_again() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let coordination = coordination("leader-a", 7, 1);
+    let gate = engage_ownership_hold(
+        &runtime,
+        &coordination,
+        &domain,
+        &relay,
+        Instant::now() + Duration::from_millis(25),
+    )
+    .await;
+    assert_eq!(
+        runtime.ownership_holds(),
+        vec![OwnershipHold {
+            coordination: coordination.clone(),
+            domain: domain.clone(),
+            targets: EntityGateTargets::Entities(Vec::new()),
+        }]
+    );
+
+    assert!(runtime.begin_ownership_hold_end(&coordination));
+    assert!(
+        !runtime.begin_ownership_hold_end(&coordination),
+        "the end of one hold is asked for once"
+    );
+    nervix_primitives::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..16 {
+        nervix_primitives::task::yield_now().await;
+    }
+    assert!(runtime.entity_gate_operation_is_held(&coordination));
+    assert!(gate.is_closed());
+    let refusal = read_ownership_drain(&runtime, &coordination, &domain, &relay)
+        .expect_err("a hold whose end was asked for is not taken up again");
+    assert!(
+        matches!(
+            refusal.current_context(),
+            EntityGateOperationError::LeaseEnded { .. }
+        ),
+        "the drain of an ending hold reads {refusal:?}"
+    );
+
+    runtime
+        .release_entity_gate_operation(&coordination, &domain)
+        .await
+        .assured("the ending hold releases");
+    assert!(!gate.is_closed());
+    assert!(runtime.ownership_holds().is_empty());
+    assert!(runtime.ownership_hold(&coordination).is_none());
+    assert!(!runtime.begin_ownership_hold_end(&coordination));
+}
+
+/// Only a planned move's hold outlasts its deadline: reading the drain of an alteration's hold
+/// leaves it deadline-bound, and no planned move keeps it.
+#[nervix_primitives::test(start_paused = true)]
+async fn reading_the_drain_of_an_alteration_leaves_its_hold_deadline_bound() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("events");
+    let coordination = coordination("leader-a", 7, 1);
+    let targets = EntityGateTargets::Entities(Vec::new());
+    runtime
+        .engage_entity_gate_operation(
+            &coordination,
+            &domain,
+            std::slice::from_ref(&relay),
+            &targets,
+            EntityGatePurpose::ModelAlteration,
+            EntityGateLease {
+                deadline: Instant::now() + Duration::from_millis(25),
+                reason: "an alteration",
+            },
+        )
+        .await
+        .assured("the alteration's hold engages");
+    runtime
+        .entity_gate_operation_drain_status(
+            &coordination,
+            &domain,
+            std::slice::from_ref(&relay),
+            &targets,
+            EntityGatePurpose::ModelAlteration,
+        )
+        .assured("the alteration reads its drain");
+    assert!(runtime.ownership_holds().is_empty());
+    assert!(runtime.ownership_hold(&coordination).is_none());
+
+    nervix_primitives::time::timeout(Duration::from_secs(1), async {
+        while runtime.entity_gate_operation_is_held(&coordination) {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the alteration's hold ends at its deadline");
+}
+
 /// A lease that a handoff left held, with a deadline past the node's stop, ends with the
 /// runtime: teardown releases its hold, so nothing of it is left to retain the ingestor control
 /// it quiesced, or what that control holds, after the runtime stopped.
@@ -415,7 +656,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
         key.clone(),
         IngestorRuntime {
             shutdown: shutdown_tx,
-            branched: Vec::new(),
+            parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,
         },
@@ -467,8 +708,18 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
     );
     assert_eq!(
         quiesced.cause(),
+        Some(IngestorQuiesceCause::Shutdown),
+        "the terminating node closed its intake, so its ingestor stays quiesced for its stop"
+    );
+    assert!(
+        quiesced.release(IngestorQuiesceCause::Shutdown),
+        "the node's closed intake quiesced the ingestor for its stop"
+    );
+    assert_eq!(
+        quiesced.cause(),
         None,
-        "the ended lease releases the ingestor it quiesced"
+        "the ended lease released the ingestor it quiesced: with the stop's own reason set aside, \
+         nothing holds it"
     );
 
     runtime
@@ -997,6 +1248,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1004,7 +1256,8 @@ fn emitter_entity_pause_gates_every_input_relay() {
         ))),
         batch: None,
         flush_policy: FlushPolicy::Immediate,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: nervix_models::RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -1015,11 +1268,11 @@ fn emitter_entity_pause_gates_every_input_relay() {
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }))
     };
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain("testing"),
         vec![
             scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
@@ -1053,29 +1306,30 @@ fn emitter_entity_pause_gates_every_input_relay() {
         ],
         Vec::new(),
     );
-    let emitter_node = schedule
-        .nodes
-        .values_mut()
-        .find(|node| node.kind() == ModelKind::Emitter)
-        .expect("test schedule must contain its emitter");
-    emitter_node.single_unit_mut().primary_node =
-        Some(ClusterNodeName::parse("node-2").expect("valid name"));
-    emitter_node.single_unit_mut().assigned_nodes =
-        vec![ClusterNodeName::parse("node-2").expect("valid name")];
     let entity = NodeRef {
         kind: ModelKind::Emitter,
         identifier: ModelName::from(&emitter.name),
     };
+    let emitter_node = ClusterNodeName::parse("node-2").expect("valid name");
+    schedule
+        .placement
+        .of_mut(&entity)
+        .expect("test schedule must contain its emitter")
+        .place_every_unit(Some(emitter_node.clone()), vec![emitter_node]);
 
     assert_eq!(
-        crate::registry::entity_pause_relays_for_schedule(&schedule, &[entity]),
+        crate::registry::entity_pause_relays_for_schedule(&schedule.schedule, &[entity]),
         vec![named("source_a"), named("source_b")]
     );
     let activation =
-        DomainActivationPlan::from_scheduled_nodes(&domain("testing"), &schedule.nodes)
+        DomainActivationPlan::from_scheduled_nodes(&domain("testing"), &schedule.schedule.nodes)
             .expect("the test schedule has planned schemas and relays");
-    let emitter_plans = EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, &activation)
-        .expect("the test emitter has a matching client and inputs");
+    let emitter_plans = EmitterExecutionPlans::from_scheduled_nodes(
+        &schedule.schedule.nodes,
+        &schedule.placement,
+        &activation,
+    )
+    .expect("the test emitter has a matching client and inputs");
     let planned = emitter_plans
         .emitter(&emitter.name)
         .expect("the scheduled emitter has one plan");
@@ -1089,7 +1343,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
     );
     assert!(planned.inputs[0].from_where.is_some());
     assert!(planned.inputs[1].from_where.is_none());
-    let revision = ExecutionRevision::from_schedule(&schedule)
+    let revision = ExecutionRevision::from_scheduled(&schedule)
         .assured("the emitter fixture produces a complete revision");
     let remote_consumers = Runtime::remote_runtime_consumers_for_revision(
         &revision,
@@ -1118,13 +1372,13 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
             from: ProcessorInputs::single(named(input)),
             output_routes: (ProcessorOutputs::single(named(output)))
                 .with_flush_policy(FlushPolicy::Immediate),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
         }))
     };
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain("testing"),
         vec![
             junction("corridor_source", "inbound", "corridor_stage"),
@@ -1138,11 +1392,11 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
     });
 
     assert_eq!(
-        crate::registry::entity_pause_relays_for_schedule(&schedule, &affected),
+        crate::registry::entity_pause_relays_for_schedule(&schedule.schedule, &affected),
         vec![named("corridor_stage"), named("inbound")]
     );
     assert_eq!(
-        crate::registry::ownership_handoff_relays_for_schedule(&schedule, &affected),
+        crate::registry::ownership_handoff_relays_for_schedule(&schedule.schedule, &affected),
         vec![named("inbound")]
     );
 }

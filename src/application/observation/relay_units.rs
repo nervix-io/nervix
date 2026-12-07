@@ -17,7 +17,7 @@
 )]
 
 use nervix_interconnect::DescribeMetricsEnvelope;
-use nervix_models::{DomainName, ModelKind, ModelName, ScheduledNode};
+use nervix_models::{DomainName, ModelKind, ModelName, NodeSchedule};
 
 use super::{super::session_service::SessionServiceImpl, ObservationError};
 
@@ -29,7 +29,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: ModelName,
-        node: &ScheduledNode,
+        node: &NodeSchedule,
     ) -> error_stack::Result<DescribeMetricsEnvelope, ObservationError> {
         let metric_kind = kind.as_str().to_ascii_uppercase();
         let local_node_id = self.inner.consensus.local_node_id();
@@ -37,7 +37,7 @@ impl SessionServiceImpl {
             metrics: Vec::new(),
             checkpoints: Vec::new(),
         };
-        for owner in node.execution_nodes() {
+        for owner in node.placed().execution_nodes() {
             let owned = if &owner == local_node_id {
                 self.local_runtime_describe(domain, kind, identifier.clone(), &metric_kind)
             } else {

@@ -114,9 +114,13 @@ pub(crate) struct IngestorDescribe {
     /// client's message size bound.
     pub(crate) oversized_payloads_total: u64,
     pub(crate) memory_backpressure_paused: bool,
-    pub(crate) transient_error: Option<String>,
+    pub(crate) connection_error: Option<String>,
+    pub(crate) misconfigured: bool,
     pub(crate) reconnect_backoff: Option<String>,
     pub(crate) reconnect_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the unit honours for its transient error: the field it
+    /// was stated in and the wait it asked for.
+    pub(crate) server_backoff: Option<String>,
     pub(crate) kafka_domain_offsets: Option<KafkaDomainOffsetDescribe>,
     /// The producers attached to a client ingestor this node runs an endpoint for.
     pub(crate) client_producers: Option<ClientIngestorGauges>,
@@ -185,11 +189,11 @@ impl Runtime {
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
     ) {
-        if let Some(branch) = parametrizer {
+        if let Some(parametrizer) = parametrizer {
             let dispatcher = self.inner.remote_dispatcher.load();
             self.inner.metrics.register_branch(
                 domain,
-                branch,
+                parametrizer,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             );
         }
@@ -199,20 +203,20 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete branch lifetime registers its metric identity"
+            reason = "one branch lifetime registers its metric identity"
         )
     )]
-    pub(super) fn observe_branch_instance_created(
+    pub(super) fn observe_branch_created(
         &self,
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
         key: &Option<BranchKey>,
     ) {
-        if let Some(branch) = parametrizer {
+        if let Some(parametrizer) = parametrizer {
             let dispatcher = self.inner.remote_dispatcher.load();
-            self.inner.metrics.observe_branch_instance_created(
+            self.inner.metrics.observe_branch_created(
                 domain,
-                branch,
+                parametrizer,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
                 key.as_ref().map(BranchKey::fingerprint),
             );
@@ -223,36 +227,36 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete branch lifetime withdraws or detaches its metric identity"
+            reason = "one branch lifetime withdraws or detaches its metric identity"
         )
     )]
-    pub(super) fn observe_branch_instance_removed(
+    pub(super) fn observe_branch_removed(
         &self,
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
         key: &Option<BranchKey>,
         reason: Option<BranchEvictionReason>,
     ) {
-        let Some(branch) = parametrizer else {
+        let Some(parametrizer) = parametrizer else {
             return;
         };
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let concrete_branch = key.as_ref().map(BranchKey::fingerprint);
+        let fingerprint = key.as_ref().map(BranchKey::fingerprint);
         if let Some(reason) = reason {
-            self.inner.metrics.observe_branch_instance_removed(
+            self.inner.metrics.observe_branch_removed(
                 domain,
-                branch,
+                parametrizer,
                 physical_node_id,
-                concrete_branch,
+                fingerprint,
                 reason,
             );
         } else {
-            self.inner.metrics.observe_branch_instance_detached(
+            self.inner.metrics.observe_branch_detached(
                 domain,
-                branch,
+                parametrizer,
                 physical_node_id,
-                concrete_branch,
+                fingerprint,
             );
         }
     }
@@ -277,6 +281,9 @@ pub(crate) struct DataflowNodeTransientState {
     /// How long until the emitter gives up the oldest unit it retries, absent while no unit's
     /// `GIVE UP AFTER` clock runs.
     pub(crate) give_up_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the node honours for the published failure: the field
+    /// it was stated in and the wait it asked for, such as `Retry-After 1m`.
+    pub(crate) server_backoff: Option<String>,
 }
 
 /// What inspection reads of a published retry.
@@ -289,6 +296,16 @@ struct TransientRetry<'a> {
 /// Milliseconds of `duration` as inspection reports them, at most `u64::MAX`.
 fn reported_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A back-off hint as inspection reports it: the field it was stated in and the wait it asked
+/// for, such as `Retry-After 1m`.
+fn reported_backoff_hint(hint: nervix_connector::BackoffHint) -> String {
+    format!(
+        "{} {}",
+        hint.source(),
+        humantime::format_duration(hint.delay())
+    )
 }
 
 /// One placement's dirty mark, retained beside the task's metric children.
@@ -321,6 +338,7 @@ impl DataflowNodeTransientState {
         let failure = failures.selected();
         let mut state = Self {
             error: Some(error),
+            server_backoff: failure.backoff_hint.map(reported_backoff_hint),
             ..Self::default()
         };
         if let Some(retry) = failure.retry.as_ref() {
@@ -811,8 +829,8 @@ impl Runtime {
                 .filter(|entry| entry.key().entity == entity)
                 .find_map(|entry| entry.connection.failures());
             DataflowNodeTransientState::from_failures(failures, |retry| TransientRetry {
-                reconnect: retry,
-                misconfigured: false,
+                reconnect: &retry.reconnect,
+                misconfigured: retry.outcome == nervix_models::ConnectorOutcome::Misconfiguration,
                 give_up_at: None,
             })
         } else if kind.eq_ignore_ascii_case("EMITTER") {
@@ -940,8 +958,8 @@ impl Runtime {
                 .get(&key)
                 .and_then(|status| status.connection.failures()),
             |retry| TransientRetry {
-                reconnect: retry,
-                misconfigured: false,
+                reconnect: &retry.reconnect,
+                misconfigured: retry.outcome == nervix_models::ConnectorOutcome::Misconfiguration,
                 give_up_at: None,
             },
         );
@@ -995,7 +1013,7 @@ impl Runtime {
             // An ingestor that did not start describes its own start report. One that recorded no
             // failure of its own is not running because its domain's execution failed to build,
             // and describes that build's failure.
-            let transient_error = if let Some(error) = transient.error.clone() {
+            let connection_error = if let Some(error) = transient.error.clone() {
                 Some(error)
             } else {
                 self.inner
@@ -1014,9 +1032,11 @@ impl Runtime {
                 last_decode_rejection: last_decode_rejection.clone(),
                 oversized_payloads_total,
                 memory_backpressure_paused,
-                transient_error,
+                connection_error,
+                misconfigured: transient.misconfigured,
                 reconnect_backoff: transient.reconnect_backoff.clone(),
                 reconnect_wait_millis: transient.reconnect_wait_millis,
+                server_backoff: transient.server_backoff.clone(),
                 kafka_domain_offsets: None,
                 client_producers: self.client_ingestor_gauges(domain, ingestor),
                 rate_limit,
@@ -1034,9 +1054,11 @@ impl Runtime {
                 last_decode_rejection: last_decode_rejection.clone(),
                 oversized_payloads_total,
                 memory_backpressure_paused,
-                transient_error: transient.error.clone(),
+                connection_error: transient.error.clone(),
+                misconfigured: transient.misconfigured,
                 reconnect_backoff: transient.reconnect_backoff.clone(),
                 reconnect_wait_millis: transient.reconnect_wait_millis,
+                server_backoff: transient.server_backoff.clone(),
                 kafka_domain_offsets: None,
                 client_producers: self.client_ingestor_gauges(domain, ingestor),
                 rate_limit,
@@ -1077,9 +1099,11 @@ impl Runtime {
             last_decode_rejection,
             oversized_payloads_total,
             memory_backpressure_paused,
-            transient_error: transient.error.clone(),
+            connection_error: transient.error.clone(),
+            misconfigured: transient.misconfigured,
             reconnect_backoff: transient.reconnect_backoff.clone(),
             reconnect_wait_millis: transient.reconnect_wait_millis,
+            server_backoff: transient.server_backoff.clone(),
             kafka_domain_offsets,
             client_producers: self.client_ingestor_gauges(domain, ingestor),
             rate_limit,
@@ -1640,14 +1664,17 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn describe_ingestor_surfaces_instantiation_error_when_runtime_is_missing() {
+    async fn describe_ingestor_uses_the_current_failure_when_runtime_is_missing() {
         let runtime = Runtime::new();
         let domain = domain("default");
         let ingestor = named("mqtt_notifications");
-        runtime.inner.domain_instantiation_errors.insert(
-            domain.clone(),
-            "failed to build domain execution for 'default': ingestor start failed".to_string(),
-        );
+        let unit = Unit::FIRST_INSTANCE;
+        let domain_error = "failed to build domain execution for 'default': lookup load failed";
+        let connector_error = "the MQTT broker could not be reached";
+        runtime
+            .inner
+            .domain_instantiation_errors
+            .insert(domain.clone(), domain_error.to_string());
         install_test_domain_execution(
             &runtime,
             &domain,
@@ -1655,26 +1682,32 @@ mod tests {
             DomainRoutingSnapshot::default(),
         );
 
-        let describe = runtime
-            .describe_local_ingestor(
-                &domain,
-                &ingestor,
-                nervix_models::Unit::SINGLE,
-                nervix_models::IngestorEntityKind::Http(
-                    nervix_models::HttpIngestorEntity::Endpoint,
-                ),
-            )
-            .expect("describe should succeed");
+        let describe = || {
+            runtime
+                .describe_local_ingestor(
+                    &domain,
+                    &ingestor,
+                    unit,
+                    nervix_models::IngestorEntityKind::Mqtt(
+                        nervix_models::MqttIngestorEntity::Topic,
+                    ),
+                )
+                .expect("describe should succeed")
+        };
 
-        assert!(!describe.running);
-        assert!(
-            describe
-                .transient_error
-                .as_deref()
-                .is_some_and(|error| error.contains("ingestor start failed")),
-            "describe should expose domain instantiation error, got {:?}",
-            describe.transient_error
+        let initial = describe();
+        assert!(!initial.running);
+        assert!(!initial.ready);
+        assert_eq!(initial.connection_error.as_deref(), Some(domain_error));
+
+        runtime.record_ingestor_transient_error(&domain, &ingestor, unit, connector_error);
+        assert_eq!(
+            describe().connection_error.as_deref(),
+            Some(connector_error)
         );
+
+        runtime.clear_ingestor_transient_error(&domain, &ingestor, unit);
+        assert_eq!(describe().connection_error.as_deref(), Some(domain_error));
     }
 
     #[nervix_primitives::test]

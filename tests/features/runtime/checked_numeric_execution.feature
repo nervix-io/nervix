@@ -28,9 +28,9 @@ Feature: Checked numeric execution
       CREATE JAQ JSON CODEC operand_batch_codec
         TO SCHEMA operand
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY operands SCHEMA operand UNBRANCHED;
-      CREATE RELAY computed_results SCHEMA computed UNBRANCHED;
-      CREATE RELAY numeric_errors SCHEMA numeric_error UNBRANCHED;
+      CREATE RELAY operands SCHEMA operand UNPARAMETRIZED;
+      CREATE RELAY computed_results SCHEMA computed UNPARAMETRIZED;
+      CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
       CREATE VHOST edge checked-integers-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT operand_ingress ON edge PATH '/operands';
       CREATE HTTP ENDPOINT INGESTOR operand_ingestor
@@ -38,13 +38,12 @@ Feature: Checked numeric execution
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING operand_batch_codec
         TO operands
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compute
         FROM operands
-        UNBRANCHED
+        UNPARAMETRIZED
         TO computed_results
           SET id = input.id,
               sum = input.left + input.right,
@@ -52,7 +51,7 @@ Feature: Checked numeric execution
               constant_quotient = input.left / 7,
               constant_remainder = input.left % -7
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION computed_results_subscription TO computed_results;
@@ -131,9 +130,9 @@ Feature: Checked numeric execution
       CREATE JAQ JSON CODEC narrow_operand_batch_codec
         TO SCHEMA narrow_operand
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY narrow_operands SCHEMA narrow_operand UNBRANCHED;
-      CREATE RELAY narrow_results SCHEMA narrow_result UNBRANCHED;
-      CREATE RELAY numeric_errors SCHEMA numeric_error UNBRANCHED;
+      CREATE RELAY narrow_operands SCHEMA narrow_operand UNPARAMETRIZED;
+      CREATE RELAY narrow_results SCHEMA narrow_result UNPARAMETRIZED;
+      CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
       CREATE VHOST edge checked-narrow-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT narrow_operand_ingress ON edge PATH '/operands';
       CREATE HTTP ENDPOINT INGESTOR narrow_operand_ingestor
@@ -141,13 +140,12 @@ Feature: Checked numeric execution
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING narrow_operand_batch_codec
         TO narrow_operands
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compute_narrow
         FROM narrow_operands
-        UNBRANCHED
+        UNPARAMETRIZED
         TO narrow_results
           SET id = input.id,
               tiny_sum = input.tiny_left + input.tiny_right,
@@ -172,7 +170,7 @@ Feature: Checked numeric execution
               uint_difference = input.uint_left - input.uint_right,
               uint_product = input.uint_left * input.uint_right
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION narrow_results_subscription TO narrow_results;
@@ -231,9 +229,9 @@ Feature: Checked numeric execution
       CREATE JAQ JSON CODEC measurement_batch_codec
         TO SCHEMA measurement
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY measurements SCHEMA measurement UNBRANCHED;
-      CREATE RELAY derived_results SCHEMA derived UNBRANCHED;
-      CREATE RELAY numeric_errors SCHEMA numeric_error UNBRANCHED;
+      CREATE RELAY measurements SCHEMA measurement UNPARAMETRIZED;
+      CREATE RELAY derived_results SCHEMA derived UNPARAMETRIZED;
+      CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
       CREATE VHOST edge checked-floats-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT measurement_ingress ON edge PATH '/measurements';
       CREATE HTTP ENDPOINT INGESTOR measurement_ingestor
@@ -241,13 +239,12 @@ Feature: Checked numeric execution
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_batch_codec
         TO measurements
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive
         FROM measurements
-        UNBRANCHED
+        UNPARAMETRIZED
         TO derived_results
           SET id = input.id,
               quotient = input.value / input.divisor,
@@ -255,7 +252,7 @@ Feature: Checked numeric execution
               magnitude = abs(input.value),
               rounded = round(input.value)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION derived_results_subscription TO derived_results;
@@ -313,9 +310,9 @@ Feature: Checked numeric execution
         id STRING
       );
       CREATE PARAMETRIZER by_operand_id SCHEMA operand_id_branch TTL 5m;
-      CREATE RELAY operands SCHEMA operand UNBRANCHED;
-      CREATE RELAY partitioned_operands SCHEMA operand BRANCHED BY by_operand_id;
-      CREATE RELAY numeric_errors SCHEMA numeric_error UNBRANCHED;
+      CREATE RELAY operands SCHEMA operand UNPARAMETRIZED;
+      CREATE RELAY partitioned_operands SCHEMA operand PARAMETRIZED BY by_operand_id;
+      CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
       CREATE VHOST edge checked-routes-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT operand_ingress ON edge PATH '/operands';
       CREATE HTTP ENDPOINT INGESTOR operand_ingestor
@@ -323,19 +320,18 @@ Feature: Checked numeric execution
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING operand_batch_codec
         TO operands
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR partition_operands
         FROM operands
         TO partitioned_operands
           INHERIT ALL
           SET left = input.left / input.divisor
-          BRANCHED BY by_operand_id
+          PARAMETRIZED BY by_operand_id
           SET id = message.id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE ZEROMQ CLIENT zeromq_main
@@ -349,7 +345,7 @@ Feature: Checked numeric execution
         INHERIT ALL
         SET left = input.left % input.divisor
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO numeric_errors
+        ON ANY ERROR SEND TO numeric_errors
         SET input_id = input.id,
             error_message = error.message
         ON GENERAL ERROR LOG;

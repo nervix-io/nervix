@@ -2,7 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Resolving schemas, wire formats, relay branch retention, VHOSTs, endpoints and
-//!   signaling references into one typed domain activation decision.
+//!   signaling references into one typed domain activation decision, and deciding each signaling
+//!   protocol's handshake with its time limit read.
 //! - **Depends on.** Validated schedule Models, names and the pure schema compiler.
 //! - **Must not know.** Runtime tasks, listeners, resource stores or cluster placement.
 
@@ -18,9 +19,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName, CodecProtobufConfig,
-    DomainName, EndpointName, Model, RelayName, ResolvedBranching, ResolvedCodecWireFormat,
-    ResourceId, ScheduledNodes, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect,
-    SignalingWireFormat, VhostName, WireSchemaLookup, WireSchemaName, parse_duration_text,
+    CreateSignalingProtocol, DomainName, EndpointName, Model, RelayName, ResolvedCodecWireFormat,
+    ResolvedParametrization, ResourceId, ScheduledNodes, SchemaName, SignalingProtocolName,
+    SignalingStep, SignalingWireFormat, VhostName, WireSchemaLookup, WireSchemaName,
+    parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -34,8 +36,8 @@ pub(crate) enum DomainActivationPlanError {
         relay: RelayName,
         schema: SchemaName,
     },
-    #[error("relay '{relay}' has no resolved branch declaration")]
-    MissingRelayBranching { relay: RelayName },
+    #[error("relay '{relay}' has no resolved parametrization")]
+    MissingRelayParametrization { relay: RelayName },
     #[error("relay '{relay}' references missing parametrizer '{parametrizer}'")]
     MissingRelayBranch {
         relay: RelayName,
@@ -66,6 +68,11 @@ pub(crate) enum DomainActivationPlanError {
         endpoint: EndpointName,
         protocol: SignalingProtocolName,
     },
+    #[error("signaling protocol '{protocol}' declares invalid TIMEOUT '{timeout}'")]
+    InvalidSignalingTimeout {
+        protocol: SignalingProtocolName,
+        timeout: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,7 +86,7 @@ pub(crate) struct PlannedRelay {
     pub(crate) name: RelayName,
     pub(crate) schema: Arc<CompiledSchema>,
     pub(crate) capacity: NonZeroUsize,
-    pub(crate) branching: ResolvedBranching,
+    pub(crate) parametrization: ResolvedParametrization,
     pub(crate) retention: PlannedRelayRetention,
     pub(crate) materialized: bool,
 }
@@ -143,11 +150,44 @@ pub(crate) struct PlannedCodec {
     pub(crate) encoding_rules: Vec<CodecEncodingRule>,
 }
 
-#[derive(Debug, Clone)]
+/// One signaling protocol as its domain activates it: the handshake its statement declares, with
+/// the time it may take already read.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedSignalingProtocol {
     pub(crate) name: SignalingProtocolName,
     pub(crate) format: SignalingWireFormat,
-    pub(crate) on_connect: SignalingProtocolOnConnect,
+    /// Whether received data is payload from the moment a connection opens.
+    pub(crate) accept_data: bool,
+    /// The handshake's steps, in the order they run.
+    pub(crate) steps: Vec<SignalingStep>,
+    /// The matchers that end the handshake during any step.
+    pub(crate) fail_matchers: Vec<String>,
+    /// How long the whole handshake may take.
+    pub(crate) timeout: Duration,
+}
+
+impl PlannedSignalingProtocol {
+    /// Decides the handshake `protocol` declares. Validation admitted only a `TIMEOUT` that reads
+    /// as a duration, so one that does not read here is a model the registry did not validate.
+    pub(crate) fn decide(
+        protocol: &CreateSignalingProtocol,
+    ) -> error_stack::Result<Self, DomainActivationPlanError> {
+        let declared = &protocol.on_connect;
+        let timeout = parse_duration_text(&declared.timeout).change_context_lazy(|| {
+            DomainActivationPlanError::InvalidSignalingTimeout {
+                protocol: protocol.name.clone(),
+                timeout: declared.timeout.clone(),
+            }
+        })?;
+        Ok(Self {
+            name: protocol.name.clone(),
+            format: protocol.format.clone(),
+            accept_data: declared.accept_data,
+            steps: declared.steps.clone(),
+            fail_matchers: declared.fail_matchers.clone(),
+            timeout,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +214,8 @@ pub(crate) struct DomainActivationPlan {
     pub(crate) relays: BTreeMap<RelayName, PlannedRelay>,
     pub(crate) vhosts: BTreeMap<VhostName, PlannedVhost>,
     pub(crate) endpoints: BTreeMap<EndpointName, PlannedEndpoint>,
-    pub(crate) signaling_protocols: BTreeMap<SignalingProtocolName, PlannedSignalingProtocol>,
+    /// Each protocol is shared with the start plan of every connection whose client names it.
+    pub(crate) signaling_protocols: BTreeMap<SignalingProtocolName, Arc<PlannedSignalingProtocol>>,
 }
 
 impl DomainActivationPlan {
@@ -218,14 +259,9 @@ impl DomainActivationPlan {
                     );
                 }
                 Model::SignalingProtocol(protocol) => {
-                    plan.signaling_protocols.insert(
-                        protocol.name.clone(),
-                        PlannedSignalingProtocol {
-                            name: protocol.name.clone(),
-                            format: protocol.format.clone(),
-                            on_connect: protocol.on_connect.clone(),
-                        },
-                    );
+                    let planned = PlannedSignalingProtocol::decide(protocol)?;
+                    plan.signaling_protocols
+                        .insert(protocol.name.clone(), Arc::new(planned));
                 }
                 _ => {}
             }
@@ -240,12 +276,13 @@ impl DomainActivationPlan {
                             schema: relay.schema.clone(),
                         })
                     })?;
-                    let branching = node.resolved_branching.clone().ok_or_else(|| {
-                        Report::new(DomainActivationPlanError::MissingRelayBranching {
-                            relay: relay.name.clone(),
-                        })
-                    })?;
-                    let retention = match branching.parametrizer() {
+                    let parametrization =
+                        node.resolved_parametrization.clone().ok_or_else(|| {
+                            Report::new(DomainActivationPlanError::MissingRelayParametrization {
+                                relay: relay.name.clone(),
+                            })
+                        })?;
+                    let retention = match parametrization.parametrizer() {
                         None => PlannedRelayRetention::default(),
                         Some(parametrizer_name) => {
                             let parametrizer =
@@ -263,7 +300,7 @@ impl DomainActivationPlan {
                                     }
                                 })?;
                             let branch_capacity = parametrizer.eviction.as_ref().map(|eviction| {
-                                NonZeroUsize::new(eviction.max_instances().get().arch_into())
+                                NonZeroUsize::new(eviction.max_branches().get().arch_into())
                                     .assured(
                                         "non-zero configured branch counts fit the supported \
                                          pointer width",
@@ -281,7 +318,7 @@ impl DomainActivationPlan {
                             name: relay.name.clone(),
                             schema,
                             capacity: relay.buffer,
-                            branching,
+                            parametrization,
                             retention,
                             materialized: relay.materialized_state.is_some(),
                         },
@@ -418,8 +455,9 @@ mod tests {
         AvroType, CborType, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateParametrizer, CreateVhost,
         CreateWireSchema, FieldName, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
-        ParametrizerName, RelayBranching, ResolvedBranching, ScheduledNode, ScheduledNodes,
-        SchemaFingerprint, SignalingWireFormat, VhostTlsResource, WireSchemaField,
+        ParametrizerName, RelayParametrization, ResolvedParametrization, ScheduledNode,
+        ScheduledNodes, SchemaFingerprint, SignalingWaitStep, SignalingWireFormat,
+        VhostTlsResource, WireSchemaField,
     };
     use nonzero_ext::nonzero;
 
@@ -432,13 +470,13 @@ mod tests {
         models
             .into_iter()
             .map(|model| {
-                let branching = if let Model::Relay(_) = &model {
-                    Some(ResolvedBranching::unbranched())
+                let parametrization = if let Model::Relay(_) = &model {
+                    Some(ResolvedParametrization::unparametrized())
                 } else {
                     None
                 };
                 let node = ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
-                    .with_resolved_branching(branching);
+                    .with_resolved_parametrization(parametrization);
                 (node.identity(), node)
             })
             .collect()
@@ -462,13 +500,15 @@ mod tests {
             Model::Schema(schema) => schema,
             _ => unreachable!("the schema fixture constructs a schema"),
         };
-        let mut branched = match relay("branched", "payload") {
+        let mut parametrized = match relay("parametrized", "payload") {
             Model::Relay(relay) => relay,
             _ => unreachable!("the relay fixture constructs a relay"),
         };
-        branched.buffer = nonzero!(17usize);
-        branched.branching = RelayBranching::branched_by(parametrizer_name.clone());
-        branched.materialized_state = Some(nervix_models::MaterializedRelayState::LastByTimestamp);
+        parametrized.buffer = nonzero!(17usize);
+        parametrized.parametrization =
+            RelayParametrization::parametrized_by(parametrizer_name.clone());
+        parametrized.materialized_state =
+            Some(nervix_models::MaterializedRelayState::LastByTimestamp);
         let mut scheduled = nodes(vec![
             schema("payload"),
             Model::Schema(branch_schema.clone()),
@@ -479,11 +519,11 @@ mod tests {
                 ttl: "7m".to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: Some(ParametrizerEviction::Lru {
-                    max_instances: nonzero!(19u64),
+                    max_branches: nonzero!(19u64),
                 }),
             }),
             relay("plain", "payload"),
-            Model::Relay(branched),
+            Model::Relay(parametrized),
             wire_schema("json_wire"),
             Model::WireCborSchema(CreateWireSchema {
                 labels: Default::default(),
@@ -573,13 +613,13 @@ mod tests {
                 },
             }),
         ]);
-        let branched_node = scheduled
+        let parametrized_node = scheduled
             .get_mut(&NodeRef::new(
                 ModelKind::Relay,
-                named::<ModelName>("branched"),
+                named::<ModelName>("parametrized"),
             ))
-            .expect("the fixture has a branched relay");
-        branched_node.resolved_branching = Some(ResolvedBranching::branched(
+            .expect("the fixture has a parametrized relay");
+        parametrized_node.resolved_parametrization = Some(ResolvedParametrization::parametrized(
             parametrizer_name,
             branch_schema,
             nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -616,14 +656,17 @@ mod tests {
             plan.relays["plain"].retention,
             PlannedRelayRetention::default()
         );
-        let branched = &plan.relays["branched"];
-        assert_eq!(branched.capacity, nonzero!(17usize));
+        let parametrized = &plan.relays["parametrized"];
+        assert_eq!(parametrized.capacity, nonzero!(17usize));
         assert_eq!(
-            branched.retention.branch_ttl,
+            parametrized.retention.branch_ttl,
             Some(Duration::from_secs(420))
         );
-        assert_eq!(branched.retention.branch_capacity, Some(nonzero!(19usize)));
-        assert!(branched.materialized);
+        assert_eq!(
+            parametrized.retention.branch_capacity,
+            Some(nonzero!(19usize))
+        );
+        assert!(parametrized.materialized);
         assert_eq!(
             plan.endpoints["receive"].hostnames,
             vec!["api.example.com".to_string()]
@@ -632,6 +675,20 @@ mod tests {
             plan.endpoints["receive"].kind,
             nervix_models::EndpointKind::Websockets {
                 signaling_protocol: Some(named("handshake"))
+            }
+        );
+        assert_eq!(
+            *plan.signaling_protocols["handshake"],
+            PlannedSignalingProtocol {
+                name: named("handshake"),
+                format: SignalingWireFormat::Json,
+                accept_data: false,
+                steps: vec![
+                    SignalingStep::Send(vec!["{id: 1}".to_string()]),
+                    SignalingStep::Wait(SignalingWaitStep::new(vec![".id == 1".to_string()])),
+                ],
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_secs(5),
             }
         );
         assert_eq!(
@@ -658,12 +715,12 @@ mod tests {
                 named::<ModelName>("events"),
             ))
             .expect("the fixture has a relay")
-            .resolved_branching = None;
+            .resolved_parametrization = None;
         let error = DomainActivationPlan::from_scheduled_nodes(&domain, &unresolved_relay)
-            .expect_err("the relay branch declaration must be resolved");
+            .expect_err("the relay parametrization must be resolved");
         assert!(matches!(
             error.current_context(),
-            DomainActivationPlanError::MissingRelayBranching { .. }
+            DomainActivationPlanError::MissingRelayParametrization { .. }
         ));
 
         let parametrizer_name: ParametrizerName = named("by_tenant");
@@ -671,19 +728,19 @@ mod tests {
             Model::Schema(schema) => schema,
             _ => unreachable!("the schema fixture constructs a schema"),
         };
-        let mut branched_relay = nodes(vec![schema("payload"), relay("events", "payload")]);
-        branched_relay
+        let mut parametrized_relay = nodes(vec![schema("payload"), relay("events", "payload")]);
+        parametrized_relay
             .get_mut(&NodeRef::new(
                 ModelKind::Relay,
                 named::<ModelName>("events"),
             ))
             .expect("the fixture has a relay")
-            .resolved_branching = Some(ResolvedBranching::branched(
+            .resolved_parametrization = Some(ResolvedParametrization::parametrized(
             parametrizer_name.clone(),
             branch_schema.clone(),
             nervix_models::ResolvedParametrizerPartitions::ONE,
         ));
-        let error = DomainActivationPlan::from_scheduled_nodes(&domain, &branched_relay)
+        let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
             .expect_err("the named branch must exist");
         assert!(matches!(
             error.current_context(),
@@ -697,7 +754,7 @@ mod tests {
                 "it is longer than a duration can be",
             ),
         ] {
-            branched_relay.extend(nodes(vec![Model::Parametrizer(CreateParametrizer {
+            parametrized_relay.extend(nodes(vec![Model::Parametrizer(CreateParametrizer {
                 labels: Default::default(),
                 name: parametrizer_name.clone(),
                 schema: branch_schema.name.clone(),
@@ -705,7 +762,7 @@ mod tests {
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: None,
             })]));
-            let error = DomainActivationPlan::from_scheduled_nodes(&domain, &branched_relay)
+            let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
                 .expect_err("the branch TTL must be a duration");
             assert!(matches!(
                 error.current_context(),
@@ -780,5 +837,55 @@ mod tests {
             error.current_context(),
             DomainActivationPlanError::MissingEndpointSignalingProtocol { .. }
         ));
+    }
+
+    #[test]
+    fn a_signaling_timeout_is_read_at_the_plan_boundary() {
+        let mut protocol = signaling_protocol(
+            SignalingWireFormat::Cbor,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[".error"],
+        );
+        protocol.on_connect.timeout = "1m 30s".to_string();
+        let planned = PlannedSignalingProtocol::decide(&protocol)
+            .expect("the declared handshake is a decision");
+        assert_eq!(planned.timeout, Duration::from_secs(90));
+        assert_eq!(planned.fail_matchers, vec![".error".to_string()]);
+
+        // The same handshake spelled another way is the same plan.
+        let mut respelled = protocol.clone();
+        respelled.on_connect.timeout = "90s".to_string();
+        assert_eq!(
+            PlannedSignalingProtocol::decide(&respelled)
+                .expect("the declared handshake is a decision"),
+            planned
+        );
+
+        for (timeout, why) in [
+            ("not-a-duration", "expected number at 0"),
+            (
+                TOO_LONG_DURATION_TEXT,
+                "it is longer than a duration can be",
+            ),
+        ] {
+            protocol.on_connect.timeout = timeout.to_string();
+            let error = DomainActivationPlan::from_scheduled_nodes(
+                &named("orders"),
+                &nodes(vec![Model::SignalingProtocol(protocol.clone())]),
+            )
+            .expect_err("a handshake's TIMEOUT must be a duration");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "signaling protocol 'handshake' declares invalid TIMEOUT '{timeout}': {why}"
+                )
+            );
+            assert!(matches!(
+                error.current_context(),
+                DomainActivationPlanError::InvalidSignalingTimeout { .. }
+            ));
+            assert!(error.contains::<nervix_models::DurationTextError>());
+        }
     }
 }

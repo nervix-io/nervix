@@ -19,9 +19,7 @@
     )
 )]
 
-use nervix_interconnect::{
-    BranchCheckpointCursor, BranchCheckpointListingRequest, StateSyncRequest,
-};
+use nervix_interconnect::{BranchCheckpointCursor, BranchCheckpointListingRequest};
 use nervix_recovery::Reported as _;
 
 use super::*;
@@ -96,12 +94,7 @@ impl StateOwner for RemoteStateOwner {
         after_lsm: Option<u64>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         self.runtime
-            .request_state_sync_with_deadline(
-                &self.node,
-                placement,
-                after_lsm,
-                StateSyncRequest::DEADLINE,
-            )
+            .request_state_sync_with_deadline(&self.node, placement, after_lsm, None)
             .await
     }
 
@@ -114,12 +107,7 @@ impl StateOwner for RemoteStateOwner {
         StateReplicationError,
     > {
         self.runtime
-            .request_state_snapshot_with_deadline(
-                &self.node,
-                placement,
-                after_lsm,
-                StateSyncRequest::DEADLINE,
-            )
+            .request_state_snapshot_with_deadline(&self.node, placement, after_lsm, None)
             .await
     }
 
@@ -139,13 +127,12 @@ impl StateOwner for RemoteStateOwner {
             }));
         };
         let response = dispatcher
-            .request_with_timeout(
+            .request(
                 &self.node,
                 BranchCheckpointListingRequest {
                     lifecycle: lifecycle.to_remote(),
                     after,
                 },
-                dispatcher.request_deadline::<BranchCheckpointListingRequest>(),
             )
             .await
             .change_context_lazy(request_failed)?;
@@ -203,7 +190,7 @@ impl Runtime {
         self.read_owner_checkpoint_catalog(owner, branch_lru, checkpoints)
             .await;
         checkpoints.take_announced(announced.branches);
-        // Before this node holds a lifecycle, it names no branch: only unbranched work is caught
+        // Before this node holds a lifecycle, it names no branch: only unparametrized work is caught
         // up then.
         let unnamed = NamedBranches::default();
         let held = lifecycle.latest();

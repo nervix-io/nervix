@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ClusterLicensingState, LicensingEnvironment, LicensingMode};
+use nervix_consensus::{
+    ClusterLicensingState, LeadershipObservation, LicensingEnvironment, LicensingMode,
+};
 use nervix_execution::MemoryClass;
 use nervix_licensing_protocol::{
     documents::DecisionResponse,
@@ -28,7 +30,7 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::clock;
+use super::{basis::OperationBasis, clock};
 use crate::application::session_service::SessionServiceImpl;
 
 #[derive(Debug, Error)]
@@ -54,11 +56,13 @@ pub(super) enum LicensingRequestError {
     #[error("the license key does not have the declared public identifier and secret format")]
     LicenseKey,
     #[error("licensing request ended with its leadership tenure")]
-    Leadership,
+    Leadership { observed: LeadershipObservation },
     #[error("licensing request ended during node shutdown")]
     Shutdown,
     #[error("the pending release yielded to a foreground licensing command")]
     Foreground,
+    #[error("the cluster no longer holds the activation this refresh was for")]
+    Superseded,
     #[error("licensing event stream has an invalid content type")]
     ContentType,
 }
@@ -135,8 +139,7 @@ impl<'a> LicensingClient<'a> {
             .await
             .change_context(LicensingRequestError::Admission)?;
         let client = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
+            .run_blocking(
                 reservation,
                 move |_reservation,
                       cancellation|
@@ -222,32 +225,83 @@ impl<'a> LicensingClient<'a> {
         .change_context(LicensingRequestError::Timeout)?
     }
 
+    /// Asks the licensing service for `operation`, which was decided from `basis`, and ends with the
+    /// tenure the basis was read in.
     pub(super) async fn perform(
         &self,
-        cluster: &ClusterLicensingState,
+        basis: &OperationBasis,
         operation: Operation,
         request_id: Uuid,
     ) -> Result<DecisionResponse, Report<LicensingRequestError>> {
-        let Some(tenure) = self.service.inner.consensus.current_leader_tenure() else {
-            return Err(Report::new(LicensingRequestError::Leadership));
-        };
-        if tenure.leader_id() != self.service.inner.consensus.local_node_id() {
-            return Err(Report::new(LicensingRequestError::Leadership));
+        let consensus = &self.service.inner.consensus;
+        let mut topology = consensus.observer().subscribe_topology();
+        if let Some(observed) = consensus.observed_end_of(&basis.tenure) {
+            return Err(Report::new(LicensingRequestError::Leadership { observed }));
         }
-        let mut topology = self.service.inner.consensus.observer().subscribe_topology();
         let yields_to_foreground = matches!(operation, Operation::Release { .. });
-        let mut work = std::pin::pin!(self.perform_request(cluster, operation, request_id));
+        // An adoption refresh asks about an activation the cluster does not hold yet.
+        let refreshed = match &operation {
+            Operation::Refresh {
+                activation_id,
+                state: RefreshState::Committed(_),
+            } => Some(*activation_id),
+            Operation::Refresh {
+                state: RefreshState::Adoption,
+                ..
+            }
+            | Operation::Create { .. }
+            | Operation::RotateKey { .. }
+            | Operation::Release { .. } => None,
+        };
+        // An operator's release commits without the request turn, so a refresh of the committed
+        // activation can outlive it; it then ends at once instead of asking the service about a
+        // released one.
+        let mut superseded = std::pin::pin!(async {
+            match refreshed {
+                Some(activation_id) => self.activation_ended(activation_id).await,
+                None => std::future::pending::<()>().await,
+            }
+        });
+        let mut work = std::pin::pin!(self.perform_request(&basis.state, operation, request_id));
         loop {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
                 result = &mut work => return result,
                 _ = self.service.inner.drain_support_shutdown.cancelled() => return Err(Report::new(LicensingRequestError::Shutdown)),
                 _ = self.service.inner.licensing_requests.foreground_requested(), if yields_to_foreground => return Err(Report::new(LicensingRequestError::Foreground)),
+                () = &mut superseded => return Err(Report::new(LicensingRequestError::Superseded)),
                 changed = topology.changed() => {
-                    if !changed || self.service.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-                        return Err(Report::new(LicensingRequestError::Leadership));
+                    if let Some(observed) = consensus.observed_end_of(&basis.tenure) {
+                        return Err(Report::new(LicensingRequestError::Leadership { observed }));
+                    }
+                    if !changed {
+                        let observed = LeadershipObservation::NoLeader;
+                        return Err(Report::new(LicensingRequestError::Leadership { observed }));
                     }
                 },
+            }
+        }
+    }
+
+    /// Completes once the committed licensing state no longer holds `activation_id` as the
+    /// cluster's activation.
+    async fn activation_ended(&self, activation_id: Uuid) {
+        let observer = self.service.inner.consensus.observer();
+        // Subscribing before the first read leaves no commit between a read and the next wait
+        // unseen.
+        let mut applied = observer.subscribe_applied();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let committed = observer.licensing_snapshot();
+            if !super::notifications::holds_activation(
+                committed.initialized.as_ref(),
+                activation_id,
+            ) {
+                return;
+            }
+            if applied.changed().await.is_err() {
+                // The state machine stopped with its node; shutdown or leadership ends the request.
+                std::future::pending::<()>().await;
             }
         }
     }
@@ -379,8 +433,13 @@ impl<'a> LicensingClient<'a> {
                         _ = sleep(jitter) => {},
                         _ = self.service.inner.licensing_requests.refresh_requested(), if matches!(&operation, Operation::Refresh { .. }) => {},
                     }
-                    backoff = backoff
-                        .checked_mul(2)
+                    let doubled = nervix_primitives::expect_lint!(
+                        nervix::hidden_tunable,
+                        "the licensing request backoff keeps doubling until its repair task \
+                         decides how it grows https://app.clickup.com/t/86bd8j4cq",
+                        backoff.checked_mul(2)
+                    );
+                    backoff = doubled
                         .assured("doubling a validated u32-seconds backoff fits Duration")
                         .min(self.backoff_max);
                 }
@@ -483,7 +542,7 @@ impl<'a> LicensingClient<'a> {
         last_event: Option<u64>,
     ) -> Result<reqwest::Response, Report<LicensingRequestError>> {
         let LicensingMode::Activated(activation) = &cluster.record.mode else {
-            return Err(Report::new(LicensingRequestError::Leadership));
+            return Err(Report::new(LicensingRequestError::Superseded));
         };
         // The signer and the ticket's charge are the node's own to wait for, so the waits stay
         // outside the licensing service's budget. Finding the signer takes and returns a
@@ -609,9 +668,9 @@ fn failed_attempt(error: &LicensingRequestError) -> (bool, Option<crate::licensi
         | LicensingRequestError::Consensus => (true, None),
         LicensingRequestError::Client
         | LicensingRequestError::LicenseKey
-        | LicensingRequestError::Leadership
+        | LicensingRequestError::Leadership { .. }
         | LicensingRequestError::Shutdown => (false, None),
-        LicensingRequestError::Foreground => (false, None),
+        LicensingRequestError::Foreground | LicensingRequestError::Superseded => (false, None),
     }
 }
 

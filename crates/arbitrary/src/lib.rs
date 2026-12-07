@@ -33,6 +33,7 @@ mod control;
 mod emitter;
 mod entity_labels;
 mod entropy;
+mod error_arm;
 mod expression;
 mod external_name;
 mod impact;
@@ -111,7 +112,9 @@ impl<'bytes> Arbitrary<'bytes> {
 
 #[cfg(test)]
 mod tests {
-    use nervix_models::{EmitterEntityKind, IngestorEntityKind, PostgresEmitterEntity};
+    use nervix_models::{
+        EmitterEntityKind, IngestorEntityKind, NatsEmitterEntity, PostgresEmitterEntity,
+    };
     use strum::IntoEnumIterator as _;
 
     use super::{Arbitrary, Domain, Entropy, ExpressionForm, ModelVariant, StatementVariant};
@@ -157,6 +160,17 @@ mod tests {
                         None,
                         "{domain:?} {kind:?}"
                     );
+                    if kind == EmitterEntityKind::Nats(NatsEmitterEntity::Subject) {
+                        assert!(
+                            emitter
+                                .connector
+                                .publishing()
+                                .retry_policy()
+                                .lost_in_flight
+                                .is_some(),
+                            "a current NATS SUBJECT emitter must write its action: {domain:?}"
+                        );
+                    }
                 }
             }
         }

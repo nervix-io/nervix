@@ -133,26 +133,26 @@ fn check(bytes: &[u8]) {
         },
     ));
     fields.push(field(18, ParseAsType::Duration));
-    let branched = values.arbitrary.entropy().flag();
+    let parametrized = values.arbitrary.entropy().flag();
     let schema = RowSchema {
         fields,
-        branch: if branched {
+        branch: if parametrized {
             Some(
-                RowBranch::new(name("by_tenant"), vec![field(0, ParseAsType::String)])
+                RowParametrization::new(name("by_tenant"), vec![field(0, ParseAsType::String)])
                     .assured("one branch field"),
             )
         } else {
             None
         },
     };
-    let mut encoder = if branched {
-        SubscriptionRowsEncoder::branched(handle.clone(), &limits, |writer| {
+    let mut encoder = if parametrized {
+        SubscriptionRowsEncoder::parametrized(handle.clone(), &limits, |writer| {
             writer.push_string(&text)
         })
         .assured("bounded branch fits")
     } else {
-        SubscriptionRowsEncoder::unbranched(handle.clone(), &limits)
-            .assured("unbranched frame fits")
+        SubscriptionRowsEncoder::unparametrized(handle.clone(), &limits)
+            .assured("unparametrized frame fits")
     };
     let rows = values.arbitrary.entropy().count(3) + 1;
     for _ in 0..rows {
@@ -206,7 +206,7 @@ fn check(bytes: &[u8]) {
         .assured("each exact cell agrees with the opening schema");
     assert_eq!(batch.len(), rows);
     assert_eq!(batch.is_empty(), rows == 0);
-    if branched {
+    if parametrized {
         assert_eq!(
             batch
                 .branch_key()

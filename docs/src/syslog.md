@@ -109,7 +109,7 @@ JSON escaping around each complete member message; its header carries the first 
 timestamp. See [batch containers](schemas-and-codecs.md#batch-containers) for the shared batching
 contract.
 
-Record-specific encoding failures follow the emitter's `ON MESSAGE ERROR` policy. These include:
+Record-specific encoding failures follow the emitter's error arms. These include:
 
 - a facility above 23 or severity above 7
 - `hostname`, `app_name`, `proc_id`, or `msg_id` containing characters outside printable US-ASCII
@@ -230,8 +230,8 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, branch construction, flush policy, and error policy follow the
-normal ingestor contract.
+port on every Nervix pod. Routes, parametrization, flush policy, error arms, and general error
+policy follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
 
@@ -253,9 +253,8 @@ TO received_syslog
   SET peer_addr = metadata.peer_addr,
       transport = metadata.transport,
       tls_peer = metadata.tls_peer
-  UNBRANCHED
+  UNPARAMETRIZED
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
 ```
 
 ### UDP
@@ -370,9 +369,9 @@ A failure of the listener's own socket is that node's ingestor transient error, 
   again, and are delivered then. New connections are refused in between;
 - a failed UDP receive closes the socket, losing the datagrams its kernel buffer held.
 
-The listener binds again on the host's reconnect cadence: 250 ms after the first failure, doubling
-after each further one up to 30 seconds. A successful bind alone neither clears the failure nor
-resets the delay; the next frame the listener delivers does. A failure on one node does not stop
+The listener binds again on its [retry cadence](ingestors.md#retry-cadence), the node's reconnect
+policy. A successful bind alone neither clears the failure nor resets the wait; the next frame the
+listener delivers does. A failure on one node does not stop
 listeners on other nodes.
 
 A malformed message body is a codec decode failure and skips only that frame. A failed connection
@@ -381,27 +380,32 @@ closes on its own, as [TCP](#tcp) describes.
 ## Emitter
 
 The `SYSLOG COLLECTOR` emitter requires a codec and supports only `MODE NO ACK`, with an explicit
-retry policy:
+retry policy. Over a `tcp` or `tls` client the mode also says what happens to the frames of a write
+whose connection breaks, as [Frames lost in flight](#frames-lost-in-flight) describes:
 
 ```plexus
 CREATE SYSLOG COLLECTOR EMITTER syslog_forward
   FROM syslog_events
   TO syslog_target
-  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s
+  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND
   ENCODE USING syslog_codec
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
-Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT`, and
-`syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
+Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT` over
+`tcp`, and `syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
-Header invocations are not supported. Every emitter still requires its normal flush policy,
-message error policy, and general error policy. Branch identity collapses only after successful
+The emitter reads its client's transport, deadlines and TLS files when it opens, before it dials its
+server. A configuration it cannot open with, such as a key file that holds no key, never stops its
+domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
+does for every other emitter. Replace the client to repair it.
+
+Header invocations are not supported. Every emitter still requires its normal flush policy and
+general error policy, and may write error arms. Branch identity collapses only after successful
 external emission.
 
 ### UDP
@@ -427,9 +431,34 @@ non-transparent TLS framing. The same ten-digit count limit applies.
 For every transport, success means the local socket accepted and flushed the complete frame. No
 remote delivery acknowledgment exists. Because every frame is flushed before its publish returns,
 the sender holds nothing between publishes, so stopping the emitter leaves it nothing of its own to
-send. Connection establishment and write failures are infrastructure errors: the current batch is
-retained, the connection is rebuilt, and delivery is retried on the declared backoff. Records
-accepted before a later failure in the same batch may be delivered more than once.
+send. A record is delivered once every frame of its write was written. Connection establishment
+and write failures are infrastructure errors: the connection is rebuilt, and the records the write
+never sent are retried on the declared backoff. Over UDP every datagram is its own transfer, so a
+failed datagram leaves every record of the write for retry, records whose datagrams were already
+sent included, and those may arrive more than once.
+
+### Frames lost in flight
+
+Over `tcp` or `tls`, the frames of one write travel one after another on one connection, and a
+server reads them as they arrive or buffers them; nothing it answers tells which. When the
+connection breaks during a write, the frames the write already put on it, and the frame it broke in
+once the socket accepted any byte of it, may or may not have reached the server. The collector
+reports those frames as lost in flight, and the emitter settles them by the statement's
+`ON LOST IN FLIGHT`, which a collector over `tcp` or `tls` must write and one over `udp` must not:
+
+- `RESEND` writes them again with the rest of the write, so a server that read them receives them
+  twice, and one that dropped a partial frame receives it whole.
+- `ASSUME DELIVERED` counts them as delivered and acknowledges them upstream, so a server that had
+  not read them never receives them.
+- `FAIL` gives each frame's record an `unavailable` error of the `publish` operation saying its
+  outcome is unknown, which the emitter's error arms handle.
+
+The frames after the one the connection broke in were never written, and they are sent again under
+every action. `GIVE UP AFTER` still limits how long they, and the frames `RESEND` keeps, are
+retried. A collector moved between a `udp` and a `tcp` or `tls` client writes its clause change in
+the same statement, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`; [Lost in
+flight](emitters.md#lost-in-flight) describes the clause, its checks and how `DESCRIBE EMITTER`
+counts every occurrence.
 
 With `timeout_ms`, writing and flushing one frame that does not finish within that bound is a write
 failure: a server that stops reading fills the connection's buffers, and the write that waits on
@@ -463,6 +492,6 @@ payload values.
 | TCP/TLS intake queue | The node's `syslog-intake-queue-capacity` frames, shared by a listener's connections; a full queue holds the connections back |
 | TLS handshake of an accepted connection | `connect_timeout_ms`, default 30 seconds |
 | Accepted connection sending nothing | `idle_timeout_ms`; unbounded when omitted |
-| Listener rebind after a socket failure | 250 ms after the first failure, doubling up to 30 seconds |
+| Listener rebind after a socket failure | The ingestor's [retry cadence](ingestors.md#retry-cadence), the node's reconnect policy: 250 ms after the first failure, doubling up to 30 seconds by default |
 | Opening an emitter's sender, name resolution and TLS included | `connect_timeout_ms`, default 30 seconds |
 | Emitter frame write | `timeout_ms`; unbounded when omitted |

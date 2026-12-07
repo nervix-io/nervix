@@ -1,0 +1,281 @@
+//! What this node's own probes found of the members' runs, the first-hand evidence about each run
+//! that placement takes from it, and the runs availability lists by it.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** Publishing the run probes to whoever judges by them, gathering what this node knows
+//!   first-hand of each member's run (what its probes say, and whether it advertised that it is
+//!   terminating), listing the runs that answer but gossip does not, and waiting for another set of
+//!   runs to answer.
+//! - **Depends on.** The probe owner, the local run's identity, the gossip view availability is
+//!   composed from and each run's own advertisement.
+//! - **Must not know.** Raft, recorded verdicts or schedules.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        engine,
+        reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        outside,
+        reason = "management health coordinates topology outside record processing"
+    )
+)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+use meticulous::ResultExt as _;
+use nervix_consensus::{GossipNode, GossipState};
+use nervix_interconnect::{HealthProbeAnswer, LossRuling, RunProbes, RunStanding};
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
+use nervix_primitives::{publication::ArcSwap, sync::watch, time::Instant};
+
+use super::{ClusterHandle, KEY_TERMINATING, cluster_node_identity};
+
+/// What this node knows first-hand of the members' runs, beside what is committed about them.
+#[derive(Debug, Clone)]
+pub(crate) struct RunEvidence {
+    local: ClusterNodeIdentity,
+    probes: RunProbes,
+    observed_at: Instant,
+    interval: Duration,
+    terminating: BTreeSet<ClusterNodeIdentity>,
+}
+
+impl RunEvidence {
+    /// What this node knows of the run of `member` that `recorded` names. It answers for its own
+    /// run itself.
+    pub(crate) fn standing(
+        &self,
+        member: &ClusterNodeName,
+        recorded: Option<ClusterNodeIncarnation>,
+    ) -> RunStanding {
+        if member != self.local.node_id() {
+            return self
+                .probes
+                .standing(member, recorded, self.observed_at, self.interval);
+        }
+        if recorded == Some(self.local.incarnation()) {
+            return RunStanding::Answering;
+        }
+        RunStanding::Unrecorded(self.local.incarnation())
+    }
+
+    /// Whether `run` advertised that it is terminating. A run keeps that advertisement until it
+    /// exits, so it holds however long ago this node heard it.
+    pub(crate) fn is_terminating(&self, run: &ClusterNodeIdentity) -> bool {
+        self.terminating.contains(run)
+    }
+}
+
+#[cfg(test)]
+impl RunEvidence {
+    /// The evidence of the node whose run is `local`, whose probes found `probes` by `observed_at`.
+    pub(crate) fn of_probes(
+        local: ClusterNodeIdentity,
+        probes: RunProbes,
+        observed_at: Instant,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            local,
+            probes,
+            observed_at,
+            interval,
+            terminating: BTreeSet::new(),
+        }
+    }
+
+    /// The evidence with `run` known to be terminating.
+    pub(crate) fn with_terminating(mut self, run: ClusterNodeIdentity) -> Self {
+        self.terminating.insert(run);
+        self
+    }
+}
+
+/// Waits for other runs to answer this node's probes than when its caller last read who does.
+pub(super) struct PresentRunsWatcher<'a> {
+    probes: watch::Receiver<RunProbes>,
+    interval: &'a ArcSwap<Duration>,
+    /// The runs present when the watcher subscribed, and then when each wait returned. A caller
+    /// subscribes before it reads, so a run it has not read yet always differs from these.
+    observed: BTreeSet<ClusterNodeIdentity>,
+}
+
+impl<'a> PresentRunsWatcher<'a> {
+    pub(super) fn new(
+        mut probes: watch::Receiver<RunProbes>,
+        interval: &'a ArcSwap<Duration>,
+    ) -> Self {
+        let observed = probes
+            .borrow_and_update()
+            .present_runs(Instant::now(), **interval.load());
+        Self {
+            probes,
+            interval,
+            observed,
+        }
+    }
+
+    /// Waits until other runs are present than the caller last read, however that came about: a
+    /// probe ended, a member's recorded run changed, or the probes of one failed for the whole
+    /// interval.
+    pub(super) async fn wait_for_change(&mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let now = Instant::now();
+            let interval = **self.interval.load();
+            let (present, next_transition) = {
+                let probes = self.probes.borrow_and_update();
+                (
+                    probes.present_runs(now, interval),
+                    probes.next_transition(now, interval),
+                )
+            };
+            if present != self.observed {
+                self.observed = present;
+                return;
+            }
+            nervix_primitives::select! {
+                changed = self.probes.changed() => changed.assured(
+                    "the cluster handle retains its run probes for its lifetime",
+                ),
+                _ = async {
+                    match next_transition {
+                        Some(transition) => nervix_primitives::time::sleep_until(transition).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+    }
+}
+
+/// Lists in `availability` each of `present`, the recorded runs that answer this node's probes,
+/// unless it lists that run or a later one of the same node already. A run that `known_nodes`
+/// describes keeps what it advertised.
+pub(super) fn list_present_runs(
+    availability: &mut GossipState,
+    present: BTreeSet<ClusterNodeIdentity>,
+    known_nodes: &BTreeMap<ClusterNodeName, GossipNode>,
+) {
+    let listed = availability.latest_nodes_by_id();
+    for run in present {
+        if let Some(node) = listed.get(run.node_id())
+            && node.incarnation >= run.incarnation()
+        {
+            continue;
+        }
+        let node = match known_nodes.get(run.node_id()) {
+            Some(known) if known.identity() == run => known.clone(),
+            Some(_) | None => GossipNode::undiscovered(&run),
+        };
+        availability.dead_node_ids.remove(run.node_id());
+        availability.live_nodes.push(node);
+    }
+}
+
+impl ClusterHandle {
+    /// Makes `members` the members whose runs this node probes, each with the run its record names.
+    pub(crate) fn follow_member_runs(
+        &self,
+        members: &BTreeMap<ClusterNodeName, Option<ClusterNodeIncarnation>>,
+    ) {
+        self.run_probes
+            .send_if_modified(|probes| probes.follow(members));
+    }
+
+    /// Takes what one probe of `node` came back with, sent while `recorded` was its recorded run.
+    pub(crate) fn record_run_probe(
+        &self,
+        node: &ClusterNodeName,
+        recorded: Option<ClusterNodeIncarnation>,
+        answer: &HealthProbeAnswer,
+        observed_at: Instant,
+    ) {
+        self.run_probes.send_if_modified(|probes| {
+            probes.record(
+                node,
+                recorded,
+                answer,
+                observed_at,
+                self.node_unavailability_timeout(),
+            )
+        });
+    }
+
+    /// The recorded runs that answer this node's probes now.
+    pub(crate) fn present_runs(&self) -> BTreeSet<ClusterNodeIdentity> {
+        self.run_probes
+            .borrow()
+            .present_runs(Instant::now(), self.node_unavailability_timeout())
+    }
+
+    pub(super) fn subscribe_present_runs(&self) -> PresentRunsWatcher<'_> {
+        PresentRunsWatcher::new(
+            self.run_probes.subscribe(),
+            &self.node_unavailability_timeout,
+        )
+    }
+
+    /// The change to the recorded verdict about `run` that this node's probes call for now, given
+    /// whether the run is recorded lost. This node answers for its own run itself.
+    pub(crate) fn loss_ruling(&self, run: &ClusterNodeIdentity, lost: bool) -> Option<LossRuling> {
+        if run.node_id() == self.local_run.node_id() {
+            if lost && run == &self.local_run {
+                return Some(LossRuling::Withdraw);
+            }
+            return None;
+        }
+        self.run_probes.borrow().ruling(
+            run,
+            lost,
+            Instant::now(),
+            self.node_unavailability_timeout(),
+        )
+    }
+
+    /// A receiver that reports every change of what the run probes found.
+    pub(crate) fn subscribe_run_probes(&self) -> watch::Receiver<RunProbes> {
+        self.run_probes.subscribe()
+    }
+
+    /// When the standing of a run next changes without another probe.
+    pub(crate) fn next_run_transition(&self) -> Option<Instant> {
+        self.run_probes
+            .borrow()
+            .next_transition(Instant::now(), self.node_unavailability_timeout())
+    }
+
+    /// What this node knows first-hand of the members' runs.
+    pub(crate) async fn run_evidence(&self) -> RunEvidence {
+        let terminating = self.terminating_runs().await;
+        RunEvidence {
+            local: self.local_run.clone(),
+            probes: self.run_probes.borrow().clone(),
+            observed_at: Instant::now(),
+            interval: self.node_unavailability_timeout(),
+            terminating,
+        }
+    }
+
+    /// Every run this node knows advertised that it is terminating, however long ago it was heard.
+    async fn terminating_runs(&self) -> BTreeSet<ClusterNodeIdentity> {
+        let chitchat = self.chitchat.lock().await;
+        chitchat
+            .node_states()
+            .iter()
+            .filter(|(_, state)| state.get(KEY_TERMINATING).is_some())
+            .filter_map(|(node, _)| cluster_node_identity(node))
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;

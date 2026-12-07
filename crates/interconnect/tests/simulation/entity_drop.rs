@@ -6,10 +6,13 @@
 //! - **Owns.** One coordinator and two nodes exchanging the production drop report request, a
 //!   partition on the late node's link, and the reports the coordinator collects.
 //! - **Depends on.** The authenticated transport fixture and the production drop report request
-//!   shape, its deadline and its coordination identity.
+//!   shape, the collection ceiling its coordinator names and its coordination identity.
 //! - **Must not know.** Raft, the server's coordinator, or how a node destroys an entity.
 
-use nervix_interconnect::entity_drop::{DropReportAnswer, DropReportRequest};
+use nervix_interconnect::{
+    RelayMessagePosition,
+    entity_drop::{DropReportAnswer, DropReportRequest, DroppedRelayMessages, NodeDropReport},
+};
 use nervix_models::{CoordinationIdentity, DiscardedWork, DiscardedWorkKind};
 use nervix_primitives::time::Instant;
 
@@ -27,6 +30,9 @@ const STAGE_DEADLINE: Duration = Duration::from_secs(75);
 const RUN_DEADLINE: Duration = Duration::from_secs(80);
 /// The runtime revision that published the drop.
 const DROP_REVISION: u64 = 9;
+/// The ceiling a drop's coordinator gives its report requests in this fixture, as the
+/// collection's ceiling, the domain drain timeout, bounds them.
+const REPORT_CEILING: Duration = Duration::from_secs(5);
 
 /// What the coordinator lets the late node do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,22 +65,35 @@ fn discarded(kind: ModelKind, name: &str, work: DiscardedWorkKind, items: u64) -
     }
 }
 
-fn prompt_report() -> Vec<DiscardedWork> {
-    vec![discarded(
-        ModelKind::Reorderer,
-        "ordered",
-        DiscardedWorkKind::HeldRows,
-        2,
-    )]
+fn prompt_report() -> NodeDropReport {
+    NodeDropReport {
+        counts: vec![discarded(
+            ModelKind::Reorderer,
+            "ordered",
+            DiscardedWorkKind::HeldRows,
+            2,
+        )],
+        ..NodeDropReport::default()
+    }
 }
 
-fn late_report() -> Vec<DiscardedWork> {
-    vec![discarded(
-        ModelKind::Emitter,
-        "published",
-        DiscardedWorkKind::UndeliveredRecords,
-        5,
-    )]
+fn late_report() -> NodeDropReport {
+    NodeDropReport {
+        counts: vec![discarded(
+            ModelKind::Emitter,
+            "published",
+            DiscardedWorkKind::UndeliveredRecords,
+            5,
+        )],
+        relay_messages: vec![DroppedRelayMessages {
+            relay: ModelName::parse("outgoing").assured("the relay name is valid"),
+            spans: vec![
+                RelayMessagePosition::new([1; 16], 12)
+                    .span(3)
+                    .assured("the test range fits"),
+            ],
+        }],
+    }
 }
 
 /// Answers liveness probes, so a peer can tell when a repaired link carries requests again.
@@ -109,13 +128,17 @@ fn ended_within(started: Instant, deadline: Duration) -> bool {
     started.elapsed() <= deadline + deadline / 4
 }
 
-/// Whether `outcome` is the failure a request meets when its peer cannot answer in time.
+/// Whether `outcome` is the failure a report request meets when its peer cannot answer: the
+/// collection's ceiling passed, or liveness ended the link before it.
 fn unanswered<T: std::fmt::Debug>(outcome: &Result<T, error_stack::Report<RequestError>>) -> bool {
     match outcome {
         Ok(_) => false,
         Err(error) => matches!(
             error.current_context(),
-            RequestError::Timeout { .. } | RequestError::Transport { .. }
+            RequestError::DeadlinePassed {
+                deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
+                ..
+            } | RequestError::Transport { .. }
         ),
     }
 }
@@ -125,6 +148,7 @@ fn report(coordination: &CoordinationIdentity) -> DropReportRequest {
         coordination: coordination.clone(),
         domain: domain(),
         revision: DROP_REVISION,
+        through_revision: Some(DROP_REVISION),
     }
 }
 
@@ -139,6 +163,7 @@ where
             assert_eq!(request.coordination.coordinator(), &node(COORDINATOR));
             assert_eq!(request.domain, domain());
             assert_eq!(request.revision, DROP_REVISION);
+            assert_eq!(request.through_revision, Some(DROP_REVISION));
             let answer = answer();
             async move { Ok(answer) }
         })
@@ -212,13 +237,21 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                     // The late node is partitioned across the drop.
                     turmoil::partition(COORDINATOR, LATE);
                     let started = Instant::now();
-                    let partitioned = transport.request(&late, report(&coordination)).await;
+                    let partitioned = transport
+                        .request_by(
+                            &late,
+                            report(&coordination),
+                            nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                                started + REPORT_CEILING,
+                            ),
+                        )
+                        .await;
                     assert!(
                         unanswered(&partitioned),
                         "partitioned report outcome: {partitioned:?}"
                     );
                     assert!(
-                        ended_within(started, DropReportRequest::DEADLINE.declared_default()),
+                        ended_within(started, REPORT_CEILING),
                         "the partitioned report ended after {:?}",
                         started.elapsed()
                     );
@@ -258,7 +291,7 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                     );
                     trace.record(COORDINATOR, "every node's report is collected after repair");
                     done.send_replace(true);
-                    transport.shutdown().await;
+                    transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -285,7 +318,7 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                     ready.send_replace(true);
                     wait_for(&mut coordinator_ready).await;
                     wait_until(&mut done, true).await;
-                    transport.shutdown().await;
+                    transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;
@@ -326,7 +359,7 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                     applied.send_replace(true);
                     trace.record(LATE, "drop applied");
                     wait_until(&mut done, true).await;
-                    transport.shutdown().await;
+                    transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
                 })
                 .await;

@@ -201,23 +201,39 @@ impl VectorKeys {
                 term_ends_at: time(31_536_000),
                 ephemeral_expires_at: None,
             },
-            transitions: vec![Transition {
-                transition_id: id(20),
-                from_conditions_revision: 5,
-                to_conditions_revision: 6,
-                started_at: time(0),
-                deadline: time(900),
-                trigger: TransitionTrigger::Decision {
-                    decision_id: id(10),
+            transitions: vec![
+                Transition {
+                    transition_id: id(20),
+                    from_conditions_revision: 5,
+                    to_conditions_revision: 6,
+                    started_at: time(0),
+                    deadline: time(900),
+                    trigger: TransitionTrigger::Decision {
+                        decision_id: id(10),
+                    },
+                    reason: TransitionReason::PlanChanged,
+                    affected: AffectedConditions::Quotas(vec![AffectedQuota {
+                        condition: "vectors.quota".to_owned(),
+                        previous: Quota::Unlimited,
+                        target: Quota::Bounded { value: 5 },
+                        usage: 7,
+                    }]),
                 },
-                reason: TransitionReason::PlanChanged,
-                affected: vec![AffectedQuota {
-                    condition: "vectors.quota".to_owned(),
-                    previous: Quota::Unlimited,
-                    target: Quota::Bounded { value: 5 },
-                    usage: 7,
-                }],
-            }],
+                Transition {
+                    transition_id: id(21),
+                    from_conditions_revision: 5,
+                    to_conditions_revision: 6,
+                    started_at: time(0),
+                    deadline: time(300),
+                    trigger: TransitionTrigger::Decision {
+                        decision_id: id(10),
+                    },
+                    reason: TransitionReason::PlanChanged,
+                    affected: AffectedConditions::Capabilities(vec![AffectedCapability {
+                        condition: "vectors.capability".to_owned(),
+                    }]),
+                },
+            ],
             notices: vec![Notice {
                 code: "clock_skew_observed".to_owned(),
                 params: BTreeMap::from([("seconds".to_owned(), serde_json::json!(2))]),
@@ -475,7 +491,7 @@ impl SignatureVectors {
             .verify_proof_of_life(&tampered(&self.proof_of_life), limits())
             .err()
             .assured("a proof of life with a changed signature byte does not verify");
-        assert!(matches!(error.current_context(), TrustError::Document));
+        assert!(matches!(error.current_context(), TrustError::ProofOfLife));
         assert_signature_refused(&error);
         let error = self
             .trust(keys)

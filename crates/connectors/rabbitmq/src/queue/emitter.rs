@@ -2,10 +2,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The queue emitter's entity identity and the default-exchange destination it hands
-//!   the shared publisher.
-//! - **Depends on.** The connector contract, vocabulary values, the node resolver and the crate's
-//!   publisher.
+//! - **Owns.** The queue emitter's entity identity, the plan it opens from and the default-exchange
+//!   destination it hands the shared publisher, which looks the queue up before the emitter
+//!   publishes.
+//! - **Depends on.** The connector contract and the host handle `open` takes the node resolver from,
+//!   vocabulary values and the crate's publisher.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -20,23 +21,32 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        reason = "the RabbitMQ queue emitter resolves its broker host through its node's resolver"
+    )
+)]
 
 use async_trait::async_trait;
+use error_stack::ResultExt as _;
 use nervix_connector::{
-    BrokerPublishingMode, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterRecord,
-    EmitterRecordId, EmitterStartResult, PerRecordOutcome, RecordEmitter,
+    BrokerPublishingMode, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterStartResult, EntityVerification, PerRecordOutcome,
+    RecordEmitter,
 };
-use nervix_dns::DnsResolver;
 use nervix_models::{ClientConfigEntry, RabbitMqQueueName};
 use nervix_primitives::time::Instant;
 
 use crate::publisher::{RabbitMqDestination, RabbitMqPublisher, RabbitMqPublisherConfig};
 
-/// What one RabbitMQ queue emitter publishes through: its client entries, the node resolver its
-/// broker host resolves through, its queue and its publishing mode.
+/// What one RabbitMQ queue emitter publishes through: its client entries, its queue and its
+/// publishing mode.
+///
+/// The node resolver its broker host resolves through reaches the emitter through its host handle.
 pub struct RabbitMqQueueEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
-    pub dns: DnsResolver,
     pub queue: RabbitMqQueueName,
     pub mode: BrokerPublishingMode,
 }
@@ -52,23 +62,30 @@ impl RabbitMqQueueEmitter {
         nervix_models::EmitterEntityKind::RabbitMq(nervix_models::RabbitMqEmitterEntity::Queue);
 
     /// Prepares configuration and TLS material without opening a connection. Resume acquires the
-    /// channel and checks that the queue exists within the client's `connect_timeout_ms`.
+    /// channel, and verification checks that the queue exists, within the client's
+    /// `connect_timeout_ms`.
     async fn prepare(
         config: RabbitMqQueueEmitterConfig,
-        _host: EmitterHost,
+        host: EmitterHost,
     ) -> EmitterStartResult<Self> {
+        // A node without its resolver cannot open the emitter at all, so that is reported before
+        // anything its configuration says.
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: crate::CONNECTOR.keyword(),
+        })?;
         let RabbitMqQueueEmitterConfig {
             config,
-            dns,
             queue,
             mode,
         } = config;
-        let publisher = RabbitMqPublisher::open(RabbitMqPublisherConfig {
-            config,
+        let publisher = RabbitMqPublisher::open(
+            RabbitMqPublisherConfig {
+                config,
+                destination: RabbitMqDestination::Queue(queue),
+                mode,
+            },
             dns,
-            destination: RabbitMqDestination::Queue(queue),
-            mode,
-        })?;
+        )?;
         Ok(Self { publisher })
     }
 }
@@ -99,6 +116,11 @@ impl EmitterLifecycle for RabbitMqQueueEmitter {
         nervix_connector::EmitterLifecycleStep::run(async move { self.publisher.resume().await })
     }
 
+    /// Looks the queue up through the channel `resume` opened.
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        self.publisher.verify_destination()
+    }
+
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
         self.publisher.finish()
     }
@@ -116,5 +138,110 @@ impl nervix_connector::EmitterConnector for RabbitMqQueueEmitter {
     type Plan = RabbitMqQueueEmitterConfig;
     async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
         Self::prepare(plan, host).await
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_connector::{
+        EmitterConnector as _, EmitterResume, EntityVerificationError, HostServiceError,
+        MissingExternalEntity,
+    };
+
+    use super::*;
+    use crate::{
+        RABBITMQ,
+        stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step},
+    };
+
+    #[nervix_primitives::test]
+    async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+        let opened = RabbitMqQueueEmitter::open(
+            RabbitMqQueueEmitterConfig {
+                // The entries name no broker, which alone is a configuration failure the host
+                // gives up on: the node's missing resolver is reported before it.
+                config: Vec::new(),
+                queue: RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
+                mode: BrokerPublishingMode::NoAck,
+            },
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("an emitter that dials its broker by name needs its node's resolver"),
+            Err(error) => error,
+        };
+
+        // The failure is the node's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize {
+                connector: RABBITMQ
+            }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<HostServiceError>()),
+            Some(&HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    /// The host verifies the queue once the emitter resumed, and until the broker found it the
+    /// emitter still has its transport to take up.
+    #[nervix_primitives::test]
+    async fn a_resumed_emitter_looks_its_queue_up_before_it_is_ready() {
+        let resolver = LiteralAddressResolver::load().await;
+        let missing = Step::Refuse {
+            code: 404,
+            text: "NOT_FOUND - no queue 'orders' in vhost '/'",
+        };
+        let broker = StandInBroker::start(vec![Script::lookup(missing), Script::ACCEPTING]).await;
+        let mut emitter = RabbitMqQueueEmitter::open(
+            RabbitMqQueueEmitterConfig {
+                config: broker.client(),
+                queue: RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+                mode: BrokerPublishingMode::NoAck,
+            },
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(resolver.dns.clone())
+                .host(),
+        )
+        .await
+        .assured("preparing a queue emitter connects nothing");
+        assert!(emitter.verify_entity().is_none());
+
+        let resumed = emitter.resume().await;
+        assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+        let lookup = emitter
+            .verify_entity()
+            .assured("a resumed emitter has its queue to look up");
+        let Err(unverified) = lookup.await else {
+            panic!("the broker has no queue of that name");
+        };
+        assert_eq!(
+            *unverified.current_context(),
+            EntityVerificationError::Missing(MissingExternalEntity {
+                kind: "RABBITMQ QUEUE",
+                name: "orders".to_string(),
+            })
+        );
+        assert!(emitter.needs_resume());
+
+        let resumed = emitter.resume().await;
+        assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+        let lookup = emitter
+            .verify_entity()
+            .assured("a resumed emitter has its queue to look up");
+        let verified = lookup.await;
+        assert!(verified.is_ok(), "{verified:?}");
+        assert!(!emitter.needs_resume());
+        drop(emitter);
+        broker.every_connection_ended().await;
     }
 }

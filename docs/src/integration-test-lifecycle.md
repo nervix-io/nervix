@@ -88,7 +88,7 @@ The Kafka consumer-retirement fixture gives its eight local mock-broker clients 
 session and one-second heartbeat. The mock broker's rebalance delay is the session timeout minus
 one second, so staggered joins fit inside the existing sixty-second first-delivery wait. This
 does not change librdkafka's separate five-second LeaveGroup wait. The fixture still holds broker
-answers during retirement, observes occupied connector workers, delivers through the independent
+answers during retirement, observes occupied connector permits, delivers through the independent
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
@@ -345,17 +345,13 @@ repeat a scenario or change product delivery deadlines. A repeated input can hav
 effects under this endpoint's existing acknowledgement contract.
 
 The controlled three-node case pins the relay to node-3 and paces that node's inbound opaque bytes
-at 262,144 bytes per second. One owned observation task runs the acknowledged publication beside
-the exact forwarding-error reader and releases the cadence as soon as that reader observes the
-failure. Both start before the step waits for their result. Delayed scenario polling can therefore
-delay result collection without leaving the byte fault active until the publication deadline.
-The failure reader shares the publication's 30-second bound; neither a missing witness nor a failed
-publication can establish recovery. Dropping the observation cancels both futures and releases the
-session they own. Elapsed-time events retain the release and acknowledgement boundaries without
-logging the row.
+at 262,144 bytes per second, so the row's handoff to its relay takes about twelve seconds. A relay
+owner that is slow while it lives costs the handoff latency and never fails it, so the first
+handoff delivers the row: the acknowledged publication completes through the paced link within its
+30-second bound, with the cadence in force throughout.
 
-After requiring the forwarding witness and acknowledged input completion, the case requires the
-exact subscription row within the separate 30-second receive bound and an active subscription.
+After the acknowledged input completes, the case requires the exact subscription row within the
+separate 30-second receive bound and an active subscription.
 The production scheduler is selected only to establish this fault's target; the ordinary outline
 retains randomized placement. The receive step records the subscription name and encoded frame
 length without logging row contents.
@@ -521,7 +517,7 @@ dependency faults do not widen a product deadline or replace a readiness observa
 
 The Kafka control-execution scenario uses librdkafka's mock broker to hold replies after a DOMAIN
 ingestor delivered its first record. A codec alteration resumes that ingestor, and the scenario waits
-for a running connector-storage job before sending a record through another HTTP ingestor. The
+for a running connector call on a blocking thread before sending a record through another HTTP ingestor. The
 same oracle runs on one and three nodes. The broker's native round-trip control releases replies
 in the scenario and again during teardown before diagnostics or node drain, including after a
 failed assertion. It does not change a product deadline or use a readiness sleep.
@@ -548,12 +544,12 @@ host's tracked ingestion and lifecycle locks.
 
 The Kafka consumer-retirement scenario holds the same broker's replies before it drops an ingestor
 whose eight instances joined their group, so destroying each consumer waits for its LeaveGroup
-answer. It waits for a running connector-storage job before sending a record through an HTTP
+answer. It waits for a running connector call on a blocking thread before sending a record through an HTTP
 ingestor, then releases the replies and waits for the class's pending and running jobs to return to
 zero. The same oracle runs on one and three nodes.
 
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
-connector-storage job, holds the same broker's replies and drops the emitter. It then sends a record
+connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
 through an HTTP ingestor and waits for that class's completed jobs on the owner to reach one, the
 producer's destruction, before it releases the replies and waits for the class's pending and running
 jobs to return to zero. The same oracle runs on one and three nodes.
@@ -572,6 +568,16 @@ registration alone also leaves that reply in flight. The forwarder records the c
 on its accepted connection, and an ended connection cannot satisfy the readiness observation.
 A queued producer's `producer_ready=false` reply does not satisfy it either. The thirty-second
 setup wait precedes the fault; it sends no extra record and changes no receipt or drain bound.
+
+The outline of a producer its broker closes unloads the emitter's own topic through the broker's
+admin API. The forwarder records on the accepted connection when the broker's close of a producer
+was flushed to its client, and the scenario posts its next record only then: a record written before
+the client read the close would be one whose outcome nobody knows, which `NO ACK` does not send again.
+The outline of a refused producer bounds its own topic to one producer, pauses and resets the
+forwarder's connections, and lets a producer of the harness take the place on a connection of its
+own, so the broker answers the emitter's registration with `ProducerBusy` until the harness's
+producer leaves. Each outline compares the producer id and name the broker's topic statistics report
+before and after, which a producer opened anew would not keep.
 
 The Pulsar producer-finish outline posts through an acknowledged HTTP endpoint, `MODE ACK MAX
 100 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER 1s`. Its window holds the fixture's maximum
@@ -667,21 +673,27 @@ resubmitting an outcome that might already have produced output.
 | HTTP proxies | Tasks on the binary's runtime, one listener and one task per connection, owned by the scenario that started them | The HTTP proxy fixture, `tests/common/http_proxy.rs` |
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
 | Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs` and `tests/backup/wait.rs` |
+| Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
 | Bounded row and broker observations | One task on the binary's runtime per observation, owning its subscription session or broker observer until it returns and aborted when the step drops it. Its deadline is captured before dispatch, so a runner stall delays learning the result without extending the observation. Exact payload multiplicities, generator occurrences, broker counts and sequences, and materialized rows retain their assertions and budgets | `tests/common/runner_observation.rs` and `subscription_payloads.rs`, used by the payload, generator occurrence and broker-count steps in `tests/scenarios.rs` and the materialized-row step in `tests/backup/materialized.rs` |
 | Timed control probes | One task on the binary's runtime per probe, holding a clone of a named client the scenario connected beforehand until its statements return, and aborted when the step drops it. The deadline is captured before dispatch and enforced on that task, which records each statement's dispatch and completion with its domain, so a runner stall delays learning the result without extending the probe or what it measures | `tests/common/runner_observation.rs`, used by the timed client step in `tests/scenarios.rs` |
 | Syslog mixed-framing TCP publication | One abort-on-drop task on the binary's runtime, owning connection establishment, the complete framed bytes and the sender through shutdown | The mixed-framing sender step in `tests/scenarios.rs`, using `tests/common/runner_observation.rs` |
 | Syslog TLS publication and split-frame writes | One abort-on-drop task on the binary's runtime, owning TCP connection establishment, the TLS handshake and the complete prepared write. Publication closes the connection there; a split-frame write returns its sender for the later remainder | `tests/common/syslog_tls.rs`, using `tests/common/runner_observation.rs` |
 | Command outcome recovery | On the task awaiting the command, including a backup or its recovery, or on its background execution. It retains the original request and transaction position, asks nodes in turn, and keeps at most one recovery exchange per node until the answering binding can be retained | `tests/common/command_recovery.rs`, over the prepared request and raw exchange in `tests/common/raw_session.rs` |
 | Undecided request routing | On the step or background task that sends a replay session's attach, a scenario-shaped upload or a restore stream. A redirect that names a node of the cluster sends the request there next; any other answer that decides nothing sends it to the next node in node order. The request keeps its identity and its existing bound | `LeaderRoutes::after` in `tests/common/command_recovery.rs`, used by the replay attach in `tests/scenarios.rs`, the shaped uploads in `tests/common/cluster.rs` and the restore streams in `tests/backup/restore.rs` |
-| Armed command observations | On the command's background task or the step awaiting a named request. Earlier unresolved outcomes repeat the original request; a witness retains its node and command stage, and preserves the raw outcome only for an attempt that can reach that boundary on that node. Named cancellation follows the repeated request's correlation id | `tests/common/command_probe.rs`, `tests/session_protocol/mod.rs`, and the command steps in `tests/scenarios.rs` |
+| Armed command observations | On the command's background task or the step awaiting a named request. Earlier unresolved outcomes repeat the original request; a witness retains its node and command stage, and preserves the raw outcome only for an attempt that can reach that boundary on that node. A scenario whose requests outlive a delayed quorum has them repeated while a node answers that it does not lead or cannot confirm its lease, and keeps the first other answer. Named cancellation follows the repeated request's correlation id | `tests/common/command_probe.rs`, `tests/session_protocol/mod.rs`, and the command steps in `tests/scenarios.rs` |
 | Publication-relative receipt timing | A runtime task owns the subscription read before publication and retains its receipt timestamp. The assertion bounds completion after the HTTP publishing step returns; scenario teardown cancels an unfinished reader before stopping nodes | `tests/common/runner_observation.rs`, `tests/common/raw_session.rs` and the timed subscription steps in `tests/scenarios.rs` |
 | Synchronous step work | One task on the runtime's blocking pool per job a step hands off the runner task, such as reading, verifying or rewriting a backup archive, preparing ONNX fixtures or inspecting a stopped node's database; the step awaits the job and fails with its panic | `tests/common/runner_offload.rs` |
 | Runner-lag observer | A tick polled beside the whole run on the runner task, which logs every stall of that task of one second or more | `tests/common/runner_lag.rs`, wrapped around the run in `tests/scenarios.rs` |
 | gRPC receivers | Tasks on the binary's runtime, one listener, one task per connection and one per call, owned by the scenario that started them | The gRPC receiver fixture, `tests/common/grpc_receiver.rs` |
 | Broker observers | One task on the binary's runtime per observer, which reads the broker's client and hands each message to the step over a bounded channel and is aborted when the scenario drops the observer. A core NATS observer has no task of its own, because its client already buffers what the server delivers | The cluster fixture, `tests/common/cluster.rs`, the delivery owner, `tests/common/broker_observer.rs`, and the NATS observer, `tests/common/nats_observer.rs` |
-| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold or end that dependency's connections for its own clients alone. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
+| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold, cut partway or end that dependency's connections for its own clients alone, and hold a client while a dependency that restarts refuses connections. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
 | Client probes | A child process per probe of another language, or one blocking task for the in-process probe of the shared Rust binding, owned by the scenario that started it | The client probe fixture, `tests/common/client_conformance.rs` |
 | Snapshot receive probe | One authenticated interconnect transport, using placements from a validated public backup archive. Its listener port comes from the shared scenario pool. An owner-ending channel wakes its cleanup task on normal completion, panic or cancellation; that task shuts down the transport before releasing its temporary credentials and port reservation. A failed bind also returns its reservation. Normal completion awaits cleanup. A scoped reservation holds all but 4096 bytes of the node's Bulk capacity and releases on every exit. Earlier reservation releases cannot enlarge the allowance. Whole-reservation nonblocking attempts share one 60-second fixture deadline and preserve the last typed refusal; they never retain a partial grant while earlier work finishes. Requests retain the snapshot protocol's own deadline, and complete checkpoint bytes and digest are compared before and after a capacity refusal | `tests/common/cluster/snapshot_receive.rs`, driven by `tests/backup/snapshot_receive.rs` |
+
+The controlled NATS endpoint can set a small receive window before it accepts a connection for a
+loss-during-write scenario. Its held publish then backs up the client's real TCP socket while the
+scenario replaces the connection. Other scenarios keep the ordinary listener and socket window;
+the fixture never changes the broker or another scenario's clients.
 
 An armed command pause belongs to its node and stage. A request to another node cannot consume its
 observation, and a `NotLeader` or `TransactionDetached` reply before admission cannot satisfy a
@@ -860,18 +872,16 @@ same rows finishes within seconds and leaves most of them queued past the consol
 The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
 `MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest checkpoint that the processor's
 replica confirms before the ingestor reads the next input. Every wait that follows published input
-covers at least one such checkpoint, and a wait for a sent-message total up to two in sequence. The
-product gives each checkpoint ninety seconds to reach its replica, so these waits are bounded at 300
-seconds. On a loaded runner, two checkpoints that each stayed within their budget outlasted the
-former 120-second bound of a sent-message total. A sent total counts the inputs the ingestor sent,
-not the ones the guest has saved, so before its first cut the fixture waits until both branches have
+covers at least one such checkpoint, and a wait for a sent-message total up to two in sequence. A
+checkpoint has no deadline of its own and waits for its replica for as long as the replica lives, so
+these waits are bounded at 300 seconds: on a loaded runner, two checkpoints outlasted the former
+120-second bound of a sent-message total. A sent total counts the inputs the ingestor sent, not the
+ones the guest has saved, so before its first cut the fixture waits until both branches have
 committed the save of their third input, every replica has confirmed it and no checkpoint has
-failed. No cut then drains an input still on its way, whose checkpoint could fail under load and
-redeliver the input between the cuts the fixture compares. It then holds the next guest checkpoint
+failed. No cut then drains an input still on its way. It then holds the next guest checkpoint
 before its save across the source domain's three cuts. A cut that asked a guest to save again would
 stall on that checkpoint, so the fixture shows that every cut archives the saves the branches
-committed. A checkpoint that misses its ninety seconds still ends the attempt, because the
-redelivered input would no longer match the exact sent totals and archives the fixture compares.
+committed.
 
 The large materialized restore fixture prepares its rows through an acknowledged client producer.
 One round has a 120-second budget and one in-flight batch, including explicit replays of reported
@@ -1019,7 +1029,7 @@ names the rows among them that contain its expected text, so such a failure says
 arrived before its wait began.
 
 The generator cadence assertion checks execution timestamps rather than subscription throughput.
-Every row must preserve the expected source fields and its concrete branch key, timestamps must
+Every row must preserve the expected source fields and its branch key, timestamps must
 increase within each branch, and a complete occurrence has one shared timestamp across both
 branches. Rows from different branches may arrive in either order. Early rows from the first branch
 remain checked while the second branch becomes ready; they do not count as complete occurrences.
@@ -1049,7 +1059,14 @@ Python package wheel in the normal target directory. It installs the wheel and t
 runtime into `target/paced-simulation/python` before scenarios start. Every service a scenario depends
 on is a container that `crates/test-environment` starts through testcontainers, which pulls its
 image or, for the mock server that no registry holds, builds it on first use: no recipe or workflow
-prepares or starts one. The NATS authentication fixture starts three independent enforcing
+prepares or starts one. The run starts each service once and keeps the endpoints it publishes in
+one map that every scenario reads, and that map keeps the last address written under a name. A
+variant of a service, such as the Redis instance that refuses a bulk string longer than one MiB or
+the one that requires a password, therefore publishes under endpoints of its own and never under
+the endpoints of the service it varies: a variant that wrote its address under `redis_addr` would
+answer as the ordinary Redis server to every scenario that read that endpoint after it started. A
+scenario that needs a variant reads the variant's own endpoint, such as
+`{{redis_small_bulk_limit_addr}}`. The NATS authentication fixture starts three independent enforcing
 servers: token authorization, a user NKey, and an operator/account JWT chain with an in-memory
 account resolver. Its checked-in identities are public test fixtures without expiration.
 Scenarios mount the credentials file as a resource, authenticate through public Nervix client
@@ -1869,18 +1886,13 @@ The harness keeps these boundaries explicit.
   scenario releases it. Each barrier is one-shot and uses the shared pause owner's reached and
   released observations. The scenario asserts the original execution reference's outcome and a
   dependent command through the public session protocol; it adds no setup delay or request retry.
-- **Restore client inspection capacity.** The public fixture pauses an accepted model batch,
-  arms its domain's observation, fills the registered executor's filesystem workers with parked
-  zero-byte jobs, and fills its queue with retained test jobs. It releases the model barrier and waits for the actual client
-  inspector's storage-admission future to be polled before releasing capacity. A testing-only
-  observation forwards that future's poll unchanged, then publishes through the existing domain
-  pause registry. An immediate refusal has already decided its result; an accepted wait remains
-  pending until release. The public stream must complete, every restore step must apply and the
-  configured client must remain present on one and three nodes. Teardown releases the parked
-  workers and queue holders before clearing command barriers or stopping nodes. The observation
-  injects no validation result or scheduling policy. Async semaphore waits and test worker parking
-  remain outside Deloxide's lock tracking; owner tests separately check Commands memory and
-  cancellation.
+- **Restore client inspection capacity.** The public fixture pauses an accepted model batch and
+  arms a one-shot domain barrier at the client inspector's actual blocking callback. After the
+  model barrier opens, the fixture observes inspection held there and then releases it. The
+  public stream must complete, every restore step must apply and the configured client must
+  remain present on one and three nodes. Teardown releases the callback before clearing command
+  barriers or stopping nodes. The observation injects no validation result. Owner tests separately
+  saturate a fixture runtime's blocking threads and check Commands memory and cancellation.
 - **Restore publication and staging failures.** A durable state publication failure armed for a
   restored domain fails every publication of that domain's restored state, on whichever node
   publishes and after the store has made the publication durable, until the scenario clears it. A
@@ -2049,18 +2061,20 @@ The harness keeps these boundaries explicit.
   diagnostics and node stop, including when occupation or an assertion fails; explicit release
   removes that node from the retained set. These are harness bounds for class-isolation evidence,
   not additional product deadlines.
-- **Worker class saturation.** `<class> execution is saturated on every node`, and its form for
-  one node, hold every worker of one CPU class (`control`, `credentials`, `data`, `extension`,
-  `bulk`) or storage class (`consensus storage`, `filesystem storage`, `connector storage`), so the
-  next job of that class waits for a worker.
-  Filling one node's class has a 60-second harness bound: it waits only for the jobs already
-  running there to leave their workers. `a <class> job waits for a place on node …` (or
-  `on some node`) reads the public waiting gauge, `nervix_execution_jobs_waiting`. A node's own maintenance can already wait
-  in a full class, as the restore staging sweep does in the filesystem class, so
-  `another <class> job waits for a place on node …` waits for one more job than the node's last
-  waiting step saw. A release names its class and keeps the node's holds of other classes.
-  Scenario cleanup releases every class still held on every node before diagnostics and node stop,
-  including after a failed step, so held workers never outlast the scenario into a node's shutdown.
+- **Worker class and CPU semaphore saturation.** `<place> execution is saturated on every node`,
+  and its form for one node, hold every worker of one CPU class (`control`, `data`, `bulk`) or
+  every permit of one CPU semaphore (`data-path`, `password`), so the next job of that place waits
+  for a worker or a permit.
+  Filling one node's place has a 60-second harness bound: it waits only for the jobs already
+  running there to leave their workers or give back their permits.
+  `a <place> job waits for a place on node …` (or `on some node`) reads the public waiting gauge,
+  `nervix_execution_jobs_waiting` for a class and `nervix_execution_permit_jobs_waiting` for a
+  semaphore. A node's own maintenance can already wait in a full CPU class, so
+  `another <place> job waits for a place on node …` waits for one more job than the node's last
+  waiting step saw. A release names its class or semaphore and keeps the node's other holds.
+  Scenario cleanup releases every class and semaphore still held on every node before diagnostics
+  and node stop, including after a failed step, so held workers and permits never outlast the
+  scenario into a node's shutdown.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product
@@ -2084,9 +2098,10 @@ The harness keeps these boundaries explicit.
   run again. A killed voter restarts from its own database and ports. Its killed process never left
   the voter configuration, so the nodes agree on their leader and voters again as soon as the new
   process follows the leader, while each peer still judges the voter by what it learned of the
-  killed process. The leader's effective availability, which placement, failover and `RELOCATE`
-  read, lists the new process only once the leader's gossip has seen it live and its application
-  health no longer holds the killed process's target, as
+  killed process. Placement, failover and `RELOCATE` count the run the voter's committed record
+  names, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes. A node's effective
+  availability lists the new process only once that node's gossip has seen it live and its
+  application health no longer holds the killed process's target, as
   [Application Health And Availability](./interconnect.md#application-health-and-availability)
   describes. Before the relaunch the step therefore reads the generation of the target each running
   node observes the killed process through, and afterwards it waits for the same leader and voters
@@ -2103,22 +2118,22 @@ The harness keeps these boundaries explicit.
   installation the stopping node began from taking it.
   The restarted-voter observation fixture stops every in-process node before arming its fault.
   It blocks direct gossip between the first leader and one voter, then holds that voter's first
-  relayed heartbeat while allowing the other voters' heartbeats to advance. The leader's
-  reconciliation starts after that sample arrives and the fixture establishes its leadership, so
-  slow harness startup or a leadership transfer cannot consume the product's observation grace.
-  A one-shot barrier captures a scheduling pass inside that grace
-  with the voter marked unavailable; its elapsed-time decision is captured before the barrier
-  waits. The scenario checks the failure-detector verdict and final ownership through public
-  cluster status. Releasing the barrier waits for that pass to finish before restoring heartbeats
-  and application health. While the heartbeat is held, peer startup waits for listeners; Raft
+  relayed heartbeat while allowing the other voters' heartbeats to advance. The voter answers the
+  leader's health probes throughout. The leader's reconciliation starts after that sample arrives
+  and the fixture establishes its leadership. A one-shot barrier holds the first scheduling pass
+  that runs while the leader's gossip marks the voter dead, before the pass decides anything. The
+  scenario checks the failure-detector verdict and final ownership through public cluster status.
+  Releasing the barrier waits for that pass to finish before restoring heartbeats. While the
+  heartbeat is held, peer startup waits for listeners; Raft
   catch-up is checked after release, so the fixture never waits for progress its own fault prevents.
   The slow-readiness restart fixture also stops every in-process node first. It then arms a testing
   hook in the leader's reconciliation and restarts the whole cluster, counting one named node ready
-  only once a leader of the restarted cluster has passed its startup voter observation: it observed
-  every voter live, or its grace expired. The node runs and gossips from its start, so only the
-  harness's own readiness waits on the hook, never the product. Its scenario requires a voter
-  restarted beside that node to keep its work. A restart that started each node only once the one
-  before it was ready would start that voter after the grace expired, and its work would fail over.
+  only once the probes of a leader of the restarted cluster decided about every voter: each answered,
+  or stayed silent for the whole node unavailability timeout. The node runs and gossips from its
+  start, so only the harness's own readiness waits on the hook, never the product. Its scenario
+  requires a voter restarted beside that node to keep its work. A restart that started each node only
+  once the one before it was ready would start that voter after it was recorded lost, and its work
+  would fail over.
   This is an in-process scheduling regression; immutable-image external
   Chaos runs retain the real-process crash and restart evidence.
   The durable follower catch-up fixture creates client writes while the restarted follower applies
@@ -2175,7 +2190,7 @@ second module runs the operation, it is named after the owner.
 | Cleanup after a failed startup attempt | `node_startup.rs` | Whatever remains of the node's one 84-second startup budget | The node keeps its task, storage and listeners if the budget expires before it ends; a new launch requires that exact task to have ended |
 | One node's startup, every attempt included | `node_startup.rs` | 84 seconds | The startup fails with the typed record of every attempt |
 | The node startups of one cluster construction | `node_startup.rs`, run by `cluster.rs` | 84 seconds per node, shared by the whole construction | The node that ran out ends the construction |
-| A node a scenario stops itself | `cluster.rs`, recorded by `node_stop.rs` | The longest of five minutes, the configured shutdown timeout, and the configured drain phases | The step fails naming how long the node had been stopping and the shutdown phase it was in, and the node keeps its task and everything it holds |
+| A node a scenario stops itself | `cluster.rs`, recorded by `node_stop.rs` | The longest of five minutes, the configured shutdown timeout, and the configured drain phases | The step fails naming how long the node had been stopping, the shutdown phase it was in and, in terminal teardown, the step it was on, and the node keeps its task and everything it holds |
 | Scenario cleanup of a whole cluster | `cluster_teardown.rs` | 60 seconds for every node together | Nodes still stopping are left to end themselves, keep their storage and ports until they have, and are recorded as still stopping |
 | Stopping a scenario's HTTP and gRPC receivers and its HTTP proxies | `http_receiver.rs`, `grpc_receiver.rs` and `http_proxy.rs`, run by `tests/scenarios.rs` | 6 seconds for every receiver and proxy together: 5 for its connections, 1 for its accept loop | Still-running connections, then the accept loop, are aborted and joined; a receiver records its stop as forced |
 | An HTTP receiver wait: captured requests or a recorded fault | `http_receiver.rs`, run by `tests/scenarios.rs` | 60 seconds from the start of the wait | The step fails with the captured count, the fault count, and the latest fault |
@@ -2338,7 +2353,7 @@ assertions and pause release fit inside the handoff budget under concurrent suit
 
 The branch-activity sampling scenario observes each initial input at the correlator through its
 received counter, then waits for the initial branch to disappear from the relay and for the retained
-branch-instance count to reach zero on both the HTTP intake node and the correlator owner. That
+branch count to reach zero on both the HTTP intake node and the correlator owner. That
 count deduplicates a concrete key while any local owner retains it; zero after confirmed receipt
 establishes retirement of the initial state. Each runtime owner has its own physical maintenance
 scan, so relay disappearance does not identify the correlator's scan phase.
@@ -2743,8 +2758,9 @@ nodes and then starts every one of them at once under a fresh construction deadl
 own nested startup budget, as an operator's restart of the whole cluster does. Once every node is
 ready, it waits for each to catch up with the leader and then for the same convergence checks.
 Starting the nodes one after another would hold the last voter back by every earlier node's startup.
-On a loaded host that can outlast the ten-second grace a newly started leader gives voters it has
-not yet observed before it fails their work over, as [Control Plane](./control-plane.md) describes.
+On a loaded host that can outlast the node unavailability timeout, after which the leader's probes of
+a voter that has not started record it lost and its work fails over, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) describes.
 The restarted-voter observation fixture also starts all nodes together, then uses the shared
 leadership move to establish the bootstrap node as leader within the original cluster-state
 deadline. It releases its reconciliation gate only after that move completes, and waits for the
@@ -3015,7 +3031,7 @@ would replace it, so the replacement has not happened.
 The consensus fault registration keeps an observer of the node's consensus state while the node
 runs. The node gives it back itself as soon as its consensus has stopped, in its terminal teardown
 or in the release of a start that failed after opening its stores, so its consensus database closes
-on the node's own filesystem storage worker before the node's task ends, whoever asked the node to
+on the node's blocking runtime before the node's task ends, whoever asked the node to
 stop: a step, cleanup, or the node itself, as when the cluster refuses its join. A node whose task
 ended by itself can therefore start again at once in the same process. Every observer a step took
 from the registration keeps the database open as well, until the step drops it. The last drop
@@ -3623,7 +3639,16 @@ The HTTP transport scenarios can also start one or three real node processes wit
 `SSL_CERT_FILE` pointing to an empty file and `SSL_CERT_DIR` to an empty directory. The cluster
 owns those paths until its processes end; only those children's environments change. This
 exercises client construction without native trust anchors alongside the ordinary suite,
-without changing the runner's trust store or serializing scenarios.
+without changing the runner's trust store or serializing scenarios. The Redis host-trust scenario
+starts the same processes with a certificate file that holds the development authority and a
+directory that holds a file no certificate can be read from, so the store is trusted in part.
+
+A scenario about the TLS algorithms a Redis client negotiates stands a TLS endpoint in front of the
+plain Redis listener. The endpoint presents a certificate of its own authority, whose file a step
+installs on a node, offers only ChaCha20-Poly1305 and X25519, and carries every connection whose
+handshake completes to Redis. It counts the handshakes it refused for lack of a common algorithm from
+its own typed failure and the ones it completed, never from what a client reports. Its listener and
+its connections end when the scenario's cleanup drops it.
 
 ## HTTP Proxies
 
@@ -3664,7 +3689,8 @@ A scenario about a node calling an external gRPC service, such as an OTLP/gRPC c
 in-process receiver that serves HTTP/2 without TLS in its place. It reads each unary call to the end
 of its request and captures the method, the header fields, the compressed flag, and the one request
 message exactly as it arrived. It then answers the call with the next scripted answer: an empty
-response message with `grpc-status: 0`, a trailers-only status, no answer at all while the receiver
+response message with `grpc-status: 0`, a trailers-only status, such a status with a
+`google.rpc.RetryInfo` detail that asks the client to wait, no answer at all while the receiver
 closes the whole connection, or no answer until the client resets the call. Once the script is
 empty, calls are accepted. The receiver never interprets a message, so a scenario step decodes what
 it captured.
@@ -3672,7 +3698,9 @@ it captured.
 An OTLP receiver is the protocol-neutral name a scenario uses for either transport:
 `Given OTLP receiver "<name>" is running for "<protocol>"` starts a gRPC receiver for `grpc` and an
 HTTP receiver for `http/protobuf`, and one script vocabulary — `accept`, `reject`, `unavailable`,
-`lose response`, `hold response` — maps to the answer each transport gives for it.
+`slow down <wait>`, `forbidden`, `lose response`, `hold response` — maps to the answer each
+transport gives for it. A `slow down` states its wait, which is whole seconds such as `1h`, in a
+`Retry-After` field over HTTP and in a `RetryInfo` detail over gRPC.
 
 A gRPC receiver has the HTTP receiver's bounds on its message, its captured calls, and its kept
 faults. A call whose length prefix already declares more than 16 MiB is refused as a fault before
@@ -4485,7 +4513,7 @@ things made a stop that slow, and CPU contention is what turned them into a fail
 a 40-CPU host whose one-minute load was 47 at the median and between 28 and 75.
 
 - **Every node swept its whole acknowledgement registry every second, and a sweep that overran
-  the second could not be cancelled.** The remote acknowledgement silence sweep took a guard for
+  the second could not be cancelled.** The remote acknowledgement sweep took a guard for
   each of a node's 16,384 correlation positions whether or not the node had forwarded anything, and
   a stress build enters Deloxide's one detector twice for each of them. On that host one sweep took
   longer than the second between sweeps. Its task then found the next tick already due and went
@@ -4531,11 +4559,13 @@ during their input rounds, and stopped its restarted clusters in 5.3 seconds at 
 seconds, the same two examples failed, one of them with the missing rows of the retained run, and
 its restarted clusters stopped in 4.5 seconds at the median.
 
-What a three-node stop still costs after this is bounded by the deadlines of the calls its nodes had
-in flight when the stop began, and each wait is named in the node's log. A relay owner that is
-delivering to a peer which has already stopped waits out the five seconds that delivery's admission
-is given and the five its cancellation is given. A checkpoint announcement to a replica that has
-stopped is waited for until its five-second dispatch deadline has passed. A replica's placement task
+What a three-node stop still costs after this is bounded by how long the calls its nodes had in
+flight when the stop began take to end, and each wait is named in the node's log. No call to a
+stopped peer has a deadline of its own: a relay owner that is delivering to a peer which has already
+stopped holds that delivery, and asks for its cancellation, until the transport's liveness view
+drops the peer, and a checkpoint announcement to a replica that has stopped ends when liveness ends
+that replica's connection or when teardown cancels the announcer after domain drain. Whatever is
+still waiting when the stopping node's task grace period passes is closed. A replica's placement task
 that is fetching or acknowledging a checkpoint when its owner stops does not observe the stop, and
 such tasks are aborted one after another, two seconds each. The node's generators share their two
 seconds. In `Every node stopping at once ends its generators together`, the slowest node of the
@@ -4906,6 +4936,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |
 | A stallable or silent endpoint listens only on a port the pool holds for it until it stops, and records each connection it accepted with its client's address, when it accepted it and when it stopped forwarding or holding it | `an_endpoint_listens_on_a_port_the_pool_holds_for_it_until_it_stops`, `an_endpoint_records_each_connections_peer_and_when_it_ended`, `an_endpoint_records_when_it_accepted_each_connection_in_order` |
+| A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
 | An address a node binds keeps its drawn port off every ephemeral pick and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
 | An HTTP receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_receiver_captures_requests_and_answers_its_script_in_order`, `a_lost_response_is_captured_and_the_connection_closes_without_an_answer`, `chunked_bodies_interim_responses_and_raw_bytes_are_served_as_scripted`, `held_responses_and_stalled_bodies_end_within_the_stop_budget`, `requests_awaiting_a_response_are_counted_until_their_final_head_begins`, `a_client_that_leaves_an_unfinished_response_abandons_it`, `a_wait_for_a_request_line_ends_once_that_request_is_captured`, `requests_beyond_the_receiver_bounds_are_faults_not_captures`, `a_tls_receiver_offering_http2_captures_and_answers_requests_over_http2`, `a_tls_receiver_accepts_the_client_certificate_it_issued_and_refuses_others`, `a_tls_receiver_is_refused_by_a_client_that_dials_a_name_its_certificate_lacks`, `every_documented_script_form_parses_and_unknown_forms_are_refused` |
 | A gRPC receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_grpc_receiver_captures_calls_and_answers_its_script_in_order`, `a_lost_grpc_answer_is_captured_and_its_connection_closes_without_one`, `held_grpc_calls_end_when_the_client_resets_them_or_the_receiver_stops`, `a_request_that_is_not_one_bounded_message_is_a_fault_not_a_capture` |
@@ -4958,6 +4989,38 @@ Stopping the domain before restarting the broker rules out replay by
 Nervix as the explanation for the surviving message. This broker is separate from the suite's
 shared RabbitMQ service, so the restart cannot disrupt another scenario. The after hook removes it
 explicitly after node teardown, including when the scenario fails before its restart step.
+
+### Scenario-owned Kafka restarts
+
+The Kafka restart outline owns an ephemeral broker through the test environment, on the image the
+shared broker runs and with a small heap. Its container runs a shell that starts the broker process
+again each time it ended, unless a step holds it, so a stopped broker keeps the container, its data
+and its published ports: an emitter keeps the one address its client declares across the restart.
+Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the process
+ended; starting again returns once the broker answers a client, within the environment's 120-second
+startup budget. The client asks for an idempotent producer, so every record carries the id the
+broker gave the producer, and the broker keeps the producers it knows for a day, across its restarts
+too. The scenario reads them through the broker's own `kafka-transactions.sh describe-producers`,
+before the stop and after the last record: a producer opened anew would stand beside the first. The
+node's `nervix_emitter_opens_total` shows that the host resumed the emitter in between. The scenario
+posts records while the broker is down, reads the emitter's transient error first, and reads what
+the broker stored from the topic's beginning. Each record must be there and no other may; a record
+whose answer did not arrive in time may be there twice, as `ACK` allows. The outline takes two run
+slots for its broker, and the after hook removes the broker after node teardown.
+
+### Scenario-owned Pulsar restarts
+
+The Pulsar restart outline owns an ephemeral standalone broker through the test environment, with the
+small memory settings of the authenticating broker. Its container runs a shell that starts the broker
+process again each time it ended, unless a step holds it, so a stopped broker keeps the container,
+its data and its published ports: an emitter keeps the one address its client declares across the
+restart. Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the
+process ended; starting again returns once the admin API serves the default namespace within the
+environment's 120-second startup budget. The scenario posts records while the broker is down, reads
+the emitter's transient error first, and reads what the broker stored from a subscription it
+provisioned before the first record. Each record must be there and no other may; a record whose
+receipt the stopping broker did not bring may be there twice, as `ACK` allows. The outline takes two
+run slots for its broker, and the after hook removes the broker after node teardown.
 
 ### NATS authentication selection
 

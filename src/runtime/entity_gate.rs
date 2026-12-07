@@ -20,42 +20,81 @@ use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 
-/// The shortest wait a grace, recheck or wait ceiling derived from a runtime budget takes, so a
-/// budget too short to divide still waits rather than spinning or ending at once.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "Duration counts whole nanoseconds, so one nanosecond is the shortest positive \
-                  wait"
-    )
-)]
-pub(in crate::runtime) const SHORTEST_WAIT: Duration = Duration::from_nanos(1);
-
-/// A task receives one fifteenth of its domain's drain budget to finish teardown. This keeps
-/// the default two-second grace while scaling the grace with the configured drain contract.
-/// Positive drain budgets always give teardown at least one monotonic nanosecond.
-pub(crate) const fn task_stop_grace(drain: Duration) -> Duration {
-    let grace = match drain.checked_div(15) {
-        Some(grace) => grace,
-        None => unreachable!(),
-    };
-    if grace.is_zero() {
-        SHORTEST_WAIT
-    } else {
-        grace
-    }
+/// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
+/// the operation that stops it has one, set by whoever started that operation, and the operation
+/// decides how the task ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum TaskStopWait {
+    /// A graceful stop, such as a move, a swap, an eviction, a reset, an alteration, a drop or a
+    /// completed domain stop, waits for the task to finish the work in its hands, however long
+    /// that takes: the stop costs latency, never the work. A task still stopping after
+    /// `report_after`, the node's `--runtime-stop-report-after`, is reported at `warn` once, as a
+    /// stop that never ends is a defect to surface, and waited for further.
+    Finish { report_after: Duration },
+    /// A graceful stop inside an operation whose own time limit is `limit`, such as a node's
+    /// terminal teardown, which the node's shutdown timeout bounds: the task is waited for as a
+    /// graceful stop waits for it until `limit` passes, and ended at once then, with what it holds,
+    /// which the operation's limit cuts.
+    FinishWithin {
+        report_after: Duration,
+        limit: nervix_primitives::time::Instant,
+    },
+    /// An enforced stop ends the task at once with what it holds, which the operation reports as
+    /// cut.
+    Now,
 }
 
-/// Includes the grace a branch task receives after its configured drain deadline.
-pub const fn branch_task_stop_timeout(domain_drain_timeout: Duration) -> Duration {
-    // Saturation is the meaning: a drain timeout configured near `Duration::MAX` already asks to
-    // wait for as long as the process runs, and no grace can extend that further.
-    nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a drain already at Duration MAX cannot be extended by task grace",
-        domain_drain_timeout.saturating_add(task_stop_grace(domain_drain_timeout))
-    )
+/// How a stop that waited for a task as [`TaskStopWait`] asks came out.
+#[derive(Debug)]
+pub(in crate::runtime) enum TaskStopOutcome<T> {
+    /// The task finished the work in its hands and ended, with its output.
+    Finished(T),
+    /// An enforced stop ends the task at once, with what it holds. Its caller ends the task now,
+    /// and the enforced operation reports what it cut.
+    Enforced,
+    /// The limit of the whole operation passed while the task was still finishing the work in its
+    /// hands. Its caller ends the task now, with what it holds, and reports that it did.
+    LimitPassed,
+}
+
+impl TaskStopWait {
+    /// Waits for `stopping` as this stop asks. A graceful stop answers its output once it ends,
+    /// and reports through `on_slow`, once, a stop that takes longer than its report threshold; one
+    /// within a limit answers [`TaskStopOutcome::LimitPassed`] once the limit passes first. An
+    /// enforced stop waits for nothing and answers [`TaskStopOutcome::Enforced`].
+    pub(in crate::runtime) async fn wait<F: std::future::Future>(
+        self,
+        stopping: F,
+        on_slow: impl FnOnce(Duration),
+    ) -> TaskStopOutcome<F::Output> {
+        let (report_after, limit) = match self {
+            Self::Finish { report_after } => (report_after, None),
+            Self::FinishWithin {
+                report_after,
+                limit,
+            } => (report_after, Some(limit)),
+            Self::Now => return TaskStopOutcome::Enforced,
+        };
+        tokio::pin!(stopping);
+        let limit_passes = async move {
+            match limit {
+                Some(limit) => nervix_primitives::time::sleep_until(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(limit_passes);
+        nervix_primitives::select! {
+            biased;
+            output = &mut stopping => return TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => return TaskStopOutcome::LimitPassed,
+            () = nervix_primitives::time::sleep(report_after) => on_slow(report_after),
+        }
+        nervix_primitives::select! {
+            biased;
+            output = &mut stopping => TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => TaskStopOutcome::LimitPassed,
+        }
+    }
 }
 
 /// The complete logical scope one coordination operation fenced. A retry must name this exact
@@ -167,8 +206,7 @@ pub(super) struct EntityGateOperation {
     scope: EntityGateScope,
     state: Mutex<EntityGateOperationState>,
     state_changed: Notify,
-    /// How long the hold may last. Its coordinator renews it with another engagement of the same
-    /// identity and scope; once it ends, nothing renews it again.
+    /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
 }
@@ -180,12 +218,19 @@ enum EntityGateOperationState {
     Released,
 }
 
-/// Whether an engagement's lease still runs, and until when.
+/// Whether a hold still lasts, and what ends it.
 #[derive(Debug, Clone, Copy)]
 enum EntityGateLeaseState {
-    /// The lease runs until this instant, unless its coordinator renews it first.
+    /// The hold lasts until this instant, unless the coordinator of a planned move takes it up
+    /// first.
     Runs { until: Instant },
-    /// The lease ended, at its deadline or with its runtime, and no renewal moves it again.
+    /// The coordinator of a planned move found the hold drained and took it up, so it lasts until
+    /// its coordinator, or the coordinator that succeeds it, ends it, however long the move takes.
+    TakenUp,
+    /// The end of the hold was asked for, and it lasts until this node runs what is committed of
+    /// the move it was taken up for. No coordinator takes it up again.
+    Ending,
+    /// The hold ended: it was released, or it reached its deadline or the end of its runtime.
     Ended,
 }
 
@@ -202,67 +247,91 @@ impl EntityGateOperation {
         }
     }
 
-    /// Moves the end of the lease to `deadline` when that is later, as the coordinator renewing
-    /// the hold asks. Answers whether the lease still runs: one that ended is never renewed, so a
-    /// renewal racing the lease's end either keeps the hold or is refused, never both.
-    fn renew_lease(&self, deadline: Instant) -> bool {
-        let extended = {
+    /// Takes the hold up for the coordinator of its planned move, whose state may be captured from
+    /// now on: no deadline ends it any more.
+    ///
+    /// Answers whether the coordinator has the hold. One that ended, or whose end was asked for, is
+    /// never taken up, so a coordinator that races the deadline of a hold it did not take up yet
+    /// either keeps the hold or is refused, never both.
+    fn take_up(&self) -> bool {
+        {
             let mut lease = self.lease.lock();
-            match &mut *lease {
-                EntityGateLeaseState::Ended => return false,
-                EntityGateLeaseState::Runs { until } => {
-                    if deadline > *until {
-                        *until = deadline;
-                        true
-                    } else {
-                        false
-                    }
-                }
+            match *lease {
+                EntityGateLeaseState::Runs { .. } => *lease = EntityGateLeaseState::TakenUp,
+                EntityGateLeaseState::TakenUp => return true,
+                EntityGateLeaseState::Ending | EntityGateLeaseState::Ended => return false,
             }
-        };
-        if extended {
-            self.lease_changed.notify_waiters();
         }
+        self.lease_changed.notify_waiters();
         true
+    }
+
+    /// Asks for the end of the hold, which lasts until this node runs what is committed of its
+    /// move. Answers whether this call asked for it: one that ended, or whose end was already
+    /// asked for, is not asked for again.
+    fn begin_end(&self) -> bool {
+        {
+            let mut lease = self.lease.lock();
+            match *lease {
+                EntityGateLeaseState::Runs { .. } | EntityGateLeaseState::TakenUp => {
+                    *lease = EntityGateLeaseState::Ending;
+                }
+                EntityGateLeaseState::Ending | EntityGateLeaseState::Ended => return false,
+            }
+        }
+        self.lease_changed.notify_waiters();
+        true
+    }
+
+    /// Whether the hold already ended.
+    fn has_ended(&self) -> bool {
+        matches!(*self.lease.lock(), EntityGateLeaseState::Ended)
     }
 
     /// Whether the lease runs at `now`.
     fn lease_runs_at(&self, now: Instant) -> bool {
         match *self.lease.lock() {
             EntityGateLeaseState::Runs { until } => now < until,
+            EntityGateLeaseState::TakenUp | EntityGateLeaseState::Ending => true,
             EntityGateLeaseState::Ended => false,
         }
     }
 
-    /// Ends the lease now, as the runtime stopping or an engagement failing does.
+    /// Ends the lease now, as a release, the runtime stopping or an engagement failing does.
     fn end_lease(&self) {
         *self.lease.lock() = EntityGateLeaseState::Ended;
         self.lease_changed.notify_waiters();
     }
 
-    /// Waits until the lease reaches its end, every renewal included, and ends it there, so no
-    /// renewal after this returns moves it.
+    /// Waits until the hold ended, and ends one that reaches its deadline before its coordinator
+    /// took it up.
     async fn run_lease_to_its_end(&self) {
         loop {
             nervix_primitives::task::consume_budget().await;
-            // Registered before the read, so a renewal after the read wakes this wait.
+            // Registered before the read, so a change after the read wakes this wait.
             let changed = self.lease_changed.notified();
             let until = {
                 let mut lease = self.lease.lock();
                 match *lease {
                     EntityGateLeaseState::Ended => return,
+                    EntityGateLeaseState::TakenUp | EntityGateLeaseState::Ending => None,
                     EntityGateLeaseState::Runs { until } => {
                         if Instant::now() >= until {
                             *lease = EntityGateLeaseState::Ended;
                             return;
                         }
-                        until
+                        Some(until)
                     }
                 }
             };
-            nervix_primitives::select! {
-                _ = nervix_primitives::time::sleep_until(until) => {}
-                _ = changed => {}
+            match until {
+                Some(until) => {
+                    nervix_primitives::select! {
+                        _ = nervix_primitives::time::sleep_until(until) => {}
+                        _ = changed => {}
+                    }
+                }
+                None => changed.await,
             }
         }
     }
@@ -337,12 +406,12 @@ impl EntityGateOperation {
 
 /// The tasks that finish this node's entity-gate engagements and releases and end each lease.
 ///
-/// A lease outlives the call that engaged it, and one that a handoff left held after its
-/// destination did not activate keeps its relay gates, freezes and ingestor quiesce controls until
-/// its deadline, which can lie past this node's stop. No caller can own these tasks to their end,
-/// so the runtime does: closing the owner ends every lease this node holds and stops every
-/// engagement still waiting for its relays, and waiting for it returns once each of them has
-/// finished, so none outlives the runtime with what it retains.
+/// A lease outlives the call that engaged it, and the hold of a planned move keeps its relay gates,
+/// freezes and ingestor quiesce controls for as long as the move needs them, which can lie past
+/// this node's stop. No caller can own these tasks to their end, so the runtime does: closing the
+/// owner ends every lease this node holds and stops every engagement still waiting for its relays,
+/// and waiting for it returns once each of them has finished, so none outlives the runtime with
+/// what it retains.
 #[derive(Default)]
 pub(in crate::runtime) struct EntityGateTasks {
     tracker: TaskTracker,
@@ -425,8 +494,19 @@ pub(in crate::runtime) struct EntityGateHold {
 
 #[derive(Clone, Copy)]
 pub(crate) struct EntityGateLease<'a> {
+    /// How long the engagement may take to fence its relays, and when the hold ends unless the
+    /// coordinator of a planned move takes it up first.
     pub(crate) deadline: Instant,
     pub(crate) reason: &'a str,
+}
+
+/// The hold a planned move keeps on this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnershipHold {
+    pub(crate) coordination: CoordinationIdentity,
+    pub(crate) domain: DomainName,
+    /// What the hold freezes and fences.
+    pub(crate) targets: EntityGateTargets,
 }
 
 pub(super) struct EntityAlterHold {
@@ -1001,13 +1081,6 @@ impl Drop for DomainAlterGuard {
 }
 
 impl Runtime {
-    /// How long a task whose branch ownership is frozen for a handoff waits before it looks at
-    /// the freeze again: one twelve-hundredth of the entity gate deadline, 25 milliseconds at the
-    /// default, and never less than [`SHORTEST_WAIT`].
-    pub(in crate::runtime) fn ownership_freeze_recheck(&self) -> Duration {
-        (self.entity_gate_deadline() / 1200).max(SHORTEST_WAIT)
-    }
-
     pub(crate) fn entity_pause_relays(
         &self,
         domain: &DomainName,
@@ -1212,9 +1285,9 @@ impl Runtime {
                         coordination: coordination.clone(),
                     }));
                 }
-                // Another engagement of the same identity and scope is a retry or a renewal: it
-                // observes the operation, and its later deadline extends the lease.
-                if !operation.renew_lease(deadline) {
+                // Another engagement of the same identity and scope is a retry: it observes the
+                // operation, and moves nothing of it.
+                if operation.has_ended() {
                     return Err(Report::new(EntityGateOperationError::LeaseEnded {
                         coordination: coordination.clone(),
                     }));
@@ -1414,8 +1487,8 @@ impl Runtime {
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
         let expiring_operation = operation.clone();
-        // The lease ends at its deadline, as its coordinator last renewed it, or with this runtime
-        // when the node stops first.
+        // The hold ends once it is released, at the deadline it reaches before its coordinator took
+        // it up, or with this runtime when the node stops first.
         drop(self.inner.entity_gate_tasks.spawn(async move {
             nervix_primitives::select! {
                 biased;
@@ -1431,7 +1504,7 @@ impl Runtime {
                     debug!(
                         domain = expiring_operation.scope().domain.as_str(),
                         %coordination,
-                        "entity gate lease reached its deadline"
+                        "entity gate lease reached its end"
                     );
                 }
             }
@@ -1504,16 +1577,81 @@ impl Runtime {
         // Keep the exact operation registered while publishing its freeze. Its release cannot
         // remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.freeze_drained_ownership_handoff(
+            let status = self.freeze_drained_ownership_handoff(
                 coordination,
                 &scope.domain,
                 &scope.relays,
                 &scope.targets,
-            )
+            );
+            // The state may be captured from here on, so no deadline ends the hold any more. A hold
+            // whose end won against this reading lifts its freeze with its release.
+            if status.is_drained() && !operation.take_up() {
+                return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                    coordination: coordination.clone(),
+                }));
+            }
+            status
         } else {
             self.entity_drain_status(&scope.domain, &scope.relays, &scope.targets, scope.purpose)
         };
         Ok(status)
+    }
+
+    /// The holds planned moves keep on this node.
+    pub(crate) fn ownership_holds(&self) -> Vec<OwnershipHold> {
+        let mut holds = Vec::new();
+        for entry in self.inner.entity_gate_holds.iter() {
+            let scope = entry.value().scope();
+            if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+                holds.push(OwnershipHold {
+                    coordination: entry.key().clone(),
+                    domain: scope.domain.clone(),
+                    targets: scope.targets.clone(),
+                });
+            }
+        }
+        holds
+    }
+
+    /// The hold the planned move of `coordination` keeps on this node, when it keeps one.
+    pub(crate) fn ownership_hold(
+        &self,
+        coordination: &CoordinationIdentity,
+    ) -> Option<OwnershipHold> {
+        let operation = self.inner.entity_gate_holds.get(coordination)?;
+        let scope = operation.scope();
+        if scope.purpose != EntityGatePurpose::OwnershipHandoff {
+            return None;
+        }
+        Some(OwnershipHold {
+            coordination: coordination.clone(),
+            domain: scope.domain.clone(),
+            targets: scope.targets.clone(),
+        })
+    }
+
+    /// Asks for the end of the hold `coordination` keeps on this node, which lasts until
+    /// [`Self::release_entity_gate_operation`]. Answers whether this call asked for it, rather than
+    /// one before it.
+    pub(crate) fn begin_ownership_hold_end(&self, coordination: &CoordinationIdentity) -> bool {
+        let Some(operation) = self.inner.entity_gate_holds.get(coordination) else {
+            return false;
+        };
+        operation.begin_end()
+    }
+
+    /// Where this node's execution of `domain` runs each unit `targets` names, or nothing when this
+    /// node has no execution of the domain.
+    pub(crate) fn running_unit_owners(
+        &self,
+        domain: &DomainName,
+        targets: &EntityGateTargets,
+    ) -> Option<BTreeMap<NodeUnitRef, Option<ClusterNodeName>>> {
+        let revision = {
+            let execution = self.inner.executions.get(domain)?;
+            execution.revision.clone()
+        };
+        Some(revision.unit_owners(targets))
     }
 
     pub(crate) fn entity_gate_operation_owns_unit(
@@ -1652,6 +1790,9 @@ impl Runtime {
         let Some((_, operation)) = removed else {
             return;
         };
+        // The task that waits for the hold's end goes with it: a hold without a deadline would
+        // otherwise keep that task until this node stops.
+        operation.end_lease();
         let Some(hold) = operation.take_hold().await else {
             return;
         };
@@ -1798,7 +1939,7 @@ impl Runtime {
                         member.node.in_domain(domain),
                         member.unit,
                     )) {
-                        Some(buffer) => buffer.load(Ordering::Acquire),
+                        Some(messages) => messages.held(),
                         None => 0,
                     }
                 } else {
@@ -1855,7 +1996,7 @@ impl Runtime {
         key: &DomainNodeUnitRef,
     ) -> Option<EmitterPublishingDrainStatus> {
         let pending_messages = match self.inner.emitter_buffers.get(key) {
-            Some(buffered) => buffered.load(Ordering::Acquire),
+            Some(messages) => messages.held(),
             None => 0,
         };
         let awaiting_confirmation = self
@@ -1996,7 +2137,7 @@ impl Runtime {
             .emitter_buffers
             .iter()
             .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.value().load(Ordering::Acquire))
+            .map(|entry| entry.value().held())
             .sum();
         let mut publishing_keys = self
             .inner
@@ -2018,7 +2159,7 @@ impl Runtime {
         let mut emitter_publishing = Vec::new();
         for key in publishing_keys {
             let pending_messages = match self.inner.emitter_buffers.get(&key) {
-                Some(buffered) => buffered.load(Ordering::Acquire),
+                Some(messages) => messages.held(),
                 None => 0,
             };
             let awaiting_confirmation = self

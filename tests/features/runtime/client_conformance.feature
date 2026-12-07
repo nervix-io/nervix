@@ -15,8 +15,8 @@ Feature: Cross-language client conformance
   JavaScript safe-integer boundary, an absent and a present-zero optional value, strings with
   multi-byte characters and an embedded NUL, bytes that are not UTF-8, empty strings and bytes,
   float sign and subnormal bits, the extreme DATETIME nanoseconds, the longest, the zero and the
-  shortest DURATION a literal writes, a redacted sensitive field and two interleaved concrete
-  branches, on both an unpartitioned relay and distinct units of a relay with four partitions. A
+  shortest DURATION a literal writes, a redacted sensitive field and two interleaved branches,
+  on both an unpartitioned relay and distinct units of a relay with four partitions. A
   client batch also carries the extreme signed DURATION nanoseconds both ways.
   Strings and bytes are reported as hex, floats as their bits.
 
@@ -149,7 +149,7 @@ Feature: Cross-language client conformance
         ENCODE at AS RFC3339, raw AS BASE64;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m <partition_clause>;
-      CREATE RELAY typed_rows SCHEMA typed_row BRANCHED BY by_tenant LABELS { 'probe' = ' retained Δ ' };
+      CREATE RELAY typed_rows SCHEMA typed_row PARAMETRIZED BY by_tenant LABELS { 'probe' = ' retained Δ ' };
       CREATE VHOST edge conformance-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT typed_ingress ON edge PATH '/typed';
       CREATE HTTP ENDPOINT INGESTOR typed_ingestor
@@ -179,10 +179,9 @@ Feature: Cross-language client conformance
                 WHEN 2 AS U32 THEN 0s
                 ELSE 1ns
               END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -312,7 +311,7 @@ Feature: Cross-language client conformance
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event_row (id U32);
-      CREATE RELAY events SCHEMA event_row UNBRANCHED;
+      CREATE RELAY events SCHEMA event_row UNPARAMETRIZED;
       START;
       """
     When the "<runtime>" client probe connects through a seed after its first gRPC address is unavailable
@@ -350,7 +349,7 @@ Feature: Cross-language client conformance
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA watched_row (value STRING);
-      CREATE RELAY watched SCHEMA watched_row UNBRANCHED;
+      CREATE RELAY watched SCHEMA watched_row UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -398,7 +397,7 @@ Feature: Cross-language client conformance
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA watched_row (value STRING);
-      CREATE RELAY watched SCHEMA watched_row UNBRANCHED;
+      CREATE RELAY watched SCHEMA watched_row UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -591,7 +590,7 @@ Feature: Cross-language client conformance
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY typed_rows SCHEMA typed_in_row BRANCHED BY by_tenant;
+      CREATE RELAY typed_rows SCHEMA typed_in_row PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR typed_in
         FROM SCHEMA typed_in_row
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -599,9 +598,8 @@ Feature: Cross-language client conformance
         TIMESTAMP NOW
         TO typed_rows
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER typed_out FROM typed_rows
         TO SCHEMA typed_out_row
@@ -609,8 +607,7 @@ Feature: Cross-language client conformance
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret), echo = input.id
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the gRPC endpoint of node "node-1" is forwarded from fixture address "127.0.0.1"

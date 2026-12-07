@@ -101,7 +101,8 @@ so that a lost key is discovered before a ceremony needs it. One root signs it a
 trusted epoch, it names the root that signed it, and the epoch it names is trusted and holds that
 root; a root a succession carries into the next epoch may name either. It reaches no threshold,
 grants nothing and is no trust document: a trust state refuses to build from one, and the trust
-documents a holder stores never include it.
+documents a holder stores never include it. A proof of life whose signature profile or payload
+does not verify is refused as a proof of life, never as a trust document.
 
 Every production build embeds the production root ceremony's reviewed output,
 `production_trust_bundle.json`, verbatim as `PRODUCTION_TRUST_BUNDLE`, so it compares byte for byte
@@ -126,7 +127,8 @@ no cluster quota: a capability's own limit is the only cluster quota a later cat
 
 | Name | Kind and scope | Owner |
 | --- | --- | --- |
-| `licensing.dummy` | capability, cluster | none: it changes nothing |
+| `licensing.dummy` | capability, cluster; removing it affects no existing use | none: it changes nothing |
+| `storage.encryption` | capability, cluster; removing it affects existing use | storage encryption, through the published licensing policy's verdict; no state owner reads it yet |
 | `license.activations.persistent` | quota, license | service activation capacity |
 | `license.activations.ephemeral` | quota, license | service activation capacity |
 | `activation.kinds` | persistent/ephemeral set, organization | service activation admission |
@@ -139,10 +141,15 @@ no cluster quota: a capability's own limit is the only cluster quota a later cat
 | `transition.quota_reduction_grace` | bounded duration, organization | transition arithmetic |
 
 A capability is `enabled` or `disabled`, and a capability a document does not list is disabled.
-`licensing.dummy` is the only capability, and nothing in Nervix reads it: a license enables it so
-that `DESCRIBE LICENSE` shows that a verified decision reached the cluster. Nothing uses it, so
-removing it starts no transition. A bounded quota of zero, an unlimited quota, and an absent
-override are distinct. Plans provide every catalog name except capabilities; overrides replace
+Its catalog entry also declares whether removing it affects existing use, as a quota's entry
+declares whether a reduction affects existing usage; that decides whether its removal starts a
+transition. Nothing in Nervix reads `licensing.dummy`: a license enables it so that
+`DESCRIBE LICENSE` shows that a verified decision reached the cluster, and since nothing uses it,
+removing it starts no transition. `storage.encryption` permits Nervix to protect the state it
+stores and to read protected state back; no storage owner reads it yet. Its use is not measured:
+it counts as in use whenever it is enabled, so every removal of an enabled `storage.encryption` keeps it permitted for the
+capability removal grace. A bounded quota of zero, an unlimited quota, and an absent override are
+distinct. Plans provide every catalog name except capabilities; overrides replace
 complete values for only the names they contain. The service refuses unknown names. A receiving
 cluster retains an unknown name's complete external JSON and ignores it during evaluation; a known
 name with an invalid value is always refused. This extension behavior is part of the external
@@ -189,7 +196,9 @@ caller inputs and returns `DecisionRejection` on failure:
    recovery verification. Term and ephemeral timing remain internally consistent.
 7. Status and known conditions are valid, and every known condition other than a capability is
    present. Acknowledged transitions have unique identities,
-   known revisions, affected catalog entries and a deadline at or after their start.
+   known revisions, a deadline at or after their start and at least one affected entry, all of one
+   kind and each naming its condition once: cluster quotas whose reduction affects existing usage,
+   each reduced below its usage, or capabilities whose removal affects existing use.
 
 Validation mutates nothing. Its owner keeps committed state on rejection and decides how to report
 or retry. A request's logical idempotency digest excludes exactly `challenge` and `sent_at` and
@@ -201,15 +210,27 @@ enables serde_json's insertion-order feature, so service and product builds agre
 `EffectiveUsage` carries the committed target and existing transitions. Impact assessment compares
 the target with actual usage and the current effective allowance. Improvements and reductions that
 already fit usage create no grant. An affected quota gets only the newly affected amount below the
-previous target; earlier amounts retain their deadlines. Current quota entries share one transition
-with one checked deadline and an explicit decision, tick or release trigger. Expiry creates none.
+previous target; earlier amounts retain their deadlines. A capability is affected when the
+conditions in force enable it, the target disables it or leaves it out, and its catalog entry
+declares that removing it affects existing use. A capability already disabled in the conditions in
+force, such as one still under an earlier removal's grace, is not affected again, so that grace
+keeps its deadline.
+
+One transition covers conditions of one kind, so it has one grace and one checked deadline: the
+quota entries of one change share a transition whose deadline follows
+`transition.quota_reduction_grace`, and the removed capabilities share another whose deadline
+follows `transition.capability_removal_grace`. Both record the same start and the same explicit
+decision, tick or release trigger. A transition's `affected` list holds entries of its one kind: a
+quota entry carries the condition, the previous and target quota and the usage at the start; a
+capability entry carries only the condition, because a removed capability was enabled and its
+target is disabled. A list that mixes the two is refused. Expiry creates no transition.
 
 For example, reducing an unlimited cluster quota to four while seven units are in use protects
 three units. A later
 reduction from four to three protects one further unit, keeping the first deadline. The effective
 allowance is seven until the first deadline, four until the second, then three. An improvement caps
-remaining grants at their protected existing usage, preventing expansion. Same-revision refreshes
-create no transition. A term-end tick and a release assess their actual policy change even when
+remaining grants at their protected existing usage, preventing expansion. A capability the target
+enables again ends its grant at once. Same-revision refreshes create no transition. A term-end tick and a release assess their actual policy change even when
 there is no newly issued conditions revision; neither invents a signed revision to select that
 behavior. The committed trigger and its complete inputs determine the result. A deterministic
 UUIDv8 derives from the complete replicated impact inputs;

@@ -29,8 +29,8 @@ use crate::{
 fn kafka(clauses: &str) -> String {
     format!(
         "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'orders' OFFSET BY DOMAIN MODE NO \
-         ACK {clauses} ON QUIESCE SUSPEND DECODE USING codec TO events UNBRANCHED FLUSH IMMEDIATE \
-         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+         ACK {clauses} ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
+         IMMEDIATE ON GENERAL ERROR LOG;"
     )
 }
 

@@ -83,12 +83,11 @@ Feature: Server command-line values
 
     Examples:
       | option                         | value | refusal                          |
-      | --runtime-max-blocking-threads | 1     | cannot hold                      |
       | --runtime-thread-stack-size    | 0B    | must be positive and addressable |
       | --execution-relay-memory-bytes | 0B    | execution-relay-memory-bytes     |
 
-  Scenario: A native node refuses an unaddressable runtime thread total before startup
-    When a nervix-server process is started with command-line option "--runtime-max-blocking-threads" set to "18446744073709551615"
+  Scenario: A native node refuses an unaddressable connector permit count before startup
+    When a nervix-server process is started with command-line option "--execution-connector-blocking-permits" set to "18446744073709551615"
     Then the server process exits with status 1
-    And the server process log contains "the runtime thread capacities do not add up to an addressable total"
+    And the server process log contains "exceeds the primitive"
     And the server process log does not contain "panicked"

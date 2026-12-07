@@ -31,13 +31,15 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, LocatorDeclaration,
-    LocatorName, PositionClass,
+    AcknowledgementConfirmation, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName,
+    NodeResolverUse, PositionClass,
 };
 
 configured_client!(Redis: pooled, config CLIENT_CONFIG, CreateClientRedis => RedisConfigEntry);
@@ -161,6 +163,29 @@ const REDIS_PUBSUB_METADATA: IngestorMetadataDeclaration = IngestorMetadataDecla
     IngestorMetadataField::new("pattern", IngestorMetadataType::String),
 ]);
 
+const NOAUTH: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("NOAUTH"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const WRONGPASS: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("WRONGPASS"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const NOPERM: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("NOPERM"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const AUTH_WITH_NO_DEFAULT_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Text(
+        "called without any password configured for the default user",
+    ),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Text("client sent auth, but no password is set"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
@@ -205,8 +230,12 @@ const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "checking out a connection, the PING that tests it and a new one's name \
-                   resolution, connection, TLS and Redis setup included",
+            wait: "room in the command pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "opening or testing a command connection after a pool place is granted: PING, \
+                   name resolution, connection, TLS and Redis setup",
             bound: WaitBound::Key {
                 key: DeadlineKey::ConnectTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
@@ -237,7 +266,13 @@ impl IngestorDeclaration for RedisPubSubIngestor {
         headers: None,
         metadata: REDIS_PUBSUB_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Redis),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -252,6 +287,14 @@ impl IngestorDeclaration for RedisPubSubIngestor {
     };
 
     const ALTERNATIVE_LOCATORS: &'static [LocatorDeclaration] = &[PATTERN_LOCATOR];
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[
+        NOAUTH,
+        WRONGPASS,
+        NOPERM,
+        AUTH_WITH_NO_DEFAULT_PASSWORD,
+        AUTH_WITH_NO_SERVER_PASSWORD,
+    ];
 }
 
 impl IngestorEntityBody for RedisPubSubIngestor {
@@ -354,6 +397,28 @@ pub struct RedisPubSubEmitter {
     pub channel: RedisChannelName,
 }
 
+/// Replies the Redis Pub/Sub emitter and its command pool classify.
+pub const REDIS_PUBSUB_EXTERNAL_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "Redis error prefix",
+    form: "the upper-case word the server's error reply begins with",
+    example: "ERR",
+    outcomes: &[
+        NOAUTH,
+        WRONGPASS,
+        NOPERM,
+        AUTH_WITH_NO_DEFAULT_PASSWORD,
+        AUTH_WITH_NO_SERVER_PASSWORD,
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text("protocol error: invalid bulk length"),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text("string exceeds maximum allowed size"),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+    ],
+};
+
 impl EmitterDeclaration for RedisPubSubEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::new(&[crate::ConnectorEvent::PublishedWithoutSubscribers]),
@@ -367,10 +432,12 @@ impl EmitterDeclaration for RedisPubSubEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RedisPubSubPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(CHANNEL_LOCATOR),
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: Some(REDIS_PUBSUB_EXTERNAL_CODES),
         bounds: REDIS_EMITTER_BOUNDS,
     };
 }

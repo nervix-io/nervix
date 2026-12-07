@@ -68,13 +68,13 @@ pub(super) struct ProcessorUnitAttach {
     step: EntitySwapStepIndex<ProcessorUnitSwap>,
     had_old_task: bool,
     replacement: Option<ProcessorReplacementPlan>,
-    old_spec: Arc<BranchedProcessorNodeSpec>,
+    old_spec: Arc<ParametrizedProcessorNodeSpec>,
 }
 
 /// The replacement a processor unit starts where it runs on this node.
 struct ProcessorReplacementPlan {
-    template: BranchInstanceTemplate,
-    spec: Arc<BranchedProcessorNodeSpec>,
+    template: BranchTemplate,
+    spec: Arc<ParametrizedProcessorNodeSpec>,
     /// Whether the unit holds only keys the previous partition count placed in it.
     holding: bool,
 }
@@ -91,7 +91,10 @@ impl DeferredSwapWork {
 
 impl Runtime {
     /// A test holds or fails the swap here, where this node replaces `entity`: its previous
-    /// runtime has stopped, handing over what it held, and its replacement has not started.
+    /// runtime has stopped, handing over what it held, and its replacement has not started. A
+    /// generator or reingestor the swap stops before its main hold reaches this right after that
+    /// stop, and again before its replacement starts, so a failure armed for it fails the swap at
+    /// the first of the two it reaches and a pause holds the first one only.
     #[cfg(feature = "testing")]
     pub(super) async fn hold_or_fail_entity_swap(
         &self,
@@ -115,6 +118,40 @@ impl Runtime {
                 .change_context(RuntimeError::build_domain_execution(domain)));
         }
         Ok(())
+    }
+
+    /// A test holds the swap here, where this node has stopped the units of the ingestor `entity`
+    /// it stops. It cannot fail it: stopping an ingestor's units is all an ingestor's step does
+    /// once its change has committed, and nothing after the commit fails a change.
+    #[cfg(feature = "testing")]
+    pub(super) async fn hold_ingestor_swap(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        local_node_id: Option<&ClusterNodeName>,
+    ) {
+        let Some(local_node_id) = local_node_id else {
+            return;
+        };
+        self.inner
+            .fault_injection
+            .pause_entity_swap_while_replacing_if_armed(local_node_id, domain, entity)
+            .await;
+    }
+
+    /// A test holds the swap here, where it has bound the placement of the reassigned `entity` to
+    /// the roles the change gives this node and has done nothing else of the entity's step yet.
+    #[cfg(feature = "testing")]
+    pub(super) async fn hold_rebound_entity(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        local_node_id: &ClusterNodeName,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_rebound_entity_if_armed(local_node_id, domain, entity)
+            .await;
     }
 
     /// Finishes the deferred work of a swap once nothing else of it can fail. Every stored state
@@ -216,9 +253,9 @@ impl Runtime {
                     schema.arrow_schema(),
                     schema.vm_sensitivity(),
                     desired_node
-                        .resolved_branching
+                        .resolved_parametrization
                         .clone()
-                        .assured("the schedule resolves every relay branch declaration"),
+                        .assured("the schedule resolves every relay parametrization"),
                 );
                 let owners = RelayOwnerRoutes::new(desired_node.unit_execution_nodes());
                 let publication =
@@ -262,12 +299,12 @@ impl Runtime {
             )
         };
 
-        // Every previous task ends, even after one fails to stop: a task that does not stop
-        // within its grace is aborted, and a restore starts each of them again.
+        // Every previous task ends, even after one fails as it stops: each is waited for until it
+        // has ended, and a restore starts each of them again.
         let mut stop_failure = None;
         for task in previous_state_task {
             let unit = task.unit;
-            let stopped = task.stop(self.task_stop_grace()).await;
+            let stopped = task.stop(self.graceful_task_stop()).await;
             let withdrawn = registrations.counts(&relay, entity, Some(unit));
             if withdrawn {
                 services.remove_local_unit_runtime_consumer(AckMode::Detached, unit);
@@ -416,7 +453,7 @@ impl Runtime {
         let step = journal.record(IngestorSwap::new(ingestor.clone()));
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
-            self.stop_ingestor_unit(domain, &ingestor, unit)
+            self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
                 .await
                 .change_context_lazy(build)?;
             journal.step(step).record_stopped(unit);
@@ -425,19 +462,109 @@ impl Runtime {
             Box::pin(self.prepare_ingestor_replacement(retirement)).await?;
         }
         #[cfg(feature = "testing")]
-        self.hold_or_fail_entity_swap(domain, entity, context.local_node_id)
-            .await?;
+        self.hold_ingestor_swap(domain, entity, context.local_node_id)
+            .await;
         Ok(())
     }
 
-    /// Replaces the tasks and branched entrypoints of the reingestor `entity` with those
-    /// `revision` plans, where this node runs it.
+    /// Stops the reingestor `entity` where this node runs it, recording the stop in `journal` so a
+    /// swap that fails afterwards starts it again. A reingestor `revision` does not plan, or the
+    /// installed execution lacks, fails the swap before anything of it stops.
+    ///
+    /// Its tasks drain the input they already received and flush their output into its routes,
+    /// and its routes finish their deliveries, with no limit of their own. The swap has already
+    /// held the reingestor's input relays, so nothing new reaches it, and holds none of the relays
+    /// it delivers into: it stops the reingestors it replaces upstream first, before its main
+    /// hold.
+    pub(super) async fn stop_swapped_reingestor(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        let reingestor = ReingestorName::from(&entity.identifier);
+        if revision.entrypoints.reingestor(&reingestor).is_none() {
+            return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        }
+        /// What the outgoing reingestor left behind, taken out while the execution is
+        /// borrowed so the tasks below are awaited without holding that borrow.
+        struct RetiredReingestor {
+            tasks: Vec<ReingestorTask>,
+            entrypoints: Vec<Arc<IngestorRouteRuntime>>,
+        }
+
+        let step = journal.record(ReingestorSwap::new(entity.clone()));
+        let RetiredReingestor {
+            tasks: old_tasks,
+            entrypoints: old_entrypoints,
+        } = {
+            let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                    step: ExecutionStep::ReingestorSwap,
+                })
+                .change_context(build()));
+            };
+            let Some(old_plan) = execution
+                .revision
+                .entrypoints
+                .reingestor(&reingestor)
+                .cloned()
+            else {
+                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
+                    node: entity.clone(),
+                })
+                .change_context(build()));
+            };
+            let old_tasks = execution
+                .reingestor_tasks
+                .remove(entity)
+                .unwrap_or_default();
+            let old_entrypoints = execution
+                .parametrized_entrypoints
+                .remove(&entity.identifier)
+                .unwrap_or_default();
+            if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
+                journal.step(step).record_previous_stopped();
+            }
+            // The swap repartitions no relay before its main hold, so the consumer each task
+            // registered still counts in the current services of its input relay.
+            if !old_tasks.is_empty() {
+                for input in &old_plan.inputs {
+                    if let Some(services) = execution.relay_services.get(&input.relay) {
+                        services.remove_local_runtime_consumer(old_plan.mode);
+                        journal.step(step).record_withdrawn(input.relay.clone());
+                    }
+                }
+            }
+            RetiredReingestor {
+                tasks: old_tasks,
+                entrypoints: old_entrypoints,
+            }
+        };
+        // The tasks end first: what they flush goes to the routes, which finish it afterwards.
+        for task in old_tasks {
+            nervix_primitives::task::consume_budget().await;
+            task.stop().await;
+        }
+        for runtime in old_entrypoints {
+            nervix_primitives::task::consume_budget().await;
+            runtime.stop(RouteStop::Finish).await;
+        }
+        Ok(())
+    }
+
+    /// Starts the tasks and parametrized entrypoints `revision` plans for the reingestor `entity`,
+    /// where this node runs it. The swap stopped the previous reingestor before its main hold.
     pub(super) async fn swap_reingestor_entity(
         &self,
         domain: &DomainName,
         entity: &NodeRef,
         revision: &Arc<ExecutionRevision>,
-        registrations: &InstalledRegistrations<'_>,
         local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
@@ -460,67 +587,7 @@ impl Runtime {
             .nodes
             .get(entity)
             .assured("the entrypoint plans were decided from this same schedule");
-        /// What the outgoing reingestor left behind, taken out while the execution is
-        /// borrowed so the tasks below are awaited without holding that borrow.
-        struct RetiredReingestor {
-            tasks: Vec<JoinHandle<()>>,
-            entrypoints: Vec<Arc<IngestorRouteRuntime>>,
-        }
-
         let step = journal.record(ReingestorSwap::new(entity.clone()));
-        let RetiredReingestor {
-            tasks: old_tasks,
-            entrypoints: old_entrypoints,
-        } = {
-            let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                return Err(reingestor_swap_unavailable());
-            };
-            let Some(old_plan) = execution
-                .revision
-                .entrypoints
-                .reingestor(&reingestor)
-                .cloned()
-            else {
-                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
-                    node: entity.clone(),
-                })
-                .change_context(build()));
-            };
-            let old_tasks = execution
-                .reingestor_tasks
-                .remove(entity)
-                .unwrap_or_default();
-            let old_entrypoints = execution
-                .branched_entrypoints
-                .remove(&entity.identifier)
-                .unwrap_or_default();
-            if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
-                journal.step(step).record_previous_stopped();
-            }
-            if !old_tasks.is_empty() {
-                for input in &old_plan.inputs {
-                    if let Some(services) = execution.relay_services.get(&input.relay)
-                        && registrations.counts(&input.relay, entity, None)
-                    {
-                        services.remove_local_runtime_consumer(old_plan.mode);
-                        journal.step(step).record_withdrawn(input.relay.clone());
-                    }
-                }
-            }
-            RetiredReingestor {
-                tasks: old_tasks,
-                entrypoints: old_entrypoints,
-            }
-        };
-        for task in old_tasks {
-            nervix_primitives::task::consume_budget().await;
-            task.abort();
-            task.join_after_shutdown("scheduled node").await;
-        }
-        for runtime in old_entrypoints {
-            nervix_primitives::task::consume_budget().await;
-            runtime.shutdown(self.task_stop_grace()).await;
-        }
         #[cfg(feature = "testing")]
         self.hold_or_fail_entity_swap(domain, entity, local_node_id)
             .await?;
@@ -566,15 +633,58 @@ impl Runtime {
                 return Err(reingestor_swap_unavailable());
             };
             execution
-                .branched_entrypoints
-                .extend(runtimes.branched_entrypoints);
+                .parametrized_entrypoints
+                .extend(runtimes.parametrized_entrypoints);
             execution.reingestor_tasks.extend(runtimes.tasks);
         }
         Ok(())
     }
 
-    /// Replaces the task of each unit of the generator `entity` to swap with one of the generator
-    /// `revision` plans, where the unit runs on this node.
+    /// Stops the task of each unit of the generator `entity` the swap replaces, where it runs on
+    /// this node, recording each stop in `journal` so a swap that fails afterwards starts the unit
+    /// again.
+    ///
+    /// The swap stops the generators it replaces before it holds any relay, so each task finishes
+    /// the occurrence in hand and flushes what its routes buffered into relays nobody holds, with
+    /// no limit of its own.
+    pub(super) async fn stop_swapped_generator_units(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        replace_all: bool,
+        local_node_id: Option<&ClusterNodeName>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let units =
+            self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
+        for unit in units {
+            nervix_primitives::task::consume_budget().await;
+            let owner = NodeUnitRef::new(entity.clone(), unit);
+            let old_task = {
+                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                    return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                        step: ExecutionStep::GeneratorSwap,
+                    })
+                    .change_context(RuntimeError::build_domain_execution(domain)));
+                };
+                execution.generator_tasks.remove(&owner)
+            };
+            let Some(task) = old_task else {
+                continue;
+            };
+            let step = journal.record(GeneratorUnitSwap::new(owner));
+            journal.step(step).record_previous_stopped();
+            task.stop().await;
+            #[cfg(feature = "testing")]
+            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the task `revision` plans for each unit of the generator `entity` to swap, where
+    /// the unit runs on this node. The swap stopped each previous task before it held any relay.
     pub(super) async fn swap_generator_entity(
         &self,
         domain: &DomainName,
@@ -607,17 +717,6 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
             let step = journal.record(GeneratorUnitSwap::new(owner.clone()));
-            let old_task = {
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(generator_swap_unavailable());
-                };
-                execution.generator_tasks.remove(&owner)
-            };
-            if let Some(task) = old_task {
-                journal.step(step).record_previous_stopped();
-                task.abort();
-                task.join_after_shutdown("generator").await;
-            }
             #[cfg(feature = "testing")]
             self.hold_or_fail_entity_swap(domain, entity, local_node_id)
                 .await?;
@@ -924,7 +1023,7 @@ impl Runtime {
             plan.template,
             inputs,
             unit_swap.take_handoffs(),
-            self.inner.branch_instance_expiration_scan_interval,
+            self.inner.branch_expiration_scan_interval,
         );
         execution.node_tasks.insert(owner, task);
         unit_swap.record_replacement(mode, registered);

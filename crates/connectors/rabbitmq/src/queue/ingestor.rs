@@ -1,13 +1,16 @@
-//! RabbitMQ ingestor transport.
+//! RabbitMQ queue ingestor.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The AMQP connection, channel and consumer each ingestor instance reads through, its
-//!   declared consumer mode and prefetch window, AMQP headers as ingest headers, the delivery's
-//!   envelope and basic properties as its typed metadata, and per-delivery acknowledgement and
-//!   requeue.
-//! - **Depends on.** The connector contract, typed client configuration entries, the crate's
-//!   broker connection, `error-stack`, Tokio and `lapin`.
+//! - **Owns.** The AMQP connection, channel and consumer each ingestor instance reads through, the
+//!   queue its consumer finds missing or refused, what the broker's other answers mean for the
+//!   ingestor's setup, its declared consumer mode and prefetch window, AMQP headers as ingest
+//!   headers, the delivery's envelope and basic properties as its typed metadata, and per-delivery
+//!   acknowledgement and requeue.
+//! - **Depends on.** The connector contract and the host handle through which an instance takes
+//!   the node resolver each time it connects, typed client configuration entries, the crate's
+//!   broker connection and answer owners, the outcomes the RabbitMQ vocabulary declares,
+//!   `error-stack` and `lapin`, and the primitives boundary's cooperative budget.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -19,6 +22,14 @@
     nervix::layer(
         engine,
         reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        reason = "the RabbitMQ queue ingestor resolves its broker host through its node's \
+                  resolver each time it connects"
     )
 )]
 
@@ -37,45 +48,85 @@ use lapin::{
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
-    IngestorError, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
+    IngestorResume, MissingExternalEntity,
 };
 use nervix_dns::DnsResolver;
-use nervix_models::{ClientConfigEntry, IngestorMetadataType, RabbitMqQueueName, Timestamp};
+use nervix_models::{
+    ClientConfigEntry, ConnectorOutcome, IngestorMetadataType, RabbitMqQueueName, Timestamp,
+};
 use reader::RabbitMqBatchReader;
 use thiserror::Error;
 
-use crate::connection::RabbitMqBroker;
-
-const RABBITMQ: &str = "rabbitmq";
+use crate::{
+    answer::BrokerAnswer,
+    connection::{OpeningStepFailure, RabbitMqBroker},
+};
 
 /// Why a RabbitMQ ingestor could not connect, consume, or settle a delivery.
 #[derive(Debug, Error)]
 pub enum RabbitMqQueueIngestorError {
     /// The ingestor could not open a connection; the [`crate::RabbitMqConnectError`] beneath it
     /// says why.
-    #[error("failed to connect RabbitMQ client")]
+    #[error("failed to connect {connector} client", connector = crate::CONNECTOR)]
     Connect,
-    #[error("failed to open a RabbitMQ channel")]
+    #[error("failed to open a {connector} channel", connector = crate::CONNECTOR)]
     Channel,
-    #[error("failed to configure the RabbitMQ prefetch window")]
+    #[error(
+        "failed to configure the {connector} prefetch window",
+        connector = crate::CONNECTOR
+    )]
     Qos,
-    #[error("failed to consume RabbitMQ queue '{queue}'")]
+    /// The consumer of the queue did not start; the queue is named by its entity's phrase, such as
+    /// `RABBITMQ QUEUE`.
+    #[error(
+        "failed to consume {entity} '{queue}'",
+        entity = <RabbitMqQueueIngestor as IngestorConnector>::KIND
+    )]
     Consume { queue: String },
-    #[error("failed to receive a RabbitMQ delivery")]
+    #[error("failed to receive a {connector} delivery", connector = crate::CONNECTOR)]
     Receive,
-    #[error("RabbitMQ consumer closed")]
+    #[error("{connector} consumer closed", connector = crate::CONNECTOR)]
     ConsumerClosed,
-    #[error("failed to acknowledge a RabbitMQ delivery")]
+    #[error("failed to acknowledge a {connector} delivery", connector = crate::CONNECTOR)]
     Acknowledge,
-    #[error("failed to requeue a RabbitMQ delivery")]
+    #[error("failed to requeue a {connector} delivery", connector = crate::CONNECTOR)]
     Requeue,
-    #[error("the RabbitMQ delivery was already settled or its channel closed")]
+    #[error(
+        "the {connector} delivery was already settled or its channel closed",
+        connector = crate::CONNECTOR
+    )]
     DeliverySettled,
-    #[error("RabbitMQ batch timeout exceeds the monotonic clock range")]
+    #[error(
+        "{connector} batch timeout exceeds the monotonic clock range",
+        connector = crate::CONNECTOR
+    )]
     BatchDeadline,
 }
 
 type RabbitMqQueueIngestorResult<T> = Result<T, Report<RabbitMqQueueIngestorError>>;
+
+impl RabbitMqQueueIngestorError {
+    /// `failure` beneath the contract's failure of the operation it ended: a misconfiguration when
+    /// the broker's answer is declared as one, and otherwise `operation`, which the instance tries
+    /// again on its schedule.
+    fn beneath_operation(failure: Report<Self>, operation: IngestorError) -> Report<IngestorError> {
+        let outcome = match BrokerAnswer::beneath(&failure) {
+            Some(answer) => answer.outcome(RabbitMqQueueIngestor::KIND.external_outcomes()),
+            None => ConnectorOutcome::Transient,
+        };
+        match outcome {
+            ConnectorOutcome::Misconfiguration => {
+                failure.change_context(IngestorError::Misconfigured {
+                    connector: crate::CONNECTOR.keyword(),
+                })
+            }
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                failure.change_context(operation)
+            }
+        }
+    }
+}
 
 /// The consumer's transport policy, resolved before the connector is composed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,13 +137,14 @@ pub enum RabbitMqConsumerMode {
     Ack { prefetch: NonZeroU16 },
 }
 
-/// What one RabbitMQ ingestor consumes: its resolved client entries, the node resolver its broker
-/// host resolves through, the queue, and the consumer tag each instance registers under, suffixed
-/// with its instance index.
+/// What one RabbitMQ ingestor consumes: its resolved client entries, the queue, and the consumer
+/// tag each instance registers under, suffixed with its instance index.
+///
+/// The node resolver its broker host resolves through reaches each instance through its host
+/// handle, which hands it over every time the instance connects.
 #[derive(Clone)]
 pub struct RabbitMqQueueIngestorPlan {
     config: Vec<ClientConfigEntry>,
-    dns: DnsResolver,
     queue: RabbitMqQueueName,
     consumer_tag: String,
     mode: RabbitMqConsumerMode,
@@ -109,24 +161,27 @@ struct RabbitMqConsumer {
 impl RabbitMqQueueIngestorPlan {
     pub fn new(
         config: Vec<ClientConfigEntry>,
-        dns: DnsResolver,
         queue: RabbitMqQueueName,
         consumer_tag: String,
         mode: RabbitMqConsumerMode,
     ) -> Self {
         Self {
             config,
-            dns,
             queue,
             consumer_tag,
             mode,
         }
     }
 
-    /// Connects and starts the consumer of one instance, every step within the client's
+    /// Connects and starts the consumer of one instance, resolving the broker host through `dns`,
+    /// the node resolver the instance's host handle handed over, every step within the client's
     /// `connect_timeout_ms`.
-    async fn consume(&self, instance_index: u64) -> RabbitMqQueueIngestorResult<RabbitMqConsumer> {
-        let broker = RabbitMqBroker::from_config(&self.config, self.dns.clone())
+    async fn consume(
+        &self,
+        dns: DnsResolver,
+        instance_index: u64,
+    ) -> RabbitMqQueueIngestorResult<RabbitMqConsumer> {
+        let broker = RabbitMqBroker::from_config(&self.config, dns)
             .change_context(RabbitMqQueueIngestorError::Connect)?;
         let opening = broker
             .connect()
@@ -134,7 +189,7 @@ impl RabbitMqQueueIngestorPlan {
             .change_context(RabbitMqQueueIngestorError::Connect)?;
         let channel = opening
             .within_budget(
-                "opening the RabbitMQ consumer's channel",
+                "opening the consumer's channel",
                 opening.connection().create_channel(),
             )
             .await
@@ -144,7 +199,7 @@ impl RabbitMqQueueIngestorPlan {
             RabbitMqConsumerMode::Ack { prefetch } => {
                 opening
                     .within_budget(
-                        "setting the RabbitMQ prefetch window",
+                        "setting the prefetch window",
                         channel.basic_qos(prefetch.get(), BasicQosOptions::default()),
                     )
                     .await
@@ -154,7 +209,7 @@ impl RabbitMqQueueIngestorPlan {
         };
         let consumer = opening
             .within_budget(
-                "starting the RabbitMQ consumer",
+                "starting the consumer",
                 channel.basic_consume(
                     self.queue.as_str().into(),
                     format!("{}-{instance_index}", self.consumer_tag).into(),
@@ -166,16 +221,39 @@ impl RabbitMqQueueIngestorPlan {
                 ),
             )
             .await
-            .map_err(|failure| {
-                failure.beneath(RabbitMqQueueIngestorError::Consume {
-                    queue: self.queue.as_str().to_string(),
-                })
-            })?;
+            .map_err(|failure| Self::consume_failure(&self.queue, failure))?;
         Ok(RabbitMqConsumer {
             _connection: opening.opened(),
             _channel: channel,
             reader: RabbitMqBatchReader::new(consumer),
         })
+    }
+
+    /// The failed start of a consumer on `queue`, which is also how the instance looks its queue up:
+    /// the broker answers a queue it does not have, or does not let the user read, where it would
+    /// otherwise start the consumer. Such an answer names the queue beneath the failure, above the
+    /// answer itself.
+    fn consume_failure(
+        queue: &RabbitMqQueueName,
+        failure: OpeningStepFailure,
+    ) -> Report<RabbitMqQueueIngestorError> {
+        let consume = RabbitMqQueueIngestorError::Consume {
+            queue: queue.as_str().to_string(),
+        };
+        let Some(answer) = failure.answer() else {
+            return failure.beneath(consume);
+        };
+        let entity = MissingExternalEntity {
+            kind: RabbitMqQueueIngestor::KIND.phrase(),
+            name: queue.as_str().to_string(),
+        };
+        let declared = RabbitMqQueueIngestor::KIND.external_outcomes();
+        let verification = answer.verification(entity, declared);
+        if verification.outcome() == ConnectorOutcome::Misconfiguration {
+            failure.beneath(verification).change_context(consume)
+        } else {
+            failure.beneath(consume)
+        }
     }
 }
 
@@ -382,12 +460,22 @@ impl IngestorConnector for RabbitMqQueueIngestor {
 
     type Plan = RabbitMqQueueIngestorPlan;
 
-    async fn open(plan: &Self::Plan, instance_index: u64) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            instance_index,
-            consumer: None,
-        })
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        _host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                instance_index,
+                consumer: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -401,16 +489,22 @@ impl IngestorConnector for RabbitMqQueueIngestor {
         Ok(())
     }
 
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
+    /// Connects when the instance has no consumer, taking the node resolver the broker host
+    /// resolves through from `host` for that connection.
+    async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.consumer.is_none() {
-            let consumer = self
-                .plan
-                .consume(self.instance_index)
-                .await
-                .change_context(IngestorError::Resume {
-                    connector: RABBITMQ,
-                })?;
-            self.consumer = Some(consumer);
+            let resuming = IngestorError::Resume {
+                connector: crate::CONNECTOR.keyword(),
+            };
+            let dns = host.dns().change_context(resuming)?;
+            match self.plan.consume(dns, self.instance_index).await {
+                Ok(consumer) => self.consumer = Some(consumer),
+                Err(failure) => {
+                    return Err(RabbitMqQueueIngestorError::beneath_operation(
+                        failure, resuming,
+                    ));
+                }
+            }
         }
         Ok(IngestorResume::Ready)
     }
@@ -431,19 +525,25 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
 
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
-        let batch = consumer.reader.read(request, cancellation).await;
-        if batch.is_err() {
-            self.consumer = None;
+        match consumer.reader.read(request, cancellation).await {
+            Ok(batch) => Ok(batch),
+            Err(failure) => {
+                self.consumer = None;
+                Err(RabbitMqQueueIngestorError::beneath_operation(
+                    failure,
+                    IngestorError::Read {
+                        connector: crate::CONNECTOR.keyword(),
+                    },
+                ))
+            }
         }
-        batch.change_context(IngestorError::Read {
-            connector: RABBITMQ,
-        })
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
@@ -457,15 +557,20 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
                 .ack(BasicAckOptions::default())
                 .await
                 .map_err(|source| {
-                    Report::new(source).change_context(RabbitMqQueueIngestorError::Acknowledge)
-                })
-                .change_context(IngestorError::Acknowledge {
-                    connector: RABBITMQ,
+                    RabbitMqQueueIngestorError::beneath_operation(
+                        BrokerAnswer::cause_beneath(
+                            source,
+                            RabbitMqQueueIngestorError::Acknowledge,
+                        ),
+                        IngestorError::Acknowledge {
+                            connector: crate::CONNECTOR.keyword(),
+                        },
+                    )
                 })?;
             if !settled {
                 return Err(Report::new(RabbitMqQueueIngestorError::DeliverySettled)
                     .change_context(IngestorError::Acknowledge {
-                        connector: RABBITMQ,
+                        connector: crate::CONNECTOR.keyword(),
                     }));
             }
         }
@@ -488,15 +593,17 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
                 })
                 .await
                 .map_err(|source| {
-                    Report::new(source).change_context(RabbitMqQueueIngestorError::Requeue)
-                })
-                .change_context(IngestorError::Reject {
-                    connector: RABBITMQ,
+                    RabbitMqQueueIngestorError::beneath_operation(
+                        BrokerAnswer::cause_beneath(source, RabbitMqQueueIngestorError::Requeue),
+                        IngestorError::Reject {
+                            connector: crate::CONNECTOR.keyword(),
+                        },
+                    )
                 })?;
             if !settled {
                 return Err(Report::new(RabbitMqQueueIngestorError::DeliverySettled)
                     .change_context(IngestorError::Reject {
-                        connector: RABBITMQ,
+                        connector: crate::CONNECTOR.keyword(),
                     }));
             }
         }
@@ -510,11 +617,22 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use lapin::BasicProperties;
+    use std::num::NonZeroUsize;
+
+    use lapin::{
+        BasicProperties, ChannelState, ErrorKind,
+        protocol::{AMQPError, basic},
+    };
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_connector::{RetainedIngestMetadata, RetainedIngestMetadataValue as Value};
+    use nervix_connector::{
+        EntityVerificationError, RetainedIngestMetadata, RetainedIngestMetadataValue as Value,
+    };
 
     use super::*;
+    use crate::{
+        RABBITMQ,
+        stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step},
+    };
 
     /// A delivery of the `orders.exchange` exchange with routing key `orders.created`, tag 7,
     /// delivered before, carrying `properties`.
@@ -673,33 +791,27 @@ mod tests {
         assert!(row.position.is_none());
     }
 
-    /// A resolver for literal addresses only: they need no query, so its name server is never
-    /// asked.
-    async fn literal_address_resolver() -> (tempfile::TempDir, DnsResolver) {
-        let files = tempfile::tempdir().expect("a temporary directory can be created");
-        let resolver_configuration = files.path().join("resolv.conf");
-        let hosts_file = files.path().join("hosts");
-        std::fs::write(&resolver_configuration, "options timeout:1 attempts:1\n")
-            .expect("the resolver configuration can be written");
-        std::fs::write(&hosts_file, "").expect("the hosts file can be written");
-        let dns = DnsResolver::load(
-            nervix_dns::DnsConfiguration {
-                resolver_configuration,
-                hosts_file,
-                name_servers: nervix_dns::NameServers::Explicit(vec![std::net::SocketAddr::from(
-                    ([127, 0, 0, 1], 53),
-                )]),
+    /// An ingestor of the queue `orders` that reads through the client `config`.
+    async fn ingestor_on(
+        config: Vec<ClientConfigEntry>,
+        host: &IngestorHost,
+    ) -> RabbitMqQueueIngestor {
+        let plan = RabbitMqQueueIngestorPlan::new(
+            config,
+            RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+            "orders".to_string(),
+            RabbitMqConsumerMode::Ack {
+                prefetch: NonZeroU16::MIN,
             },
-            nervix_dns::DnsSettings::default(),
-        )
-        .await
-        .expect("the fixture configuration is valid");
-        (files, dns)
+        );
+        RabbitMqQueueIngestor::open(plan, host, 0)
+            .await
+            .assured("opening a RabbitMQ ingestor connects nothing")
     }
 
     #[nervix_primitives::test]
     async fn failed_connections_keep_their_typed_cause_and_leave_the_ingestor_to_resume() {
-        let (_files, dns) = literal_address_resolver().await;
+        let resolver = LiteralAddressResolver::load().await;
         let refusing = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port is available");
@@ -713,23 +825,16 @@ mod tests {
             ("not a url".to_string(), true),
         ];
         for (addr, configuration) in cases {
-            let plan = RabbitMqQueueIngestorPlan::new(
-                vec![ClientConfigEntry {
-                    key: "addr".to_string(),
-                    value: addr.clone(),
-                }],
-                dns.clone(),
-                RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
-                "orders".to_string(),
-                RabbitMqConsumerMode::Ack {
-                    prefetch: NonZeroU16::MIN,
-                },
-            );
-            let mut ingestor = RabbitMqQueueIngestor::open(&plan, 0)
-                .await
-                .expect("opening a RabbitMQ ingestor connects nothing");
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let config = vec![ClientConfigEntry {
+                key: "addr".to_string(),
+                value: addr.clone(),
+            }];
+            let mut ingestor = ingestor_on(config, &host).await;
             let error = ingestor
-                .resume()
+                .resume(&host)
                 .await
                 .expect_err("a broker that cannot be reached fails the resume");
             assert!(matches!(
@@ -750,17 +855,318 @@ mod tests {
         }
     }
 
+    /// Starting the consumer is how the ingestor looks its queue up, so the broker's answer to it
+    /// names a queue that is missing or that the user may not read. An answer that decides neither
+    /// is the failed start itself.
+    #[nervix_primitives::test]
+    async fn a_consumer_the_broker_refuses_names_its_queue_and_lets_its_connection_go() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (code, text, expected, entity) in [
+            (
+                404,
+                "NOT_FOUND - no queue 'orders' in vhost '/'",
+                ConnectorOutcome::Misconfiguration,
+                Some(EntityVerificationError::Missing(MissingExternalEntity {
+                    kind: "RABBITMQ QUEUE",
+                    name: "orders".to_string(),
+                })),
+            ),
+            (
+                403,
+                "ACCESS_REFUSED - read access to queue 'orders' in vhost '/' refused for user \
+                 'guest'",
+                ConnectorOutcome::Misconfiguration,
+                Some(EntityVerificationError::Refused {
+                    kind: "RABBITMQ QUEUE",
+                    name: "orders".to_string(),
+                }),
+            ),
+            (
+                405,
+                "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'orders'",
+                ConnectorOutcome::Transient,
+                None,
+            ),
+        ] {
+            let broker =
+                StandInBroker::start(vec![Script::consume(Step::Refuse { code, text })]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let mut ingestor = ingestor_on(broker.client(), &host).await;
+
+            let error = ingestor
+                .resume(&host)
+                .await
+                .expect_err("a broker that refuses the consumer fails the resume");
+
+            assert_eq!(error.current_context().outcome(), expected, "{error:?}");
+            assert_eq!(
+                error.downcast_ref::<EntityVerificationError>(),
+                entity.as_ref()
+            );
+            assert!(matches!(
+                error.downcast_ref::<RabbitMqQueueIngestorError>(),
+                Some(RabbitMqQueueIngestorError::Consume { queue }) if queue == "orders"
+            ));
+            let answer =
+                BrokerAnswer::beneath(&error).assured("the broker's answer stays the typed cause");
+            assert_eq!((answer.code(), answer.text()), (code, text));
+            assert!(ingestor.needs_resume());
+            broker.every_connection_ended().await;
+        }
+    }
+
+    /// A consumer reads the deliveries the broker sends and settles each on the channel it arrived
+    /// on, once: an acknowledgement for a delivery the graph took, and a negative acknowledgement
+    /// that requeues one it refused. Under `NO ACK` the broker settled each delivery when it sent
+    /// it, so the consumer writes nothing back.
+    #[nervix_primitives::test]
+    async fn a_consumer_settles_each_delivery_it_read_on_its_channel_as_its_mode_declares() {
+        let resolver = LiteralAddressResolver::load().await;
+        let prefetch = NonZeroU16::new(2).assured("two is not zero");
+        let taken = basic::Ack {
+            delivery_tag: 1,
+            multiple: false,
+        };
+        let requeued = basic::Nack {
+            delivery_tag: 2,
+            multiple: false,
+            requeue: true,
+        };
+        for (mode, acknowledged, rejected) in [
+            (
+                RabbitMqConsumerMode::Ack { prefetch },
+                vec![taken],
+                vec![requeued],
+            ),
+            (RabbitMqConsumerMode::NoAck, Vec::new(), Vec::new()),
+        ] {
+            let script = Script {
+                deliveries: &[b"first", b"second"],
+                ..Script::ACCEPTING
+            };
+            let broker = StandInBroker::start(vec![script]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let plan = RabbitMqQueueIngestorPlan::new(
+                broker.client(),
+                RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+                "orders".to_string(),
+                mode,
+            );
+            let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
+                .await
+                .assured("opening a RabbitMQ ingestor connects nothing");
+            let resumed = ingestor.resume(&host).await;
+            assert!(matches!(resumed, Ok(IngestorResume::Ready)), "{mode:?}");
+
+            let request = IngestorBatchRequest {
+                max_messages: NonZeroUsize::new(2).assured("two is not zero"),
+                batch_timeout: Some(Duration::from_secs(30)),
+            };
+            let read = ingestor
+                .next_batch(&host, request, &IngestorReadCancellation::new())
+                .await;
+            let Ok(IngestorBatch::Messages(messages)) = read else {
+                panic!("the consumer reads both deliveries in one batch: {mode:?}");
+            };
+            let [first, second] = messages.as_slice() else {
+                panic!("the broker delivered two messages: {mode:?}");
+            };
+            assert_eq!(
+                (first.payload(), second.payload()),
+                (b"first".as_slice(), b"second".as_slice())
+            );
+            ingestor
+                .acknowledge(std::slice::from_ref(first.position()))
+                .await
+                .assured("the channel takes the acknowledgement");
+            ingestor
+                .reject(std::slice::from_ref(second.position()))
+                .await
+                .assured("the channel takes the requeue");
+            ingestor
+                .close()
+                .await
+                .assured("closing an ingestor drops its consumer");
+            drop(messages);
+            drop(ingestor);
+
+            let served = broker.every_connection_ended().await;
+            assert_eq!(served.acknowledged, acknowledged, "{mode:?}");
+            assert_eq!(served.rejected, rejected, "{mode:?}");
+        }
+    }
+
+    /// A login the broker refuses needs the operator. A virtual host it does not have, and every
+    /// other answer the vocabulary declares nothing for, is tried again like an outage.
+    #[nervix_primitives::test]
+    async fn a_session_the_broker_refuses_is_classified_by_its_declared_outcome() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (script, code, expected) in [
+            (
+                Script::login(Step::Refuse {
+                    code: 403,
+                    text: "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN",
+                }),
+                403,
+                IngestorError::Misconfigured {
+                    connector: RABBITMQ,
+                },
+            ),
+            (
+                Script::login(Step::Refuse {
+                    code: 530,
+                    text: "NOT_ALLOWED - vhost orders not found",
+                }),
+                530,
+                IngestorError::Resume {
+                    connector: RABBITMQ,
+                },
+            ),
+            (
+                Script::channel(Step::Refuse {
+                    code: 504,
+                    text: "CHANNEL_ERROR - the channel could not be opened",
+                }),
+                504,
+                IngestorError::Resume {
+                    connector: RABBITMQ,
+                },
+            ),
+        ] {
+            let broker = StandInBroker::start(vec![script]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let mut ingestor = ingestor_on(broker.client(), &host).await;
+
+            let error = ingestor
+                .resume(&host)
+                .await
+                .expect_err("a broker that refuses the session fails the resume");
+
+            assert_eq!(*error.current_context(), expected, "{code}");
+            let answer =
+                BrokerAnswer::beneath(&error).assured("the broker's answer stays the typed cause");
+            assert_eq!(answer.code(), code);
+            assert!(error.downcast_ref::<EntityVerificationError>().is_none());
+            assert!(ingestor.needs_resume());
+            broker.every_connection_ended().await;
+        }
+    }
+
+    /// Every operation of a running consumer reads the broker's answer the same way, and a failure
+    /// the broker did not answer stays the operation's own.
+    #[test]
+    fn a_failed_operation_is_a_misconfiguration_only_where_the_brokers_answer_declares_one() {
+        let closed = |code: u16| {
+            let close = AMQPError::from_id(code, "the broker's reply text".into())
+                .assured("AMQP defines an error for the code");
+            lapin::Error::from(ErrorKind::ProtocolError(close))
+        };
+        let lost = || {
+            lapin::Error::from(ErrorKind::InvalidChannelState(
+                ChannelState::Closed,
+                "basic.ack",
+            ))
+        };
+        for (source, misconfigured) in [
+            (closed(403), true),
+            (closed(404), true),
+            (closed(406), false),
+            (closed(320), false),
+            (lost(), false),
+        ] {
+            let operation = IngestorError::Acknowledge {
+                connector: RABBITMQ,
+            };
+            let described = source.to_string();
+            // The broker's answer is the typed cause where it answered, as on every other path of
+            // the crate, and the driver's own error where none did.
+            let answered = BrokerAnswer::of(&source);
+            let failure =
+                BrokerAnswer::cause_beneath(source, RabbitMqQueueIngestorError::Acknowledge);
+            match &answered {
+                Some(answer) => {
+                    assert_eq!(failure.downcast_ref::<BrokerAnswer>(), Some(answer));
+                    assert!(failure.downcast_ref::<lapin::Error>().is_none());
+                }
+                None => {
+                    assert_eq!(failure.downcast_ref::<lapin::Error>(), Some(&lost()));
+                    assert!(BrokerAnswer::beneath(&failure).is_none());
+                }
+            }
+            let error = RabbitMqQueueIngestorError::beneath_operation(failure, operation);
+            let expected = if misconfigured {
+                IngestorError::Misconfigured {
+                    connector: RABBITMQ,
+                }
+            } else {
+                operation
+            };
+            assert_eq!(*error.current_context(), expected, "{described}");
+            assert!(matches!(
+                error.downcast_ref::<RabbitMqQueueIngestorError>(),
+                Some(RabbitMqQueueIngestorError::Acknowledge)
+            ));
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_ingestor_on_a_node_without_its_resolver_fails_its_resume_and_names_the_resolver() {
+        let plan = RabbitMqQueueIngestorPlan::new(
+            vec![ClientConfigEntry {
+                key: "addr".to_string(),
+                value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
+            }],
+            RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
+            "orders".to_string(),
+            RabbitMqConsumerMode::Ack {
+                prefetch: NonZeroU16::MIN,
+            },
+        );
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
+            .await
+            .expect("opening a RabbitMQ ingestor connects nothing and takes nothing from its node");
+
+        let error = ingestor
+            .resume(&host)
+            .await
+            .expect_err("an ingestor that dials its broker by name needs its node's resolver");
+
+        assert_eq!(
+            *error.current_context(),
+            IngestorError::Resume {
+                connector: RABBITMQ
+            }
+        );
+        assert_eq!(
+            error.downcast_ref::<nervix_connector::HostServiceError>(),
+            Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+        assert!(
+            error.downcast_ref::<RabbitMqQueueIngestorError>().is_none(),
+            "the node refused its resolver before the ingestor read its client or dialled: \
+             {error:?}"
+        );
+        assert!(ingestor.needs_resume());
+    }
+
     #[nervix_primitives::test]
     async fn automatic_consumption_never_uses_a_deliveries_transport_acknowledgement() {
-        let (_files, dns) = literal_address_resolver().await;
         let plan = RabbitMqQueueIngestorPlan::new(
             Vec::new(),
-            dns,
             RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
             "orders".into(),
             RabbitMqConsumerMode::NoAck,
         );
-        let mut ingestor = RabbitMqQueueIngestor::open(&plan, 0)
+        // Opening, acknowledging and rejecting take nothing from the node.
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
             .await
             .expect("opening connects nothing");
         let delivery = Delivery::mock(1, "".into(), "orders".into(), false, vec![1]);

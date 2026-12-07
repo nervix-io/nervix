@@ -23,7 +23,6 @@
 use std::future::Future;
 
 use super::*;
-use crate::runtime::entity_gate::SHORTEST_WAIT;
 
 /// Announcement tasks retain their exact state until they finish or terminal teardown cancels
 /// them. Closing the owner also interrupts a pending dispatch or retry wait.
@@ -141,7 +140,7 @@ impl Runtime {
                     );
                 }
             }
-            sleep((self.inner.state_replication_poll_interval / 10).max(SHORTEST_WAIT)).await;
+            sleep(*self.inner.checkpoint_announcement_retry.value()).await;
         }
     }
 

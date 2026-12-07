@@ -3,14 +3,14 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nonzero_ext::nonzero;
 
 use crate::{
-    AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeName, ClusterSchedule,
-    CommandExecutionReference, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
-    DomainName, DomainSchedule, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model,
-    OwnershipStateComponent, ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-    RelayBranching, ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint,
-    SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, WasmStateResetReason,
-    WasmStateResetScope,
+    AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
+    DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
+    HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization,
+    NodeRef, NodeSchedule, OwnershipStateComponent, PlacementGroup, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayParametrization, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor,
+    SyslogListenerIngestor, Unit, UnitRecord, WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -65,6 +65,61 @@ fn execution_unit_range_contains_every_addressable_vector_position() {
     assert!(serde_json::from_slice::<Unit>(&json).is_err());
 }
 
+/// A generated value as this crate instance reads it. The generator links the vocabulary library,
+/// and this unit test is a separate crate instance.
+fn in_this_instance<G, T>(generated: &G) -> T
+where
+    G: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let archived = rkyv::to_bytes::<rkyv::rancor::Error>(generated)
+        .assured("the generated current value archives");
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&archived)
+        .assured("the generated current value reads in the tested crate instance")
+}
+
+/// A generated node and where its units run, as this crate instance reads them.
+fn generated_node(arbitrary: &mut Arbitrary<'_>) -> NodeSchedule {
+    let generated = arbitrary.scheduled_node();
+    let node: ScheduledNode = in_this_instance(&generated.node);
+    let mut placement = crate::NodePlacement::default();
+    for (unit, scheduled) in &generated.placement.units {
+        placement
+            .units
+            .insert(in_this_instance(unit), in_this_instance(scheduled));
+    }
+    NodeSchedule { node, placement }
+}
+
+/// A generated domain of up to three nodes, a placement group of any of their units and partition
+/// epochs.
+fn generated_domain(arbitrary: &mut Arbitrary<'_>, name: &DomainName) -> ScheduledDomain {
+    let mut nodes = Vec::new();
+    for _ in 0..arbitrary.entropy().count(3) {
+        nodes.push(generated_node(arbitrary));
+    }
+    let mut scheduled = ScheduledDomain::new(name.clone(), nodes, Vec::new());
+    let mut members = Vec::new();
+    for (unit, _) in scheduled.placement.units() {
+        if arbitrary.entropy().flag() {
+            members.push(unit);
+        }
+    }
+    scheduled
+        .schedule
+        .placement_groups
+        .push(PlacementGroup { members });
+    scheduled.with_partition_epochs(generated_partition_epochs(arbitrary))
+}
+
 #[test]
 fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
     bolero::check!()
@@ -72,37 +127,149 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
         .with_max_len(128)
         .for_each(|bytes: &[u8]| {
             let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
-            // The generator links the vocabulary library; this unit test is a separate crate
-            // instance. Read the generated current value into this instance before varying it.
-            let generated = arbitrary.scheduled_node();
-            let generated = rkyv::to_bytes::<rkyv::rancor::Error>(&generated)
-                .assured("the generated current node archives");
-            let mut node = rkyv::from_bytes::<ScheduledNode, rkyv::rancor::Error>(&generated)
-                .assured("the generated current node reads in the tested crate instance");
+            let NodeSchedule {
+                node,
+                mut placement,
+            } = generated_node(&mut arbitrary);
+            let declared = NodeSchedule {
+                node: node.clone(),
+                placement: placement.clone(),
+            };
             assert!(
-                node.units_match_declaration(&[]),
+                declared.placed().units_match_declaration(&[]),
                 "the generator must construct the node's declared current units"
             );
-            for placement in node.units.values_mut() {
+            for unit in placement.units.values_mut() {
                 let owner = named::<ClusterNodeName>(if arbitrary.entropy().flag() {
                     "node-a"
                 } else {
                     "node-b"
                 });
-                placement.primary_node = Some(owner.clone());
-                placement.assigned_nodes = vec![owner.clone()];
-                if let Some(transition) = placement.ownership_transition.as_mut() {
+                unit.primary_node = Some(owner.clone());
+                unit.assigned_nodes = vec![owner.clone()];
+                if let Some(transition) = unit.ownership_transition.as_mut() {
                     transition.destination = owner;
                 }
             }
             let schedule = DomainSchedule::new(domain("prod"), [node], Vec::new())
                 .with_partition_epochs(generated_partition_epochs(&mut arbitrary));
-            let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&schedule)
-                .expect("a current schedule archives");
-            let decoded = rkyv::from_bytes::<DomainSchedule, rkyv::rancor::Error>(&archived)
-                .expect("a current schedule reads from its archive");
+            let decoded: DomainSchedule = in_this_instance(&schedule);
             assert_eq!(decoded, schedule);
+            for (unit, scheduled) in &placement.units {
+                let decoded_unit: Unit = in_this_instance(unit);
+                assert_eq!(decoded_unit, *unit);
+                let record = UnitRecord {
+                    generation: in_this_instance(&arbitrary.record_generation()),
+                    actual: scheduled.clone(),
+                };
+                let decoded: UnitRecord = in_this_instance(&record);
+                assert_eq!(decoded, record);
+            }
         });
+}
+
+#[test]
+fn bolero_domain_writes_turn_one_domain_into_another_and_name_nothing_else() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(512)
+        .for_each(|bytes: &[u8]| {
+            let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
+            let name = domain("prod");
+            let before = if arbitrary.entropy().flag() {
+                Some(generated_domain(&mut arbitrary, &name))
+            } else {
+                None
+            };
+            let after = match arbitrary.entropy().byte() % 4 {
+                0 => None,
+                1 => before.clone(),
+                // A change that moves one unit and leaves the Models as they are.
+                2 => {
+                    let mut moved = before.clone();
+                    if let Some(moved) = &mut moved {
+                        let units = moved
+                            .placement
+                            .units()
+                            .map(|(unit, _)| unit)
+                            .collect::<Vec<_>>();
+                        if let Some(count) = std::num::NonZeroUsize::new(units.len()) {
+                            let chosen = arbitrary.entropy().index(count);
+                            let unit = moved
+                                .placement
+                                .unit_mut(&units[chosen])
+                                .verified("the unit was listed by the same placement");
+                            unit.primary_node = Some(named("node-c"));
+                        }
+                    }
+                    moved
+                }
+                _ => Some(generated_domain(&mut arbitrary, &name)),
+            };
+
+            let writes = DomainWrites::between(before.as_ref(), after.as_ref());
+
+            assert_eq!(writes.applied_to(before.as_ref()), after);
+            assert_eq!(writes.is_empty(), before == after);
+            let restored: DomainWrites = in_this_instance(&writes);
+            assert_eq!(restored, writes);
+            // A unit both domains place alike is named by no write.
+            if let (Some(before), Some(after)) = (&before, &after) {
+                for (unit, placed) in before.placement.units() {
+                    if after.placement.unit(&unit) == Some(placed) {
+                        assert!(!writes.units.contains_key(&unit), "{unit:?}");
+                    }
+                }
+            }
+
+            let whole = DomainWrites::between(None, before.as_ref());
+            assert_eq!(
+                whole.applied_to(None),
+                before,
+                "the writes that create a domain hold the whole of it"
+            );
+        });
+}
+
+#[test]
+fn a_node_is_defined_otherwise_by_anything_but_its_labels() {
+    let before = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("labelled", "node-a", &["node-a"]),
+            placed_relay("resolved", "node-a", &["node-a"]),
+            placed_relay("dropped", "node-a", &["node-a"]),
+        ],
+        Vec::new(),
+    )
+    .schedule;
+    let relay = |raw: &str| NodeRef::new(ModelKind::Relay, named::<crate::ModelName>(raw));
+    let mut after = before.clone();
+    let labelled = after
+        .nodes
+        .get_mut(&relay("labelled"))
+        .verified("the fixture declares this relay");
+    *labelled.config.labels_mut() =
+        serde_json::from_value(serde_json::json!({ "owner": "platform" }))
+            .assured("the label is one valid key");
+    after
+        .nodes
+        .get_mut(&relay("resolved"))
+        .verified("the fixture declares this relay")
+        .resolved_parametrization = Some(crate::ResolvedParametrization::unparametrized());
+    after.nodes.shift_remove(&relay("dropped"));
+    let created = placed_relay("created", "node-a", &["node-a"]).node;
+    after.nodes.insert(created.identity(), created);
+
+    assert_eq!(
+        before
+            .nodes_defined_otherwise_than(&after)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [relay("created"), relay("dropped"), relay("resolved")]
+    );
+    assert!(before.nodes_defined_otherwise_than(&before).is_empty());
 }
 
 /// A branch's partition count of one to sixteen partitions, the boundaries included.
@@ -162,8 +329,8 @@ fn domain(raw: &str) -> DomainName {
 
 #[test]
 fn cluster_schedule_returns_matching_domain() {
-    let alpha = DomainSchedule::new(domain("alpha"), Vec::new(), Vec::new());
-    let beta = DomainSchedule::new(domain("beta"), Vec::new(), Vec::new());
+    let alpha = ScheduledDomain::new(domain("alpha"), Vec::new(), Vec::new());
+    let beta = ScheduledDomain::new(domain("beta"), Vec::new(), Vec::new());
     let schedule = ClusterSchedule::from_iter([alpha.clone(), beta]);
 
     assert_eq!(schedule.domain(&domain("alpha")), Some(&alpha));
@@ -171,112 +338,81 @@ fn cluster_schedule_returns_matching_domain() {
 }
 
 #[test]
-fn scheduled_node_assignment_checks_exact_node_id() {
-    let node = ScheduledNode::new(
-        Model::Schema(CreateSchema {
-            labels: Default::default(),
-            name: named("orders"),
-            fields: vec![SchemaField {
-                name: named("tenant"),
-                ty: ParseAsType::String,
-                optional: false,
-                sensitive: false,
-            }],
-        }),
-        SchemaFingerprint::from_digest([1; 32]),
-    )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
-    .placed_on(
-        Some(named::<ClusterNodeName>("node-a")),
-        vec![named::<ClusterNodeName>("node-a")],
-    );
+fn a_node_is_assigned_only_to_the_nodes_its_units_name() {
+    let node = placed_relay("orders", "node-a", &["node-a"]);
 
-    assert!(node.is_assigned_to(&named::<ClusterNodeName>("node-a")));
-    assert!(!node.is_assigned_to(&named::<ClusterNodeName>("node-b")));
+    assert!(node.placement.is_assigned_to(&named("node-a")));
+    assert!(!node.placement.is_assigned_to(&named("node-b")));
     assert!(
         !node
-            .clone()
-            .placed_on(Some(named::<ClusterNodeName>("node-a")), Vec::new())
-            .is_assigned_to(&named::<ClusterNodeName>("node-a"))
+            .placed_on(Some(named("node-a")), Vec::new())
+            .placement
+            .is_assigned_to(&named("node-a"))
     );
 }
 
 #[test]
-fn scheduled_node_single_assignment_only_when_exactly_one_node_is_present() {
-    let node = ScheduledNode::new(
-        Model::Schema(CreateSchema {
-            labels: Default::default(),
-            name: named("orders"),
-            fields: vec![SchemaField {
-                name: named("tenant"),
-                ty: ParseAsType::String,
-                optional: false,
-                sensitive: false,
-            }],
-        }),
-        SchemaFingerprint::from_digest([1; 32]),
-    )
-    .placed_on(
-        Some(named::<ClusterNodeName>("node-a")),
-        vec![named::<ClusterNodeName>("node-a")],
-    );
+fn a_node_has_a_single_assignment_only_when_exactly_one_node_is_present() {
+    let node = placed_relay("orders", "node-a", &["node-a"]);
 
-    assert_eq!(node.assigned_single_node(), Some(&named("node-a")));
+    assert_eq!(
+        node.placement.assigned_single_node(),
+        Some(&named("node-a"))
+    );
     assert_eq!(
         node.clone()
             .placed_on(
-                Some(named::<ClusterNodeName>("node-a")),
-                vec![
-                    named::<ClusterNodeName>("node-a"),
-                    named::<ClusterNodeName>("node-b")
-                ]
+                Some(named("node-a")),
+                vec![named("node-a"), named("node-b")]
             )
+            .placement
             .assigned_single_node(),
         None
     );
     assert_eq!(
-        node.placed_on(Some(named::<ClusterNodeName>("node-a")), Vec::new())
+        node.placed_on(Some(named("node-a")), Vec::new())
+            .placement
             .assigned_single_node(),
         None
     );
 }
 
 #[test]
-fn scheduled_node_exposes_primary_and_replicas() {
-    let node = ScheduledNode::new(
+fn a_node_exposes_its_primary_and_replicas() {
+    let node = placed_relay("orders", "node-a", &["node-a", "node-b", "node-c"]);
+
+    assert_eq!(node.placement.primary_node(), Some(&named("node-a")));
+    assert_eq!(
+        node.placement.replica_nodes(),
+        vec![&named("node-b"), &named("node-c")]
+    );
+    assert!(node.placement.is_primary_on(&named("node-a")));
+    assert!(!node.placement.is_primary_on(&named("node-b")));
+}
+
+#[test]
+fn a_model_nothing_schedules_has_no_units() {
+    let schema = NodeSchedule::new(
         Model::Schema(CreateSchema {
             labels: Default::default(),
             name: named("orders"),
-            fields: vec![SchemaField {
-                name: named("tenant"),
-                ty: ParseAsType::String,
-                optional: false,
-                sensitive: false,
-            }],
+            fields: Vec::new(),
         }),
         SchemaFingerprint::from_digest([1; 32]),
     )
-    .placed_on(
-        Some(named::<ClusterNodeName>("node-a")),
-        vec![
-            named::<ClusterNodeName>("node-a"),
-            named::<ClusterNodeName>("node-b"),
-            named::<ClusterNodeName>("node-c"),
-        ],
-    );
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+    .placed_on(Some(named("node-a")), vec![named("node-a")]);
+    let identity = schema.identity();
+    let scheduled = ScheduledDomain::new(domain("alpha"), [schema], Vec::new());
 
-    assert_eq!(node.primary_node(), Some(&named("node-a")));
-    assert_eq!(
-        node.replica_nodes(),
-        vec![&named("node-b"), &named("node-c")]
-    );
-    assert!(node.is_primary_on(&named::<ClusterNodeName>("node-a")));
-    assert!(!node.is_primary_on(&named::<ClusterNodeName>("node-b")));
+    assert!(scheduled.schedule.nodes.contains_key(&identity));
+    assert!(scheduled.placement.of(&identity).units.is_empty());
+    assert_eq!(scheduled.placement.units().count(), 0);
 }
 
 #[test]
 fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() {
-    let replicated_junction = ScheduledNode::new(
+    let replicated_junction = NodeSchedule::new(
         Model::Junction(CreateJunction {
             labels: Default::default(),
             name: named("orders_merge"),
@@ -291,7 +427,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -305,7 +441,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
             named::<ClusterNodeName>("node-b"),
         ],
     );
-    let endpoint_ingestor = ScheduledNode::new(
+    let endpoint_ingestor = NodeSchedule::new(
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
             name: named("orders_http"),
@@ -341,7 +477,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
             named::<ClusterNodeName>("node-b"),
         ],
     );
-    let syslog_ingestor = ScheduledNode::new(
+    let syslog_ingestor = NodeSchedule::new(
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
             name: named("orders_syslog"),
@@ -384,40 +520,78 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
         .placed_on(None, both_nodes.to_vec());
     let unplaced_junction = replicated_junction.clone().placed_on(None, Vec::new());
 
-    assert_eq!(replicated_junction.execution_node(), Some(&named("node-a")));
-    assert!(replicated_junction.executes_on(&named::<ClusterNodeName>("node-a")));
-    assert!(!replicated_junction.executes_on(&named::<ClusterNodeName>("node-b")));
     assert_eq!(
-        replicated_junction.execution_nodes(),
+        replicated_junction.placed().execution_node(),
+        Some(&named("node-a"))
+    );
+    assert!(
+        replicated_junction
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-a"))
+    );
+    assert!(
+        !replicated_junction
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-b"))
+    );
+    assert_eq!(
+        replicated_junction.placed().execution_nodes(),
         [named::<ClusterNodeName>("node-a")]
     );
 
-    assert!(unprimaried_junction.executes_on(&named::<ClusterNodeName>("node-a")));
-    assert!(unprimaried_junction.executes_on(&named::<ClusterNodeName>("node-b")));
-    assert_eq!(unprimaried_junction.execution_nodes(), both_nodes);
-    assert!(unplaced_junction.execution_nodes().is_empty());
+    assert!(
+        unprimaried_junction
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-a"))
+    );
+    assert!(
+        unprimaried_junction
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-b"))
+    );
+    assert_eq!(unprimaried_junction.placed().execution_nodes(), both_nodes);
+    assert!(unplaced_junction.placed().execution_nodes().is_empty());
 
-    assert_eq!(endpoint_ingestor.execution_node(), None);
-    assert!(endpoint_ingestor.executes_on(&named::<ClusterNodeName>("node-a")));
-    assert!(endpoint_ingestor.executes_on(&named::<ClusterNodeName>("node-b")));
-    assert_eq!(endpoint_ingestor.execution_nodes(), both_nodes);
+    assert_eq!(endpoint_ingestor.placed().execution_node(), None);
+    assert!(
+        endpoint_ingestor
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-a"))
+    );
+    assert!(
+        endpoint_ingestor
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-b"))
+    );
+    assert_eq!(endpoint_ingestor.placed().execution_nodes(), both_nodes);
 
-    assert_eq!(syslog_ingestor.execution_node(), None);
-    assert!(syslog_ingestor.executes_on(&named::<ClusterNodeName>("node-a")));
-    assert!(syslog_ingestor.executes_on(&named::<ClusterNodeName>("node-b")));
-    assert_eq!(syslog_ingestor.execution_nodes(), both_nodes);
+    assert_eq!(syslog_ingestor.placed().execution_node(), None);
+    assert!(
+        syslog_ingestor
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-a"))
+    );
+    assert!(
+        syslog_ingestor
+            .placed()
+            .executes_on(&named::<ClusterNodeName>("node-b"))
+    );
+    assert_eq!(syslog_ingestor.placed().execution_nodes(), both_nodes);
 }
 
-fn placed_schema(raw: &str, primary: &str, assigned: &[&str]) -> ScheduledNode {
+fn placed_relay(raw: &str, primary: &str, assigned: &[&str]) -> NodeSchedule {
     let assigned = assigned
         .iter()
         .map(|node| named::<ClusterNodeName>(node))
         .collect();
-    ScheduledNode::new(
-        Model::Schema(CreateSchema {
+    NodeSchedule::new(
+        Model::Relay(CreateRelay {
             labels: Default::default(),
             name: named(raw),
-            fields: Vec::new(),
+            schema: named("event"),
+            buffer: nonzero!(1usize),
+            parametrization: RelayParametrization::unparametrized(),
+            materialized_state: None,
         }),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -425,18 +599,18 @@ fn placed_schema(raw: &str, primary: &str, assigned: &[&str]) -> ScheduledNode {
 }
 
 #[test]
-fn a_domain_schedule_names_the_units_a_node_is_the_primary_of_in_schedule_order() {
-    let schedule = DomainSchedule::new(
+fn a_domain_names_the_units_a_node_is_the_primary_of_by_node() {
+    let scheduled = ScheduledDomain::new(
         domain("alpha"),
         vec![
-            placed_schema("orders", "node-b", &["node-b", "node-a"]),
-            placed_schema("payments", "node-a", &["node-a", "node-b"]),
-            placed_schema("refunds", "node-b", &["node-b"]),
+            placed_relay("refunds", "node-b", &["node-b"]),
+            placed_relay("payments", "node-a", &["node-a", "node-b"]),
+            placed_relay("orders", "node-b", &["node-b", "node-a"]),
         ],
         Vec::new(),
     );
 
-    let primaries = schedule.primary_units_on(&named("node-b"));
+    let primaries = scheduled.placement.primary_units_on(&named("node-b"));
     let names = primaries
         .iter()
         .map(|unit| (unit.node.identifier.as_str(), unit.unit))
@@ -445,7 +619,99 @@ fn a_domain_schedule_names_the_units_a_node_is_the_primary_of_in_schedule_order(
         names,
         vec![("orders", Unit::SINGLE), ("refunds", Unit::SINGLE)]
     );
-    assert!(schedule.primary_units_on(&named("node-c")).is_empty());
+    assert!(
+        scheduled
+            .placement
+            .primary_units_on(&named("node-c"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_group_runs_on_the_primary_of_its_first_member() {
+    let scheduled = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("orders", "node-b", &["node-b"]),
+            placed_relay("payments", "node-b", &["node-b"]),
+        ],
+        Vec::new(),
+    );
+    let mut members = scheduled
+        .placement
+        .units()
+        .map(|(unit, _)| unit)
+        .collect::<Vec<_>>();
+    let group = PlacementGroup {
+        members: members.clone(),
+    };
+    assert_eq!(
+        scheduled.placement.group_primary(&group),
+        Some(&named("node-b"))
+    );
+    members.clear();
+    assert_eq!(
+        scheduled
+            .placement
+            .group_primary(&PlacementGroup { members }),
+        None
+    );
+}
+
+#[test]
+fn a_domain_names_the_owner_of_each_unit_a_gate_holds() {
+    let mut scheduled = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("orders", "node-a", &["node-a", "node-b"]),
+            placed_relay("payments", "node-b", &["node-b"]),
+        ],
+        Vec::new(),
+    );
+    let member = |raw: &str| {
+        crate::NodeUnitRef::new(
+            crate::NodeRef::new(crate::ModelKind::Relay, named::<crate::ModelName>(raw)),
+            Unit::SINGLE,
+        )
+    };
+    let owner = |raw: &str| Some(named::<ClusterNodeName>(raw));
+
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Units(vec![
+                member("orders"),
+                member("unscheduled"),
+            ])),
+        std::collections::BTreeMap::from([(member("orders"), owner("node-a"))]),
+        "a unit the domain does not schedule has no entry"
+    );
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Entities(vec![
+                member("orders").node,
+                member("payments").node,
+                member("unscheduled").node,
+            ])),
+        std::collections::BTreeMap::from([
+            (member("orders"), owner("node-a")),
+            (member("payments"), owner("node-b")),
+        ]),
+        "an entity stands for every unit it is scheduled as"
+    );
+    scheduled
+        .placement
+        .of_mut(&member("orders").node)
+        .assured("the fixture places the relay")
+        .place_every_unit(None, Vec::new());
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Units(vec![member("orders")])),
+        std::collections::BTreeMap::from([(member("orders"), None)]),
+        "a unit without an owner keeps its entry"
+    );
 }
 
 #[test]
@@ -465,43 +731,30 @@ fn every_ownership_component_but_branch_aggregated_metrics_is_archived() {
 
 #[test]
 fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
-    let owner = named::<ClusterNodeName>("node-a");
-    let mut relay = ScheduledNode::new(
-        Model::Relay(CreateRelay {
-            labels: Default::default(),
-            name: named("tenant_events"),
-            schema: named("event"),
-            buffer: nonzero!(1usize),
-            branching: RelayBranching::unbranched(),
-            materialized_state: None,
-        }),
-        SchemaFingerprint::from_digest([1; 32]),
-    )
-    .placed_on(Some(owner.clone()), vec![owner.clone()]);
-    let single = relay
-        .units
-        .shift_remove(&Unit::SINGLE)
-        .expect("the fixture starts with one unit");
-    relay.units.insert(Unit::partition(0), single.clone());
-    relay.units.insert(Unit::partition(1), single);
+    let mut relay = placed_relay("tenant_events", "node-a", &["node-a"])
+        .with_units(&[Unit::partition(0), Unit::partition(1)])
+        .placed_on(Some(named("node-a")), vec![named("node-a")]);
     let before = relay.clone();
 
     // Failover and drain begin a new guest-state lifetime for every node they move, so these run
     // for each partition of a relay too, which holds no guest state of any unit.
-    relay.begin_wasm_state_generation();
-    relay.begin_wasm_branch_state_generation(BranchKeyFingerprint::new([7; 32]));
+    relay.placement.begin_wasm_state_generation();
+    relay
+        .placement
+        .begin_wasm_branch_state_generation(BranchKeyFingerprint::new([7; 32]), None);
     let request = CommandExecutionReference::parse("reset-tenant-events")
         .expect("the reset reference must be valid");
-    let published = relay.begin_wasm_state_reset(
+    let published = relay.placement.begin_wasm_state_reset(
         request.clone(),
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         WasmStateResetReason::Operator,
+        None,
     );
-    let completed = relay.complete_wasm_state_reset(&request);
+    let completed = relay.placement.complete_wasm_state_reset(&request);
 
     assert!(!published);
     assert!(!completed);
     assert_eq!(relay, before);
-    assert_eq!(relay.wasm_state_generations(), None);
-    assert_eq!(relay.wasm_state_reset(), None);
+    assert_eq!(relay.placement.wasm_state_generations(), None);
+    assert_eq!(relay.placement.wasm_state_reset(), None);
 }

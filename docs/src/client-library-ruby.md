@@ -131,10 +131,35 @@ describe the acceptance policy used by the read. `domain` is `nil` for a cluster
 
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `nil` when the outcome has no node inspection. The report outlives the outcome
-and gives the ordered `names` and full `json` projection of membership and committed records.
+and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node
+and committed records.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
+```
+
+### Read Drop And Stop Reports
+
+`outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
+dropped entities that run on nodes, and is `nil` otherwise. Each `DroppedEntity` has its kind as
+Plexus names it, its name and a `discarded` hash from a `DiscardedWorkKind` constant to the count the
+nodes discarded, which is empty when nothing was. `unreported` names the nodes whose discards are not
+known. The report outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:drop_report}}
+```
+
+`outcome.stop_report` holds a `StopReport` after a `STOP` whose stop ended, and is `nil` otherwise.
+`ending` is a `StopEnding` constant, and `enforcing_request` is the execution reference of the
+operator's request that enforced the stop. Each `StopNode` has its `cuts`, or `nil` when the node did
+not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node
+has at most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}
 ```
 
 ### Inspect Materialized State
@@ -147,7 +172,13 @@ page fields. A refusal has no counts or units; a successful empty page has zero 
 `DESCRIBE LICENSE;` uses this envelope for cluster scope: `entity_kind` is `'LICENSE'`, while
 `domain` and `entity_name` are `nil`. Its unit's `summary`, `capabilities` and `transitions`
 sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. The command also works without selecting a domain.
+capability, and one row per condition under a committed licensing transition. Each fact is a typed
+column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
+lists. The command also works without selecting a domain.
+
+`SHOW OPERATIONS;` uses it too, with `entity_kind` `'OPERATIONS'`: its `operations` section has one row per request that
+still waits and its `waits` section one per entity an operation waits for, as
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
 identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
@@ -192,10 +223,11 @@ and a schema describing the rows and branch key.
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:subscribe}}
 ```
 
-`next_event` reads the next event of any subscription the session holds. Branch on its `kind`.
-For `ROWS`, columns contain Ruby integers, floats, booleans, strings, binary strings, and signed
-nanoseconds for timestamps and durations. Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states`
-distinguishes them. The branch key has its own `Part`.
+`next_event` reads the next event of any subscription the session holds. Branch on its `kind`. For
+`ROWS`, columns contain Ruby integers, floats, booleans, strings and binary strings. A `DATETIME` is
+an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds.
+Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states` distinguishes them. The branch
+key has its own `Part`.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:rows}}
@@ -282,15 +314,15 @@ text in `message`. The kind says what the notice reports: `NoticeKind::MEMBERSHI
 `CLUSTER_PARAMETERS`, `RUNTIME`, `CONTROL_PLANE` or `LICENSING`. Route a notice by its `kind`,
 never by its text, which is written for people and can change.
 
-A `RUNTIME` notice that reports an error of a graph node, which a route's `ON MESSAGE ERROR LOG`, a
-node's `ON GENERAL ERROR LOG` or a WASM processor's `ON GLOBAL ERROR LOG` handled on any node,
-names that error in typed fields: `error_class` is the lower-case name of one of the ten [error
-classes](errors-and-diagnostics.md#the-message-error-record), such as `'evaluation'` or
-`'refused'`, `error_node_kind` the kind of the node that produced it, such as `'junction'` or
-`'emitter'`, and `error_node` that node's name. They are the values an error route reads as
-`error.class`, `error.node_kind` and `error.node`. All three are `nil` on every other notice,
-including a runtime notice about a connector failure. Here a junction's route divides by zero: its
-`ON MESSAGE ERROR LOG` fails the row, so the submission settles as `PROCESSING_FAILED` with
+A `RUNTIME` notice that reports an error of a graph node, which a `LOG` of a route's error arms, a
+row none of them handled, a node's `ON GENERAL ERROR LOG` or a WASM processor's `ON GLOBAL ERROR
+LOG` handled on any node, names that error in typed fields: `error_class` is the lower-case name of
+one of the eleven [error classes](errors-and-diagnostics.md#the-message-error-record), such as
+`'evaluation'` or `'refused'`, `error_node_kind` the kind of the node that produced it, such as
+`'junction'` or `'emitter'`, and `error_node` that node's name. They are the values an error route
+reads as `error.class`, `error.node_kind` and `error.node`. All three are `nil` on every other
+notice, including a runtime notice about a connector failure. Here a junction's route divides by
+zero and writes no error arm: the row fails, so the submission settles as `PROCESSING_FAILED` with
 `REJECTED`, and every session of every node receives the error as a notice:
 
 ```ruby
@@ -339,7 +371,8 @@ An open refusal is a `RejectedError` with a typed `open_refusal` (R-4).
 
 `BatchBuilder` copies every input and validates the complete batch at `finish`. Supply presence
 states, offsets and fixed or variable data for each type level; integer widths and floating-point
-bits are preserved.
+bits are preserved. A `DURATION` field is `NX::FieldType::DURATION`, and `fixed` takes its signed
+nanoseconds packed with `q*`.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:build_batch}}
@@ -386,8 +419,8 @@ relay, branch fingerprint, row count, execution time, decoded batch and Arrow IP
 ```
 
 Settle every delivery. `ack` confirms it, `retry` requests another attempt after the emitter's
-backoff, and `reject` applies its message error policy. A retry preserves identity but changes
-reference; make application effects idempotent by identity.
+backoff, and `reject` offers its rows to the emitter's error arms. A retry preserves identity but
+changes reference; make application effects idempotent by identity.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:retry}}
@@ -461,7 +494,9 @@ trigger a `Cancel`; library workers never call Ruby (R-2, R-5).
 {{#include ../../tests/client_conformance/ruby/suite/cluster/commands_test.rb:threads}}
 ```
 
-`Cancel.new(deadline: seconds)` bounds a call; `trigger` cancels calls sharing the token. A Ruby
+`Cancel.new(deadline: seconds)` bounds a call, with a deadline of at least one millisecond and at
+most one day, the deadlines the Rust client accepts; any other raises `InvalidArgumentError`.
+`trigger` cancels calls sharing the token. A Ruby
 thread interrupt ends only that call, without triggering its sibling calls' token. Cancellation
 ends a wait and never rolls back admitted work.
 

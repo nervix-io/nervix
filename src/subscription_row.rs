@@ -20,8 +20,9 @@ use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_client_wire::{
-    CellWriter, EncodedFrame, RowBranch, RowSchema, ServerFrame, SessionLimits, SubscriptionHandle,
-    SubscriptionOpened, SubscriptionRowsEncoder, SubscriptionType, WireEncodeError,
+    CellWriter, EncodedFrame, RowParametrization, RowSchema, ServerFrame, SessionLimits,
+    SubscriptionHandle, SubscriptionOpened, SubscriptionRowsEncoder, SubscriptionType,
+    WireEncodeError,
 };
 use nervix_models::{
     CreateSchema, DomainName, FieldName, ParametrizerName, RelayName, SchemaField, SchemaRef,
@@ -34,7 +35,7 @@ use crate::{
     runtime_schema::{RuntimeValue, RuntimeValueTypeError},
 };
 
-/// The declared branch schema needed to describe concrete branch keys to a client.
+/// The declared branch schema needed to describe branch keys to a client.
 pub struct SubscriptionBranchSchema<'a> {
     pub name: &'a ParametrizerName,
     pub schema: SchemaRef<'a>,
@@ -58,7 +59,7 @@ pub fn subscription_row_schema(
 
 fn subscription_row_branch(
     branch: SubscriptionBranchSchema<'_>,
-) -> Result<RowBranch, Report<SubscriptionRowEncodingError>> {
+) -> Result<RowParametrization, Report<SubscriptionRowEncodingError>> {
     let mut schema_fields = BTreeMap::new();
     for field in branch.schema.fields {
         if schema_fields.insert(field.name.clone(), field).is_some() {
@@ -90,7 +91,7 @@ fn subscription_row_branch(
         };
         fields.push((*field).clone());
     }
-    match RowBranch::new(branch.name.clone(), fields) {
+    match RowParametrization::new(branch.name.clone(), fields) {
         Ok(branch) => Ok(branch),
         Err(error) => Err(
             error.change_context(SubscriptionRowEncodingError::EmptyBranchFields {
@@ -323,11 +324,11 @@ impl SubscriptionRowEncoder {
         row: usize,
     ) -> Result<SubscriptionRowsEncoder, Report<SubscriptionRowEncodingError>> {
         match branch {
-            ValidatedBranchKey::Unbranched => {
-                SubscriptionRowsEncoder::unbranched(self.subscription.clone(), &self.limits)
+            ValidatedBranchKey::Unparametrized => {
+                SubscriptionRowsEncoder::unparametrized(self.subscription.clone(), &self.limits)
                     .change_context(SubscriptionRowEncodingError::StartFrame { row })
             }
-            ValidatedBranchKey::Branched(cells) => SubscriptionRowsEncoder::branched(
+            ValidatedBranchKey::Parametrized(cells) => SubscriptionRowsEncoder::parametrized(
                 self.subscription.clone(),
                 &self.limits,
                 |writer| cells.write(writer),
@@ -364,18 +365,18 @@ impl SubscriptionRowEncoder {
 }
 
 enum ValidatedBranchKey<'a> {
-    Unbranched,
-    Branched(BranchCells<'a>),
+    Unparametrized,
+    Parametrized(BranchCells<'a>),
 }
 
 impl<'a> ValidatedBranchKey<'a> {
     fn new(
-        schema: Option<&'a RowBranch>,
+        schema: Option<&'a RowParametrization>,
         key: Option<&'a BranchKey>,
         row: usize,
     ) -> Result<Self, Report<SubscriptionRowEncodingError>> {
         let (schema, key) = match (schema, key) {
-            (None, None) => return Ok(Self::Unbranched),
+            (None, None) => return Ok(Self::Unparametrized),
             (None, Some(_)) => {
                 return Err(Report::new(
                     SubscriptionRowEncodingError::UnexpectedBranchKey { row },
@@ -431,7 +432,7 @@ impl<'a> ValidatedBranchKey<'a> {
                 .verified("the key was checked above to hold every field of its branch schema");
             cells.push(BranchCell { field, value });
         }
-        Ok(Self::Branched(BranchCells { cells }))
+        Ok(Self::Parametrized(BranchCells { cells }))
     }
 }
 
@@ -463,7 +464,7 @@ pub mod benchmark {
     use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
     use meticulous::ResultExt as _;
-    use nervix_client_wire::{EncodedFrame, RowBranch, ServerFrame};
+    use nervix_client_wire::{EncodedFrame, RowParametrization, ServerFrame};
     use nervix_models::{ParseAsType, SubscriptionName};
     use nervix_primitives::sync::StdArc;
 
@@ -485,7 +486,7 @@ pub mod benchmark {
     }
 
     impl SubscriptionRowBenchmark {
-        /// Builds the task 01 subscription workload with alternating concrete branches.
+        /// Builds the task 01 subscription workload with alternating branches.
         pub fn new(rows: NonZeroUsize, detail_bytes: NonZeroUsize) -> Self {
             Self::build(rows, detail_bytes, true, false)
         }
@@ -629,7 +630,7 @@ pub mod benchmark {
                 .assured("the benchmark wrapper receives its exact Arrow schema");
 
             let tenant: FieldName = named("tenant");
-            let branch = RowBranch::new(
+            let branch = RowParametrization::new(
                 named("by_tenant"),
                 vec![SchemaField {
                     name: tenant.clone(),
@@ -1004,7 +1005,7 @@ mod tests {
             )],
         };
         let schema = subscription_row_schema(&payload, None)
-            .assured("the payload is an unbranched optional matrix");
+            .assured("the payload is an unparametrized optional matrix");
         let (_, encoder) = open(schema, 8);
         let frames = encoder
             .encode(&batch, &[None, None, None], SubscriptionRowSelection::All)
@@ -1280,7 +1281,7 @@ mod tests {
         let key = rows
             .batch()
             .branch_key()
-            .assured("the batch is branched")
+            .assured("the batch is parametrized")
             .iter()
             .collect::<Vec<_>>();
         assert_eq!(
@@ -1423,7 +1424,7 @@ mod tests {
             ]])
             .assured("the test row follows the all-types schema");
         let wire_schema = subscription_row_schema(&schema, None)
-            .assured("an unbranched schema needs no branch metadata");
+            .assured("an unparametrized schema needs no branch metadata");
         let (_, encoder) = open(wire_schema, 8);
         let frames = encoder
             .encode(batch.batch(), &[None], SubscriptionRowSelection::All)
@@ -1482,7 +1483,7 @@ mod tests {
             )
             .assured("the test rows follow their schema");
         let wire_schema = subscription_row_schema(&schema, None)
-            .assured("an unbranched schema needs no branch metadata");
+            .assured("an unparametrized schema needs no branch metadata");
         let (_, encoder) = open(wire_schema, 2);
         let keys = vec![None; batch.batch().num_rows()];
         let selected = [0, 2, 3, 5];
@@ -1535,7 +1536,7 @@ mod tests {
         })
         .assured("the test limits are valid");
         let wire_schema = subscription_row_schema(&schema, None)
-            .assured("an unbranched schema needs no branch metadata");
+            .assured("an unparametrized schema needs no branch metadata");
         let (_, encoder) = SubscriptionRowOpening::new(handle(7), wire_schema, limits, size(100))
             .assured("the row limit fits the collection limit")
             .open(named("tenant"), named("events"));

@@ -27,8 +27,8 @@ Feature: Domain execution time
       CREATE WIRE JSON CODEC source_event_codec
         FROM WIRE SCHEMA source_event_wire
         TO SCHEMA source_event;
-      CREATE RELAY ingested_events SCHEMA ingested_event UNBRANCHED;
-      CREATE RELAY processed_events SCHEMA processed_event UNBRANCHED;
+      CREATE RELAY ingested_events SCHEMA ingested_event UNPARAMETRIZED;
+      CREATE RELAY processed_events SCHEMA processed_event UNPARAMETRIZED;
       CREATE VHOST edge execution-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_event_endpoint
         ON edge
@@ -41,20 +41,18 @@ Feature: Domain execution time
         TO ingested_events
           SET sequence = input.sequence,
               ingested_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION process_events
         FROM ingested_events WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
         FILTER WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
-        UNBRANCHED
+        UNPARAMETRIZED
         TO processed_events
           INHERIT ALL
           SET processed_at = now()
           WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION processed_events_subscription TO processed_events
         WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME);
       """
@@ -112,8 +110,8 @@ Feature: Domain execution time
         FROM WIRE SCHEMA clock_probe_wire
         TO SCHEMA clock_probe
         ENCODE boundary AS RFC3339;
-      CREATE RELAY clock_probes SCHEMA clock_probe UNBRANCHED;
-      CREATE RELAY accepted_clock_probes SCHEMA clock_probe UNBRANCHED;
+      CREATE RELAY clock_probes SCHEMA clock_probe UNPARAMETRIZED;
+      CREATE RELAY accepted_clock_probes SCHEMA clock_probe UNPARAMETRIZED;
       CREATE VHOST edge roto-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT clock_probe_endpoint
         ON edge
@@ -124,18 +122,16 @@ Feature: Domain execution time
         TIMESTAMP NOW
         TO clock_probes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION apply_clock_probe
         FROM clock_probes
-        UNBRANCHED
+        UNPARAMETRIZED
         TO accepted_clock_probes
           INHERIT ALL
           WHERE udf::domain_time_precedes(input.boundary)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION accepted_clock_probes_subscription TO accepted_clock_probes;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -186,9 +182,9 @@ Feature: Domain execution time
       CREATE WIRE JSON CODEC calculation_codec
         FROM WIRE SCHEMA calculation_wire
         TO SCHEMA calculation;
-      CREATE RELAY calculations SCHEMA calculation UNBRANCHED;
-      CREATE RELAY calculation_results SCHEMA calculation_result UNBRANCHED;
-      CREATE RELAY calculation_errors SCHEMA calculation_error UNBRANCHED;
+      CREATE RELAY calculations SCHEMA calculation UNPARAMETRIZED;
+      CREATE RELAY calculation_results SCHEMA calculation_result UNPARAMETRIZED;
+      CREATE RELAY calculation_errors SCHEMA calculation_error UNPARAMETRIZED;
       CREATE VHOST edge execution-error-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT calculation_endpoint
         ON edge
@@ -199,18 +195,17 @@ Feature: Domain execution time
         TIMESTAMP NOW
         TO calculations
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
-        UNBRANCHED
+        UNPARAMETRIZED
         TO calculation_results
           SET id = input.id,
               result = input.numerator / input.denominator
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
             SET id = input.id,
                 operation = error.operation,
                 occurred_at = error.occurred_at,
@@ -272,9 +267,9 @@ Feature: Domain execution time
       CREATE WIRE JSON CODEC trigger_event_codec
         FROM WIRE SCHEMA trigger_event_wire
         TO SCHEMA trigger_event;
-      CREATE RELAY trigger_events SCHEMA trigger_event UNBRANCHED;
-      CREATE RELAY generated_events SCHEMA generated_event UNBRANCHED;
-      CREATE RELAY generated_summaries SCHEMA generated_summary UNBRANCHED;
+      CREATE RELAY trigger_events SCHEMA trigger_event UNPARAMETRIZED;
+      CREATE RELAY generated_events SCHEMA generated_event UNPARAMETRIZED;
+      CREATE RELAY generated_summaries SCHEMA generated_summary UNPARAMETRIZED;
       CREATE VHOST edge wasm-execution-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT trigger_endpoint
         ON edge
@@ -285,9 +280,8 @@ Feature: Domain execution time
         TIMESTAMP NOW
         TO trigger_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR historical_time_output FROM trigger_events
         USING RESOURCE historical_time_guest VERSION 1
@@ -295,18 +289,16 @@ Feature: Domain execution time
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_events
           SET value = value
-          ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE WINDOW PROCESSOR summarize_generated FROM generated_events
         WIDTH 1s DURATION
         STEP 1s DURATION
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_summaries
-          SET total = SUM(input.value), observed_at = now()
-          ON MESSAGE ERROR LOG;
+          SET total = SUM(input.value), observed_at = now();
       CREATE SUBSCRIPTION generated_summaries_subscription TO generated_summaries;
       """
     And http payload is posted to host "wasm-execution-time-{{test_id}}.example.com" path "/trigger"

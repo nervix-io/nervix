@@ -2,11 +2,12 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The PULL socket an ingestor configuration declares, whether it binds or connects, the
-//!   first frame of each message as the payload, and reopening the socket after a receive failure.
-//! - **Depends on.** The connector contract, typed client configuration entries, `error-stack`,
-//!   Tokio and `zeromq`.
-//! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
+//! - **Owns.** Binding or connecting the PULL socket on resume, reading the first frame as the
+//!   payload, and dropping the socket after a receive failure.
+//! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
+//!   `nervix-primitives` for cooperative scheduling, and the ZeroMQ driver.
+//! - **Must not know.** Host retry cadence, runtime collectors, relays, branches, schedules,
+//!   registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,35 +25,38 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestorBatch,
-    IngestorBatchRequest, IngestorConnector, IngestorError, IngestorMessage,
+    IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost, IngestorMessage,
     IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders, client_config_value,
     optional_bool_client_config_value,
 };
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 use zeromq::{PullSocket, Socket, SocketRecv, ZmqError, ZmqMessage};
 
-const ZEROMQ: &str = "zeromq";
+const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
 /// Why a ZeroMQ ingestor could not open or read its socket. Each driver failure stays the ingestor of
 /// its variant, so a rendered report carries the cause, such as another socket holding the address.
 #[derive(Debug, Error)]
 pub enum ZeroMqPullIngestorError {
-    #[error("invalid ZeroMQ client configuration")]
+    #[error("invalid {connector} client configuration", connector = ConnectorKind::ZeroMq)]
     ClientConfig,
-    #[error("failed to bind ZeroMQ client to '{addr}'")]
+    #[error("failed to bind {connector} client to '{addr}'", connector = ConnectorKind::ZeroMq)]
     Bind {
         addr: String,
         #[source]
         source: ZmqError,
     },
-    #[error("failed to connect ZeroMQ client to '{addr}'")]
+    #[error(
+        "failed to connect {connector} client to '{addr}'",
+        connector = ConnectorKind::ZeroMq
+    )]
     Connect {
         addr: String,
         #[source]
         source: ZmqError,
     },
-    #[error("failed to receive a ZeroMQ message")]
+    #[error("failed to receive a {connector} message", connector = ConnectorKind::ZeroMq)]
     Receive {
         #[source]
         source: ZmqError,
@@ -95,7 +99,7 @@ impl ZeroMqPullIngestorPlan {
     }
 
     fn addr_from_config(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<String> {
-        client_config_value(config, "addr", "ZeroMQ")
+        client_config_value(config, "addr", ZEROMQ)
             .change_context(ZeroMqPullIngestorError::ClientConfig)
     }
 
@@ -157,11 +161,16 @@ impl IngestorConnector for ZeroMqPullIngestor {
 
     type Plan = ZeroMqPullIngestorPlan;
 
-    async fn open(plan: &Self::Plan, _instance_index: u64) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            socket: None,
-        })
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        _host: &IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { Ok(Self { plan, socket: None }) }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -174,13 +183,15 @@ impl IngestorConnector for ZeroMqPullIngestor {
         Ok(())
     }
 
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
+    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.socket.is_none() {
             let socket = self
                 .plan
                 .pull_socket()
                 .await
-                .change_context(IngestorError::Resume { connector: ZEROMQ })?;
+                .change_context(IngestorError::Resume {
+                    connector: ZEROMQ.keyword(),
+                })?;
             self.socket = Some(socket);
         }
         Ok(IngestorResume::Ready)
@@ -201,6 +212,7 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
     /// to ingest and is skipped.
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         _request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
@@ -219,7 +231,9 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
                 Err(source) => {
                     self.socket = None;
                     return Err(Report::new(ZeroMqPullIngestorError::Receive { source })
-                        .change_context(IngestorError::Read { connector: ZEROMQ }));
+                        .change_context(IngestorError::Read {
+                            connector: ZEROMQ.keyword(),
+                        }));
                 }
             };
             if message.get(0).is_none() {
@@ -248,10 +262,14 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
     use meticulous::ResultExt as _;
-    use nervix_primitives::net::TcpListener;
+    use nervix_connector_fake::FakeIngestorHost;
+    use nervix_primitives::{net::TcpListener, time::timeout};
 
     use super::*;
 
@@ -281,7 +299,7 @@ mod tests {
             ZeroMqPullIngestorError::ClientConfig
         ));
         assert!(
-            format!("{error:?}").contains("missing ZeroMQ client config key 'addr'"),
+            format!("{error:?}").contains("missing ZEROMQ client config key 'addr'"),
             "the cause names the missing key: {error:?}"
         );
     }
@@ -304,7 +322,8 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_bind_another_listener_refuses_names_the_address_and_keeps_the_cause() {
+    async fn a_pull_ingestor_binds_on_resume_and_recovers_on_the_same_owner() {
+        const BIND_BOUND: Duration = Duration::from_secs(60);
         let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {
             panic!("loopback has no free ephemeral port");
         };
@@ -318,14 +337,27 @@ mod tests {
         };
         let addr = format!("tcp://{taken}");
         let plan = ZeroMqPullIngestorPlan::new(vec![entry("addr", &addr), entry("bind", "true")]);
+        let host = FakeIngestorHost::default().host();
+        let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+            .await
+            .assured("opening a plan completes without waiting for the socket")
+            .assured("opening a plan needs no free port");
+        assert!(ingestor.needs_resume());
 
-        let error = match plan.pull_socket().await {
-            Ok(_) => panic!("the PULL socket bound {addr} while another socket listens on it"),
-            Err(error) => error,
-        };
-
-        let ZeroMqPullIngestorError::Bind { addr: refused, .. } = error.current_context() else {
-            panic!("a refused bind reports a bind failure: {error:?}");
+        let error = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a bind to an occupied loopback port returns")
+            .expect_err("the first listener still holds the port");
+        assert_eq!(
+            error.current_context(),
+            &IngestorError::Resume {
+                connector: ZEROMQ.keyword()
+            }
+        );
+        let Some(ZeroMqPullIngestorError::Bind { addr: refused, .. }) =
+            error.downcast_ref::<ZeroMqPullIngestorError>()
+        else {
+            panic!("a refused resume carries the typed bind failure: {error:?}");
         };
         assert_eq!(refused, &addr);
         let rendered = format!("{error:#}");
@@ -333,7 +365,30 @@ mod tests {
             rendered.contains(&refusal.to_string()),
             "the rendered chain carries the refusal '{refusal}': {rendered}"
         );
+        assert!(ingestor.needs_resume());
         drop(holder);
+
+        let resumed = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a loopback bind completes")
+            .assured("the retained ingestor can bind once the port is free");
+        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(!ingestor.needs_resume());
+
+        ingestor
+            .suspend()
+            .await
+            .assured("suspension keeps the socket");
+        assert!(!ingestor.needs_resume());
+        assert!(
+            TcpListener::bind(taken).await.is_err(),
+            "the suspended ingestor still owns the port"
+        );
+        ingestor
+            .close()
+            .await
+            .assured("the ingestor can close its socket");
+        assert!(ingestor.needs_resume());
     }
 
     #[nervix_primitives::test]
@@ -360,5 +415,56 @@ mod tests {
             rendered.contains(&source.to_string()),
             "the rendered chain carries the driver's cause '{source}': {rendered}"
         );
+    }
+
+    /// The entity declares that its peers answer nothing, which the ingestor keeps: a bind its
+    /// address refuses is a transient failure, and once its socket is ready the host's verification
+    /// hook has no entity to look up.
+    #[nervix_primitives::test]
+    async fn a_pull_ingestor_whose_peers_answer_nothing_fails_transiently_and_verifies_nothing() {
+        const BIND_BOUND: Duration = Duration::from_secs(60);
+        assert_eq!(
+            <ZeroMqPullIngestor as IngestorConnector>::KIND.external_answers(),
+            nervix_models::ExternalAnswers::None
+        );
+        let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {
+            panic!("loopback has no free ephemeral port");
+        };
+        let Ok(taken) = holder.local_addr() else {
+            panic!("a bound listener has no address");
+        };
+        let plan = ZeroMqPullIngestorPlan::new(vec![
+            entry("addr", &format!("tcp://{taken}")),
+            entry("bind", "true"),
+        ]);
+        let host = FakeIngestorHost::default().host();
+        let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+            .await
+            .assured("opening a plan completes without waiting for the socket")
+            .assured("opening a plan needs no free port");
+
+        let refused = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a bind to an occupied loopback port returns")
+            .expect_err("the first listener still holds the port");
+        assert_eq!(
+            refused.current_context().outcome(),
+            nervix_models::ConnectorOutcome::Transient
+        );
+
+        drop(holder);
+        let resumed = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a loopback bind completes")
+            .assured("the retained ingestor can bind once the port is free");
+        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(
+            ingestor.verify_entity(&host).is_none(),
+            "a socket address names no entity the ingestor could look up"
+        );
+        ingestor
+            .close()
+            .await
+            .assured("the ingestor can close its socket");
     }
 }

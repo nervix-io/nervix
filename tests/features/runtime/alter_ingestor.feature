@@ -13,17 +13,16 @@ Feature: Altering ingestors
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC event_codec_v2 FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY audit SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-ingestor-roundtrip.example.com;
       CREATE HTTP ENDPOINT ingress_a ON edge PATH '/a';
       CREATE HTTP ENDPOINT ingress_b ON edge PATH '/b';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress_a MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED
+        TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH EACH 30s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       ALTER HTTP ENDPOINT INGESTOR event_ingestor
@@ -31,10 +30,10 @@ Feature: Altering ingestors
         SET DECODE USING event_codec_v2,
         SET TIMESTAMP NOW,
         SET FILTER WHERE input.seq > 0,
-        REPLACE ROUTE TO outgoing SET seq = input.seq + 1 UNBRANCHED
-          FLUSH IMMEDIATE ON MESSAGE ERROR IGNORE,
-        ADD ROUTE TO audit INHERIT ALL UNBRANCHED
-          FLUSH EACH 10ms MAX BATCH SIZE 512KiB ON MESSAGE ERROR LOG,
+        REPLACE ROUTE TO outgoing SET seq = input.seq + 1 UNPARAMETRIZED
+          FLUSH IMMEDIATE ON ANY ERROR DROP,
+        ADD ROUTE TO audit INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 10ms MAX BATCH SIZE 512KiB,
         SET GENERAL ERROR IGNORE;
       SHOW CREATE INGESTOR event_ingestor;
       """
@@ -47,14 +46,13 @@ Feature: Altering ingestors
         FILTER WHERE input.seq > 0
         TO outgoing
           SET seq = input.seq + 1
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR IGNORE
+          ON ANY ERROR DROP
         TO audit
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 10ms MAX BATCH SIZE 512KiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR IGNORE;
       """
 
@@ -77,15 +75,15 @@ Feature: Altering ingestors
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-ingestor-swap.example.com;
       CREATE HTTP ENDPOINT ingress_a ON edge PATH '/a';
       CREATE HTTP ENDPOINT ingress_b ON edge PATH '/b';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress_a MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO outgoing INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -140,7 +138,7 @@ Feature: Altering ingestors
         FROM WIRE SCHEMA buffered_event_wire TO SCHEMA buffered_event;
       CREATE WIRE JSON CODEC buffered_event_codec_v2
         FROM WIRE SCHEMA buffered_event_wire TO SCHEMA buffered_event;
-      CREATE RELAY buffered_events SCHEMA buffered_event UNBRANCHED CAPACITY 2;
+      CREATE RELAY buffered_events SCHEMA buffered_event UNPARAMETRIZED CAPACITY 2;
       CREATE VHOST buffered_edge http-{{test_id}}-buffered-alter.example.com;
       CREATE HTTP ENDPOINT buffered_ingress ON buffered_edge PATH '/buffered-alter';
       CREATE ZEROMQ CLIENT buffered_sink CONFIG {
@@ -150,12 +148,12 @@ Feature: Altering ingestors
       CREATE HTTP ENDPOINT INGESTOR buffered_ingestor
         FROM buffered_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING buffered_event_codec
-        TO buffered_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO buffered_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER buffered_out FROM buffered_events
         TO buffered_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING buffered_event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-buffered-alter.example.com" path "/buffered-alter"
@@ -206,14 +204,14 @@ Feature: Altering ingestors
       CREATE WIRE JSON SCHEMA quiesce_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC quiesce_event_codec
         FROM WIRE SCHEMA quiesce_event_wire TO SCHEMA quiesce_event;
-      CREATE RELAY quiesce_events SCHEMA quiesce_event UNBRANCHED;
+      CREATE RELAY quiesce_events SCHEMA quiesce_event UNPARAMETRIZED;
       CREATE VHOST quiesce_edge http-{{test_id}}-set-quiesce.example.com;
       CREATE HTTP ENDPOINT quiesce_ingress ON quiesce_edge PATH '/set-quiesce';
       CREATE HTTP ENDPOINT INGESTOR quiesce_ingestor
         FROM quiesce_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING quiesce_event_codec
-        TO quiesce_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO quiesce_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       ALTER HTTP ENDPOINT INGESTOR quiesce_ingestor SET QUIESCE REJECT RETRY AFTER 7s;
       """
@@ -277,7 +275,7 @@ Feature: Altering ingestors
       CREATE WIRE JSON CODEC paced_event_codec
         FROM WIRE SCHEMA paced_event_wire
         TO SCHEMA paced_event;
-      CREATE RELAY paced_events SCHEMA paced_event UNBRANCHED;
+      CREATE RELAY paced_events SCHEMA paced_event UNPARAMETRIZED;
 
       CREATE ZEROMQ CLIENT paced_sink
         CONFIG {
@@ -292,8 +290,8 @@ Feature: Altering ingestors
         FROM paced_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING paced_event_codec
         TIMESTAMP NOW
-        TO paced_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO paced_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER paced_out
@@ -301,7 +299,6 @@ Feature: Altering ingestors
         TO paced_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING paced_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-paced-alter.example.com" path "/paced-alter"

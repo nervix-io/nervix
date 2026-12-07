@@ -54,28 +54,24 @@ impl RuntimeStateStore {
         // Publishing a staged checkpoint answers no waiting caller, so a full queue holds it back
         // rather than losing the checkpoint.
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    let file = std::fs::File::open(artifact.path())
-                        .change_context(RuntimePersistenceError::RestoreRead)?;
-                    writer.publish_checkpoint_stream(
-                        &placement,
-                        CheckpointMetadata {
-                            lsm: revision,
-                            length: artifact.length(),
-                            digest: artifact.digest(),
-                        },
-                        file,
-                        || {
-                            cancellation
-                                .check()
-                                .change_context(RuntimePersistenceError::Cancelled)
-                        },
-                    )
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                let file = std::fs::File::open(artifact.path())
+                    .change_context(RuntimePersistenceError::RestoreRead)?;
+                writer.publish_checkpoint_stream(
+                    &placement,
+                    CheckpointMetadata {
+                        lsm: revision,
+                        length: artifact.length(),
+                        digest: artifact.digest(),
+                    },
+                    file,
+                    || {
+                        cancellation
+                            .check()
+                            .change_context(RuntimePersistenceError::Cancelled)
+                    },
+                )
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
     }

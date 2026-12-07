@@ -130,8 +130,8 @@ impl WireValues<'_> {
                     // generated whatever the input.
                     subscribe.expected_schema = match &subscribe.expected_schema {
                         Some(_) => {
-                            let branched = self.arbitrary.entropy().flag();
-                            Some(self.row_schema(branched))
+                            let parametrized = self.arbitrary.entropy().flag();
+                            Some(self.row_schema(parametrized))
                         }
                         None => None,
                     };

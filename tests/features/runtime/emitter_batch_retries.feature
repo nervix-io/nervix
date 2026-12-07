@@ -27,8 +27,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -39,9 +39,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER retried FROM events
         ATTACHED
@@ -51,7 +50,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 4 MAX SIZE 100B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class
         ON GENERAL ERROR LOG;
@@ -110,7 +109,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -121,9 +120,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER detached_retried FROM events
         DETACHED
@@ -133,7 +131,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 4 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -186,8 +183,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge refused-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -195,9 +192,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_small_messages CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
@@ -210,7 +206,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 2 MAX SIZE 2KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -227,8 +223,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
       """
     Then within "30s" the relay subscription receives payloads containing all fragments that share one "error_reference"
       """
-      "seq":3 | "error_code":"refused" | "operation":"publish"
-      "seq":4 | "error_code":"refused" | "operation":"publish"
+      "seq":3 | "error_code":"destination_limit" | "operation":"publish"
+      "seq":4 | "error_code":"destination_limit" | "operation":"publish"
       """
     And within "30s" the observed broker receives exactly these payloads
       """
@@ -257,8 +253,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
       CREATE SCHEMA emitter_error ( error_code STRING, source_user_id I64 );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE VHOST edge mongodb-retried-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
@@ -266,9 +262,8 @@ Feature: Emitter batch payloads through acknowledgements and retries
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mongodb_addr}}',
@@ -281,7 +276,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
           "mongodb_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO emitter_errors
+        ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
               source_user_id = input.user_id
         ON GENERAL ERROR LOG;

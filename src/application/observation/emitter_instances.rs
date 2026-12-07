@@ -25,8 +25,8 @@ use nervix_interconnect::{
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse, RemoteOperationFailure,
 };
 use nervix_models::{
-    ClusterNodeName, CreateEmitter, DomainName, DomainSchedule, EmitterName, ModelKind, ModelName,
-    NodeRef, ResolvedParametrizerPartitions, ScheduledNode, Unit, UnitKind,
+    ClusterNodeName, CreateEmitter, DomainName, EmitterName, ModelKind, ModelName, NodeRef,
+    NodeSchedule, ResolvedParametrizerPartitions, ScheduledDomain, Unit, UnitKind,
 };
 
 use super::super::{
@@ -44,27 +44,28 @@ struct EmitterInstanceUnit {
 impl SessionServiceImpl {
     /// One summary per instance of `emitter`, in instance order: the node it is scheduled on,
     /// whether its task runs there, and the input partitions it serves. Owners are asked
-    /// concurrently, so an owner that does not answer costs one request deadline, not one per
+    /// concurrently, so a slow owner costs the reading command its latency once, not once per
     /// instance.
     pub(super) async fn emitter_instance_summaries(
         &self,
         domain: &DomainName,
         emitter: &CreateEmitter,
-        scheduled_domain: &DomainSchedule,
-        node: &ScheduledNode,
+        scheduled_domain: &ScheduledDomain,
+        node: &NodeSchedule,
     ) -> Vec<EmitterInstanceSummary> {
         let partitions = Self::emitter_input_partitions(emitter, scheduled_domain);
-        let unit_count: u64 = node.units.len().arch_into();
+        let units = &node.placement.units;
+        let unit_count: u64 = units.len().arch_into();
         let Some(count) = NonZeroU64::new(unit_count) else {
             return Vec::new();
         };
-        let mut summaries = Vec::with_capacity(node.units.len());
-        for unit in node.units.keys() {
+        let mut summaries = Vec::with_capacity(units.len());
+        for unit in units.keys() {
             nervix_primitives::task::consume_budget().await;
             let UnitKind::Instance(index) = unit.kind() else {
                 continue;
             };
-            let owner = node.unit_execution_node(*unit).cloned();
+            let owner = node.placed().unit_execution_node(*unit).cloned();
             let served = match partitions {
                 Some(partitions) => partitions.units_served_by(index, count),
                 None => Vec::new(),
@@ -84,25 +85,26 @@ impl SessionServiceImpl {
     /// inputs that share one branch, so the first input's partitions are every input's.
     fn emitter_input_partitions(
         emitter: &CreateEmitter,
-        scheduled_domain: &DomainSchedule,
+        scheduled_domain: &ScheduledDomain,
     ) -> Option<ResolvedParametrizerPartitions> {
         let Some(relay) = emitter.from.relays().first() else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
         let Some(relay) = scheduled_domain
+            .schedule
             .nodes
             .get(&NodeRef::new(ModelKind::Relay, relay))
         else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        let Some(branching) = &relay.resolved_branching else {
+        let Some(parametrization) = &relay.resolved_parametrization else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        if branching.is_awaiting_topology() {
+        if parametrization.is_awaiting_topology() {
             None
         } else {
             Some(
-                branching
+                parametrization
                     .partitions()
                     .unwrap_or(ResolvedParametrizerPartitions::ONE),
             )
@@ -153,10 +155,11 @@ impl SessionServiceImpl {
             }
             return EmitterInstanceStatus::Stopped;
         }
+        // The owner answers while it lives: a slow owner costs the reading command latency.
         let response = self
             .inner
             .interconnect
-            .request_with_timeout(
+            .request(
                 owner,
                 RemoteDataflowNodeStatusRequest {
                     domain: domain.clone(),
@@ -164,7 +167,6 @@ impl SessionServiceImpl {
                     name: ModelName::from(emitter),
                     unit,
                 },
-                self.coordination_rpc_timeout(),
             )
             .await;
         match response {
@@ -210,13 +212,14 @@ mod tests {
             EmitterInstanceStatus::Stopped,
             "this node runs no task for the instance"
         );
-        let unreachable: ClusterNodeName = named("unreachable_peer");
+        let departed: ClusterNodeName = named("departed_peer");
+        crate::application::test_fixtures::publish_membership_of_this_node_alone(&service);
         assert_eq!(
             service
-                .emitter_instance_status(&domain, &emitter, unit, Some(&unreachable))
+                .emitter_instance_status(&domain, &emitter, unit, Some(&departed))
                 .await,
             EmitterInstanceStatus::Unknown,
-            "an owner the interconnect cannot reach does not report the instance"
+            "an owner membership no longer lists does not report the instance"
         );
 
         let idle = service
@@ -224,7 +227,7 @@ mod tests {
                 &domain,
                 &emitter,
                 EmitterInstanceUnit { unit, index: 0 },
-                Some(unreachable),
+                Some(departed),
                 Vec::new(),
             )
             .await;

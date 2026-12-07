@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CodecName, CreateUdf, CreateWasmProcessor, DomainClockPeriod, DomainName,
-    FieldName, FlushPolicy, GeneratorName, LookupName, MessageErrorPolicy, Model, ModelKind,
-    ModelName, RelayName, ResolvedBranching, ResourceId, ScheduledNode, ScheduledNodes, Unit,
+    DomainPlacement, FieldName, FlushPolicy, GeneratorName, LookupName, Model, ModelKind,
+    ModelName, NodePlacement, RelayName, ResolvedParametrization, ResourceId, ScheduledNodes, Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_roto::UdfProgram;
@@ -60,7 +60,7 @@ pub(crate) enum ResourcePlanError {
         generator: GeneratorName,
         relay: RelayName,
     },
-    #[error("generator '{generator}' route to '{relay}' has a different branch declaration")]
+    #[error("generator '{generator}' route to '{relay}' has a different parametrization")]
     GeneratorBranch {
         generator: GeneratorName,
         relay: RelayName,
@@ -105,9 +105,9 @@ pub(crate) struct PlannedNodeAssignment {
 }
 
 impl PlannedNodeAssignment {
-    fn from_scheduled(node: &ScheduledNode) -> Self {
+    fn from_placement(placement: &NodePlacement) -> Self {
         Self {
-            units: node
+            units: placement
                 .units
                 .iter()
                 .map(|(unit, assignment)| {
@@ -164,7 +164,6 @@ pub(crate) struct GeneratorRoutePlan {
     pub(crate) relay: RelayName,
     pub(crate) program: SpannedNode<Program>,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) message_error_policy: MessageErrorPolicy,
     pub(crate) output_schema: Arc<CompiledSchema>,
 }
 
@@ -173,7 +172,7 @@ pub(crate) struct GeneratorExecutionPlan {
     pub(crate) name: GeneratorName,
     pub(crate) each: DomainClockPeriod,
     pub(crate) source_relay: RelayName,
-    pub(crate) source_branching: ResolvedBranching,
+    pub(crate) source_parametrization: ResolvedParametrization,
     pub(crate) source_schema: Arc<CompiledSchema>,
     pub(crate) routes: Vec<GeneratorRoutePlan>,
     pub(crate) assignment: PlannedNodeAssignment,
@@ -234,10 +233,12 @@ impl ResourceExecutionPlans {
     pub(crate) fn from_scheduled_nodes(
         domain: &DomainName,
         nodes: &ScheduledNodes,
+        placement: &DomainPlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, ResourcePlanError> {
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
+            let units = placement.of(identity);
             match node.config.as_ref() {
                 Model::Lookup(lookup) => {
                     if node.identifier != ModelName::from(&lookup.name) {
@@ -308,7 +309,7 @@ impl ResourceExecutionPlans {
                                 relay: output.relay.clone(),
                             }));
                         };
-                        if relay.branching != source.branching {
+                        if relay.parametrization != source.parametrization {
                             return Err(Report::new(ResourcePlanError::GeneratorBranch {
                                 generator: generator.name.clone(),
                                 relay: relay.name.clone(),
@@ -334,7 +335,6 @@ impl ResourceExecutionPlans {
                             relay: relay.name.clone(),
                             program,
                             flush_policy,
-                            message_error_policy: output.message_error_policy.clone(),
                             output_schema: relay.schema.clone(),
                         });
                     }
@@ -344,10 +344,10 @@ impl ResourceExecutionPlans {
                             name: generator.name.clone(),
                             each: generator.each,
                             source_relay: source.name.clone(),
-                            source_branching: source.branching.clone(),
+                            source_parametrization: source.parametrization.clone(),
                             source_schema: source.schema.clone(),
                             routes,
-                            assignment: PlannedNodeAssignment::from_scheduled(node),
+                            assignment: PlannedNodeAssignment::from_placement(units),
                         },
                     );
                 }
@@ -367,7 +367,7 @@ impl ResourceExecutionPlans {
                             node: node.identifier.clone(),
                         }));
                     }
-                    if node
+                    if units
                         .units
                         .values()
                         .any(|unit| unit.wasm_state_generations.is_none())
@@ -380,7 +380,7 @@ impl ResourceExecutionPlans {
                         node.identifier.clone(),
                         PlannedWasmProcessor {
                             module: WasmModulePlan::from_model(domain, processor),
-                            assignment: PlannedNodeAssignment::from_scheduled(node),
+                            assignment: PlannedNodeAssignment::from_placement(units),
                         },
                     );
                 }
@@ -400,9 +400,9 @@ impl ResourceExecutionPlans {
 mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        BranchSelection, CreateGenerator, CreateLookup, CreateUdf, MaterializedRelayState,
-        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayBranching, UdfArgument, UdfLanguage,
-        UdfReturn,
+        CreateGenerator, CreateLookup, CreateUdf, MaterializedRelayState, NodeParametrization,
+        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayParametrization, ScheduledDomain,
+        UdfArgument, UdfLanguage, UdfReturn,
     };
 
     use super::*;
@@ -415,10 +415,18 @@ mod tests {
         models: Vec<Model>,
     ) -> error_stack::Result<ResourceExecutionPlans, ResourcePlanError> {
         let domain = named("orders");
-        let nodes = unplaced_schedule(models);
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(models);
+        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
             .assured("the fixture declares all referenced schemas and relays");
-        ResourceExecutionPlans::from_scheduled_nodes(&domain, &nodes, &activation)
+        ResourceExecutionPlans::from_scheduled_nodes(
+            &domain,
+            &schedule.nodes,
+            &placement,
+            &activation,
+        )
     }
 
     fn planned(models: Vec<Model>) -> ResourceExecutionPlans {
@@ -438,7 +446,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("refresh"),
                 materialized_relay: named("latest"),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 each: "100ms".parse().assured("the cadence is positive"),
                 output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                     relay: named("generated"),
@@ -447,8 +455,8 @@ mod tests {
                     )
                     .assured("the route is valid Plexus"),
                     flush_policy: Some(FlushPolicy::Immediate),
-                    message_error_policy: MessageErrorPolicy::Log,
-                    branch: None,
+                    error_arms: nervix_models::ErrorArms::NONE,
+                    parametrization: None,
                 }]),
             }),
         ]
@@ -501,7 +509,10 @@ mod tests {
             .get("refresh")
             .assured("the installed generator has a plan");
         assert_eq!(generator.source_relay, named("latest"));
-        assert_eq!(generator.source_branching, ResolvedBranching::unbranched());
+        assert_eq!(
+            generator.source_parametrization,
+            ResolvedParametrization::unparametrized()
+        );
         assert_eq!(generator.routes.len(), 1);
         assert_eq!(generator.routes[0].relay, named("generated"));
         assert_eq!(generator.routes[0].program.inner.set.len(), 1);
@@ -549,7 +560,7 @@ mod tests {
         let Model::Relay(output) = &mut mismatched_branch[2] else {
             unreachable!("the third fixture model is the output relay");
         };
-        output.branching = RelayBranching::branched_by(named("by_tenant"));
+        output.parametrization = RelayParametrization::parametrized_by(named("by_tenant"));
         let error = plan_result(mismatched_branch)
             .expect_err("a generator route must preserve the source branch");
         assert!(matches!(
@@ -641,7 +652,10 @@ mod tests {
     #[test]
     fn lookup_plan_rejects_an_unresolved_key_before_runtime_loading() {
         let domain = named("orders");
-        let nodes = unplaced_schedule(vec![
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(vec![
             schema("payload"),
             syslog_codec("records", "payload"),
             Model::Lookup(CreateLookup {
@@ -654,11 +668,16 @@ mod tests {
                 decode_using_codec: named("records"),
             }),
         ]);
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
             .assured("the codec and schema are present");
 
-        let error = ResourceExecutionPlans::from_scheduled_nodes(&domain, &nodes, &activation)
-            .expect_err("the codec has no field for the lookup key");
+        let error = ResourceExecutionPlans::from_scheduled_nodes(
+            &domain,
+            &schedule.nodes,
+            &placement,
+            &activation,
+        )
+        .expect_err("the codec has no field for the lookup key");
         assert!(matches!(
             error.current_context(),
             ResourcePlanError::MissingLookupKey { lookup, field, .. }

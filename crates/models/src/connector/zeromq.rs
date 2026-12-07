@@ -29,9 +29,10 @@ use crate::{
     AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorReference,
-    IngestorReferenceKind, PositionClass,
+    ExternalAnswers, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    NodeResolverUse, PositionClass,
 };
 
 configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq => ZeroMqConfigEntry);
@@ -83,7 +84,12 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
     ],
-    driver_limits: &["The driver has no high-water mark, maximum message size or heartbeat."],
+    driver_limits: &[
+        "The driver has no high-water mark, maximum message size or heartbeat.",
+        "The driver retries a refused connection by itself, without limit and with no setting to \
+         turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any \
+         other failure to connect ends the attempt.",
+    ],
 };
 
 /// What the connector of a ZEROMQ PUSH holds and how long it waits.
@@ -108,7 +114,12 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
     ],
-    driver_limits: &["The driver has no high-water mark, maximum message size or heartbeat."],
+    driver_limits: &[
+        "The driver has no high-water mark, maximum message size or heartbeat.",
+        "Within `connect_timeout_ms` the driver retries a refused connection by itself, with no \
+         setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s \
+         apart. Any other failure to connect ends the attempt.",
+    ],
 };
 
 impl IngestorDeclaration for ZeroMqPullIngestor {
@@ -119,7 +130,14 @@ impl IngestorDeclaration for ZeroMqPullIngestor {
         headers: None,
         metadata: IngestorMetadataDeclaration::NONE,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the endpoint it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::ZeroMq),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -136,6 +154,10 @@ impl IngestorDeclaration for ZeroMqPullIngestor {
         options: &[],
         bounds: ZEROMQ_INGESTOR_BOUNDS,
     };
+
+    // Pushing peers send frames and never answer one, so no failed bind, connect or receive
+    // carries an answer to classify, and a socket address names no entity to look up.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::None;
 }
 
 impl IngestorEntityBody for ZeroMqPullIngestor {
@@ -247,12 +269,18 @@ impl EmitterDeclaration for ZeroMqPushEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ZeroMqPushPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: None,
         bounds: ZEROMQ_EMITTER_BOUNDS,
     };
+
+    // A pulling peer takes frames and never answers one, so no failed connect or send carries an
+    // answer to classify, no record is refused, and a socket address names no entity to look up.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::None;
 }
 
 impl EmitterEntityBody for ZeroMqPushEmitter {
@@ -317,3 +345,7 @@ super::publishing::emitter_modes! {
         NoAck { retry_policy: crate::EmitterRetryPolicy } => NoAck,
     }
 }
+
+#[cfg(test)]
+#[path = "zeromq_tests.rs"]
+mod tests;

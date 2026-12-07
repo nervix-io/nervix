@@ -28,7 +28,7 @@ use nervix_interconnect::{
     DescribeKafkaOffsets, KafkaOffsetRevision, RemoteOperationFailure, RemoteOperationSubject,
     StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
 };
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeName, ConnectorKind};
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
@@ -52,21 +52,30 @@ const HEADER_BYTES: usize = 40;
 #[derive(Debug, PartialEq, Eq, Error)]
 enum KafkaOffsetTransferError {
     #[error(
-        "Kafka offset stream declares {declared} bytes; a checkpoint requires at least {minimum}"
+        "{connector} offset stream declares {declared} bytes; a checkpoint requires at least \
+         {minimum}",
+        connector = ConnectorKind::Kafka
     )]
     StreamLength { declared: u64, minimum: u64 },
-    #[error("Kafka offset header has {actual} bytes; exactly {expected} are required")]
+    #[error(
+        "{connector} offset header has {actual} bytes; exactly {expected} are required",
+        connector = ConnectorKind::Kafka
+    )]
     HeaderLength { actual: usize, expected: usize },
     #[error(
-        "Kafka offset revision {received} does not advance {after} and retain described revision \
-         {described}"
+        "{connector} offset revision {received} does not advance {after} and retain described \
+         revision {described}",
+        connector = ConnectorKind::Kafka
     )]
     Revision {
         received: u64,
         after: u64,
         described: u64,
     },
-    #[error("Kafka offset checkpoint of {length} bytes exceeds addressable admission")]
+    #[error(
+        "{connector} offset checkpoint of {length} bytes exceeds addressable admission",
+        connector = ConnectorKind::Kafka
+    )]
     AdmissionSize { length: u64 },
 }
 
@@ -277,13 +286,12 @@ impl Runtime {
             })
         })?;
         let described = dispatcher
-            .request_with_timeout(
+            .request(
                 target,
                 DescribeKafkaOffsets {
                     placement: placement.to_remote(),
                     after_lsm,
                 },
-                dispatcher.request_deadline::<DescribeKafkaOffsets>(),
             )
             .await
             .change_context_lazy(failure)?
@@ -415,6 +423,40 @@ mod tests {
     use nervix_arbitrary::{Arbitrary, Domain};
 
     use super::*;
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_offset_transfer() {
+        for (error, expected) in [
+            (
+                KafkaOffsetTransferError::StreamLength {
+                    declared: 16,
+                    minimum: 40,
+                },
+                "KAFKA offset stream declares 16 bytes; a checkpoint requires at least 40",
+            ),
+            (
+                KafkaOffsetTransferError::HeaderLength {
+                    actual: 16,
+                    expected: 40,
+                },
+                "KAFKA offset header has 16 bytes; exactly 40 are required",
+            ),
+            (
+                KafkaOffsetTransferError::Revision {
+                    received: 7,
+                    after: 6,
+                    described: 8,
+                },
+                "KAFKA offset revision 7 does not advance 6 and retain described revision 8",
+            ),
+            (
+                KafkaOffsetTransferError::AdmissionSize { length: 120 },
+                "KAFKA offset checkpoint of 120 bytes exceeds addressable admission",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 
     /// The header a receiver gathers from `stream` delivered in one chunk.
     fn received(stream: &[u8]) -> ReceivedHeader {

@@ -4,6 +4,63 @@ Feature: Declared data-plane runtime settings
   Runtime bounds have one typed owner. Cross-node acknowledgement policy is committed as one
   validated group, while local capacities are resolved before the node starts.
 
+  @deloxide_stress
+  Scenario Outline: Relay and replica rechecks have independent defaults on <cluster_size> nodes
+    Given node-1 starts with runtime-replication-poll = 5s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = 1m;
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @deloxide_stress
+  Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
+    And node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
+    And node-<cluster_size> starts with runtime-replica-confirmation-recheck = 160ms
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-relay-memory-recheck=14ms runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @deloxide_stress
+  Scenario Outline: A node publishes when it reports a stop still under way on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-stop-report-after = 7s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-replica-confirmation-recheck=100ms runtime-stop-report-after=7s
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Two simultaneous capture/restore examples peaked at 26.7 GiB RSS; keep the shared-pool weight explicit.
   @runtime_materialized_capacity @long_running @slots_6 @deloxide_stress_restore
   Scenario Outline: Materialized metadata above eight MiB captures and restores on <cluster_size> nodes
@@ -21,14 +78,14 @@ Feature: Declared data-plane runtime settings
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_key (id I64);
       CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_id
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_id
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge runtime-materialized-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR populate FROM intake MODE ACK MAX 1 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_id SET id = message.id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_id SET id = message.id
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When 98304 distinct materialized rows in batches of 64 are acknowledged through host "runtime-materialized-{{test_id}}.example.com" path "/events"
@@ -83,19 +140,16 @@ Feature: Declared data-plane runtime settings
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET REMOTE_ACK_ALIVE_INTERVAL = 20ms,
-        REMOTE_ACK_DISPATCH_TIMEOUT = 100ms,
-        REMOTE_ACK_SILENCE_TIMEOUT = 500ms,
         REMOTE_ACK_SWEEP_INTERVAL = 100ms,
-        REMOTE_RELAY_TOTAL_TIMEOUT = 5s,
-        REMOTE_RELAY_INSTANTIATION_WAIT = 1s;
+        REMOTE_RELAY_TOTAL_TIMEOUT = 5s;
       """
-    Then node "node-1" eventually reports status containing "remote-ack-silence-timeout committed=500ms"
-    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> remote-ack-silence-timeout running=500ms"
-    When these Plexus statements fail with "remote-ack-silence-timeout"
+    Then node "node-1" eventually reports status containing "remote-relay-total-timeout committed=5s"
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> remote-relay-total-timeout running=5s"
+    When these Plexus statements fail with "remote-ack-sweep-interval must divide remote-relay-total-timeout exactly"
       """
-      ALTER CLUSTER SET REMOTE_ACK_SILENCE_TIMEOUT = 200ms;
+      ALTER CLUSTER SET REMOTE_ACK_SWEEP_INTERVAL = 300ms;
       """
-    Then node "node-1" eventually reports status containing "remote-ack-silence-timeout committed=500ms"
+    Then node "node-1" eventually reports status containing "remote-ack-sweep-interval committed=100ms"
 
     Examples:
       | cluster_size |
@@ -116,23 +170,23 @@ Feature: Declared data-plane runtime settings
     And node-3 starts with runtime-unacknowledged-poll-batch = 3
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "runtime_groups_{{test_id}}" exists with 1 partitions
+    And Kafka topic "runtime_groups_output_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id U32);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR grouped FROM broker TOPIC 'runtime_groups_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'runtime_groups_{{test_id}}' START AT EARLIEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER grouped_output FROM events
         TO broker TOPIC 'runtime_groups_output_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When Kafka message is published to topic "runtime_groups_{{test_id}}"
@@ -208,97 +262,3 @@ Feature: Declared data-plane runtime settings
       | cluster_size |
       | 1            |
       | 3            |
-
-  # Forwarding between distinct owners is specific to three-node topology.
-  @deloxide_stress
-  Scenario: A committed silence policy expires a lost forwarded acknowledgement sooner
-    Given Kafka is running
-    And the production sticky scheduler is configured
-    And a 3 node nervix cluster is started
-    When these Plexus commands are executed on the leader node
-      """
-      ALTER CLUSTER SET REMOTE_ACK_ALIVE_INTERVAL = 50ms,
-        REMOTE_ACK_DISPATCH_TIMEOUT = 500ms,
-        REMOTE_ACK_SILENCE_TIMEOUT = 2s,
-        REMOTE_ACK_SWEEP_INTERVAL = 100ms,
-        REMOTE_RELAY_TOTAL_TIMEOUT = 30s,
-        REMOTE_RELAY_INSTANTIATION_WAIT = 5s;
-      """
-    Given Kafka topic "lost_ack_in_{{test_id}}" exists with 1 partitions
-    And Kafka topic "lost_ack_out_{{test_id}}" is observed
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands are executed on the leader node
-      """
-      CREATE SCHEMA lost_ack_event ( event_id STRING, branch_name STRING, sequence I64 );
-      CREATE WIRE JSON SCHEMA lost_ack_wire MODE STRICT (
-        event_id string, branch_name string, sequence integer
-      );
-      CREATE WIRE JSON CODEC lost_ack_codec
-        FROM WIRE SCHEMA lost_ack_wire TO SCHEMA lost_ack_event;
-      CREATE SCHEMA lost_ack_key ( branch_name STRING );
-      CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m;
-      CREATE RELAY lost_ack_records SCHEMA lost_ack_event BRANCHED BY lost_ack_branch;
-      CREATE KAFKA CLIENT lost_ack_kafka CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}'
-      };
-      CREATE KAFKA TOPIC INGESTOR lost_ack_ingestor
-        FROM lost_ack_kafka TOPIC 'lost_ack_in_{{test_id}}'
-          OFFSET BY CONSUMER GROUP 'lost_ack_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 2m RETRY POLICY BACKOFF 100ms MAX 1s
-          ON QUIESCE SUSPEND DECODE USING lost_ack_codec
-        TO lost_ack_records INHERIT ALL
-          BRANCHED BY lost_ack_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
-        ON GENERAL ERROR LOG;
-      CREATE KAFKA TOPIC EMITTER lost_ack_emitter
-        FROM lost_ack_records
-        ATTACHED
-        TO lost_ack_kafka TOPIC 'lost_ack_out_{{test_id}}'
-          MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
-          RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING lost_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      START;
-      """
-    And these Plexus commands are executed on the leader node
-      """
-      RELOCATE INGESTOR lost_ack_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
-      RELOCATE RELAY lost_ack_records ONTO NODE node-2 IGNORE PREFERENCES;
-      RELOCATE EMITTER lost_ack_emitter ONTO NODE node-3 IGNORE PREFERENCES;
-      SHOW CLUSTER STATUS;
-      """
-    Then the last command output contains
-      """
-      - domain={{domain}} kind=ingestor name=lost_ack_ingestor unit=instance:0 owner=node-1
-      """
-    And the last command output contains
-      """
-      - domain={{domain}} kind=relay name=lost_ack_records owner=node-2
-      """
-    And the last command output contains
-      """
-      - domain={{domain}} kind=emitter name=lost_ack_emitter owner=node-3
-      """
-    Given the next record acknowledgement node "node-3" returns to node "node-2" is lost
-    When the forwarded acknowledgement measurement starts
-    And Kafka message is published to topic "lost_ack_in_{{test_id}}"
-      """
-      {"event_id":"lost-ack","branch_name":"a","sequence":1}
-      """
-    Then within "30s" the observed broker receives payloads
-      """
-      "event_id":"lost-ack","branch_name":"a","sequence":1
-      """
-    And the record acknowledgement node "node-3" returned to node "node-2" was lost
-    When Kafka message is published to topic "lost_ack_in_{{test_id}}"
-      """
-      {"event_id":"after-lost-ack","branch_name":"b","sequence":2}
-      """
-    Then within "90s" the observed broker receives payloads
-      """
-      "event_id":"after-lost-ack","branch_name":"b","sequence":2
-      """
-    And within "30s" Kafka consumer group "lost_ack_group_{{test_id}}" next offset for topic "lost_ack_in_{{test_id}}" partition 0 is "at least 2"
-    And the lost acknowledgement recovers consumer group "lost_ack_group_{{test_id}}" topic "lost_ack_in_{{test_id}}" after at least "2s" and within "12s" of the measurement start

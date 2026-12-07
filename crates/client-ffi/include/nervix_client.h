@@ -72,6 +72,8 @@ typedef struct nx_outcome nx_outcome;
 typedef struct nx_inspection nx_inspection;
 typedef struct nx_entity_labels nx_entity_labels;
 typedef struct nx_node_inspection nx_node_inspection;
+typedef struct nx_drop_report nx_drop_report;
+typedef struct nx_stop_report nx_stop_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
     NX_ENTITY_LABEL_VIEW_STAGED = 2
@@ -252,7 +254,7 @@ typedef enum nx_type {
 typedef enum nx_part {
     /* The rows' fields. */
     NX_PART_ROWS = 1,
-    /* The branch key's fields. A batch of a branched relay has exactly one branch key. */
+    /* The branch key's fields. A batch of a parametrized relay has exactly one branch key. */
     NX_PART_BRANCH_KEY = 2
 } nx_part;
 
@@ -526,6 +528,70 @@ typedef enum nx_settlement {
     NX_SETTLEMENT_CONSUMER_ENDED = 5
 } nx_settlement;
 
+/* What a dropped entity held when its nodes destroyed it. */
+typedef enum nx_discarded_work_kind {
+    /* Records an emitter had not delivered. */
+    NX_DISCARDED_UNDELIVERED_RECORDS = 1,
+    /* Rows a reorderer held until their release time. */
+    NX_DISCARDED_HELD_ROWS = 2,
+    NX_DISCARDED_WINDOW_ROWS = 3,
+    /* Records a correlator held until their partner arrived. */
+    NX_DISCARDED_WAITING_RECORDS = 4,
+    /* Messages a REQUIRED WAIT retained until their materialized state was present. */
+    NX_DISCARDED_WAITING_MESSAGES = 5,
+    /* Payloads an ingestor retained without admitting them. */
+    NX_DISCARDED_RETAINED_PAYLOADS = 6,
+    NX_DISCARDED_RELAY_MESSAGES = 7,
+    /* Messages a node had taken in and not passed on. */
+    NX_DISCARDED_UNPROCESSED_MESSAGES = 8
+} nx_discarded_work_kind;
+
+/* How a stop ended. */
+typedef enum nx_stop_ending {
+    /* Every message in motion came to rest before the domain's tasks ended. */
+    NX_STOP_COMPLETED = 1,
+    /* An operator's request ended the domain's tasks while work was still in motion. */
+    NX_STOP_ENFORCED_BY_OPERATOR = 2,
+    /* The licensing stop ended the domain's tasks while work was still in motion. */
+    NX_STOP_ENFORCED_BY_LICENSING = 3
+} nx_stop_ending;
+
+/* What a stop's teardown cut. The first five are states of motion, whose counts overlap: counts of
+ * different kinds do not add up to a number of records. */
+typedef enum nx_stop_cut_kind {
+    /* Steps a node had in hand, and batches it had queued, collected or buffered for a route. */
+    NX_STOP_CUT_NODE_WORK_IN_MOTION = 1,
+    /* Batches a relay was still delivering to consumers that take them. */
+    NX_STOP_CUT_RELAY_BATCHES_IN_MOTION = 2,
+    /* A relay that took a batch while the node looked at what the domain held. */
+    NX_STOP_CUT_RELAY_ADMITTING = 3,
+    /* Records an emitter held to publish, the records of a publish on the wire included. A record
+     * its connector confirmed as delivered is not counted, however much of its batch is left. */
+    NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION = 4,
+    /* Publish attempts of an emitter that were on the wire. */
+    NX_STOP_CUT_PUBLISH_ON_THE_WIRE = 5,
+    NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS = 6,
+    NX_STOP_CUT_REORDERER_ROWS = 7,
+    NX_STOP_CUT_CORRELATOR_RECORDS = 8,
+    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 9,
+    NX_STOP_CUT_EMITTER_UNDELIVERED = 10,
+    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 11,
+    NX_STOP_CUT_RELAY_BATCHES = 12,
+    NX_STOP_CUT_NODE_BATCHES = 13,
+    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 14
+} nx_stop_cut_kind;
+
+/* Why a stop's teardown cut what an entity held. */
+typedef enum nx_stop_cut_reason {
+    /* The stop ended work that was still in motion: an enforcement's, or a completed stop's, when
+     * work moved again after its drain had rested. */
+    NX_STOP_CUT_REASON_ENFORCEMENT = 1,
+    /* The kind has no saved form yet, so a stop cuts what it holds rather than wait for it. */
+    NX_STOP_CUT_REASON_NOT_SAVED_YET = 2,
+    /* The stop ended the ingestor's session and the payloads it retained. */
+    NX_STOP_CUT_REASON_SESSION_ENDED = 3
+} nx_stop_cut_reason;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -544,7 +610,9 @@ void nx_error_free(nx_error *error);
 /* ---- Cancellation ------------------------------------------------------------------------- */
 
 nx_cancel *nx_cancel_new(void);
-/* A token that also expires `deadline_millis` milliseconds from now. */
+/* A token that also expires `deadline_millis` milliseconds from now. The deadline is from 1
+   through 86,400,000 milliseconds (one day), the deadlines the Rust client accepts; any other is
+   NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_cancel_with_deadline(uint64_t deadline_millis, nx_cancel **out);
 /* Cancels every call waiting on the token, now and later. Safe from any thread. */
 void nx_cancel_trigger(const nx_cancel *cancel);
@@ -671,6 +739,57 @@ nx_error *nx_inspection_schema(const nx_inspection *inspection, size_t unit, siz
 nx_error *nx_inspection_row_frame(const nx_inspection *inspection, size_t unit, size_t section, size_t frame, const uint8_t **data, size_t *len);
 void nx_inspection_free(nx_inspection *inspection);
 
+/* ---- Drop and stop reports ---------------------------------------------------------------- */
+
+/* Retain what dropping entities discarded, independently of outcome. A DROP, or the COMMIT of a
+   transaction, that dropped an entity that runs on nodes reports it; every other outcome fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_drop_report_free. */
+nx_error *nx_outcome_drop_report(const nx_outcome *outcome, nx_drop_report **out);
+/* The dropped entities, ordered by kind and then by name. */
+size_t nx_drop_report_entity_count(const nx_drop_report *report);
+/* One dropped entity's kind as Plexus names it, such as WINDOW PROCESSOR, its name and how many
+   kinds of work it discarded, zero when it discarded nothing. Returns false when index is outside
+   the list. The bytes borrow the report. */
+bool nx_drop_report_entity(const nx_drop_report *report, size_t index, const uint8_t **kind,
+                           size_t *kind_len, const uint8_t **name, size_t *name_len,
+                           size_t *discarded);
+/* One kind of work an entity discarded and how many records, rows, messages or payloads of it,
+   summed over the nodes that reported. Returns false when either index is outside its list. */
+bool nx_drop_report_discarded(const nx_drop_report *report, size_t entity, size_t index,
+                              nx_discarded_work_kind *kind, uint64_t *items);
+/* The nodes whose discards are not known, in name order. */
+size_t nx_drop_report_unreported_count(const nx_drop_report *report);
+bool nx_drop_report_unreported_node(const nx_drop_report *report, size_t index,
+                                    const uint8_t **name, size_t *name_len);
+void nx_drop_report_free(nx_drop_report *report);
+
+/* Retain how a stop ended and what its teardown cut, independently of outcome. A STOP whose stop
+   ended reports it; every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_stop_report_free. */
+nx_error *nx_outcome_stop_report(const nx_outcome *outcome, nx_stop_report **out);
+void nx_stop_report_domain(const nx_stop_report *report, const uint8_t **domain,
+                           size_t *domain_len);
+nx_stop_ending nx_stop_report_ending(const nx_stop_report *report);
+/* Whether an operator's request enforced the stop, and its execution reference when it did. */
+bool nx_stop_report_enforcing_request(const nx_stop_report *report, const uint8_t **reference,
+                                      size_t *reference_len);
+/* Every node that ran the domain, in name order. */
+size_t nx_stop_report_node_count(const nx_stop_report *report);
+/* One node's name, whether its cuts are known and how many it has. A node that left or restarted
+   before it reported has no known cuts. Returns false when index is outside the list. */
+bool nx_stop_report_node(const nx_stop_report *report, size_t index, const uint8_t **name,
+                         size_t *name_len, bool *reported, size_t *cuts);
+/* One cut of one entity's work on one node: the entity's kind as Plexus names it, its name, what was
+   cut, why, and how many rows, records, messages, batches, steps, publishes or payloads. A node has
+   at most one cut of an entity for each kind, and the counts of the states of motion overlap, so
+   counts of different kinds do not add up. Returns false when either index is outside its list. The
+   bytes borrow the report. */
+bool nx_stop_report_cut(const nx_stop_report *report, size_t node, size_t index,
+                        const uint8_t **entity_kind, size_t *entity_kind_len,
+                        const uint8_t **entity, size_t *entity_len, nx_stop_cut_kind *kind,
+                        nx_stop_cut_reason *reason, uint64_t *items);
+void nx_stop_report_free(nx_stop_report *report);
+
 /* ---- Outcomes ----------------------------------------------------------------------------- */
 
 nx_disposition nx_outcome_disposition(const nx_outcome *outcome);
@@ -705,7 +824,7 @@ void nx_outcome_free(nx_outcome *outcome);
 
 /* ---- Schemas ------------------------------------------------------------------------------ */
 
-/* The fields of one part. An unbranched relay's branch key has none. */
+/* The fields of one part. An unparametrized relay's branch key has none. */
 nx_error *nx_schema_field_count(const nx_schema *schema, int32_t part, size_t *count);
 nx_error *nx_schema_field(const nx_schema *schema, int32_t part, size_t index,
                           const uint8_t **name, size_t *name_len, nx_type *type, bool *nullable,
@@ -720,8 +839,8 @@ nx_error *nx_schema_field_levels(const nx_schema *schema, int32_t part, size_t i
    NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_schema_field_level(const nx_schema *schema, int32_t part, size_t index, size_t level,
                                 nx_type *type, uint32_t *length);
-/* Whether the relay is branched, and its parametrizer's name when it is. An endpoint's schema is
-   never branched. */
+/* Whether the relay is parametrized, and its parametrizer's name when it is. An endpoint's schema is
+   never parametrized. */
 bool nx_schema_parametrizer(const nx_schema *schema, const uint8_t **name, size_t *name_len);
 void nx_schema_free(nx_schema *schema);
 
@@ -919,7 +1038,7 @@ void nx_domain_clock_release(nx_domain_clock *clock);
 
 /* Waits for the next server notice: a condition worth an operator's attention that belongs to no
    request, such as a node joining the cluster or a message error a graph node's route reported
-   with ON MESSAGE ERROR LOG. Each notice the session receives is read once, in the order it
+   with. Each notice the session receives is read once, in the order it
    arrived. Notices end with the session that delivered them, including those not read yet: the
    wait continues across a lost session with the notices of the next session the library opens,
    and never opens a session itself. When notices arrive faster than they are read, the library
@@ -1132,7 +1251,7 @@ void nx_delivery_reference(const nx_delivery *delivery, const uint8_t **referenc
 /* The relay the batch's rows came from. */
 void nx_delivery_source_relay(const nx_delivery *delivery, const uint8_t **name,
                               size_t *name_len);
-/* Whether the rows came from a concrete branch, and its opaque 32-byte fingerprint when they did.
+/* Whether the rows came from a branch, and its opaque 32-byte fingerprint when they did.
    It carries no branch key value. */
 bool nx_delivery_branch_fingerprint(const nx_delivery *delivery, const uint8_t **fingerprint,
                                     size_t *fingerprint_len);
@@ -1158,7 +1277,7 @@ nx_error *nx_delivery_ack(const nx_delivery *delivery, const nx_cancel *cancel,
 /* Asks the server to deliver the batch again, unchanged, after the emitter's retry backoff. */
 nx_error *nx_delivery_retry(const nx_delivery *delivery, const nx_cancel *cancel,
                             nx_settlement *settlement);
-/* Rejects the batch for good: every row follows the emitter's ON MESSAGE ERROR policy. `reason` is
+/* Rejects the batch for good: every row reaches the emitter's error arms. `reason` is
    UTF-8, 1 to 1024 bytes, and must not hold sensitive values; another fails with
    NX_ERROR_INVALID_ARGUMENT and sends nothing. */
 nx_error *nx_delivery_reject(const nx_delivery *delivery, const uint8_t *reason,

@@ -16,7 +16,7 @@
 )]
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
 
@@ -25,28 +25,28 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckWindow, ClientConfigEntry, ClientEndpointContract, ClientName, ClientProducerIngestor,
-    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientNats,
-    CreateClientWebsockets, CreateIngestor, CreateSchema, DomainName, EndpointIngestMode,
-    EndpointName, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
-    HttpRequestIngestor, IngestAcknowledgement, IngestQuiesceKind, IngestQuiesceMode,
+    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientKafka,
+    CreateClientMqtt, CreateClientNats, CreateClientPulsar, CreateClientWebsockets, CreateIngestor,
+    CreateSchema, DomainName, EndpointIngestMode, EndpointName, FlushPolicy, GeneralErrorPolicy,
+    HttpEndpointIngestor, HttpIngestor, HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode,
     IngestTimestampSource, IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName,
-    KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation,
-    Model, ModelName, MqttIngestMode, MqttIngestor, MqttTopicIngestor, NatsIngestor,
-    NatsStreamIngestor, NatsSubjectIngestor, PrometheusIngestor, PulsarIngestMode, PulsarIngestor,
-    PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor,
-    RedisIngestor, RedisPubSubIngestor, ResolvedBranching, ScheduledNode, SchemaField, SchemaName,
-    SignalingProtocolName, SqsIngestMode, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
-    SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
-    WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor, parse_duration_text,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName,
+    MqttIngestor, MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor,
+    NodePlacement, PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
+    RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestor, ResolvedParametrization,
+    SchemaField, SchemaName, SqsIngestor, SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor,
+    Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestor,
+    ZeroMqIngestor, ZeroMqPullIngestor, parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 
 use super::{
-    domain_activation_plan::DomainActivationPlan,
+    domain_activation_plan::{DomainActivationPlan, PlannedSignalingProtocol},
     entrypoint_plan::{
         EntrypointOwner, EntrypointPlanError, EntrypointRouteContext, LoweredFilter,
         PlannedEntryRoute,
     },
+    ingestor_delivery::{BrokerAcknowledgement, IngestorDelivery},
 };
 use crate::runtime_schema::CompiledSchema;
 
@@ -133,12 +133,24 @@ impl IngestorClientSpec {
     }
 }
 
+/// The plan of an ingestor that reads through a client.
+pub(crate) trait ClientIngestorPlan {
+    /// The client it reads through, as its statement and its client declare it.
+    fn client(&self) -> &IngestorClientSpec;
+}
+
 macro_rules! client_plan {
     ($name:ident { $($field:ident: $type:ty),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub(crate) struct $name {
             pub(crate) client: IngestorClientSpec,
             $(pub(crate) $field: $type,)*
+        }
+
+        impl ClientIngestorPlan for $name {
+            fn client(&self) -> &IngestorClientSpec {
+                &self.client
+            }
         }
     };
 }
@@ -189,59 +201,54 @@ client_plan!(KafkaTopicIngestorStartPlan {
     topic: nervix_models::KafkaTopicName,
     offsets: KafkaOffsetPlan,
     instances: NonZeroU64,
-    mode: KafkaIngestMode,
+    acknowledgement: Option<BrokerAcknowledgement>,
 });
 client_plan!(PulsarTopicIngestorStartPlan {
     assignment: Option<nervix_models::ExternalPartitionRead>,
     topic: nervix_models::PulsarTopicName,
     subscription: nervix_models::PulsarSubscription,
     instances: NonZeroU64,
-    mode: PulsarIngestMode,
+    acknowledgement: Option<BrokerAcknowledgement>,
 });
 client_plan!(MqttTopicIngestorStartPlan {
     topic: nervix_models::MqttTopicFilter,
     instances: NonZeroU64,
     session: nervix_models::MqttSession,
     qos: nervix_models::MqttQos,
-    mode: MqttIngestMode,
+    acknowledgement: Option<BrokerAcknowledgement>,
 });
 client_plan!(NatsSubjectIngestorStartPlan {
     subject: nervix_models::NatsSubjectName,
     queue_group: nervix_models::NatsQueueGroupName,
     instances: NonZeroU64,
-    mode: nervix_models::NatsIngestMode,
 });
 client_plan!(NatsStreamIngestorStartPlan {
     stream: nervix_models::NatsStreamName,
     consumer: nervix_models::NatsConsumerName,
-    mode: nervix_models::NatsStreamIngestMode,
+    acknowledgement: BrokerAcknowledgement,
 });
 client_plan!(RabbitMqQueueIngestorStartPlan {
     queue: nervix_models::RabbitMqQueueName,
     instances: NonZeroU64,
-    mode: RabbitMqIngestMode,
+    acknowledgement: Option<BrokerAcknowledgement<NonZeroU16>>,
 });
 client_plan!(RedisPubSubIngestorStartPlan {
     subscription: nervix_models::RedisSubscriptionTarget,
-    mode: nervix_models::RedisPubSubIngestMode,
 });
 client_plan!(PrometheusQueryIngestorStartPlan {
     query: String,
     max_body_size: nervix_models::PayloadSizeLimit,
     every: nervix_models::DomainClockPeriod,
 });
-client_plan!(ZeroMqPullIngestorStartPlan {
-    mode: nervix_models::ZeroMqIngestMode,
-});
+client_plan!(ZeroMqPullIngestorStartPlan {});
 client_plan!(SqsQueueIngestorStartPlan {
     queue: nervix_models::SqsQueueName,
     instances: NonZeroU64,
-    mode: SqsIngestMode,
+    acknowledgement: BrokerAcknowledgement,
 });
 client_plan!(WebsocketsConnectionIngestorStartPlan {
     headers: nervix_models::WebsocketsUpgradeHeaders,
-    mode: nervix_models::WebsocketsIngestMode,
-    signaling_protocol: Option<SignalingProtocolName>,
+    signaling_protocol: Option<Arc<PlannedSignalingProtocol>>,
 });
 client_plan!(SyslogListenerIngestorStartPlan {});
 
@@ -514,7 +521,7 @@ pub(crate) enum IngestorConnectorPlan {
 }
 
 impl IngestorStartPlan {
-    pub(in crate::registry) fn for_unit(&self, unit: Unit, scheduled: &ScheduledNode) -> Self {
+    pub(in crate::registry) fn for_unit(&self, unit: Unit, placement: &NodePlacement) -> Self {
         let mut plan = self.clone();
         plan.ingestor.unit = unit;
         if let IngestorInputPlan::Transport(transport) = &mut plan.input
@@ -522,9 +529,9 @@ impl IngestorStartPlan {
                 &mut transport.source
             && let KafkaOffsetPlan::Domain(offsets) = &mut source.offsets
         {
-            offsets.primary_node = scheduled
+            offsets.primary_node = placement
                 .unit(unit)
-                .and_then(|placement| placement.primary_node.clone());
+                .and_then(|placed| placed.primary_node.clone());
         }
         plan
     }
@@ -589,18 +596,18 @@ impl IngestorStartPlan {
     /// carry.
     pub(in crate::registry) fn decide(
         domain: &DomainName,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
         ingestor: &CreateIngestor,
         source_model: &Model,
         routes: &EntrypointRouteContext<'_>,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let valid_units = match ingestor.input.instances() {
-            None => scheduled.units.len() == 1 && scheduled.units.contains_key(&Unit::SINGLE),
+            None => placement.units.len() == 1 && placement.units.contains_key(&Unit::SINGLE),
             Some(nervix_models::IngestorInstances::Count(count)) => {
-                u64::try_from(scheduled.units.len()).ok() == Some(count.get())
+                u64::try_from(placement.units.len()).ok() == Some(count.get())
                     && (0..count.get()).all(|index| {
-                        scheduled.units.contains_key(
+                        placement.units.contains_key(
                             &Unit::try_instance(index).assured(
                                 "the validated allocation layout bounds the instance index",
                             ),
@@ -608,10 +615,10 @@ impl IngestorStartPlan {
                     })
             }
             Some(nervix_models::IngestorInstances::PerTransportPartition) => {
-                !scheduled.units.is_empty()
-                    && scheduled.units.len() <= usize::from(u16::MAX)
-                    && (0..scheduled.units.len()).all(|index| {
-                        scheduled.units.contains_key(
+                !placement.units.is_empty()
+                    && placement.units.len() <= usize::from(u16::MAX)
+                    && (0..placement.units.len()).all(|index| {
+                        placement.units.contains_key(
                             &Unit::try_instance(
                                 u64::try_from(index).assured("an allocated unit count fits u64"),
                             )
@@ -620,7 +627,7 @@ impl IngestorStartPlan {
                     })
             }
         };
-        if !valid_units || !scheduled.units.contains_key(&unit) {
+        if !valid_units || !placement.units.contains_key(&unit) {
             return Err(Report::new(EntrypointPlanError::InvalidUnitDeclaration {
                 ingestor: ingestor.name.clone(),
             }));
@@ -629,9 +636,10 @@ impl IngestorStartPlan {
             plan: input,
             schema: input_schema,
         } = IngestorInputPlan::decide(
+            domain,
             ingestor,
             source_model,
-            scheduled,
+            placement,
             unit,
             routes.activation(),
         )?;
@@ -685,59 +693,6 @@ impl IngestorStartPlan {
         })
     }
 
-    /// The acknowledgement a transport's delivery mode declares. A transport whose statement
-    /// declares no delivery mode acknowledges nothing. A client ingestor acknowledges through its
-    /// own window and has no transport acknowledgement.
-    pub(crate) fn transport_acknowledgement(&self) -> Option<IngestAcknowledgement<'_>> {
-        let IngestorInputPlan::Transport(transport) = &self.input else {
-            return None;
-        };
-        let acknowledgement = match &transport.source {
-            IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Stream(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            // Endpoint windows and durations are already typed and belong to request intake,
-            // which never runs the broker acknowledgement loop.
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(_))
-            | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(_)) => {
-                return None;
-            }
-            IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) => {
-                plan.mode.acknowledgement()
-            }
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(_))
-            | IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(_))
-            | IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(_)) => {
-                IngestAcknowledgement::Unacknowledged
-            }
-        };
-        Some(acknowledgement)
-    }
-
     /// Whether this ingestor keeps the offsets it resumes from as domain state, which its
     /// placement then replicates.
     pub(crate) fn keeps_domain_offsets(&self) -> bool {
@@ -764,20 +719,25 @@ struct DecidedInput {
 
 impl IngestorInputPlan {
     fn decide(
+        domain: &DomainName,
         ingestor: &CreateIngestor,
         source_model: &Model,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
         activation: &DomainActivationPlan,
     ) -> Result<DecidedInput, Report<EntrypointPlanError>> {
         match &ingestor.input {
             IngestorInput::Transport(transport) => {
                 let source = IngestorConnectorPlan::decide(
-                    &ingestor.name,
+                    &IngestorDelivery {
+                        domain,
+                        name: &ingestor.name,
+                    },
                     &transport.source,
                     source_model,
-                    scheduled,
+                    placement,
                     unit,
+                    activation,
                 )?;
                 let Some(codec) = activation.codecs.get(&transport.codec) else {
                     return Err(Report::new(EntrypointPlanError::MissingCodec {
@@ -881,7 +841,7 @@ impl ClientIngestorStartPlan {
 }
 
 /// The identity of a client ingestor's endpoint contract: the ingestor as producers see it, its
-/// input schema, and the branch declarations its routes construct. Flush cadence is left out, so
+/// input schema, and the parametrizations its routes construct. Flush cadence is left out, so
 /// a change that only retunes flushing keeps every producer attached. Descriptive labels on the
 /// ingestor and its schemas do not participate in the endpoint contract.
 /// Non-security BLAKE3: detects endpoint contract changes; authentication/admission are separate.
@@ -912,18 +872,18 @@ fn client_endpoint_contract(
         .change_context_lazy(unrenderable)?);
     for route in ingestor.output_routes.outputs() {
         add(route.relay.as_str());
-        let branching = activation
+        let parametrization = activation
             .relays
             .get(&route.relay)
-            .map(|relay| &relay.branching);
-        match branching {
+            .map(|relay| &relay.parametrization);
+        match parametrization {
             Some(
-                ResolvedBranching::Branched {
+                ResolvedParametrization::Parametrized {
                     parametrizer,
                     schema,
                     ..
                 }
-                | ResolvedBranching::AwaitingTopology {
+                | ResolvedParametrization::AwaitingTopology {
                     parametrizer,
                     schema,
                 },
@@ -933,7 +893,7 @@ fn client_endpoint_contract(
                     .to_canonical_plexus()
                     .change_context_lazy(unrenderable)?);
             }
-            Some(ResolvedBranching::Unbranched) | None => add("UNBRANCHED"),
+            Some(ResolvedParametrization::Unparametrized) | None => add("UNPARAMETRIZED"),
         }
     }
     Ok(ClientEndpointContract::from_digest(
@@ -941,20 +901,94 @@ fn client_endpoint_contract(
     ))
 }
 
+impl KafkaTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &KafkaTopicIngestor,
+        client: &CreateClientKafka,
+        primary: Option<&ClusterNodeName>,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        let offsets = KafkaOffsetPlan::decide(&source.offset_mode, primary);
+        Ok(Self {
+            committed_partitions: None,
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            offsets,
+            instances,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
+impl PulsarTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &PulsarTopicIngestor,
+        client: &CreateClientPulsar,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        Ok(Self {
+            assignment: None,
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            subscription: source.subscription.clone(),
+            instances,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
+impl MqttTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &MqttTopicIngestor,
+        client: &CreateClientMqtt,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        Ok(Self {
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            instances,
+            session: source.session,
+            qos: source.qos,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
 impl NatsIngestorStartPlan {
     /// The declared NATS entity's plan, resolved through the NATS client `client`.
     fn decide(
-        name: &IngestorName,
+        delivery: &IngestorDelivery<'_>,
         source: &NatsIngestor,
         client: &CreateClientNats,
         instance_count: NonZeroU64,
     ) -> Result<Self, Report<EntrypointPlanError>> {
+        let name = delivery.name;
         match source {
             NatsIngestor::Subject(NatsSubjectIngestor {
                 client: expected,
                 subject,
                 queue_group,
-                mode,
                 ..
             }) => Ok(Self::Subject(NatsSubjectIngestorStartPlan {
                 client: IngestorClientSpec::resolved(
@@ -967,7 +1001,6 @@ impl NatsIngestorStartPlan {
                 subject: subject.clone(),
                 queue_group: queue_group.clone(),
                 instances: instance_count,
-                mode: mode.clone(),
             })),
             NatsIngestor::Stream(NatsStreamIngestor {
                 client: expected,
@@ -985,18 +1018,33 @@ impl NatsIngestorStartPlan {
                 )?,
                 stream: stream.clone(),
                 consumer: consumer.clone(),
-                mode: mode.clone(),
+                acknowledgement: delivery.confirmed(mode.acknowledgement())?,
             })),
         }
     }
 }
 
 impl WebsocketsConnectionIngestorStartPlan {
+    /// The declared connection's plan, which carries the signaling protocol its client names as the
+    /// domain's activation decided it.
     fn decide(
         name: &IngestorName,
         source: &WebsocketsConnectionIngestor,
         client: &CreateClientWebsockets,
+        activation: &DomainActivationPlan,
     ) -> Result<Self, Report<EntrypointPlanError>> {
+        let signaling_protocol = match &client.signaling_protocol {
+            None => None,
+            Some(protocol) => {
+                let Some(planned) = activation.signaling_protocols.get(protocol) else {
+                    return Err(Report::new(EntrypointPlanError::MissingSignalingProtocol {
+                        ingestor: name.clone(),
+                        protocol: protocol.clone(),
+                    }));
+                };
+                Some(planned.clone())
+            }
+        };
         Ok(Self {
             headers: nervix_models::WebsocketsUpgradeHeaders::parse(&source.headers)
                 .change_context(EntrypointPlanError::InvalidWebsocketsUpgradeHeaders {
@@ -1009,21 +1057,22 @@ impl WebsocketsConnectionIngestorStartPlan {
                 client.mount.as_ref(),
                 &client.config,
             )?,
-            mode: source.mode.clone(),
-            signaling_protocol: client.signaling_protocol.clone(),
+            signaling_protocol,
         })
     }
 }
 
 impl IngestorConnectorPlan {
     fn decide(
-        name: &IngestorName,
+        delivery: &IngestorDelivery<'_>,
         source: &IngestorEntity,
         source_model: &Model,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
+        activation: &DomainActivationPlan,
     ) -> Result<Self, Report<EntrypointPlanError>> {
-        let instance_count = NonZeroU64::new(scheduled.units.len().arch_into())
+        let name = delivery.name;
+        let instance_count = NonZeroU64::new(placement.units.len().arch_into())
             .assured("a scheduled ingestor has at least one unit");
         match (source, source_model) {
             (
@@ -1052,93 +1101,32 @@ impl IngestorConnectorPlan {
                     every: *every,
                 },
             ))),
-            (
-                IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
-                    client: expected,
-                    topic,
-                    offset_mode,
-                    mode,
-                    ..
-                })),
-                Model::ClientKafka(resolved),
-            ) => {
-                let offsets = KafkaOffsetPlan::decide(
-                    offset_mode,
-                    scheduled
-                        .unit(unit)
-                        .and_then(|unit| unit.primary_node.as_ref()),
-                );
-                Ok(Self::Kafka(KafkaIngestorStartPlan::Topic(
-                    KafkaTopicIngestorStartPlan {
-                        committed_partitions: None,
-                        client: IngestorClientSpec::resolved(
-                            name,
-                            expected,
-                            &resolved.name,
-                            resolved.mount.as_ref(),
-                            &resolved.config,
-                        )?,
-                        topic: topic.clone(),
-                        offsets,
-                        instances: instance_count,
-                        mode: mode.clone(),
-                    },
-                )))
+            (IngestorEntity::Kafka(KafkaIngestor::Topic(source)), Model::ClientKafka(resolved)) => {
+                let primary = placement
+                    .unit(unit)
+                    .and_then(|placed| placed.primary_node.as_ref());
+                KafkaTopicIngestorStartPlan::decide(
+                    delivery,
+                    source,
+                    resolved,
+                    primary,
+                    instance_count,
+                )
+                .map(|plan| Self::Kafka(KafkaIngestorStartPlan::Topic(plan)))
             }
             (
-                IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
-                    client: expected,
-                    topic,
-                    subscription,
-                    mode,
-                    ..
-                })),
+                IngestorEntity::Pulsar(PulsarIngestor::Topic(source)),
                 Model::ClientPulsar(resolved),
-            ) => Ok(Self::Pulsar(PulsarIngestorStartPlan::Topic(
-                PulsarTopicIngestorStartPlan {
-                    assignment: None,
-                    client: IngestorClientSpec::resolved(
-                        name,
-                        expected,
-                        &resolved.name,
-                        resolved.mount.as_ref(),
-                        &resolved.config,
-                    )?,
-                    topic: topic.clone(),
-                    subscription: subscription.clone(),
-                    instances: instance_count,
-                    mode: mode.clone(),
-                },
-            ))),
-            (
-                IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
-                    client: expected,
-                    topic,
-                    session,
-                    qos,
-                    mode,
-                    ..
-                })),
-                Model::ClientMqtt(resolved),
-            ) => Ok(Self::Mqtt(MqttIngestorStartPlan::Topic(
-                MqttTopicIngestorStartPlan {
-                    client: IngestorClientSpec::resolved(
-                        name,
-                        expected,
-                        &resolved.name,
-                        resolved.mount.as_ref(),
-                        &resolved.config,
-                    )?,
-                    topic: topic.clone(),
-                    instances: instance_count,
-                    session: *session,
-                    qos: *qos,
-                    mode: mode.clone(),
-                },
-            ))),
-            (IngestorEntity::Nats(source), Model::ClientNats(resolved)) => Ok(Self::Nats(
-                NatsIngestorStartPlan::decide(name, source, resolved, instance_count)?,
-            )),
+            ) => PulsarTopicIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                .map(|plan| Self::Pulsar(PulsarIngestorStartPlan::Topic(plan))),
+            (IngestorEntity::Mqtt(MqttIngestor::Topic(source)), Model::ClientMqtt(resolved)) => {
+                MqttTopicIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                    .map(|plan| Self::Mqtt(MqttIngestorStartPlan::Topic(plan)))
+            }
+            (IngestorEntity::Nats(source), Model::ClientNats(resolved)) => {
+                NatsIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                    .map(Self::Nats)
+            }
             (
                 IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(RabbitMqQueueIngestor {
                     client: expected,
@@ -1158,14 +1146,13 @@ impl IngestorConnectorPlan {
                     )?,
                     queue: queue.clone(),
                     instances: instance_count,
-                    mode: mode.clone(),
+                    acknowledgement: delivery.broker(mode.acknowledgement())?,
                 },
             ))),
             (
                 IngestorEntity::Redis(RedisIngestor::PubSub(RedisPubSubIngestor {
                     client: expected,
                     subscription,
-                    mode,
                     ..
                 })),
                 Model::ClientRedis(resolved),
@@ -1179,7 +1166,6 @@ impl IngestorConnectorPlan {
                         &resolved.config,
                     )?,
                     subscription: subscription.clone(),
-                    mode: mode.clone(),
                 },
             ))),
             (
@@ -1202,7 +1188,6 @@ impl IngestorConnectorPlan {
             (
                 IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(ZeroMqPullIngestor {
                     client: expected,
-                    mode,
                     ..
                 })),
                 Model::ClientZeroMq(resolved),
@@ -1215,7 +1200,6 @@ impl IngestorConnectorPlan {
                         resolved.mount.as_ref(),
                         &resolved.config,
                     )?,
-                    mode: mode.clone(),
                 },
             ))),
             (
@@ -1237,7 +1221,7 @@ impl IngestorConnectorPlan {
                     )?,
                     queue: queue.clone(),
                     instances: instance_count,
-                    mode: mode.clone(),
+                    acknowledgement: delivery.confirmed(mode.acknowledgement())?,
                 },
             ))),
             (
@@ -1276,7 +1260,7 @@ impl IngestorConnectorPlan {
                 IngestorEntity::Websockets(WebsocketsIngestor::Connection(source)),
                 Model::ClientWebsockets(resolved),
             ) => Ok(Self::Websockets(WebsocketsIngestorStartPlan::Connection(
-                WebsocketsConnectionIngestorStartPlan::decide(name, source, resolved)?,
+                WebsocketsConnectionIngestorStartPlan::decide(name, source, resolved, activation)?,
             ))),
             (
                 IngestorEntity::Syslog(SyslogIngestor::Listener(SyslogListenerIngestor {
@@ -1305,13 +1289,15 @@ impl IngestorConnectorPlan {
 
 #[cfg(test)]
 mod tests {
+    use nervix_connector::ParsedRetryPolicy;
     use nervix_models::{
         ClientPoolBounds, CreateClientHttp, CreateClientKafka, CreateClientMqtt, CreateClientNats,
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
-        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, MqttQos, MqttSession,
-        NodeRef, OutputBranch, ProcessorOutputs, PrometheusQueryIngestor,
-        PulsarSubscriptionOwnership,
+        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, KafkaIngestMode, ModelKind,
+        MqttIngestMode, MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs,
+        PrometheusQueryIngestor, PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode,
+        RouteParametrization, ScheduledDomain, SqsIngestMode,
     };
     use nonzero_ext::nonzero;
     use rstest::rstest;
@@ -1319,9 +1305,10 @@ mod tests {
     use super::*;
     use crate::registry::{
         EntrypointPlans,
+        error::{ConnectorDeclarationIssue, ConnectorDurationSetting, RegistryError},
         test_fixtures::{
-            codec, named, planned_entrypoints, relay, schema, unlowerable_predicate,
-            unplaced_schedule, vhost, wire_schema, with_inherit_all,
+            codec, named, planned_entrypoints, relay, schema, signaling_protocol,
+            unlowerable_predicate, unplaced_schedule, vhost, wire_schema, with_inherit_all,
         },
     };
 
@@ -1337,7 +1324,7 @@ mod tests {
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source,
                 codec: named("json"),
@@ -1392,6 +1379,13 @@ mod tests {
         }
     }
 
+    fn planned_retry_policy() -> ParsedRetryPolicy {
+        ParsedRetryPolicy {
+            backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(1),
+        }
+    }
+
     /// The client every client-backed fixture resolves to.
     fn client() -> IngestorClientSpec {
         IngestorClientSpec {
@@ -1433,6 +1427,7 @@ mod tests {
             })),
             source_model: Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: named("upstream"),
                 mount: None,
                 config: Vec::new(),
@@ -1480,7 +1475,7 @@ mod tests {
                         start_at: nervix_models::IngestStartPosition::Earliest,
                     },
                     instances: nonzero!(1u64),
-                    mode: KafkaIngestMode::NoAck,
+                    acknowledgement: None,
                 },
             )),
             reads_headers: true,
@@ -1511,7 +1506,7 @@ mod tests {
                     subscription: pulsar_subscription(),
                     assignment: None,
                     instances: nonzero!(1u64),
-                    mode: PulsarIngestMode::NoAck,
+                    acknowledgement: None,
                 },
             )),
             reads_headers: true,
@@ -1545,7 +1540,7 @@ mod tests {
                     instances: nonzero!(1u64),
                     session: MqttSession::Clean,
                     qos: MqttQos::Qos0,
-                    mode: MqttIngestMode::NoAck,
+                    acknowledgement: None,
                 },
             )),
             reads_headers: true,
@@ -1574,7 +1569,6 @@ mod tests {
                     subject: named("events"),
                     queue_group: named("nervix"),
                     instances: nonzero!(1u64),
-                    mode: nervix_models::NatsIngestMode::NoAck,
                 },
             )),
             reads_headers: true,
@@ -1609,7 +1603,10 @@ mod tests {
                     client: client(),
                     queue: named("events"),
                     instances: nonzero!(1u64),
-                    mode: rabbitmq_mode(),
+                    acknowledgement: Some(BrokerAcknowledgement::Sequential {
+                        timeout: Duration::from_secs(5),
+                        retry: planned_retry_policy(),
+                    }),
                 },
             )),
             reads_headers: true,
@@ -1635,7 +1632,6 @@ mod tests {
                 RedisPubSubIngestorStartPlan {
                     client: client(),
                     subscription: nervix_models::RedisSubscriptionTarget::Channel(named("events")),
-                    mode: nervix_models::RedisPubSubIngestMode::NoAck,
                 },
             )),
             reads_headers: false,
@@ -1687,10 +1683,7 @@ mod tests {
                 config: Vec::new(),
             }),
             plan: IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(
-                ZeroMqPullIngestorStartPlan {
-                    client: client(),
-                    mode: nervix_models::ZeroMqIngestMode::NoAck,
-                },
+                ZeroMqPullIngestorStartPlan { client: client() },
             )),
             reads_headers: false,
         }
@@ -1724,7 +1717,10 @@ mod tests {
                     client: client(),
                     queue: named("events"),
                     instances: nonzero!(1u64),
-                    mode: sqs_mode(),
+                    acknowledgement: BrokerAcknowledgement::Sequential {
+                        timeout: Duration::from_secs(5),
+                        retry: planned_retry_policy(),
+                    },
                 },
             )),
             reads_headers: true,
@@ -1779,7 +1775,6 @@ mod tests {
                 WebsocketsConnectionIngestorStartPlan {
                     headers: nervix_models::WebsocketsUpgradeHeaders::default(),
                     client: client(),
-                    mode: nervix_models::WebsocketsIngestMode::NoAck,
                     signaling_protocol: None,
                 },
             )),
@@ -1847,6 +1842,56 @@ mod tests {
             declared.quiesce()
         );
         assert!(!plan.keeps_domain_offsets());
+    }
+
+    /// A WebSockets connection whose client names the signaling protocol `handshake`.
+    fn signaled_connection_models() -> Vec<Model> {
+        let case = websockets_case();
+        let client = Model::ClientWebsockets(CreateClientWebsockets {
+            labels: Default::default(),
+            name: named("upstream"),
+            mount: None,
+            signaling_protocol: Some(named("handshake")),
+            config: Vec::new(),
+        });
+        domain_models(case.source, client)
+    }
+
+    #[test]
+    fn a_websockets_connection_plans_the_handshake_its_client_names() {
+        let declared = signaling_protocol(
+            nervix_models::SignalingWireFormat::Json,
+            &["{op: \"subscribe\"}"],
+            &[".ready"],
+            &[".error"],
+        );
+        let mut models = signaled_connection_models();
+        models.push(Model::SignalingProtocol(declared.clone()));
+
+        let plans = planned_entrypoints(models).assured("the client names a declared protocol");
+
+        let IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) =
+            &transport_plan(start_plan(&plans)).source
+        else {
+            panic!("a WebSockets connection plans its own entity");
+        };
+        let planned = PlannedSignalingProtocol::decide(&declared)
+            .assured("the declared handshake is a decision");
+        assert_eq!(plan.signaling_protocol, Some(Arc::new(planned)));
+    }
+
+    #[test]
+    fn a_websockets_connection_is_not_planned_without_the_protocol_its_client_names() {
+        let error = planned_entrypoints(signaled_connection_models())
+            .expect_err("the client's signaling protocol must be part of the domain");
+
+        assert_eq!(
+            error.current_context(),
+            &EntrypointPlanError::MissingSignalingProtocol {
+                ingestor: named("source"),
+                protocol: named("handshake"),
+            }
+        );
     }
 
     #[test]
@@ -1951,16 +1996,20 @@ mod tests {
     #[test]
     fn inherited_intake_suspension_belongs_to_its_decided_revision() {
         let case = kafka_case();
-        let nodes = unplaced_schedule(domain_models(case.source, case.source_model));
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(domain_models(case.source, case.source_model));
         let domain = named::<DomainName>("sales");
         let activation =
-            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
                 .assured("the fixture surfaces resolve");
         let mut topology = nervix_models::PartitionTopology::default();
         topology.suspended.insert(named("source"));
         let waiting = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &topology,
             &std::collections::BTreeMap::new(),
@@ -1969,7 +2018,8 @@ mod tests {
         topology.suspended.clear();
         let ready = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &topology,
             &std::collections::BTreeMap::new(),
@@ -1993,23 +2043,25 @@ mod tests {
             quiesce: IngestQuiesceMode::Suspend,
         }));
         let domain = named::<DomainName>("sales");
-        let mut nodes = unplaced_schedule(domain_models(source, kafka_case().source_model));
-        nodes
-            .get_mut(&NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                named::<ModelName>("source"),
-            ))
-            .assured("the fixture schedules the ingestor")
-            .units
-            .get_mut(&Unit::FIRST_INSTANCE)
+        let ScheduledDomain {
+            schedule,
+            mut placement,
+        } = unplaced_schedule(domain_models(source, kafka_case().source_model));
+        let ingestor = NodeRef::new(
+            nervix_models::ModelKind::Ingestor,
+            named::<ModelName>("source"),
+        );
+        placement
+            .unit_mut(&NodeUnitRef::new(ingestor, Unit::FIRST_INSTANCE))
             .assured("the first declared instance exists")
             .primary_node = Some(named("node-a"));
         let activation =
-            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
                 .assured("the fixture surfaces resolve");
         let plans = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &std::collections::BTreeMap::new(),
@@ -2141,6 +2193,7 @@ mod tests {
     #[case::client(
         http_case(),
         Model::ClientHttp(CreateClientHttp { labels: Default::default(),
+            max_requests: None,
             name: named("different"),
             mount: None,
             config: Vec::new(),
@@ -2160,14 +2213,19 @@ mod tests {
         #[case] different: Model,
     ) {
         let error = IngestorConnectorPlan::decide(
-            &named("source"),
+            &IngestorDelivery {
+                domain: &named("validation"),
+                name: &named("source"),
+            },
             &case.source,
             &different,
-            &nervix_models::ScheduledNode::new(
+            &nervix_models::NodeSchedule::new(
                 ingestor_model(case.source.clone()),
                 nervix_models::SchemaFingerprint::from_digest([1; 32]),
-            ),
+            )
+            .placement,
             Unit::SINGLE,
+            &DomainActivationPlan::default(),
         )
         .expect_err("a differently named source must not be planned");
 
@@ -2189,7 +2247,7 @@ mod tests {
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Client(nervix_models::ClientProducerIngestor {
                 schema: named("payload"),
                 mode: nervix_models::ClientIngestMode {
@@ -2320,6 +2378,50 @@ mod tests {
                 value: value.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn rejects_an_invalid_mqtt_ack_timeout_while_planning() {
+        let IngestorCase {
+            mut source,
+            source_model,
+            ..
+        } = mqtt_case();
+        let IngestorEntity::Mqtt(MqttIngestor::Topic(topic)) = &mut source else {
+            unreachable!("the fixture declares an MQTT topic");
+        };
+        topic.session = MqttSession::Persistent;
+        topic.qos = MqttQos::Qos1;
+        topic.mode = MqttIngestMode::AckSequential {
+            timeout: "oops".to_string(),
+            retry_policy: nervix_models::RetryPolicy {
+                backoff: "100ms".to_string(),
+                max_backoff: "200ms".to_string(),
+            },
+        };
+
+        let error = planned_entrypoints(domain_models(source, source_model))
+            .expect_err("an unreadable acknowledgement timeout cannot become an execution plan");
+        let ingestor = named::<IngestorName>("source");
+        assert_eq!(
+            error.current_context(),
+            &EntrypointPlanError::InvalidTransportDelivery {
+                ingestor: ingestor.clone(),
+            }
+        );
+        assert!(matches!(
+            error.downcast_ref::<RegistryError>(),
+            Some(RegistryError::InvalidConnectorDeclaration {
+                node,
+                issue: ConnectorDeclarationIssue::InvalidDuration {
+                    setting: ConnectorDurationSetting::AckTimeout,
+                    value,
+                },
+                ..
+            }) if node == &NodeRef::new(ModelKind::Ingestor, ModelName::from(&ingestor))
+                && value == "oops"
+        ));
+        assert!(error.contains::<nervix_models::DurationTextError>());
     }
 
     #[test]

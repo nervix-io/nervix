@@ -1,12 +1,12 @@
 Feature: State snapshots written while a node stops
-  A window or deduplicator branch writes what it published last as its task stops, and goes on
-  writing it after that task was ended at its stop grace. A node keeps its databases until every such
-  write has finished, so a restart finds both the databases released and the state written.
+  A window or deduplicator branch writes what it published last as its task stops, and its task
+  waits for that write however long it takes. A node keeps its databases until every such write has
+  finished, so a restart finds both the databases released and the state written.
 
-  The window is unbranched, so its one branch task is the task the stop reaches: it publishes its
+  The window is unparametrized, so its one branch task is the task the stop reaches: it publishes its
   rows as it stops, and only the write of that publication is left waiting.
 
-  Scenario Outline: A window snapshot that outlasts its processor's stop grace is written before a node of a <cluster_size> node cluster releases its database
+  Scenario Outline: A slow window snapshot is written before a node of a <cluster_size> node cluster releases its database
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -20,19 +20,18 @@ Feature: State snapshots written while a node stops
       CREATE SCHEMA reading_summary ( samples I64, total I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_summaries SCHEMA reading_summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_summaries SCHEMA reading_summary UNPARAMETRIZED;
       CREATE VHOST edge stop-snapshot-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
-        WIDTH 2 MESSAGES STEP 1 MESSAGES UNBRANCHED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       """

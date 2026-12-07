@@ -103,7 +103,7 @@ Feature: Plexus file formatting
       use    demo;
 
       CREATE RELAY orders // keep me
-        SCHEMA order UNBRANCHED CAPACITY 1;
+        SCHEMA order UNPARAMETRIZED CAPACITY 1;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -112,7 +112,7 @@ Feature: Plexus file formatting
       USE demo;
 
       CREATE RELAY orders // keep me
-        SCHEMA order UNBRANCHED CAPACITY 1;
+        SCHEMA order UNPARAMETRIZED CAPACITY 1;
       """
 
   Scenario: A pooled client is rewritten with its pool clause between the type and the mount
@@ -140,13 +140,13 @@ Feature: Plexus file formatting
         path input.request_path mode ack retry policy backoff 250ms max 30s
         encode using event_body_codec inherit event_id, payload
         invoke write_header('Content-Type', 'application/json'), write_header('X-Tenant', input.tenant)
-        flush each 100ms max batch size 1MiB on message error log on general error log;
+        flush each 100ms max batch size 1MiB on general error log;
       create HTTP REQUEST EMITTER delete_event from outgoing where input.request_method = 'DELETE'
         DETACHED
         to api method 'DELETE' path concat('/v1/events/', input.event_id)
         mode ack retry policy backoff 250ms max 30s without body
         invoke write_header('Idempotency-Key', input.event_id)
-        flush immediate on message error log on general error log;
+        flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "http_emitters.plexus"
     Then the formatter exits with code 0
@@ -161,7 +161,6 @@ Feature: Plexus file formatting
         INHERIT event_id, payload
         INVOKE write_header('Content-Type', 'application/json'), write_header('X-Tenant', input.tenant)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
@@ -171,7 +170,6 @@ Feature: Plexus file formatting
           WITHOUT BODY
         INVOKE write_header('Idempotency-Key', input.event_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When nervix-plexus-format checks the Plexus file "http_emitters.plexus"
@@ -323,7 +321,7 @@ Feature: Plexus file formatting
       create mqtt topic ingestor sensor_readings
         from mqtt_main topic 'Sensors' session clean qos 0 mode no ack on quiesce drop
         decode using reading_codec
-        to readings unbranched flush immediate on message error log
+        to readings unparametrized flush immediate
         on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
@@ -402,7 +400,7 @@ Feature: Plexus file formatting
   Scenario: SQS queue names retain their case and quoting
     Given a Plexus file "pipeline.plexus" containing
       """
-      create SQS QUEUE EMITTER order_events from orders to sqs_main queue 'Orders.fifo' FIFO GROUP 'orders' send single mode ack retry policy backoff 1s max 5s encode using order_codec flush immediate on message error log on general error log;
+      create SQS QUEUE EMITTER order_events from orders to sqs_main queue 'Orders.fifo' FIFO GROUP 'orders' send single mode ack retry policy backoff 1s max 5s encode using order_codec flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -417,7 +415,7 @@ Feature: Plexus file formatting
       create CLICKHOUSE TABLE EMITTER to_ch from notifications
         to clickhouse_client table 'my_table'
         mode ack retry policy backoff 250ms max 30s values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
-        flush immediate on message error log on general error log;
+        flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -454,15 +452,15 @@ Feature: Plexus file formatting
     Given a Plexus file "pipeline.plexus" containing
       """
       create junction peaks from sensors where (max(input.readings) > 10) filter where (output.total > 0)
-        unbranched to alerts inherit all flush immediate on message error log;
+        unparametrized to alerts inherit all flush immediate;
       create deduplicator distinct_peaks from sensors deduplicate on max(input.readings), input.id
-        max time 10m unbranched to distinct_readings inherit all flush immediate on message error log;
-      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unbranched
-        to ordered_readings inherit all flush immediate on message error log;
+        max time 10m unparametrized to distinct_readings inherit all flush immediate;
+      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
+        to ordered_readings inherit all flush immediate;
       create correlator suffix_matches left from sensors where right(left.name, 2) = right.suffix
         right from labels where output.id > 0 correlate where left.id = right.id match earliest
-        max time 5s on correlation timeout drop, drop unbranched to matched set id = left.id
-        flush immediate on message error log;
+        max time 5s on correlation timeout drop, drop unparametrized to matched set id = left.id
+        flush immediate;
       alter junction peaks set filter where concat(input.name, replace(input.name, 'a', 'b')) != '',
         set detached;
       """
@@ -474,31 +472,28 @@ Feature: Plexus file formatting
         FROM sensors WHERE max(input.readings) > 10
         ATTACHED
         FILTER WHERE output.total > 0
-        UNBRANCHED
+        UNPARAMETRIZED
         TO alerts
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         ATTACHED
         DEDUPLICATE ON max(input.readings), input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_readings
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE REORDERER peaks_in_order
         FROM sensors
         ATTACHED
         BY max(input.readings)
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_readings
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE right(left.name, 2) = right.suffix
         RIGHT FROM labels WHERE output.id > 0
@@ -507,11 +502,10 @@ Feature: Plexus file formatting
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET id = left.id
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) != '', SET DETACHED;
       """
     When nervix-plexus-format checks the Plexus file "pipeline.plexus"
@@ -521,23 +515,23 @@ Feature: Plexus file formatting
     Given a Plexus file "trips.plexus" containing
       """
       create junction route_trips from trips where input.to > 0 and on > by
-        filter where output.to != max unbranched
+        filter where output.to != max unparametrized
         to routed set to = input.to, on = to + 1, by = input.by where on > 0
-        flush immediate on message error log;
+        flush immediate;
       create deduplicator distinct_trips from trips deduplicate on input.to, by max time 10m
-        unbranched to distinct_trips_out inherit to, on flush immediate on message error log;
-      create reorderer ordered_trips from trips by input.by, max max time 10s unbranched
-        to ordered_trips_out inherit all except on flush immediate on message error log;
+        unparametrized to distinct_trips_out inherit to, on flush immediate;
+      create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
+        to ordered_trips_out inherit all except on flush immediate;
       create correlator matched_trips left from trips where left.to > 0 right from stops
         correlate where left.to = right.match match earliest max time 5s
-        on correlation timeout drop, drop unbranched to matched set to = left.to
-        flush immediate on message error log;
+        on correlation timeout drop, drop unparametrized to matched set to = left.to
+        flush immediate;
       create HTTP REQUEST EMITTER trip_requests from routed ATTACHED to api method mode path path
         mode ack retry policy backoff 250ms max 30s without body
         invoke write_header('X-Trip-Mode', mode)
-        flush immediate on message error log on general error log;
+        flush immediate on general error log;
       alter junction route_trips set filter where input.to > on,
-        add route to archive set to = input.to flush immediate on message error log,
+        add route to archive set to = input.to flush immediate,
         set detached;
       """
     When nervix-plexus-format formats the Plexus file "trips.plexus"
@@ -548,34 +542,31 @@ Feature: Plexus file formatting
         FROM trips WHERE input.to > 0 AND on > by
         ATTACHED
         FILTER WHERE output.to != max
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed
           SET to = input.to,
               on = to + 1,
               by = input.by
           WHERE on > 0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_trips
         FROM trips
         ATTACHED
         DEDUPLICATE ON input.to, by
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_trips_out
           INHERIT to, on
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE REORDERER ordered_trips
         FROM trips
         ATTACHED
         BY input.by, max
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_trips_out
           INHERIT ALL EXCEPT on
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CORRELATOR matched_trips
         LEFT FROM trips WHERE left.to > 0
         RIGHT FROM stops
@@ -584,11 +575,10 @@ Feature: Plexus file formatting
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET to = left.to
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER trip_requests
         FROM routed
         ATTACHED
@@ -597,9 +587,8 @@ Feature: Plexus file formatting
           WITHOUT BODY
         INVOKE write_header('X-Trip-Mode', mode)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      ALTER JUNCTION route_trips SET FILTER WHERE input.to > on, ADD ROUTE TO archive SET to = input.to FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET DETACHED;
+      ALTER JUNCTION route_trips SET FILTER WHERE input.to > on, ADD ROUTE TO archive SET to = input.to FLUSH IMMEDIATE, SET DETACHED;
       """
     When nervix-plexus-format checks the Plexus file "trips.plexus"
     Then the formatter exits with code 0
@@ -608,9 +597,9 @@ Feature: Plexus file formatting
     Given a Plexus file "spans.plexus" containing
       """
       create junction closed_spans from spans where input.end > input.from and `end` > 0
-        unbranched using materialized state limits default { `end` = 1 }
+        unparametrized using materialized state limits default { `end` = 1 }
         to closed set `end` = input.end, `from` = input.from, `status` = udf::case(input.in)
-        where `in` > 0 flush immediate on message error log;
+        where `in` > 0 flush immediate;
       create subscription watch to closed where `end` > 0 and input.from = 1;
       """
     When nervix-plexus-format formats the Plexus file "spans.plexus"
@@ -620,15 +609,14 @@ Feature: Plexus file formatting
       CREATE JUNCTION closed_spans
         FROM spans WHERE input.end > input.from AND `end` > 0
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE limits DEFAULT { `end` = 1 }
         TO closed
           SET `end` = input.end,
               `from` = input.from,
               status = udf::case(input.in)
           WHERE `in` > 0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION watch TO closed WHERE `end` > 0 AND input.from = 1;
       """
     When nervix-plexus-format checks the Plexus file "spans.plexus"

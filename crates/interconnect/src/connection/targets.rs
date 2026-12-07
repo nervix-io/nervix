@@ -1,8 +1,9 @@
 //! Outbound peer target registration and exact retirement.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint selection, the target of every peer the transport dials, and retirement of
-//!   target-owned pool slots.
+//! - **Owns.** Endpoint selection, the target of every peer the transport dials, the nodes whose
+//!   target is kept although membership does not hold them live, and retirement of target-owned pool
+//!   slots.
 //! - **Depends on.** The transport owner, vocabulary identities and primitive publications.
 //! - **Must not know.** Runtime graphs, scheduling or connector behavior.
 
@@ -76,13 +77,17 @@ impl TransportState {
     ) {
         // Retire in node order, not map order, so the cancellations a replacement causes happen in
         // the same sequence in every process.
-        let removed = self
-            .targets
-            .load()
-            .iter()
-            .filter(|entry| endpoints.get(entry.0) != Some(&entry.1.endpoint))
-            .map(|entry| entry.0.clone())
-            .collect::<BTreeSet<_>>();
+        let kept = self.kept_targets.load();
+        let mut removed = BTreeSet::new();
+        for (node, target) in self.targets.load().iter() {
+            let stays = match endpoints.get(node) {
+                Some(endpoint) => *endpoint == target.endpoint,
+                None => kept.contains(node),
+            };
+            if !stays {
+                removed.insert(node.clone());
+            }
+        }
         for node in removed {
             self.remove_target(&node);
         }
@@ -97,13 +102,84 @@ impl TransportState {
         }
     }
 
+    /// Makes `kept` the nodes whose target stays although membership does not hold them live. Each
+    /// keeps the target it has, with its connections, and gets one at its endpoint only when it has
+    /// none. A node that is kept no longer is dialled at once where it is not connected: something
+    /// found it, or it is about to be retired.
+    pub(crate) fn keep_outbound_targets(&self, kept: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
+        let preceding = self.kept_targets.load_full();
+        self.kept_targets
+            .store(StdArc::new(kept.keys().cloned().collect()));
+        for (node, endpoint) in kept {
+            self.restore_outbound_target(node.clone(), endpoint.clone());
+        }
+        let targets = self.targets.load();
+        for node in preceding.iter() {
+            if !kept.contains_key(node)
+                && let Some(target) = targets.get(node)
+            {
+                target.redial();
+            }
+        }
+    }
+
+    /// Retires the target of every node `live_nodes` does not hold, unless it is kept.
+    pub(crate) fn retire_departed_connections(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
+        self.retire_departed_relay_owners(live_nodes);
+        let kept = self.kept_targets.load();
+        let mut departed = BTreeSet::new();
+        for (node, _) in self.targets.load().iter() {
+            if !live_nodes.contains(node) && !kept.contains(node) {
+                departed.insert(node.clone());
+            }
+        }
+        for node in departed {
+            self.remove_target(&node);
+        }
+    }
+
     pub(crate) fn register_outbound_target(
         &self,
         node_id: ClusterNodeName,
         endpoint: NodeEndpoint,
     ) {
+        let kept = self.kept_targets.load().contains(&node_id);
         let outbound = self.install_outbound_target(node_id, endpoint, OutboundDial::Advertised);
         self.ensure_preconnected_slots(&outbound);
+        if kept {
+            // The node is heard from again, so a delay its silence stretched is not waited out.
+            outbound.redial();
+        }
+    }
+
+    /// Make `endpoint` the endpoint `node_id` is reached at only when the node has none, and
+    /// return the endpoint it is reached at afterwards. A registered endpoint, whichever it is,
+    /// keeps its slots and connections, so a probe of an address one of the node's earlier runs
+    /// advertised never moves the node away from where it runs now.
+    pub(crate) fn restore_outbound_target(
+        &self,
+        node_id: ClusterNodeName,
+        endpoint: NodeEndpoint,
+    ) -> NodeEndpoint {
+        loop {
+            let current = self.targets.load_full();
+            if let Some(registered) = current.get(&node_id) {
+                return registered.endpoint.clone();
+            }
+            let outbound = Arc::new(OutboundTarget::new(
+                &node_id,
+                endpoint.clone(),
+                OutboundDial::Advertised,
+            ));
+            let mut next = (*current).clone();
+            next.insert(node_id.clone(), outbound.clone());
+            let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
+            if StdArc::ptr_eq(&current, &observed) {
+                self.connection_changed.notify_waiters();
+                self.ensure_preconnected_slots(&outbound);
+                return endpoint;
+            }
+        }
     }
 
     /// Install the address a bootstrap exchange authenticated as `node_id`. An endpoint the node

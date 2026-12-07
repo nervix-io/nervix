@@ -1,9 +1,21 @@
 //! OpenTelemetry LOGS, TRACES and METRICS emitter entities.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** One typed emitter and configuration per OTLP entity, over a private encoder.
-//! - **Depends on.** The connector contract, vocabulary values and the private OTLP engine.
-//! - **Must not know.** Models, graphs, branches, schedules or host retry cadence.
+//! - **Owns.** One typed plan and emitter per signal. A private engine shared by the three
+//!   emitters encodes OpenTelemetry Protocol (OTLP) requests, manages the HTTP and gRPC clients,
+//!   and interprets collector responses.
+//! - **Depends on.** The connector contract (`nervix-connector`), vocabulary values
+//!   (`nervix-models`), the node resolver (`nervix-dns`) and `nervix-primitives`. It uses
+//!   `ahash`, `arrow-array`, `arrow-schema`, `async-trait`, `error-stack`, `faster-hex`,
+//!   `flate2`, `meticulous`, `nervix-approx-into`, `thiserror`, `tokio` and `tracing`.
+//!   The protocol and transport stack is `opentelemetry-proto`, `otel-prost`, `otel-tonic`,
+//!   `otel-tonic-types`, `hyper-util`, `reqwest` and `url`.
+//! - **Must not know.** Models or Plexus, graph routing, registry state, placement, host buffering,
+//!   flush or retry cadence, or another connector implementation.
+//!
+//! Current boundary violation: opening either transport can read configured TLS files on the
+//! host's asynchronous task. HTTP setup also reads the host trust store there. The connector
+//! contract assigns these reads to the node's executor.
 
 #![cfg_attr(
     nervix_lint,
@@ -12,6 +24,10 @@
 #![cfg_attr(
     nervix_lint,
     nervix::input(plans, reason = "the host supplies typed entity plans")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::connector(implementation, reason = "owns a concrete connector and its driver")
 )]
 
 pub mod logs;
@@ -28,10 +44,11 @@ pub use otlp::{
 pub use traces::{OtelTracesEmitter, OtelTracesEmitterConfig};
 
 /// Parameters common to every OTLP export, without an entity selector.
+///
+/// The node resolver an export's client dials through and the outward TLS policy the handshakes
+/// of its HTTP transport take reach each emitter through its host handle.
 pub struct OtelExportConfig {
-    pub tls_policy: nervix_connector::OutwardTlsPolicy,
     pub config: Vec<nervix_models::ClientConfigEntry>,
-    pub dns: nervix_dns::DnsResolver,
     pub batch: Option<nervix_models::EmitterBatchPolicy>,
     pub values: Vec<String>,
     pub attributes: Vec<String>,
@@ -43,9 +60,7 @@ pub struct OtelExportConfig {
 impl OtelExportConfig {
     fn into_encoder(self, signal: otlp::OtlpSignal) -> otlp::OtlpEncoderConfig {
         let Self {
-            tls_policy,
             config,
-            dns,
             batch,
             values,
             attributes,
@@ -54,9 +69,7 @@ impl OtelExportConfig {
             mapped_schema,
         } = self;
         otlp::OtlpEncoderConfig {
-            tls_policy,
             config,
-            dns,
             signal,
             batch,
             values,

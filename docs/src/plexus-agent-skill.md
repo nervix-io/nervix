@@ -122,7 +122,7 @@ Give the agent as much of this deployment contract as you know:
 
 - the input system, external topic, queue, stream, table, or other entity, and a sample payload;
 - the required internal fields and exact types, when known;
-- whether records are unbranched or isolated by fields such as tenant, device, or customer;
+- whether records are unparametrized or isolated by fields such as tenant, device, or customer;
 - filtering, transformation, deduplication, windows, correlation, inference, lookup, or custom
   WASM processing;
 - operator-trusted Roto UDF requirements, including representative cases for `test` blocks;
@@ -138,7 +138,7 @@ Use the plexus skill to produce a complete Nervix configuration.
 Input system and external entity:
 Sample input payload:
 Required processing:
-Branch key, or unbranched:
+Branch key, or unparametrized:
 Output system and external entity:
 Delivery, flush, and error requirements:
 Deployment-specific values that should remain placeholders:

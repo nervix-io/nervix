@@ -162,7 +162,7 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE REINGESTOR tested FROM incoming",
-            "TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
+            "TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE REINGESTOR tested FROM incoming DETACHED ",
@@ -181,9 +181,9 @@ mod tests {
     #[test]
     fn parses_create_reingestor() {
         let tokens = to_tokens(
-            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications BRANCHED BY \
-             tenant_user SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-             MESSAGE ERROR LOG;",
+            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
+             PARAMETRIZED BY tenant_user SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.name.as_str(), "repartition");
@@ -200,9 +200,9 @@ mod tests {
         );
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(nervix_models::OutputBranch::parametrizer)
+                .and_then(nervix_models::RouteParametrization::parametrizer)
                 .map(|branch| branch.as_str()),
             Some("tenant_user")
         );
@@ -210,56 +210,56 @@ mod tests {
     }
 
     #[test]
-    fn parses_branched_by() {
+    fn parses_parametrized_by() {
         let tokens = to_tokens(
-            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications BRANCHED BY \
-             tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-             MESSAGE ERROR LOG;",
+            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
+             PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(nervix_models::OutputBranch::parametrizer)
+                .and_then(nervix_models::RouteParametrization::parametrizer)
                 .map(|branch| branch.as_str()),
             Some("tenant_branch")
         );
     }
 
     #[test]
-    fn parses_create_reingestor_unbranched() {
+    fn parses_create_reingestor_unparametrized() {
         let tokens = to_tokens(
-            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications UNBRANCHED \
-             FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
+             UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
-            parsed.output_routes.routes[0].branch,
-            Some(nervix_models::OutputBranch::Unbranched)
+            parsed.output_routes.routes[0].parametrization,
+            Some(nervix_models::RouteParametrization::Unparametrized)
         );
     }
 
     #[test]
-    fn parses_branched_by_with_set() {
+    fn parses_parametrized_by_with_set() {
         let input = "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
-                     BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX \
-                     BATCH SIZE 1MiB ON MESSAGE ERROR LOG;";
+                     PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms \
+                     MAX BATCH SIZE 1MiB;";
 
         let parsed =
             parse_create_reingestor_tokens(&to_tokens(input)).expect("parse should succeed");
 
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(nervix_models::OutputBranch::parametrizer)
+                .and_then(nervix_models::RouteParametrization::parametrizer)
                 .map(|branch| branch.as_str()),
             Some("tenant_branch")
         );
         assert_eq!(
             parsed.output_routes.routes[0]
-                .branch
+                .parametrization
                 .as_ref()
                 .expect("branch must parse")
                 .assignments()
@@ -278,20 +278,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unbranched_with_ttl() {
+    fn rejects_unparametrized_with_ttl() {
         let input = "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
-                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG UNBRANCHED TTL 5m;";
+                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB UNPARAMETRIZED TTL 5m;";
 
         parse_create_reingestor_tokens(&to_tokens(input))
-            .expect_err("TTL must not follow ON MESSAGE ERROR LOG UNBRANCHED");
+            .expect_err("TTL must not follow UNPARAMETRIZED");
     }
 
     #[test]
     fn parses_create_reingestor_detached() {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications DETACHED TO tenant_notifications \
-             BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -300,9 +300,9 @@ mod tests {
     #[test]
     fn parses_reingestor_flush_each() {
         let tokens = to_tokens(
-            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications BRANCHED BY \
-             tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-             MESSAGE ERROR LOG;",
+            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
+             PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -318,25 +318,25 @@ mod tests {
     }
 
     #[test]
-    fn suggests_branched_by_as_compound_keyword() {
-        let input = "CREATE REINGESTOR r FROM a TO b BR";
+    fn suggests_parametrized_by_as_compound_keyword() {
+        let input = "CREATE REINGESTOR r FROM a TO b PaR";
         let suggestions = suggest_create_reingestor(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
     }
 
     #[test]
-    fn suggests_unbranched_as_branch_selection_choice() {
+    fn suggests_unparametrized_as_branch_selection_choice() {
         let input = "CREATE REINGESTOR r FROM a TO b ";
         let suggestions = suggest_create_reingestor(input, input.len());
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
     }
 
     #[test]
     fn named_routes_complete_with_branch_key_assignments() {
         for command in [
-            "CREATE REINGESTOR tested FROM incoming TO outgoing BRANCHED BY by_tenant ",
-            "ALTER REINGESTOR tested ADD ROUTE TO outgoing BRANCHED BY by_tenant ",
-            "ALTER REINGESTOR tested REPLACE ROUTE TO outgoing BRANCHED BY by_tenant ",
+            "CREATE REINGESTOR tested FROM incoming TO outgoing PARAMETRIZED BY by_tenant ",
+            "ALTER REINGESTOR tested ADD ROUTE TO outgoing PARAMETRIZED BY by_tenant ",
+            "ALTER REINGESTOR tested REPLACE ROUTE TO outgoing PARAMETRIZED BY by_tenant ",
         ] {
             crate::conformance_support::assert_offers_exactly(command, &["SET"]);
         }
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn suggests_flush_on_output() {
-        let input = "CREATE REINGESTOR r FROM input TO output UNBRANCHED FL";
+        let input = "CREATE REINGESTOR r FROM input TO output UNPARAMETRIZED FL";
         let suggestions = suggest_create_reingestor(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
     }
@@ -361,7 +361,7 @@ mod tests {
         let parsed = parse_alter_reingestor_tokens(&to_tokens(
             "ALTER REINGESTOR repartition SET FILTER WHERE concat(input.tenant, input.region) = \
              'acme-us', SET DETACHED, REPLACE ROUTE TO tenant_notifications INHERIT ALL \
-             UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED FLUSH IMMEDIATE;",
         ))
         .expect("ALTER REINGESTOR should parse");
 
@@ -370,10 +370,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_node_wide_branching_on_alter_reingestor() {
-        let tokens = to_tokens("ALTER REINGESTOR repartition SET BRANCHED BY tenant;");
+    fn rejects_node_wide_parametrization_on_alter_reingestor() {
+        let tokens = to_tokens("ALTER REINGESTOR repartition SET PARAMETRIZED BY tenant;");
         let errors = parse_alter_reingestor_tokens(&tokens)
-            .expect_err("reingestor branching is configured per route");
+            .expect_err("reingestor parametrization is configured per route");
         assert!(!errors.is_empty());
     }
 

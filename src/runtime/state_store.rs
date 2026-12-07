@@ -16,7 +16,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity,
@@ -98,7 +98,7 @@ impl fmt::Display for RuntimeStatePlacement {
         let branch_scope = if self.branch_key.is_some() {
             "branch-local"
         } else {
-            "unbranched"
+            "unparametrized"
         };
         write!(
             formatter,
@@ -528,6 +528,27 @@ impl StateAssignmentAuthority {
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> StateAssignmentBinding {
+        self.rebind_publishing(roles, local_node, parallelism, |_| {})
+    }
+
+    /// Rebind, and run `publish` with the binding this issues before the barrier is released.
+    ///
+    /// An operation refused under the binding this replaces that then takes the barrier observes
+    /// what `publish` did, because the two run in one critical section. Every operation admitted
+    /// under the replaced binding has finished by the time `publish` runs, so what it did happens
+    /// before anything a holder of the new binding does. `publish` must not take the barrier.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the publication of the binding this \
+                                   rebind issues; local actions remain analyzed")
+    )]
+    pub(in crate::runtime) fn rebind_publishing(
+        &self,
+        roles: StateReplicationRoles,
+        local_node: Option<&ClusterNodeName>,
+        parallelism: usize,
+        publish: impl FnOnce(StateAssignmentBinding),
+    ) -> StateAssignmentBinding {
         let _barrier = self.barrier.lock();
         let superseded = self.current_binding();
         let binding = superseded.successor(roles.local_capability(local_node));
@@ -536,6 +557,7 @@ impl StateAssignmentAuthority {
         self.binding.store(binding.packed, Ordering::Release);
         self.admissions
             .wait_until_finished(superseded.generation(), parallelism);
+        publish(binding);
         binding
     }
 
@@ -859,8 +881,8 @@ pub(crate) enum StoredStateIssue {
     KeyUnitInvalid,
     #[error("runtime state key has no execution unit separator")]
     KeyUnitSeparator,
-    #[error("runtime state key continues after its unbranched scope")]
-    KeyAfterUnbranchedScope,
+    #[error("runtime state key continues after its unparametrized scope")]
+    KeyAfterUnparametrizedScope,
     #[error("runtime state key has an invalid branch key")]
     KeyBranchKey,
     #[error("runtime state key has an invalid branch scope")]
@@ -1037,7 +1059,7 @@ impl LatestSnapshotWriter {
             }
             let placement_key = namespace.key(placement)?;
             // A periodic encode can finish after the backup's forced publication. Preserve the
-            // greater revision even when storage workers complete in the opposite order.
+            // greater revision even when their blocking calls complete in the opposite order.
             let current = self.selected(&self.db.snapshot(), &placement_key)?;
             if current
                 .lsm
@@ -1280,9 +1302,9 @@ impl PersistedForcedRecoveryPreparation {
     }
 }
 
-/// The durable identity of one forced ownership recovery. Process incarnation and complete-schedule
-/// fingerprint fence the preparation that may be activated, but neither identifies whether this
-/// ownership transition already completed.
+/// The durable identity of one forced ownership recovery. Process incarnation and the fingerprint of
+/// the unit's target ownership fence the preparation that may be activated, but neither identifies
+/// whether this ownership transition already completed.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) struct ForcedRuntimeStateRecoveryIdentity {
     operation_id: String,
@@ -2372,8 +2394,8 @@ impl RuntimeStateStore {
     }
 
     /// Keep the caller's complete snapshot reservation until its owned payload and storage write
-    /// finish. This periodic/final work may wait for a storage worker; dropping the caller
-    /// cancels admission or the next bounded unit of an admitted job.
+    /// finish. This periodic/final work may wait for memory admission or a blocking thread;
+    /// dropping the caller cancels admission or the next bounded unit of an admitted job.
     pub(in crate::runtime) async fn persist_owned_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2383,20 +2405,16 @@ impl RuntimeStateStore {
         let writer = self.latest_snapshot_writer();
         let placement = placement.clone();
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(RuntimePersistenceError::Cancelled)?;
-                    let written = writer.write_owned_snapshot(&placement, snapshot)?;
-                    if written {
-                        writer.persist(PersistMode::Buffer)?;
-                    }
-                    Ok(written)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                let written = writer.write_owned_snapshot(&placement, snapshot)?;
+                if written {
+                    writer.persist(PersistMode::Buffer)?;
+                }
+                Ok(written)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
@@ -2404,10 +2422,10 @@ impl RuntimeStateStore {
     /// Write the guest state a WASM processor branch checkpointed under `placement`, and return
     /// once it is on stable storage.
     ///
-    /// A branch checkpoints after every guest callback, so the write runs on the storage workers
-    /// instead of the async worker driving the branch, and shares the saved buffer rather than
-    /// receiving a copy of it. Its synchronization is shared with every other durable write in
-    /// flight on this node.
+    /// A branch checkpoints after every guest callback, so the write runs as an ordinary blocking
+    /// call instead of on the async worker driving the branch, and shares the saved buffer rather
+    /// than receiving a copy of it. Its synchronization is shared with every other durable write
+    /// in flight on this node.
     pub(in crate::runtime) async fn persist_wasm_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2417,17 +2435,13 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| {
-                    writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
-                },
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         self.synchronize().await
@@ -2452,15 +2466,13 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| writer.replace_latest_snapshot(&placement, &snapshot),
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.replace_latest_snapshot(&placement, &snapshot)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         self.synchronize().await
@@ -2565,8 +2577,8 @@ impl RuntimeStateStore {
 
     /// Persist a replicated checkpoint unless the stored one is at least as new, and hand back the
     /// checkpoint when it was written, once it is on stable storage. The comparison and the write
-    /// run together on the storage workers; the synchronization is shared with every other durable
-    /// write in flight on this node.
+    /// run together in one ordinary blocking call; the synchronization is shared with every other
+    /// durable write in flight on this node.
     pub(in crate::runtime) async fn persist_replica_snapshot_if_newer(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2576,16 +2588,14 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| writer.install_replica_if_newer(&placement, snapshot),
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.install_replica_if_newer(&placement, snapshot)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         if installed.is_some() {
@@ -3038,7 +3048,7 @@ fn stored_placement(key: &[u8]) -> Result<StoredPlacement, Report<RuntimePersist
                 .checked_add(1)
                 .verified("the branch flag read above is inside this key");
             if key.len() != scope_end {
-                return Err(StoredStateIssue::KeyAfterUnbranchedScope.decode_failure());
+                return Err(StoredStateIssue::KeyAfterUnparametrizedScope.decode_failure());
             }
             None
         }

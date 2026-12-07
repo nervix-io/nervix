@@ -1,7 +1,7 @@
 //! When the writes a runtime state store applied are on stable storage.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Synchronizing the store's database on the storage workers, sharing one
+//! - **Owns.** Synchronizing the store's database in ordinary blocking calls, sharing one
 //!   synchronization among every writer waiting at the same time, and refusing every durability
 //!   promise once a synchronization failed.
 //! - **Depends on.** The store's database and executor.
@@ -18,7 +18,7 @@
 use error_stack::{Report, ResultExt as _};
 use fjall::PersistMode;
 use meticulous::OptionExt as _;
-use nervix_execution::{MemoryClass, StorageClass};
+use nervix_execution::MemoryClass;
 use nervix_primitives::sync::{
     Arc, Notify,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,7 +34,7 @@ use super::{RuntimePersistenceError, RuntimeStateStore};
 /// one synchronization runs at a time; the writers that asked meanwhile wait for it, and one of
 /// them starts the next synchronization when the finished one did not cover them. Every branch that
 /// checkpoints at the same time therefore shares a synchronization of the node's storage instead of
-/// queuing one each behind the storage workers.
+/// queuing one blocking call each.
 ///
 /// A synchronization is a [`DurabilityRound`] that the job flushing the storage owns and that
 /// records its own outcome. The writer that started it may stop waiting, but the flush runs on, so
@@ -195,8 +195,8 @@ impl DurabilityBarrier {
 impl RuntimeStateStore {
     /// Return once every write this store applied before the call is on stable storage.
     ///
-    /// Callers waiting at the same time share synchronizations, and a synchronization runs on the
-    /// storage workers, never on the async worker that awaits it.
+    /// Callers waiting at the same time share synchronizations, and a synchronization runs as an
+    /// ordinary blocking call, never on the async worker that awaits it.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -210,8 +210,8 @@ impl RuntimeStateStore {
             .await
     }
 
-    /// Synchronize the database on a storage worker as `round`, which the storage job owns and
-    /// records its outcome in, also when the caller stops waiting for it.
+    /// Synchronize the database in an ordinary blocking call as `round`, which the storage job owns
+    /// and records its outcome in, also when the caller stops waiting for it.
     async fn synchronize_storage(
         &self,
         round: DurabilityRound,
@@ -219,32 +219,28 @@ impl RuntimeStateStore {
         let db = self.db.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| {
-                    let mut round = round;
-                    // Every ticket issued so far belongs to a write that was applied before it was
-                    // issued, so starting the round just before the flush is what lets it cover
-                    // them.
-                    round.start();
-                    match db.persist(PersistMode::SyncAll) {
-                        Ok(()) => {
-                            round.succeeded();
-                            Ok(())
-                        }
-                        Err(error) => {
-                            round.failed();
-                            Err(Report::new(RuntimePersistenceError::Synchronize)
-                                .attach_printable(error.to_string()))
-                        }
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                let mut round = round;
+                // Every ticket issued so far belongs to a write that was applied before it was
+                // issued, so starting the round just before the flush is what lets it cover
+                // them.
+                round.start();
+                match db.persist(PersistMode::SyncAll) {
+                    Ok(()) => {
+                        round.succeeded();
+                        Ok(())
                     }
-                },
-            )
+                    Err(error) => {
+                        round.failed();
+                        Err(Report::new(RuntimePersistenceError::Synchronize)
+                            .attach_printable(error.to_string()))
+                    }
+                }
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
@@ -260,49 +256,38 @@ mod shuttle_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::num::NonZeroUsize;
-
-    use nervix_execution::{ExecutionConfig, ExecutionError, Executor, WorkerCounts};
-    use nervix_primitives::{sync::oneshot, task::JoinHandle};
-
-    use super::{
-        super::tests::{open_store, open_store_on},
-        *,
+    #[cfg(not(feature = "shuttle"))]
+    use {
+        super::super::tests::open_store_on,
+        nervix_execution::{ADMISSION_TOKEN_BYTES, ExecutionError, Executor},
+        nervix_primitives::{sync::oneshot, task::JoinHandle},
     };
+
+    use super::{super::tests::open_store, *};
 
     /// How many writers ask for durability together.
     const WRITERS: u64 = 16;
 
-    /// An executor that runs filesystem work on one storage worker, which a test can hold.
-    fn one_filesystem_worker() -> Executor {
-        Executor::new(ExecutionConfig {
-            workers: WorkerCounts {
-                filesystem_storage: NonZeroUsize::MIN,
-                ..WorkerCounts::default()
-            },
-            ..ExecutionConfig::default()
-        })
-        .expect("the test changes only the filesystem worker count")
-    }
-
-    /// The only filesystem worker of an executor, held by a job until the test releases it. A
-    /// synchronization claimed meanwhile waits for that worker, so it has not started.
-    struct HeldFilesystemWorker {
+    /// The test runtime's only blocking thread. A synchronization submitted while it is held has
+    /// not started.
+    #[cfg(not(feature = "shuttle"))]
+    struct HeldBlockingThread {
         release: oneshot::Sender<()>,
         holding: JoinHandle<Result<(), Report<ExecutionError>>>,
     }
 
-    impl HeldFilesystemWorker {
+    #[cfg(not(feature = "shuttle"))]
+    impl HeldBlockingThread {
         async fn hold(executor: &Executor) -> Self {
             let (started, has_started) = oneshot::channel();
             let (release, released) = oneshot::channel::<()>();
             let holder = executor.clone();
             let charge = executor
-                .try_reserve(MemoryClass::Bulk, 1)
+                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
                 .expect("the holding job's charge fits the bulk budget");
             let holding = nervix_primitives::task::spawn(async move {
                 holder
-                    .run_storage(StorageClass::Filesystem, charge, move |_, _| {
+                    .run_blocking(charge, move |_, _| {
                         started.send(()).expect("the test awaits the held worker");
                         released
                             .blocking_recv()
@@ -312,7 +297,7 @@ mod tests {
             });
             has_started
                 .await
-                .expect("the holding job takes the only filesystem worker");
+                .expect("the holding job takes the only blocking thread");
             Self { release, holding }
         }
 
@@ -327,40 +312,47 @@ mod tests {
         }
     }
 
-    /// Writers that ask for durability before a synchronization starts share it instead of each
-    /// queuing one behind the storage workers: it covers every ticket issued before it started.
-    #[nervix_primitives::test]
-    async fn writers_that_ask_before_a_synchronization_starts_share_it() {
-        let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
-        let executor = one_filesystem_worker();
-        let store = open_store_on(&dir, executor.clone());
-        let held = HeldFilesystemWorker::hold(&executor).await;
-        let writers = futures_util::future::join_all((0..WRITERS).map(|_| store.synchronize()));
-        tokio::pin!(writers);
+    /// A synchronization covers every writer that asked for durability before it started.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn writers_that_ask_before_a_synchronization_starts_share_it() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("the fixture runtime opens");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
+            let executor = Executor::default();
+            let store = open_store_on(&dir, executor.clone());
+            let held = HeldBlockingThread::hold(&executor).await;
+            let writers = futures_util::future::join_all((0..WRITERS).map(|_| store.synchronize()));
+            tokio::pin!(writers);
 
-        // Each writer takes its ticket when it is first polled. The first one claims the
-        // synchronization, which waits for the held worker, and the others wait for it.
-        assert!(futures_util::poll!(&mut writers).is_pending());
-        assert_eq!(store.durability.issued.load(Ordering::SeqCst), WRITERS);
-        assert_eq!(
-            store.durability.rounds(),
-            0,
-            "a synchronization started while the only filesystem worker was held"
-        );
-        held.release().await;
+            // Each writer takes its ticket when it is first polled. The first one claims the
+            // synchronization, which waits for the held worker, and the others wait for it.
+            assert!(futures_util::poll!(&mut writers).is_pending());
+            assert_eq!(store.durability.issued.load(Ordering::SeqCst), WRITERS);
+            assert_eq!(
+                store.durability.rounds(),
+                0,
+                "a synchronization started while the only blocking thread was held"
+            );
+            held.release().await;
 
-        for outcome in writers.await {
-            outcome.expect("every writer should be synchronized");
-        }
-        assert_eq!(
-            store.durability.rounds(),
-            1,
-            "writers that all asked before the synchronization started needed more than it"
-        );
-        assert_eq!(
-            store.durability.synchronized.load(Ordering::SeqCst),
-            WRITERS
-        );
+            for outcome in writers.await {
+                outcome.expect("every writer should be synchronized");
+            }
+            assert_eq!(
+                store.durability.rounds(),
+                1,
+                "writers that all asked before the synchronization started needed more than it"
+            );
+            assert_eq!(
+                store.durability.synchronized.load(Ordering::SeqCst),
+                WRITERS
+            );
+        });
     }
 
     /// Writers that ask while a synchronization runs are not covered by it, since it covers only

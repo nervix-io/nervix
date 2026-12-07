@@ -5,6 +5,10 @@
 //! `RequestProgress` reply. It completes nothing: the client restarts its wait at each one, so a
 //! request the server keeps serving for longer than the client's own deadline is still answered,
 //! while a server that stops reporting still lets that deadline end the wait.
+//!
+//! While the request's command waits for work to come to rest, each report names the waiting
+//! operation, so the client can show its id and how to end it. The first such report is sent as
+//! soon as the command begins to wait.
 
 use std::time::Duration;
 
@@ -12,8 +16,8 @@ use error_stack::Report;
 use meticulous::ResultExt as _;
 
 use crate::{
-    RequestId, ServerFrame,
-    codec::{EncodedUnion, Encoder, WireDecodeError, WireEncodeError},
+    RequestId, ServerFrame, WaitingOperation,
+    codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError},
     frame::EncodedFrame,
     limits::SessionLimits,
     server::finish_server_message,
@@ -53,6 +57,16 @@ impl ProgressInterval {
     /// protocol allows is raised to it, and a wait longer than the protocol's field can express
     /// asks for the longest interval the field holds.
     pub fn within(wait: Duration) -> Self {
+        // The crate names the primitives only with its gRPC transport, so the expectation is
+        // written out rather than through their macro.
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::hidden_tunable,
+                reason = "the progress interval stays a quarter of the reply wait until its repair \
+                          task declares it https://app.clickup.com/t/86bd8j4cy"
+            )
+        )]
         let quarter = wait / 4;
         if quarter < Self::SHORTEST {
             return Self(Self::SHORTEST);
@@ -90,9 +104,11 @@ impl ProgressInterval {
 }
 
 /// A report that the server still serves the request `request_id` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestProgress {
     pub request_id: RequestId,
+    /// The operation the request's command waits with, while it waits.
+    pub waiting: Option<WaitingOperation>,
 }
 
 impl RequestProgress {
@@ -102,7 +118,12 @@ impl RequestProgress {
         limits: &SessionLimits,
     ) -> Result<EncodedFrame<ServerFrame>, Report<WireEncodeError>> {
         let mut encoder = Encoder::new(limits.frame_bytes(), limits);
-        let progress = wire::RequestProgress::create(encoder.fbb(), &wire::RequestProgressArgs {});
+        let waiting = match &self.waiting {
+            Some(waiting) => Some(waiting.encode(&mut encoder)?),
+            None => None,
+        };
+        let progress =
+            wire::RequestProgress::create(encoder.fbb(), &wire::RequestProgressArgs { waiting });
         let reply = wire::Reply::create(
             encoder.fbb(),
             &wire::ReplyArgs {
@@ -112,5 +133,20 @@ impl RequestProgress {
             },
         );
         finish_server_message(encoder, EncodedUnion::new(wire::ServerBody::Reply, reply))
+    }
+
+    pub(crate) fn decode(
+        decoder: Decoder<'_>,
+        request_id: RequestId,
+        progress: wire::RequestProgress<'_>,
+    ) -> Result<Self, Report<WireDecodeError>> {
+        let waiting = match progress.waiting() {
+            Some(waiting) => Some(WaitingOperation::decode(decoder, waiting)?),
+            None => None,
+        };
+        Ok(Self {
+            request_id,
+            waiting,
+        })
     }
 }

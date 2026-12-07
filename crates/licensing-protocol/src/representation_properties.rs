@@ -106,6 +106,23 @@ fn bolero_protocol_json_roundtrip() {
                     serde_json::json!({"tag":text,"nested":[null, -0.0, value]}),
                 ),
             );
+            let capability = if value.is_multiple_of(2) {
+                Capability::Enabled
+            } else {
+                Capability::Disabled
+            };
+            decision.conditions.usage.capabilities.insert(
+                STORAGE_ENCRYPTION.to_owned(),
+                ConditionValue::Known(capability),
+            );
+            decision.transitions = vec![
+                fixture_transition(TransitionTrigger::Decision {
+                    decision_id: id(u128::from(value)),
+                }),
+                capability_transition(TransitionTrigger::Decision {
+                    decision_id: id(u128::from(value)),
+                }),
+            ];
             for status in [
                 DecisionStatus::Active,
                 DecisionStatus::TermEnded,
@@ -207,13 +224,16 @@ fn bolero_protocol_json_roundtrip() {
                     request_id: id(u128::from(value)),
                 },
             ] {
-                let transition = fixture_transition(trigger);
-                round_trip(&transition);
+                let quota = fixture_transition(trigger.clone());
+                round_trip(&quota);
+                let capability = capability_transition(trigger);
+                round_trip(&capability);
                 let mut request = fixture.requests().remove(2);
                 let Request::Refresh { transitions, .. } = &mut request else {
                     panic!("fixture's third operation is committed refresh");
                 };
-                transitions.push(transition);
+                transitions.push(quota);
+                transitions.push(capability);
                 signed_round_trip(&fixture.cluster, &request);
             }
             for reason in [

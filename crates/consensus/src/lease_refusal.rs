@@ -2,8 +2,8 @@
 //! lapsed refuses a write.
 //!
 //! Layer: engines and infrastructure; arming is exposed only to test harnesses.
-//! - **Owns.** One armed refusal of a command execution write, a license activation or a domain
-//!   stop's ending proposal, and whether a proposal met it.
+//! - **Owns.** One armed refusal of a command execution write, a licensing write or a domain stop's
+//!   ending proposal, and whether a proposal met it.
 //! - **Depends on.** The vocabulary's execution references and domain names, and asynchronous
 //!   synchronization.
 //! - **Must not know.** How the refusal is classified, answered or recovered.
@@ -22,9 +22,9 @@ impl LeaseRefusal {
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub(crate) use enabled::RefusalTarget;
+pub(crate) use enabled::NamedWrite;
 #[cfg(any(test, feature = "testing"))]
-pub use enabled::{CommandWrite, LeaseRefusal};
+pub use enabled::{CommandWrite, LeaseRefusal, LicensingWrite};
 
 #[cfg(any(test, feature = "testing"))]
 mod enabled {
@@ -33,7 +33,8 @@ mod enabled {
 
     use super::*;
 
-    /// The proposal of a command execution that a refusal is armed for.
+    /// A write of a command execution a test harness names: the proposal a refusal is armed for, or
+    /// the committed entry whose application is held back.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum CommandWrite {
         /// The proposal that admits the execution.
@@ -46,21 +47,67 @@ mod enabled {
         PauseRecovery,
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum RefusalTarget {
+    /// A licensing write a test harness names: the proposal a refusal is armed for, or the committed
+    /// entry whose application is held back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LicensingWrite {
+        /// The proposal that installs an activation.
+        Activation,
+        /// The proposal that applies a refreshed decision.
+        RefreshedDecision,
+        /// The proposal that installs the trust documents a service answer carries.
+        Trust,
+        /// The proposal that releases the activation.
+        Release,
+        /// The proposal that records the service's confirmation of a release.
+        ReleaseConfirmation,
+        /// The proposal that starts a cluster key rotation.
+        RotationStart,
+        /// The proposal that installs the rotated key with the decision the service answered.
+        RotationCompletion,
+        /// The proposal that abandons a key rotation the service refused.
+        RotationAbandonment,
+    }
+
+    impl LicensingWrite {
+        fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
+            match command {
+                ConsensusCommand::ActivateLicense { .. } => Some(Self::Activation),
+                ConsensusCommand::ApplyLicenseDecision { .. } => Some(Self::RefreshedDecision),
+                ConsensusCommand::InstallTrustDocuments { .. } => Some(Self::Trust),
+                ConsensusCommand::ReleaseLicense { .. } => Some(Self::Release),
+                ConsensusCommand::ConfirmRelease { .. } => Some(Self::ReleaseConfirmation),
+                ConsensusCommand::BeginClusterKeyRotation { .. } => Some(Self::RotationStart),
+                ConsensusCommand::CompleteClusterKeyRotation { .. } => {
+                    Some(Self::RotationCompletion)
+                }
+                ConsensusCommand::AbandonClusterKeyRotation { .. } => {
+                    Some(Self::RotationAbandonment)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// A write a test harness names.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum NamedWrite {
         Command {
             reference: CommandExecutionReference,
             write: CommandWrite,
         },
-        LicenseActivation,
+        Licensing(LicensingWrite),
         /// The proposal that ends one domain's stop.
         DomainStopEnding {
             domain: DomainName,
         },
     }
 
-    impl RefusalTarget {
-        fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
+    impl NamedWrite {
+        pub(crate) fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
+            if let Some(write) = LicensingWrite::for_proposal(command) {
+                return Some(Self::Licensing(write));
+            }
             let (reference, write) = match command {
                 ConsensusCommand::AdmitCommandExecution { execution, .. } => {
                     (&execution.reference, CommandWrite::Admission)
@@ -77,7 +124,6 @@ mod enabled {
                     };
                     (reference, CommandWrite::PauseRecovery)
                 }
-                ConsensusCommand::ActivateLicense { .. } => return Some(Self::LicenseActivation),
                 ConsensusCommand::EndDomainStop { domain_id, .. } => {
                     return Some(Self::DomainStopEnding {
                         domain: domain_id.clone(),
@@ -100,43 +146,60 @@ mod enabled {
 
     #[derive(Debug)]
     struct ArmedRefusal {
-        target: RefusalTarget,
-        delivered: bool,
+        target: NamedWrite,
+        stage: RefusalStage,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RefusalStage {
+        UnobservedLapse,
+        Armed,
+        Delivered,
     }
 
     impl LeaseRefusal {
         /// Arms the next proposal matching `target`, replacing any refusal armed before.
-        pub(crate) async fn arm(&self, target: RefusalTarget) {
+        pub(crate) async fn arm(&self, target: NamedWrite) {
+            self.arm_from(target, RefusalStage::Armed).await;
+        }
+
+        /// Refuses one matching proposal before the one the scenario is observing.
+        pub(crate) async fn arm_after_unobserved_lapse(&self, target: NamedWrite) {
+            self.arm_from(target, RefusalStage::UnobservedLapse).await;
+        }
+
+        async fn arm_from(&self, target: NamedWrite, stage: RefusalStage) {
             let mut armed = self.armed.lock().await;
-            *armed = Some(ArmedRefusal {
-                target,
-                delivered: false,
-            });
+            *armed = Some(ArmedRefusal { target, stage });
         }
 
         /// Whether a proposal matching `target` met the refusal armed for it.
-        pub(crate) async fn delivered(&self, target: &RefusalTarget) -> bool {
+        pub(crate) async fn delivered(&self, target: &NamedWrite) -> bool {
             let armed = self.armed.lock().await;
             let Some(armed) = armed.as_ref() else {
                 return false;
             };
-            armed.target == *target && armed.delivered
+            armed.target == *target && armed.stage == RefusalStage::Delivered
         }
 
-        /// Whether `command` is the proposal the armed refusal is for and has not met yet. It meets
-        /// the refusal once; every later proposal goes ahead.
+        /// Refuses only the matching proposal. The optional first lapse leaves the observed
+        /// refusal armed, and every proposal after that refusal goes ahead.
         pub(crate) async fn take(&self, command: &ConsensusCommand) -> bool {
-            let Some(target) = RefusalTarget::for_proposal(command) else {
+            let Some(target) = NamedWrite::for_proposal(command) else {
                 return false;
             };
             let mut armed = self.armed.lock().await;
             let Some(armed) = armed.as_mut() else {
                 return false;
             };
-            if armed.delivered || armed.target != target {
+            if armed.target != target {
                 return false;
             }
-            armed.delivered = true;
+            armed.stage = match armed.stage {
+                RefusalStage::UnobservedLapse => RefusalStage::Armed,
+                RefusalStage::Armed => RefusalStage::Delivered,
+                RefusalStage::Delivered => return false,
+            };
             true
         }
     }
@@ -147,7 +210,7 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{CommandExecutionReference, DomainName, StopEnding, Timestamp, UserName};
 
-    use super::{CommandWrite, LeaseRefusal, RefusalTarget};
+    use super::{CommandWrite, LeaseRefusal, LicensingWrite, NamedWrite};
     use crate::{CommandExecutionDisposition, CommandExecutionResult, ConsensusCommand};
 
     fn reference(index: u64) -> CommandExecutionReference {
@@ -176,6 +239,8 @@ mod tests {
                 transaction_admission: None,
                 backup: None,
                 restore: None,
+                drop_report: None,
+                stop_report: None,
             }),
         }
     }
@@ -189,7 +254,7 @@ mod tests {
             "a proposal goes ahead while nothing is armed"
         );
 
-        let finalization_refusal = || RefusalTarget::Command {
+        let finalization_refusal = || NamedWrite::Command {
             reference: armed.clone(),
             write: CommandWrite::Finalization,
         };
@@ -216,7 +281,7 @@ mod tests {
             "the armed proposal meets the refusal once"
         );
         assert!(refusal.delivered(&finalization_refusal()).await);
-        let admission = RefusalTarget::Command {
+        let admission = NamedWrite::Command {
             reference: armed,
             write: CommandWrite::Admission,
         };
@@ -227,7 +292,7 @@ mod tests {
     async fn a_domain_mutation_release_refusal_leaves_the_next_attempt_available() {
         let refusal = LeaseRefusal::default();
         let armed = reference(1);
-        let release_refusal = || RefusalTarget::Command {
+        let release_refusal = || NamedWrite::Command {
             reference: armed.clone(),
             write: CommandWrite::DomainMutationRelease,
         };
@@ -245,6 +310,71 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn the_licensing_witness_records_the_armed_refusal_after_the_incidental_lapse() {
+        let refusal = LeaseRefusal::default();
+        let target = || NamedWrite::Licensing(LicensingWrite::Trust);
+        let write = ConsensusCommand::InstallTrustDocuments {
+            documents: Vec::new(),
+        };
+        refusal.arm_after_unobserved_lapse(target()).await;
+        assert!(refusal.take(&write).await);
+        assert!(!refusal.delivered(&target()).await);
+        assert!(refusal.take(&write).await);
+        assert!(refusal.delivered(&target()).await);
+        assert!(!refusal.take(&write).await);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_licensing_refusal_meets_only_the_licensing_write_it_is_armed_for_and_only_once() {
+        let refusal = LeaseRefusal::default();
+        let trust = || ConsensusCommand::InstallTrustDocuments {
+            documents: Vec::new(),
+        };
+        let confirmation = || ConsensusCommand::ConfirmRelease {
+            request_id: uuid::Uuid::from_u128(1),
+            decision: None,
+        };
+        let abandonment = || ConsensusCommand::AbandonClusterKeyRotation {
+            reference: reference(1),
+            code: nervix_licensing_vocabulary::ProblemCode::ProofInvalid,
+            request_id: uuid::Uuid::from_u128(1),
+        };
+        for (write, armed, others) in [
+            (
+                LicensingWrite::Trust,
+                trust(),
+                [confirmation(), abandonment()],
+            ),
+            (
+                LicensingWrite::ReleaseConfirmation,
+                confirmation(),
+                [trust(), abandonment()],
+            ),
+            (
+                LicensingWrite::RotationAbandonment,
+                abandonment(),
+                [trust(), confirmation()],
+            ),
+        ] {
+            let target = || NamedWrite::Licensing(write);
+            refusal.arm(target()).await;
+            for other in &others {
+                assert!(
+                    !refusal.take(other).await,
+                    "another licensing write goes ahead while {write:?} is armed"
+                );
+            }
+            assert!(!refusal.delivered(&target()).await);
+            assert!(refusal.take(&armed).await);
+            assert!(refusal.delivered(&target()).await);
+            assert!(
+                !refusal.take(&armed).await,
+                "the next {write:?} goes ahead, so its owner's next attempt can complete"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
     async fn a_domain_stop_ending_refusal_meets_that_domains_next_ending_once() {
         let refusal = LeaseRefusal::default();
         let domain = |name: &str| DomainName::try_from(name).assured("the test domain is valid");
@@ -253,7 +383,7 @@ mod tests {
             began_at_revision: 7,
             ending: StopEnding::Completed,
         };
-        let ending_refusal = || RefusalTarget::DomainStopEnding {
+        let ending_refusal = || NamedWrite::DomainStopEnding {
             domain: domain("tenant"),
         };
         refusal.arm(ending_refusal()).await;

@@ -16,10 +16,8 @@
 )]
 
 use futures_util::SinkExt as _;
-use nervix_models::{
-    ModelName, SignalingProtocolName, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat,
-};
+use nervix_jaq::{JaqNativeFormat, StatefulJaqProgram};
+use nervix_models::SignalingProtocolName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::{
     WebSocketStream,
@@ -37,43 +35,59 @@ use tokio_tungstenite::{
 };
 
 use super::{connection::ConnectionEnding, *};
-use crate::WebsocketSignalingError;
+use crate::{
+    SignalingPlan, SignalingPlanStep, SignalingPlanWait, SignalingProgram,
+    SignalingRejectionReason, SignalingWire, UnsatisfiedMatchers, WebsocketSignalingError,
+};
 
-/// The handshake the peer fails, compiled as the decision layer compiles a protocol.
-fn compiled(
-    format: SignalingWireFormat,
-    on_connect: SignalingProtocolOnConnect,
-) -> Arc<CompiledSignalingProtocol> {
-    let name = ModelName::parse("handshake").assured("handshake is a Plexus identifier");
-    let compiled = CompiledSignalingProtocol::compile_parts(
-        &SignalingProtocolName::from(&name),
-        &format,
-        &on_connect,
-        None,
-    )
-    .assured("the fixture protocol compiles");
+/// How long a handshake may take whose failure is not its time limit.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The program `source` compiled, as the protocol holds it.
+fn compiled_program(source: &str) -> Arc<StatefulJaqProgram> {
+    Arc::new(StatefulJaqProgram::compile(source).assured("the fixture program compiles"))
+}
+
+/// The program `source`, as a failure names it.
+fn program(source: &str) -> SignalingProgram {
+    SignalingProgram::of(&compiled_program(source))
+}
+
+/// The text of each matcher a timeout names, in order.
+fn sources(matchers: &UnsatisfiedMatchers) -> Vec<&str> {
+    let mut sources = Vec::new();
+    for matcher in matchers.programs() {
+        sources.push(matcher.source());
+    }
+    sources
+}
+
+/// The handshake the peer fails, compiled as the host compiles a planned protocol.
+fn compiled(plan: SignalingPlan) -> Arc<CompiledSignalingProtocol> {
+    let compiled =
+        CompiledSignalingProtocol::compile(plan).assured("the fixture protocol compiles");
     Arc::new(compiled)
 }
 
-/// The client sends `subscription`, then waits for `.ready`, which `fails` guard and `capture`
-/// reads once it arrives.
-fn subscribing(
-    subscription: &str,
-    fails: &[&str],
-    capture: Option<&str>,
-    timeout: &str,
-) -> SignalingProtocolOnConnect {
-    let mut wait = SignalingWaitStep::new(vec![".ready".to_string()]);
-    wait.fail_matchers = fails.iter().map(|matcher| matcher.to_string()).collect();
-    wait.capture = capture.map(str::to_string);
-    SignalingProtocolOnConnect {
+/// The client sends `subscription` as JSON, then waits for `.ready`, which `fails` guard and
+/// `capture` reads once it arrives.
+fn subscribing(subscription: &str, fails: &[&str], capture: Option<&str>) -> SignalingPlan {
+    SignalingPlan {
+        protocol: SignalingProtocolName::parse("handshake")
+            .assured("handshake is a Plexus identifier"),
+        wire: SignalingWire::Native(JaqNativeFormat::Json),
         accept_data: false,
         steps: vec![
-            SignalingStep::Send(vec![subscription.to_string()]),
-            SignalingStep::Wait(wait),
+            SignalingPlanStep::Send(vec![subscription.to_string()]),
+            SignalingPlanStep::Wait(SignalingPlanWait {
+                matchers: vec![".ready".to_string()],
+                capture: capture.map(str::to_string),
+                fail_matchers: fails.iter().map(|matcher| matcher.to_string()).collect(),
+                accept_data: false,
+            }),
         ],
         fail_matchers: Vec::new(),
-        timeout: timeout.to_string(),
+        timeout: HANDSHAKE_TIMEOUT,
     }
 }
 
@@ -146,8 +160,7 @@ struct FailedHandshake {
     failure: &'static str,
     /// Client configuration beside the endpoint.
     config: Vec<ClientConfigEntry>,
-    format: SignalingWireFormat,
-    on_connect: SignalingProtocolOnConnect,
+    plan: SignalingPlan,
     /// What the peer sends once the upgrade completes. It never reads the connection.
     answers: Vec<Message>,
     /// Whether the resume failure keeps this typed handshake cause.
@@ -165,8 +178,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "a frame a FAIL JAQ guard rejects",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[".error"], None, "5s"),
+            plan: subscribing(subscription, &[".error"], None),
             answers: vec![Message::Text(
                 "{\"error\":\"subscription refused\"}".to_string(),
             )],
@@ -174,7 +186,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
                 matches!(
                     cause,
                     WebsocketSignalingError::Rejected { matcher, reason }
-                        if matcher == ".error" && reason == "subscription refused"
+                        if matcher.source() == ".error" && reason.text() == "subscription refused"
                 )
             },
             messages: 1,
@@ -183,14 +195,16 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "the protocol's TIMEOUT",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], None, "200ms"),
+            plan: SignalingPlan {
+                timeout: Duration::from_millis(200),
+                ..subscribing(subscription, &[], None)
+            },
             answers: Vec::new(),
             cause: |cause| {
                 matches!(
                     cause,
                     WebsocketSignalingError::Timeout { unsatisfied, .. }
-                        if unsatisfied == &[".ready".to_string()]
+                        if sources(unsatisfied) == [".ready"]
                 )
             },
             messages: 1,
@@ -203,8 +217,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
                 key: "max_message_size".to_string(),
                 value: "19".to_string(),
             }],
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], None, "5s"),
+            plan: subscribing(subscription, &[], None),
             answers: vec![Message::Binary(vec![0; 32])],
             cause: |cause| {
                 let WebsocketSignalingError::Receive(failure) = cause else {
@@ -224,8 +237,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "a framing violation",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], None, "5s"),
+            plan: subscribing(subscription, &[], None),
             answers: vec![Message::Frame(reserved_bit_frame())],
             cause: |cause| {
                 let WebsocketSignalingError::Receive(failure) = cause else {
@@ -242,8 +254,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "message text that is not UTF-8",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], None, "5s"),
+            plan: subscribing(subscription, &[], None),
             answers: vec![Message::Frame(Frame::message(
                 vec![0xC3, 0x28],
                 OpCode::Data(Data::Text),
@@ -261,13 +272,13 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "a CAPTURE that produces no object",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], Some(".session"), "5s"),
+            plan: subscribing(subscription, &[], Some(".session")),
             answers: vec![Message::Text("{\"ready\":true,\"session\":5}".to_string())],
             cause: |cause| {
                 matches!(
                     cause,
-                    WebsocketSignalingError::Capture { capture, .. } if capture == ".session"
+                    WebsocketSignalingError::CaptureNotObject { capture }
+                        if capture.source() == ".session"
                 )
             },
             messages: 1,
@@ -276,8 +287,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "a SEND JAQ program that produces no frame",
             config: Vec::new(),
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing("empty", &[], None, "5s"),
+            plan: subscribing("empty", &[], None),
             answers: Vec::new(),
             cause: |cause| matches!(cause, WebsocketSignalingError::SendProgram { index: 1, .. }),
             messages: 0,
@@ -286,8 +296,10 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
         FailedHandshake {
             failure: "a SEND JAQ output RAW cannot carry",
             config: Vec::new(),
-            format: SignalingWireFormat::Raw,
-            on_connect: subscribing(subscription, &[], None, "5s"),
+            plan: SignalingPlan {
+                wire: SignalingWire::Native(JaqNativeFormat::Raw),
+                ..subscribing(subscription, &[], None)
+            },
             answers: Vec::new(),
             cause: |cause| matches!(cause, WebsocketSignalingError::SendEncode { index: 1, .. }),
             messages: 0,
@@ -299,8 +311,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
                 key: "max_message_size".to_string(),
                 value: "18".to_string(),
             }],
-            format: SignalingWireFormat::Json,
-            on_connect: subscribing(subscription, &[], None, "5s"),
+            plan: subscribing(subscription, &[], None),
             answers: Vec::new(),
             cause: |cause| {
                 matches!(
@@ -322,7 +333,8 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
 async fn a_failed_handshake_reads_the_close_its_failure_earns_before_the_connection_ends() {
     for case in failed_handshakes() {
         let (mut ingestor, listener) =
-            tests::signaling_ingestor(case.config, compiled(case.format, case.on_connect)).await;
+            tests::signaling_ingestor(case.config, compiled(case.plan)).await;
+        let host = tests::host();
         let answers = case.answers;
         let peer = async {
             let (stream, _) = listener.accept().await.assured("the ingestor connects");
@@ -337,7 +349,7 @@ async fn a_failed_handshake_reads_the_close_its_failure_earns_before_the_connect
             unread_connection(peer).await
         };
         let (resumed, connection) = timeout(Duration::from_secs(60), async {
-            tokio::join!(ingestor.resume(), peer)
+            tokio::join!(ingestor.resume(&host), peer)
         })
         .await
         .assured("the handshake fails and the client releases its connection within the budget");
@@ -380,12 +392,18 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
             code: CloseCode::Policy,
             reason: "subscription refused".into(),
         }),
+        Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "service restart".into(),
+        }),
         None,
     ] {
-        let mut on_connect = subscribing("{op: \"subscribe\"}", &[], None, "5s");
-        on_connect.accept_data = true;
-        let protocol = compiled(SignalingWireFormat::Json, on_connect);
+        let protocol = compiled(SignalingPlan {
+            accept_data: true,
+            ..subscribing("{op: \"subscribe\"}", &[], None)
+        });
         let (mut ingestor, listener) = tests::signaling_ingestor(Vec::new(), protocol).await;
+        let host = tests::host();
         let expected = frame.clone();
         let peer = async {
             let (stream, _) = listener.accept().await.assured("the ingestor connects");
@@ -407,7 +425,7 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
             unread_ending(peer).await
         };
         let (resumed, ending) = timeout(Duration::from_secs(60), async {
-            tokio::join!(ingestor.resume(), peer)
+            tokio::join!(ingestor.resume(&host), peer)
         })
         .await
         .assured("the client answers the Close and releases the connection within the budget");
@@ -421,7 +439,7 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
             answer, expected,
             "the reply echoes the exact status and reason"
         );
-        match expected {
+        match &expected {
             Some(frame) => {
                 let Some(WebsocketSignalingError::PeerClosed { code, reason }) =
                     report.downcast_ref::<WebsocketSignalingError>()
@@ -438,10 +456,14 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
                 Some(WebsocketSignalingError::PeerClosedWithoutStatus)
             )),
         }
-        assert!(matches!(
-            report.current_context(),
-            IngestorError::Resume { .. }
-        ));
+        let connector = WEBSOCKETS.keyword();
+        let context = match &expected {
+            Some(frame) if frame.code == CloseCode::Policy => {
+                IngestorError::Misconfigured { connector }
+            }
+            Some(_) | None => IngestorError::Resume { connector },
+        };
+        assert_eq!(*report.current_context(), context, "{expected:?}");
         assert!(ingestor.needs_resume());
         assert!(ingestor.pending.is_empty());
     }
@@ -449,11 +471,9 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
 
 #[nervix_primitives::test]
 async fn a_handshake_whose_peer_ended_tcp_first_is_released_without_a_close() {
-    let protocol = compiled(
-        SignalingWireFormat::Json,
-        subscribing("{op: \"subscribe\"}", &[], None, "5s"),
-    );
+    let protocol = compiled(subscribing("{op: \"subscribe\"}", &[], None));
     let (mut ingestor, listener) = tests::signaling_ingestor(Vec::new(), protocol).await;
+    let host = tests::host();
     let peer = async {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         let mut peer = tokio_tungstenite::accept_async(stream)
@@ -467,7 +487,7 @@ async fn a_handshake_whose_peer_ended_tcp_first_is_released_without_a_close() {
         unread_ending(peer).await
     };
     let (resumed, ending) = timeout(Duration::from_secs(60), async {
-        tokio::join!(ingestor.resume(), peer)
+        tokio::join!(ingestor.resume(&host), peer)
     })
     .await
     .assured("the handshake fails and the client releases its connection within the budget");
@@ -496,11 +516,12 @@ async fn a_handshake_whose_peer_ended_tcp_first_is_released_without_a_close() {
 #[nervix_primitives::test]
 async fn a_failed_handshake_discards_the_frames_it_accepted() {
     // Payload streams from the first frame, so the refused attempt accepts one before it fails.
-    let mut on_connect = subscribing("{op: \"subscribe\"}", &[".error"], None, "5s");
-    on_connect.accept_data = true;
-    let (mut ingestor, listener) =
-        tests::signaling_ingestor(Vec::new(), compiled(SignalingWireFormat::Json, on_connect))
-            .await;
+    let protocol = compiled(SignalingPlan {
+        accept_data: true,
+        ..subscribing("{op: \"subscribe\"}", &[".error"], None)
+    });
+    let (mut ingestor, listener) = tests::signaling_ingestor(Vec::new(), protocol).await;
+    let host = tests::host();
     let refusing = async {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         let mut peer = tokio_tungstenite::accept_async(stream)
@@ -514,7 +535,7 @@ async fn a_failed_handshake_discards_the_frames_it_accepted() {
         unread_ending(peer).await
     };
     let (refused, ending) = timeout(Duration::from_secs(60), async {
-        tokio::join!(ingestor.resume(), refusing)
+        tokio::join!(ingestor.resume(&host), refusing)
     })
     .await
     .assured("the handshake fails and the client releases its connection within the budget");
@@ -548,7 +569,7 @@ async fn a_failed_handshake_discards_the_frames_it_accepted() {
         peer
     };
     let (resumed, _answering_peer) = timeout(Duration::from_secs(60), async {
-        tokio::join!(ingestor.resume(), answering)
+        tokio::join!(ingestor.resume(&host), answering)
     })
     .await
     .assured("the next handshake completes within the budget");
@@ -558,6 +579,7 @@ async fn a_failed_handshake_discards_the_frames_it_accepted() {
     );
     let batch = ingestor
         .next_batch(
+            &host,
             IngestorBatchRequest {
                 max_messages: std::num::NonZeroUsize::MIN,
                 batch_timeout: None,
@@ -581,11 +603,12 @@ async fn a_failed_handshake_discards_the_frames_it_accepted() {
 async fn a_failed_handshake_never_waits_for_a_transport_that_cannot_take_its_close() {
     // A subscription larger than the socket buffers on both sides of a peer that reads nothing
     // leaves its write pending, and the transport full, until the protocol's TIMEOUT.
-    let protocol = compiled(
-        SignalingWireFormat::Json,
-        subscribing("\"x\" * 16777216", &[], None, "200ms"),
-    );
+    let protocol = compiled(SignalingPlan {
+        timeout: Duration::from_millis(200),
+        ..subscribing("\"x\" * 16777216", &[], None)
+    });
     let (mut ingestor, listener) = tests::signaling_ingestor(Vec::new(), protocol).await;
+    let host = tests::host();
     let holding = async {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         tokio_tungstenite::accept_async(stream)
@@ -593,7 +616,7 @@ async fn a_failed_handshake_never_waits_for_a_transport_that_cannot_take_its_clo
             .assured("the upgrade succeeds")
     };
     let (resumed, _unread_peer) = timeout(Duration::from_secs(60), async {
-        tokio::join!(ingestor.resume(), holding)
+        tokio::join!(ingestor.resume(&host), holding)
     })
     .await
     .assured("the failed handshake returns although its transport cannot take the Close");
@@ -605,7 +628,8 @@ async fn a_failed_handshake_never_waits_for_a_transport_that_cannot_take_its_clo
     assert!(
         matches!(
             report.downcast_ref::<WebsocketSignalingError>(),
-            Some(WebsocketSignalingError::Timeout { unsatisfied, .. }) if unsatisfied.is_empty()
+            Some(WebsocketSignalingError::Timeout { unsatisfied, .. })
+                if unsatisfied.programs().is_empty()
         ),
         "{report:#}"
     );
@@ -618,11 +642,9 @@ async fn a_signaling_message_of_exactly_max_message_size_is_written() {
         key: "max_message_size".to_string(),
         value: "19".to_string(),
     }];
-    let protocol = compiled(
-        SignalingWireFormat::Json,
-        subscribing("{op: \"subscribe\"}", &[], None, "5s"),
-    );
+    let protocol = compiled(subscribing("{op: \"subscribe\"}", &[], None));
     let (mut ingestor, listener) = tests::signaling_ingestor(config, protocol).await;
+    let host = tests::host();
     let answering = async {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         let mut peer = tokio_tungstenite::accept_async(stream)
@@ -644,7 +666,7 @@ async fn a_signaling_message_of_exactly_max_message_size_is_written() {
         peer
     };
     let (resumed, _answering_peer) = timeout(Duration::from_secs(60), async {
-        tokio::join!(ingestor.resume(), answering)
+        tokio::join!(ingestor.resume(&host), answering)
     })
     .await
     .assured("the handshake completes within the budget");
@@ -679,31 +701,27 @@ fn every_handshake_failure_names_the_close_it_earns() {
         ),
         (
             WebsocketSignalingError::Rejected {
-                matcher: ".error".to_string(),
-                reason: "subscription refused".to_string(),
+                matcher: program(".error"),
+                reason: SignalingRejectionReason::of(&serde_json::json!("subscription refused")),
             },
             CloseCode::Policy,
         ),
         (
             WebsocketSignalingError::Timeout {
                 timeout: Duration::from_secs(1),
-                unsatisfied: vec![".ready".to_string()],
+                unsatisfied: UnsatisfiedMatchers::waited_for(&[&compiled_program(".ready")]),
             },
             CloseCode::Away,
         ),
         // This client's own programs failed the handshake.
         (
-            WebsocketSignalingError::SendProgram {
-                index: 1,
-                reason: "the program produced no value".to_string(),
-            },
+            WebsocketSignalingError::SendProgram { index: 1 },
             CloseCode::Error,
         ),
         (
             WebsocketSignalingError::SendEncode {
                 index: 1,
                 format: "RAW",
-                reason: "RAW frames carry strings".to_string(),
             },
             CloseCode::Error,
         ),
@@ -717,8 +735,13 @@ fn every_handshake_failure_names_the_close_it_earns() {
         ),
         (
             WebsocketSignalingError::Capture {
-                capture: ".session".to_string(),
-                reason: "CAPTURE program must produce an object".to_string(),
+                capture: program(".session"),
+            },
+            CloseCode::Error,
+        ),
+        (
+            WebsocketSignalingError::CaptureNotObject {
+                capture: program(".session"),
             },
             CloseCode::Error,
         ),

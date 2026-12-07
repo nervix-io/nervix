@@ -1,8 +1,9 @@
-//! Redis emitter composition from its typed start plan.
+//! Redis Pub/Sub emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Redis connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided Redis Pub/Sub plan to its connector's plan, which publishes
+//!   through the command pool its client shares.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,39 +11,35 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector_redis::{RedisCommandPool, RedisPubSubEmitter, RedisPubSubEmitterConfig};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, EncodedRecords},
+};
 
 const _: () = assert!(matches!(
     RedisPubSubEmitter::KIND,
     nervix_models::EmitterEntityKind::Redis(nervix_models::RedisEmitterEntity::PubSub)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn redis(
-        connector: &RedisPubSubEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = {
-            let pool = context.lease_redis_pool(connector).await?;
-            Self::record(
-                label,
-                codec,
-                batch,
-                RedisPubSubEmitter::open(
-                    RedisPubSubEmitterConfig {
-                        pool,
-                        channel: connector.channel.clone(),
-                    },
-                    context.emitter_host(),
-                )
-                .await,
-            )?
-        };
-        Ok(opened)
+impl EmitterComposition for RedisPubSubEmitterPlan {
+    type Connector = RedisPubSubEmitter;
+    type Input = EncodedRecords;
+
+    async fn host(&self, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<EmitterHost> {
+        unit.host_leasing::<RedisCommandPool>(&self.client, self.pool)
+            .await
+    }
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> EmitterStartResult<RedisPubSubEmitterConfig> {
+        Ok(RedisPubSubEmitterConfig {
+            channel: self.channel.clone(),
+        })
     }
 }

@@ -21,7 +21,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use self::client::{
-    STREAM_PROTOCOLS, SYSLOG_FRAMINGS, SYSLOG_PROTOCOLS, TLS_PROTOCOL,
+    PROTOCOL_KEY, STREAM_PROTOCOLS, SYSLOG_FRAMINGS, SYSLOG_PROTOCOLS, TLS_PROTOCOL,
     validate_listener_client_config,
 };
 pub use self::client::{
@@ -41,9 +41,10 @@ use crate::{
     ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
     EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
     EmitterReference, EmitterReferenceKind, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, PositionClass,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush, NodeResolverUse,
+    PositionClass,
 };
 
 mod client;
@@ -289,6 +290,21 @@ const SYSLOG_COLLECTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[],
 };
 
+/// Where a SYSLOG COLLECTOR's write can break partway. Over TCP and TLS it streams the frames of a
+/// batch one after another on one connection, and its server answers none of them, so a connection
+/// that breaks after part of a batch was written leaves the fate of the frames it wrote unknown.
+/// Over UDP each frame is a datagram the socket sends whole or not at all, so no write breaks
+/// partway.
+const SYSLOG_COLLECTOR_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::StreamedFrames,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Choice {
+            key: PROTOCOL_KEY,
+            choices: STREAM_PROTOCOLS,
+        },
+    });
+
 /// The peer, transport and verified TLS client subject of a received Syslog frame.
 const SYSLOG_LISTENER_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclaration::new(&[
     IngestorMetadataField::new("peer_addr", IngestorMetadataType::String),
@@ -305,7 +321,14 @@ impl IngestorDeclaration for SyslogListenerIngestor {
         headers: None,
         metadata: SYSLOG_LISTENER_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // It binds a listener and dials nothing.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Syslog),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -443,10 +466,12 @@ impl EmitterDeclaration for SyslogCollectorEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: SyslogCollectorPublishingMode::KINDS,
+        lost_in_flight: SYSLOG_COLLECTOR_LOST_IN_FLIGHT,
         locator: None,
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: None,
         bounds: SYSLOG_COLLECTOR_BOUNDS,
     };
 }

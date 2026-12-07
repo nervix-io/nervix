@@ -41,10 +41,12 @@ Model names its connector. Plexus selects those identities in heads such as `KAF
 `OTEL METRICS EMITTER` and `KAFKA CLIENT`; the chosen entity owns its grammar body and an alteration
 retains its kind. Capabilities and reference kinds are declared once per entity in the vocabulary.
 
-Those models are stored in the registry and scheduled into a `DomainSchedule`. The schedule says
-which nodes exist in a domain, which server is primary for each node, and which servers hold
-replicas. A relay is one of those runtime nodes: it has one owner, and only materialized relay state
-has scheduler-selected replicas.
+Those models are stored in the registry and scheduled into a `ScheduledDomain`, which keeps two
+parts apart. Its `DomainSchedule` holds the Models: which nodes exist in a domain and under which
+contracts. Its `DomainPlacement` says, for each unit of those nodes, which server is primary and
+which servers hold replicas. Consensus commits the Models and [each unit's placement as records of
+their own](./consensus-storage-and-replication.md#domain-schedule-records). A relay is one of those
+runtime nodes: it has one owner, and only materialized relay state has scheduler-selected replicas.
 
 The decision layer converts each committed domain schedule into one in-memory typed execution
 revision, including node identity, placement, branch and schema contracts, resources, ingestor and
@@ -229,7 +231,7 @@ window processors, correlators, inferencers or WASM processors.
 A supported kinded `ALTER` repeats the stored kind. For example, an ingestor or emitter alteration
 retains its connector and entity, and a wire-schema alteration retains its format. Changing a
 kind requires dropping and creating the entity. Endpoints and codecs currently have no `ALTER`.
-Other body properties, such as collection, filtering, branch selection and batching, keep their
+Other body properties, such as collection, filtering, parametrization and batching, keep their
 own supported alteration operations and execution semantics.
 
 Addressing statements use the named Model's identity: `DROP ENDPOINT`, `DESCRIBE ENDPOINT`,

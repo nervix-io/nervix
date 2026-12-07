@@ -29,7 +29,7 @@ Feature: MQTT publish metadata
         expiry U32 OPTIONAL,
         no_properties BOOL
       );
-      CREATE RELAY readings SCHEMA delivered_reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'readings_{{test_id}}/+' <subscription>
@@ -45,9 +45,8 @@ Feature: MQTT publish metadata
           expiry = metadata.message_expiry,
           no_properties = is_null(metadata.content_type) AND is_null(metadata.response_topic)
             AND is_null(metadata.correlation_data) AND is_null(metadata.message_expiry)
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -100,16 +99,15 @@ Feature: MQTT publish metadata
       CREATE SCHEMA reading ( user_id I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY kitchen_readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY kitchen_readings SCHEMA reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'routed_{{test_id}}/+' SESSION CLEAN QOS 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING reading_codec
         TO kitchen_readings INHERIT ALL
         WHERE metadata.topic = 'routed_{{test_id}}/kitchen'
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION kitchen_subscription TO kitchen_readings;
       START;
@@ -155,7 +153,7 @@ Feature: MQTT publish metadata
         last_route STRING OPTIONAL,
         routes I64
       );
-      CREATE RELAY readings SCHEMA tagged_reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA tagged_reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'tagged_{{test_id}}' SESSION CLEAN QOS 1 MODE NO ACK
@@ -167,9 +165,8 @@ Feature: MQTT publish metadata
           first_route = first(read_headers('route')),
           last_route = last(read_headers('route')),
           routes = count(read_headers('route'))
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -220,8 +217,8 @@ Feature: MQTT publish metadata
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA delivered_reading ( user_id I64, duplicate BOOL OPTIONAL );
-      CREATE RELAY readings SCHEMA delivered_reading UNBRANCHED;
-      CREATE RELAY forwarded SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
+      CREATE RELAY forwarded SCHEMA reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG { 'addr' = '{{mqtt_stallable_addr}}' };
       CREATE MQTT CLIENT mqtt_out CONFIG { 'addr' = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
@@ -230,19 +227,16 @@ Feature: MQTT publish metadata
         ON QUIESCE DROP DECODE USING reading_codec
         TO readings INHERIT ALL
         SET duplicate = metadata.duplicate
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         TO forwarded INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM forwarded TO mqtt_out TOPIC 'redelivered_out_{{test_id}}'
         QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -291,7 +285,7 @@ Feature: MQTT publish metadata
         content_type STRING OPTIONAL,
         tenant STRING OPTIONAL
       );
-      CREATE RELAY readings SCHEMA delivered_reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA delivered_reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = '{{mqtt_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_readings
         FROM mqtt_main TOPIC 'held_{{test_id}}/+' SESSION CLEAN QOS 1 MODE NO ACK
@@ -300,9 +294,8 @@ Feature: MQTT publish metadata
         SET topic = metadata.topic,
           content_type = metadata.content_type,
           tenant = read_header('tenant')
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;

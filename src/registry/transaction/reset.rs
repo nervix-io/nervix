@@ -13,10 +13,11 @@
 use error_stack::Report;
 use nervix_models::{
     AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, CommandExecutionReference,
-    ConcreteBranchCoverage, DomainName, DomainSchedule, DomainStatus, ImpactAttribution,
-    ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage, ModelIndex, ModelKind, NodeRef,
-    OperationImpactReason, PauseRequirement, QuiesceSubgraph, ResetWasmState, ResolvedBranching,
-    StatePurge, StateResetImpact, TransactionOperation, WasmStateResetPhase, WasmStateResetScope,
+    ConcreteBranchCoverage, DomainName, DomainStatus, ImpactAttribution, ImpactEffects,
+    ImpactGateBoundary, ImpactNodeCoverage, ModelIndex, ModelKind, NodeRef, NodeUnitRef,
+    OperationImpactReason, PauseRequirement, QuiesceSubgraph, ResetWasmState,
+    ResolvedParametrization, ScheduledDomain, StatePurge, StateResetImpact, TransactionOperation,
+    WasmStateResetPhase, WasmStateResetScope,
 };
 
 use super::TransactionPlanningError;
@@ -27,7 +28,10 @@ pub(super) struct PlannedWasmReset {
     pub(super) reasons: Vec<OperationImpactReason>,
     pub(super) effects: ImpactEffects,
     pub(super) pause: PauseRequirement,
-    pub(super) schedule: DomainSchedule,
+    /// The units whose guest state the step resets.
+    pub(super) units: Vec<NodeUnitRef>,
+    /// The domain as the step leaves it.
+    pub(super) schedule: ScheduledDomain,
 }
 
 impl Registry {
@@ -36,7 +40,7 @@ impl Registry {
         domain: &DomainName,
         status: DomainStatus,
         models: &ModelIndex,
-        current_schedule: Option<&DomainSchedule>,
+        current_schedule: Option<&ScheduledDomain>,
         request: &CommandExecutionReference,
         attribution: &ImpactAttribution,
     ) -> error_stack::Result<PlannedWasmReset, TransactionPlanningError> {
@@ -65,7 +69,14 @@ impl Registry {
                 },
             ));
         };
-        let Some(node) = schedule.nodes.get_mut(&entity) else {
+        let ScheduledDomain {
+            schedule: scheduled_models,
+            placement,
+        } = &mut schedule;
+        let (Some(node), Some(placement)) = (
+            scheduled_models.nodes.get(&entity),
+            placement.of_mut(&entity),
+        ) else {
             return Err(Report::new(
                 TransactionPlanningError::ResetProcessorNotRunning {
                     domain: domain.clone(),
@@ -81,7 +92,7 @@ impl Registry {
                 },
             ));
         };
-        if node
+        if placement
             .units
             .values()
             .any(|unit| unit.execution_node().is_none() || unit.wasm_state_generations.is_none())
@@ -94,21 +105,21 @@ impl Registry {
             ));
         }
         let relays = wasm.from.relays().to_vec();
-        let branching = node.resolved_branching.as_ref().ok_or_else(|| {
+        let parametrization = node.resolved_parametrization.as_ref().ok_or_else(|| {
             Report::new(TransactionPlanningError::ResetProcessorNotRunning {
                 domain: domain.clone(),
                 processor: reset.processor.clone(),
             })
         })?;
-        let selection = reset.scope.resolve(branching).map_err(|error| {
+        let selection = reset.scope.resolve(parametrization).map_err(|error| {
             Report::new(TransactionPlanningError::ResetInvalidScope {
                 processor: reset.processor.clone(),
                 error,
             })
         })?;
         let scope = selection.reset_scope();
-        let selected_units = node.units_for_wasm_state_scope(&scope);
-        if node.units.values().any(|unit| {
+        let selected_units = placement.units_for_wasm_state_scope(&scope, Some(parametrization));
+        if placement.units.values().any(|unit| {
             unit.wasm_state_reset.as_ref().is_some_and(|current| {
                 current.phase() == WasmStateResetPhase::Publishing
                     && (current.request() != request || current.scope() != &scope)
@@ -118,18 +129,18 @@ impl Registry {
                 processor: reset.processor.clone(),
             }));
         }
-        let coverage = match (branching, scope) {
-            (ResolvedBranching::Unbranched, WasmStateResetScope::Unbranched) => {
-                ConcreteBranchCoverage::Unbranched
+        let coverage = match (parametrization, scope) {
+            (ResolvedParametrization::Unparametrized, WasmStateResetScope::Unparametrized) => {
+                ConcreteBranchCoverage::Unparametrized
             }
             (
-                ResolvedBranching::Branched { parametrizer, .. },
+                ResolvedParametrization::Parametrized { parametrizer, .. },
                 WasmStateResetScope::AllBranches,
             ) => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: parametrizer.clone(),
             },
             (
-                ResolvedBranching::Branched { parametrizer, .. },
+                ResolvedParametrization::Parametrized { parametrizer, .. },
                 WasmStateResetScope::Branch(fingerprint),
             ) => ConcreteBranchCoverage::selected(parametrizer.clone(), [fingerprint]).map_err(
                 |error| Report::new(TransactionPlanningError::InvalidImpactReport { error }),
@@ -167,15 +178,16 @@ impl Registry {
             }]),
             ..ImpactEffects::default()
         };
-        if node.begin_wasm_state_reset(
+        if placement.begin_wasm_state_reset(
             request.clone(),
             scope,
             nervix_models::WasmStateResetReason::Transaction,
+            Some(parametrization),
         ) {
-            node.complete_wasm_state_reset(request);
+            placement.complete_wasm_state_reset(request);
         } else if selected_units.is_empty()
             || selected_units.iter().any(|unit| {
-                node.units[unit]
+                placement.units[unit]
                     .wasm_state_reset
                     .as_ref()
                     .is_none_or(|current| current.request() != request || current.scope() != &scope)
@@ -188,8 +200,12 @@ impl Registry {
                 },
             ));
         } else {
-            node.complete_wasm_state_reset(request);
+            placement.complete_wasm_state_reset(request);
         }
+        let units = selected_units
+            .into_iter()
+            .map(|unit| NodeUnitRef::new(entity.clone(), unit))
+            .collect();
         Ok(PlannedWasmReset {
             operation: TransactionOperation::ResetWasmState {
                 domain: domain.clone(),
@@ -198,6 +214,7 @@ impl Registry {
             reasons: vec![OperationImpactReason::WasmStateReset { node: entity }],
             effects,
             pause,
+            units,
             schedule,
         })
     }

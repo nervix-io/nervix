@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_models::{ClusterNodeName, DomainSchedule, NodeRef, OwnershipStateComponent};
+use nervix_models::{ClusterNodeName, NodeRef, OwnershipStateComponent, ScheduledDomain};
 
 /// A node a cut must reach, with the first entity of the schedule that requires it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,17 +40,18 @@ pub(in crate::application) struct CutReach {
 }
 
 impl CutReach {
-    /// What a cut of the domain `schedule` places must reach. A domain without a schedule places
+    /// What a cut of the domain `scheduled` places must reach. A domain without a schedule places
     /// nothing and requires no node.
-    pub(in crate::application) fn of(schedule: Option<&DomainSchedule>) -> Self {
+    pub(in crate::application) fn of(scheduled: Option<&ScheduledDomain>) -> Self {
         let mut reach = Self::default();
-        let Some(schedule) = schedule else {
+        let Some(scheduled) = scheduled else {
             return reach;
         };
-        for (entity, scheduled) in &schedule.nodes {
-            for unit in scheduled.units.values() {
+        for placed in scheduled.nodes() {
+            let entity = &placed.identity();
+            for unit in placed.placement.units.values() {
                 for candidate in unit.primary_node.iter().chain(&unit.assigned_nodes) {
-                    if (scheduled.config.executes_on_every_cluster_node()
+                    if (placed.node.executes_on_every_cluster_node()
                         && unit.assigned_nodes.contains(candidate))
                         || unit.is_primary_on(candidate)
                     {
@@ -58,7 +59,7 @@ impl CutReach {
                     }
                 }
             }
-            let components = scheduled.ownership_state_components();
+            let components = placed.node.ownership_state_components();
             if !components
                 .into_iter()
                 .any(OwnershipStateComponent::is_archived)
@@ -68,7 +69,7 @@ impl CutReach {
             // Only a placement's scheduled primary stages its state, so the primary is the one
             // node whose absence leaves the archive without it. An entity the schedule places on
             // no node has no owner a cut could ask, while its last state may still lie on a node.
-            for unit in scheduled.units.values() {
+            for unit in placed.placement.units.values() {
                 match unit.primary_node.as_ref() {
                     Some(owner) => reach.state_owners.require(owner, entity),
                     None => {
@@ -150,10 +151,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use nervix_models::{
-        ClusterNodeName, CreateIngestor, CreateRelay, DomainName, DomainSchedule,
-        EndpointIngestMode, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
-        IngestQuiesceMode, IngestorEntity, IngestorInput, MaterializedRelayState, Model, ModelKind,
-        NodeRef, ProcessorOutputs, RelayBranching, ScheduledNode, SchemaFingerprint,
+        ClusterNodeName, CreateIngestor, CreateRelay, DomainName, EndpointIngestMode,
+        GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity,
+        IngestorInput, MaterializedRelayState, Model, ModelKind, NodeRef, NodeSchedule,
+        ProcessorOutputs, RelayParametrization, ScheduledDomain, SchemaFingerprint,
         TransportIngestorInput, Unit,
     };
     use nonzero_ext::nonzero;
@@ -161,23 +162,23 @@ mod tests {
     use super::{CutReach, RequiredNode};
     use crate::application::test_fixtures::{named, node_named, scheduled_node};
 
-    fn domain_schedule(nodes: Vec<ScheduledNode>) -> DomainSchedule {
-        DomainSchedule::new(named::<DomainName>("payments"), nodes, Vec::new())
+    fn domain_schedule(nodes: Vec<NodeSchedule>) -> ScheduledDomain {
+        ScheduledDomain::new(named::<DomainName>("payments"), nodes, Vec::new())
     }
 
-    fn placed(node: ScheduledNode, primary: Option<&str>, assigned: &[&str]) -> ScheduledNode {
+    fn placed(node: NodeSchedule, primary: Option<&str>, assigned: &[&str]) -> NodeSchedule {
         let assigned = assigned.iter().map(|raw| node_named(raw)).collect();
         node.placed_on(primary.map(node_named), assigned)
     }
 
-    fn relay(raw: &str, materialized_state: Option<MaterializedRelayState>) -> ScheduledNode {
-        ScheduledNode::new(
+    fn relay(raw: &str, materialized_state: Option<MaterializedRelayState>) -> NodeSchedule {
+        NodeSchedule::new(
             Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named(raw),
                 schema: named("payment"),
                 buffer: nonzero!(16usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state,
             }),
             SchemaFingerprint::from_digest([2; 32]),
@@ -185,8 +186,8 @@ mod tests {
     }
 
     /// An HTTP endpoint ingestor, which executes on every node the schedule assigns it to.
-    fn endpoint_ingestor(raw: &str) -> ScheduledNode {
-        ScheduledNode::new(
+    fn endpoint_ingestor(raw: &str) -> NodeSchedule {
+        NodeSchedule::new(
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: named(raw),
@@ -254,10 +255,11 @@ mod tests {
             Some("node-1"),
             &["node-1", "node-3"],
         );
-        let first = node.single_unit().clone();
-        node.units.clear();
-        node.units.insert(Unit::partition(0), first.clone());
-        node.units.insert(
+        let first = node.placement.single_unit().clone();
+        let units = &mut node.placement.units;
+        units.clear();
+        units.insert(Unit::partition(0), first.clone());
+        units.insert(
             Unit::partition(1),
             nervix_models::ScheduledUnit {
                 primary_node: Some(node_named("node-2")),

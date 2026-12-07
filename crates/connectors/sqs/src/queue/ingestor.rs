@@ -2,14 +2,15 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The queue-URL lookup each instance makes when it resumes, long polling, gathering a
-//!   batch of up to the ten messages one receive returns, the deadline a receive keeps beyond its
-//!   long poll and how a receive in flight completes when the host cancels a read, message
-//!   attributes as ingest headers, checked system metadata and its borrowed projection, deleting
-//!   messages in batches once they are acknowledged, and making rejected messages visible again at
-//!   once.
-//! - **Depends on.** The connector contract, the SQS client both directions build, typed client
-//!   configuration entries, `error-stack`, Tokio, the node resolver, and the AWS SQS SDK.
+//! - **Owns.** Opening the ingestor from its plan, looking its queue URL up as the host's
+//!   verification once it resumes and again after the service answers that the queue does not
+//!   exist, long polling and gathering up to ten messages across receives. A cancelled read
+//!   returns the messages already gathered, including any returned by its in-flight receive. The
+//!   ingestor projects message attributes and checked system metadata, uses receipt handles to
+//!   delete acknowledged messages or make rejected messages visible again, and classifies the
+//!   service's answer to each request by the outcomes the ingestor declares.
+//! - **Depends on.** The connector contract, the shared SQS client builder, typed client
+//!   configuration entries, `error-stack`, Tokio and the AWS SQS SDK.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -23,35 +24,41 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        reason = "the SQS queue ingestor builds its client over its node's resolver when it opens"
+    )
+)]
 
-use std::{borrow::Cow, fmt::Debug, future::Future, num::NonZeroUsize, pin::pin, time::Duration};
+use std::{borrow::Cow, future::Future, num::NonZeroUsize, pin::pin, time::Duration};
 
 use async_trait::async_trait;
-use aws_sdk_sqs::{
-    error::SdkError,
-    operation::get_queue_url::GetQueueUrlError,
-    types::{
-        BatchResultErrorEntry, ChangeMessageVisibilityBatchRequestEntry,
-        DeleteMessageBatchRequestEntry, Message as SqsMessage, MessageAttributeValue,
-        MessageSystemAttributeName,
-    },
+use aws_sdk_sqs::types::{
+    BatchResultErrorEntry, ChangeMessageVisibilityBatchRequestEntry,
+    DeleteMessageBatchRequestEntry, Message as SqsMessage, MessageAttributeValue,
+    MessageSystemAttributeName,
 };
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
-    IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
-    IngestorError, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    BrokerIngestorConnector, EntityVerification, IngestMessageHeaders, IngestMessageMetadata,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult,
 };
-use nervix_dns::DnsResolver;
-use nervix_models::{ClientConfigEntry, ConnectorKind, SqsQueueName, SqsReceiveMax, Timestamp};
+use nervix_models::{ClientConfigEntry, ConnectorOutcome, SqsQueueName, SqsReceiveMax, Timestamp};
 use nervix_primitives::time::{Instant, timeout};
 use thiserror::Error;
 
-use super::SQS_MAX_BATCH_ENTRIES;
-use crate::queue::connection::{SqsClientConfig, SqsRequest, SqsServiceClient};
+use super::{SQS, SQS_MAX_BATCH_ENTRIES};
+use crate::queue::{
+    address::QueueAddress,
+    answer::SqsAnswer,
+    connection::{SqsClientConfig, SqsRequest, SqsServiceClient},
+};
 
-const SQS: &str = "sqs";
 /// How long one receive request waits for a message before the service answers empty, in the whole
 /// seconds the request carries.
 #[cfg_attr(
@@ -106,28 +113,23 @@ const CANCELLED_RECEIVE_BUDGET: Duration = match LONG_POLL.checked_add(RECEIVE_A
     Some(budget) => budget,
     None => panic!("a long poll and its answer allowance of a few seconds fit a duration"),
 };
-/// The JSON protocol's error type for a queue the service does not have.
-const QUEUE_DOES_NOT_EXIST: &str = "QueueDoesNotExist";
-
-/// Why an SQS ingestor could not build its client, look its queue up, receive from it, or settle
-/// the messages it received.
+/// Why an SQS ingestor could not build its client, receive from its queue, or settle the messages
+/// it received.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum SqsQueueIngestorError {
     #[error("invalid SQS client configuration")]
     ClientConfig,
-    #[error("failed to resolve SQS queue '{queue}'")]
-    ResolveQueue { queue: String },
-    #[error("SQS queue '{queue}' does not exist")]
-    MissingQueue { queue: String },
-    #[error("SQS queue '{queue}' has no URL")]
-    MissingQueueUrl { queue: String },
+    /// The ingestor's host handle handed over no node resolver for the client's connections to
+    /// resolve the endpoint host through; the refusal beneath it says why.
+    #[error("no node resolver for the SQS client to resolve its endpoint host through")]
+    NodeResolverUnavailable,
     #[error("failed to receive SQS messages")]
     Receive,
     /// The service answered a receive with a message it gave no receipt handle, so the message can
     /// be neither deleted nor made visible again. It reappears once its visibility timeout ends.
     #[error("SQS returned a message without the receipt handle that settles it")]
     MissingReceiptHandle { message_id: Option<String> },
-    #[error("invalid {} system attribute '{attribute}'", ConnectorKind::Sqs)]
+    #[error("invalid {} system attribute '{attribute}'", SQS)]
     SystemAttribute {
         attribute: MessageSystemAttributeName,
     },
@@ -161,31 +163,10 @@ pub enum SqsQueueIngestorError {
 
 type SqsQueueIngestorResult<T> = Result<T, Report<SqsQueueIngestorError>>;
 
-/// One SQS ingestor's client and the queue every instance polls.
-///
-/// The client is built once, from configuration and TLS material alone, the same way an SQS
-/// emitter builds its own, and each instance polls through a clone. Building the plan sends no
-/// request: each instance looks the queue up when it resumes.
-#[derive(Clone)]
+/// The rendered client configuration and queue an SQS ingestor instance opens with.
 pub struct SqsQueueIngestorPlan {
-    client: SqsServiceClient,
-    queue: SqsQueueName,
-}
-
-impl SqsQueueIngestorPlan {
-    /// The client `config` declares, whose every connection resolves the endpoint host through
-    /// `dns`, polling `queue`.
-    pub async fn new(
-        config: &[ClientConfigEntry],
-        queue: SqsQueueName,
-        dns: DnsResolver,
-    ) -> SqsQueueIngestorResult<Self> {
-        let client = SqsClientConfig::parse(config)
-            .change_context(SqsQueueIngestorError::ClientConfig)?
-            .client(dns)
-            .await;
-        Ok(Self { client, queue })
-    }
+    pub config: Vec<ClientConfigEntry>,
+    pub queue: SqsQueueName,
 }
 
 /// The receipt handle that deletes one received message once it is acknowledged, or makes it
@@ -387,9 +368,10 @@ impl IngestorMessage for SqsQueueIngestorMessage {
 pub struct SqsQueueIngestor {
     client: SqsServiceClient,
     queue: SqsQueueName,
-    /// The URL every receive, deletion and visibility change addresses: absent until `resume`
-    /// looks the queue up, and kept from then on, because a named queue keeps its URL.
-    queue_url: Option<String>,
+    /// The URL every receive, deletion and visibility change addresses, which the host's
+    /// verification resolves and keeps from then on, because a named queue keeps its URL, until
+    /// the service answers a request with a queue it does not have.
+    address: QueueAddress,
     /// A failure the last read met after it had already taken messages off the queue. Those
     /// messages reached the host with that read, and the next read reports the failure.
     failure: Option<Report<SqsQueueIngestorError>>,
@@ -555,7 +537,7 @@ impl SqsQueueIngestor {
         if let Err(error) = deleted {
             return Err(self
                 .client
-                .failed(SqsRequest::Delete, &error)
+                .failed(SqsRequest::Delete, error)
                 .report(SqsQueueIngestorError::Delete));
         }
         Ok(())
@@ -590,7 +572,7 @@ impl SqsQueueIngestor {
             Err(error) => {
                 return Err(self
                     .client
-                    .failed(SqsRequest::DeleteBatch, &error)
+                    .failed(SqsRequest::DeleteBatch, error)
                     .report(SqsQueueIngestorError::Delete));
             }
         };
@@ -605,51 +587,25 @@ impl SqsQueueIngestor {
         Ok(())
     }
 
-    /// The URL of `queue`, which must already exist.
-    async fn queue_url(client: &SqsServiceClient, queue: &str) -> SqsQueueIngestorResult<String> {
-        let response = match client.sdk().get_queue_url().queue_name(queue).send().await {
-            Ok(response) => response,
-            Err(error) => return Err(Self::queue_lookup_error(client, queue, &error)),
+    /// `failure`, the contract's failure of the operation it ended, as the host reads it: a
+    /// misconfiguration as well where the ingestor declares the service's answer beneath it one.
+    /// An answer naming a queue the service does not have leaves the address stale, so the
+    /// instance looks its queue up again before its next receive.
+    fn classified(&mut self, failure: Report<IngestorError>) -> Report<IngestorError> {
+        let Some(answer) = SqsAnswer::beneath(&failure) else {
+            return failure;
         };
-        Self::require_queue_url(queue, response.queue_url().map(ToOwned::to_owned))
-    }
-
-    fn queue_lookup_error<R: Debug + 'static>(
-        client: &SqsServiceClient,
-        queue: &str,
-        error: &SdkError<GetQueueUrlError, R>,
-    ) -> Report<SqsQueueIngestorError> {
-        let failure = client.failed(SqsRequest::QueueLookup, error);
-        let missing = error
-            .as_service_error()
-            .is_some_and(Self::names_a_missing_queue);
-        if missing {
-            return Report::new(SqsQueueIngestorError::MissingQueue {
-                queue: queue.to_string(),
-            })
-            .attach_printable(failure.description());
+        let outcome = answer.outcome(Self::KIND.external_outcomes());
+        if answer.names_a_missing_queue() {
+            self.address.mark_stale();
         }
-        failure.report(SqsQueueIngestorError::ResolveQueue {
-            queue: queue.to_string(),
-        })
-    }
-
-    /// Whether the service answered a lookup that its queue does not exist. The SDK recognises the
-    /// query-compatible code AWS sends beside the answer; an SQS-compatible service that sends only
-    /// the JSON protocol's error type gives the same answer.
-    fn names_a_missing_queue(error: &GetQueueUrlError) -> bool {
-        if error.is_queue_does_not_exist() {
-            return true;
-        }
-        error.meta().code() == Some(QUEUE_DOES_NOT_EXIST)
-    }
-
-    fn require_queue_url(queue: &str, queue_url: Option<String>) -> SqsQueueIngestorResult<String> {
-        match queue_url {
-            Some(queue_url) => Ok(queue_url),
-            None => Err(Report::new(SqsQueueIngestorError::MissingQueueUrl {
-                queue: queue.to_string(),
-            })),
+        match outcome {
+            ConnectorOutcome::Misconfiguration => {
+                failure.change_context(IngestorError::Misconfigured {
+                    connector: SQS.keyword(),
+                })
+            }
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => failure,
         }
     }
 
@@ -677,7 +633,9 @@ impl SqsQueueIngestor {
             let receive = ReceiveRequest::new(wanted, ReceiveWait::LongPoll);
             let received = Self::complete_receive(queue.receive(receive), cancellation)
                 .await
-                .change_context(IngestorError::Read { connector: SQS })?;
+                .change_context(IngestorError::Read {
+                    connector: SQS.keyword(),
+                })?;
             if !received.is_empty() {
                 break received;
             }
@@ -688,7 +646,9 @@ impl SqsQueueIngestor {
             let failure = batch
                 .deferred
                 .verified("an answer with messages, none of which joined the batch, left why");
-            return Err(failure.change_context(IngestorError::Read { connector: SQS }));
+            return Err(failure.change_context(IngestorError::Read {
+                connector: SQS.keyword(),
+            }));
         }
         if let Some(window) = request.batch_timeout {
             Self::top_up(queue, &mut batch, window, cancellation).await;
@@ -830,7 +790,7 @@ impl QueueReceive for SdkQueue<'_> {
             match request.await {
                 Ok(response) => Ok(response.messages.unwrap_or_default()),
                 Err(error) => Err(client
-                    .failed(SqsRequest::Receive, &error)
+                    .failed(SqsRequest::Receive, error)
                     .report(SqsQueueIngestorError::Receive)),
             }
         }
@@ -844,31 +804,58 @@ impl IngestorConnector for SqsQueueIngestor {
 
     type Plan = SqsQueueIngestorPlan;
 
-    async fn open(plan: &Self::Plan, _instance_index: u64) -> IngestorResult<Self> {
-        Ok(Self {
-            client: plan.client.clone(),
-            queue: plan.queue.clone(),
-            queue_url: None,
-            failure: None,
-        })
-    }
-
-    fn needs_resume(&mut self) -> bool {
-        self.queue_url.is_none()
-    }
-
-    /// Looks the queue up the first time the instance resumes. A service that cannot be reached
-    /// and a queue the service does not have both fail the resume, which the host retries on the
-    /// ingestor's policy; neither creates the queue.
-    async fn resume(&mut self) -> IngestorResult<IngestorResume> {
-        if self.queue_url.is_some() {
-            return Ok(IngestorResume::Ready);
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            // The missing host service takes precedence over a configuration error. Opening
+            // only prepares the client. The host's verification after the first resume looks the
+            // queue up.
+            let opening = IngestorError::Open {
+                connector: SQS.keyword(),
+            };
+            let dns = host
+                .dns()
+                .change_context(SqsQueueIngestorError::NodeResolverUnavailable)
+                .change_context(opening)?;
+            let config = SqsClientConfig::parse(&plan.config)
+                .change_context(SqsQueueIngestorError::ClientConfig)
+                .change_context(opening)?;
+            Ok(Self {
+                client: config.client(dns).await,
+                queue: plan.queue,
+                address: QueueAddress::Unresolved,
+                failure: None,
+            })
         }
-        let queue_url = Self::queue_url(&self.client, self.queue.as_str())
-            .await
-            .change_context(IngestorError::Resume { connector: SQS })?;
-        self.queue_url = Some(queue_url);
-        Ok(IngestorResume::Ready)
+    }
+
+    /// An instance that has not resolved its queue, or whose queue an answer left stale, looks it
+    /// up before its next receive.
+    fn needs_resume(&mut self) -> bool {
+        self.address.needs_lookup()
+    }
+
+    /// Looks the queue up, once the host has resumed the instance, where the instance holds no
+    /// resolved URL: when it first resumes, and after the service answered a request with a queue
+    /// it does not have. A service that cannot be reached and a queue the service does not have
+    /// both fail the verification, which the host retries on the ingestor's policy; neither
+    /// creates the queue.
+    fn verify_entity<'a>(&'a mut self, _host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        if !self.address.needs_lookup() {
+            return None;
+        }
+        Some(Box::pin(self.address.look_up(
+            &self.client,
+            self.queue.as_str(),
+            Self::KIND.external_outcomes(),
+        )))
     }
 }
 
@@ -883,20 +870,27 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
     /// read before it sends a receive.
     async fn next_batch(
         &mut self,
+        _host: &IngestorHost,
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
         if let Some(failure) = self.failure.take() {
-            return Err(failure.change_context(IngestorError::Read { connector: SQS }));
+            let failure = failure.change_context(IngestorError::Read {
+                connector: SQS.keyword(),
+            });
+            return Err(self.classified(failure));
         }
-        let Some(url) = self.queue_url.as_deref() else {
+        let Some(url) = self.address.resolved() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
         let queue = SdkQueue {
             client: &self.client,
             url,
         };
-        let gathered = Self::read_batch(&queue, request, cancellation).await?;
+        let gathered = match Self::read_batch(&queue, request, cancellation).await {
+            Ok(gathered) => gathered,
+            Err(failure) => return Err(self.classified(failure)),
+        };
         self.failure = gathered.deferred;
         Ok(gathered.batch)
     }
@@ -909,19 +903,25 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         for batch in positions.chunks(SQS_MAX_BATCH_ENTRIES) {
             nervix_primitives::task::consume_budget().await;
-            let queue_url = self.queue_url.as_deref().assured(
-                "a position comes from a receive, which addressed the URL `resume` looked up, and \
-                 nothing clears it",
+            let queue_url = self.address.received_through().assured(
+                "a position comes from a receive, which addressed the URL a lookup resolved, and \
+                 the address keeps that URL once resolved",
             );
             if let [position] = batch {
-                self.delete(queue_url, position)
-                    .await
-                    .change_context(IngestorError::Acknowledge { connector: SQS })?;
+                if let Err(failure) = self.delete(queue_url, position).await {
+                    let failure = failure.change_context(IngestorError::Acknowledge {
+                        connector: SQS.keyword(),
+                    });
+                    return Err(self.classified(failure));
+                }
                 continue;
             }
-            self.delete_batch(queue_url, batch)
-                .await
-                .change_context(IngestorError::Acknowledge { connector: SQS })?;
+            if let Err(failure) = self.delete_batch(queue_url, batch).await {
+                let failure = failure.change_context(IngestorError::Acknowledge {
+                    connector: SQS.keyword(),
+                });
+                return Err(self.classified(failure));
+            }
         }
         Ok(())
     }
@@ -936,9 +936,9 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         for batch in positions.chunks(SQS_MAX_BATCH_ENTRIES) {
             nervix_primitives::task::consume_budget().await;
-            let queue_url = self.queue_url.as_deref().assured(
-                "a position comes from a receive, which addressed the URL `resume` looked up, and \
-                 nothing clears it",
+            let queue_url = self.address.received_through().assured(
+                "a position comes from a receive, which addressed the URL a lookup resolved, and \
+                 the address keeps that URL once resolved",
             );
             let mut entries = Vec::with_capacity(batch.len());
             for (index, position) in batch.iter().enumerate() {
@@ -963,9 +963,12 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
                 Err(error) => {
                     let failure = self
                         .client
-                        .failed(SqsRequest::ChangeVisibilityBatch, &error)
-                        .report(SqsQueueIngestorError::ChangeVisibility);
-                    return Err(failure.change_context(IngestorError::Reject { connector: SQS }));
+                        .failed(SqsRequest::ChangeVisibilityBatch, error)
+                        .report(SqsQueueIngestorError::ChangeVisibility)
+                        .change_context(IngestorError::Reject {
+                            connector: SQS.keyword(),
+                        });
+                    return Err(self.classified(failure));
                 }
             };
             let mut service_failures = Vec::new();
@@ -980,7 +983,9 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
                     requested: batch.len(),
                     code: failed.first_code,
                 });
-                return Err(failure.change_context(IngestorError::Reject { connector: SQS }));
+                return Err(failure.change_context(IngestorError::Reject {
+                    connector: SQS.keyword(),
+                }));
             }
         }
         Ok(())
@@ -993,99 +998,7 @@ impl BrokerIngestorConnector for SqsQueueIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use aws_sdk_sqs::{
-        error::{ConnectorError, ErrorMetadata},
-        types::error::QueueDoesNotExist,
-    };
-
     use super::*;
-    use crate::queue::connection_tests::{Fixture, client_config};
-
-    #[nervix_primitives::test]
-    async fn queue_lookup_failures_are_distinct_and_keep_their_source_message() {
-        let fixture = Fixture::start().await;
-        let client = SqsClientConfig::parse(&client_config("http://127.0.0.1:9324"))
-            .expect("the client configuration is valid")
-            .client(fixture.dns())
-            .await;
-        let missing = SdkError::<GetQueueUrlError, ()>::service_error(
-            GetQueueUrlError::QueueDoesNotExist(QueueDoesNotExist::builder().build()),
-            (),
-        );
-        let missing = SqsQueueIngestor::queue_lookup_error(&client, "missing-queue", &missing);
-        assert!(matches!(
-            missing.current_context(),
-            SqsQueueIngestorError::MissingQueue { queue } if queue == "missing-queue"
-        ));
-        assert!(format!("{missing:?}").contains("service error"));
-
-        let missing_by_type = SdkError::<GetQueueUrlError, ()>::service_error(
-            GetQueueUrlError::generic(
-                ErrorMetadata::builder()
-                    .code("QueueDoesNotExist")
-                    .message("The specified queue does not exist.")
-                    .build(),
-            ),
-            (),
-        );
-        let missing_by_type =
-            SqsQueueIngestor::queue_lookup_error(&client, "missing-queue", &missing_by_type);
-        assert!(matches!(
-            missing_by_type.current_context(),
-            SqsQueueIngestorError::MissingQueue { queue } if queue == "missing-queue"
-        ));
-        let denied = SdkError::<GetQueueUrlError, ()>::service_error(
-            GetQueueUrlError::generic(ErrorMetadata::builder().code("AccessDenied").build()),
-            (),
-        );
-        let denied = SqsQueueIngestor::queue_lookup_error(&client, "orders", &denied);
-        assert!(matches!(
-            denied.current_context(),
-            SqsQueueIngestorError::ResolveQueue { queue } if queue == "orders"
-        ));
-
-        let refused = SdkError::<GetQueueUrlError, ()>::dispatch_failure(ConnectorError::io(
-            "connection refused".into(),
-        ));
-        let connection = SqsQueueIngestor::queue_lookup_error(&client, "orders", &refused);
-        assert!(matches!(
-            connection.current_context(),
-            SqsQueueIngestorError::ResolveQueue { queue } if queue == "orders"
-        ));
-        assert!(format!("{connection:?}").contains("connection refused"));
-
-        let lookup = nervix_dns::DnsLookupError::new(
-            "sqs.nervix.test",
-            nervix_dns::DnsLookupFailure::Timeout,
-        );
-        // The Smithy hook hands the SDK the lookup's whole report, as `DnsLookupReport`.
-        let carried = nervix_dns::DnsLookupReport::from(Report::new(lookup));
-        let unresolved = SdkError::<GetQueueUrlError, ()>::dispatch_failure(ConnectorError::io(
-            Box::new(carried),
-        ));
-        let unresolved = SqsQueueIngestor::queue_lookup_error(&client, "orders", &unresolved);
-        assert!(matches!(
-            unresolved.current_context(),
-            SqsQueueIngestorError::ResolveQueue { queue } if queue == "orders"
-        ));
-        assert_eq!(
-            format!("{unresolved:#}"),
-            "failed to resolve SQS queue 'orders': resolving 'sqs.nervix.test' failed: no answer \
-             arrived in time"
-        );
-
-        assert_eq!(
-            SqsQueueIngestor::require_queue_url("orders", Some("queue-url".to_string()))
-                .expect("a returned queue URL should be accepted"),
-            "queue-url"
-        );
-        let no_url = SqsQueueIngestor::require_queue_url("orders", None)
-            .expect_err("a successful response without a queue URL must fail");
-        assert!(matches!(
-            no_url.current_context(),
-            SqsQueueIngestorError::MissingQueueUrl { queue } if queue == "orders"
-        ));
-    }
 
     #[test]
     fn attribute_values_render_strings_binaries_and_lists() {

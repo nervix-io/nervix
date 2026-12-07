@@ -1,21 +1,46 @@
-//! The executor: every worker class and memory budget of a node behind one shared handle.
+//! The executor: every worker class, CPU semaphore and memory budget of a node behind one shared
+//! handle.
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_primitives::{
+    runtime::Handle,
+    sync::{Arc, StdArc},
+    task::{TaskTracker, TaskTrackerToken},
+};
 use thiserror::Error;
 
 use crate::{
-    AdmissionError, Cancellation, CapacityWaits, ChargedBytes, CpuClass, ExecutionConfig,
-    ExecutionConfigError, ExecutionError, MemoryBudgetSnapshot, MemoryClass, OperationLimits,
-    Reservation, StorageClass, WorkerClassSnapshot, memory::MemoryBudget, workers::WorkerPool,
+    AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
+    CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuClass,
+    CpuSemaphore, CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError,
+    MemoryBudgetSnapshot, MemoryClass, OperationLimits, Reservation, WorkerClassSnapshot, blocking,
+    cpu_semaphore::CpuPermits,
+    limits::ValidatedConfig,
+    memory::MemoryBudget,
+    workers::{QueueOwner, WorkerPool},
 };
+
+/// What admits a job whose memory its caller cannot charge up front, such as code a library
+/// generates and keeps, or a write that streams what its caller already holds: an admission token,
+/// not an estimate of its memory. The token waits in line behind the class's earlier charges as
+/// every charge does, so such jobs still enter in the class's order, while
+/// [`Executor::charge_nothing`], for an owner that already holds part of the class, never waits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a reservation of no bytes takes no permit and never waits, so one byte is the \
+                  least charge that admits a job in its class's order"
+    )
+)]
+pub const ADMISSION_TOKEN_BYTES: u64 = 1;
 
 /// The node's execution and memory admission, shared by every owner that runs variable-size work.
 ///
-/// Cloning it is one refcount: every class, budget and counter lives behind the single inner
-/// allocation. An executor within an allowance ([`Executor::reserve_allowance`]) also carries the
+/// Cloning it is one refcount: every class, semaphore, budget and counter lives behind the single
+/// inner allocation. An executor within an allowance ([`Executor::reserve_allowance`]) also carries the
 /// allowances it draws from, and a handle from [`Self::reporting_waits_to`] holds its owner's
 /// [`CapacityWaits`], a second refcount, because that owner keeps the count to watch it.
 #[derive(Clone, Debug)]
@@ -39,13 +64,14 @@ struct AllowanceScope {
 struct ExecutorInner {
     limits: OperationLimits,
     control_cpu: WorkerPool,
-    credentials_cpu: WorkerPool,
     data_cpu: WorkerPool,
-    extension_cpu: WorkerPool,
     bulk_cpu: WorkerPool,
-    consensus_storage: WorkerPool,
-    filesystem_storage: WorkerPool,
-    connector_storage: WorkerPool,
+    data_path: CpuPermits,
+    password: CpuPermits,
+    blocking_runtime: BlockingRuntime,
+    connector: blocking::ConnectorBlocking,
+    ordinary_io: Arc<blocking::BlockingCallCounts>,
+    blocking_cleanups: TaskTracker,
     management_memory: MemoryBudget,
     commands_memory: MemoryBudget,
     relay_memory: MemoryBudget,
@@ -58,19 +84,45 @@ struct ExecutorInner {
     intake_memory: MemoryBudget,
 }
 
+/// A blocking resource registered before it can outlive the task that created it.
+///
+/// Dropping an unused registration retires it. An owner that created a resource transfers the
+/// registration to its cleanup when it releases the resource.
+pub struct DeferredBlockingCleanup {
+    executor: Executor,
+    runtime: Handle,
+    registration: TaskTrackerToken,
+}
+
+impl DeferredBlockingCleanup {
+    /// Start cleanup on the registering runtime. The registration lives until the cleanup ends.
+    /// The cleanup submits its blocking work through the executor it receives.
+    pub fn spawn<F>(self, cleanup: impl FnOnce(Executor) -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Self {
+            executor,
+            runtime,
+            registration,
+        } = self;
+        drop(runtime.spawn(async move {
+            let _registration = registration;
+            cleanup(executor).await;
+        }));
+    }
+}
+
 /// Everything one class of the executor is currently doing, for metrics and for tests that need a
 /// progress guarantee rather than a sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutorSnapshot {
     pub limits: OperationLimits,
     pub control_cpu: WorkerClassSnapshot,
-    pub credentials_cpu: WorkerClassSnapshot,
     pub data_cpu: WorkerClassSnapshot,
-    pub extension_cpu: WorkerClassSnapshot,
     pub bulk_cpu: WorkerClassSnapshot,
-    pub consensus_storage: WorkerClassSnapshot,
-    pub filesystem_storage: WorkerClassSnapshot,
-    pub connector_storage: WorkerClassSnapshot,
+    pub data_path: CpuSemaphoreSnapshot,
+    pub password: CpuSemaphoreSnapshot,
     pub management_memory: MemoryBudgetSnapshot,
     pub commands_memory: MemoryBudgetSnapshot,
     pub relay_memory: MemoryBudgetSnapshot,
@@ -85,41 +137,28 @@ pub struct ExecutorSnapshot {
 
 impl ExecutorSnapshot {
     /// What every independently owned worker class is doing, and its configured workers.
-    pub fn worker_classes(&self) -> [(crate::limits::WorkerClassName, WorkerClassSnapshot); 8] {
+    pub fn worker_classes(&self) -> [(CpuClass, WorkerClassSnapshot); 3] {
         [
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Control),
-                self.control_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Credentials),
-                self.credentials_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Data),
-                self.data_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Extension),
-                self.extension_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Bulk),
-                self.bulk_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Consensus),
-                self.consensus_storage,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Filesystem),
-                self.filesystem_storage,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Connector),
-                self.connector_storage,
-            ),
+            (CpuClass::Control, self.control_cpu),
+            (CpuClass::Data, self.data_cpu),
+            (CpuClass::Bulk, self.bulk_cpu),
         ]
+    }
+
+    /// What every CPU semaphore is doing, and its configured permits.
+    pub fn semaphores(&self) -> [(CpuSemaphore, CpuSemaphoreSnapshot); 2] {
+        [
+            (CpuSemaphore::DataPath, self.data_path),
+            (CpuSemaphore::Password, self.password),
+        ]
+    }
+
+    /// What one CPU semaphore is doing.
+    pub fn semaphore(&self, semaphore: CpuSemaphore) -> CpuSemaphoreSnapshot {
+        match semaphore {
+            CpuSemaphore::DataPath => self.data_path,
+            CpuSemaphore::Password => self.password,
+        }
     }
 
     /// All independent memory pools, including active and retained materialized reads.
@@ -142,27 +181,8 @@ impl ExecutorSnapshot {
     pub fn cpu_class(&self, class: CpuClass) -> WorkerClassSnapshot {
         match class {
             CpuClass::Control => self.control_cpu,
-            CpuClass::Credentials => self.credentials_cpu,
             CpuClass::Data => self.data_cpu,
-            CpuClass::Extension => self.extension_cpu,
             CpuClass::Bulk => self.bulk_cpu,
-        }
-    }
-
-    /// What one storage class is doing.
-    pub fn storage_class(&self, class: StorageClass) -> WorkerClassSnapshot {
-        match class {
-            StorageClass::Consensus => self.consensus_storage,
-            StorageClass::Filesystem => self.filesystem_storage,
-            StorageClass::Connector => self.connector_storage,
-        }
-    }
-
-    /// What one worker class, CPU or storage, is doing.
-    pub fn worker_class(&self, class: crate::limits::WorkerClassName) -> WorkerClassSnapshot {
-        match class {
-            crate::limits::WorkerClassName::Cpu(class) => self.cpu_class(class),
-            crate::limits::WorkerClassName::Storage(class) => self.storage_class(class),
         }
     }
 }
@@ -188,40 +208,44 @@ impl Executor {
         }
     }
 
-    /// Build the executor from limits that are validated together, so a node whose budgets cannot
-    /// hold the largest operation it is configured to accept fails at startup instead of stalling
-    /// on the first one.
+    /// Validate the budgets and use the submitting runtime's blocking dispatch. This lets a
+    /// standalone caller supply its own scheduler and clock. Node startup uses
+    /// [`Self::with_blocking_runtime`] with the node's resolved thread capacity.
     pub fn new(config: ExecutionConfig) -> Result<Self, Report<ExecutionConfigError>> {
         let validated = config.validate()?;
-        Ok(Self {
+        let blocking = BlockingRuntime::on_caller_runtime(validated.blocking);
+        Ok(Self::from_validated(validated, blocking))
+    }
+
+    /// Use the blocking dispatch constructed by node startup for the same resolved capacity.
+    pub fn with_blocking_runtime(
+        config: ExecutionConfig,
+        blocking_runtime: BlockingRuntime,
+    ) -> Result<Self, Report<ExecutionConfigError>> {
+        let validated = config.validate()?;
+        if validated.blocking != blocking_runtime.capacity() {
+            return Err(Report::new(ExecutionConfigError::BlockingCapacityMismatch));
+        }
+        Ok(Self::from_validated(validated, blocking_runtime))
+    }
+
+    fn from_validated(validated: ValidatedConfig, blocking_runtime: BlockingRuntime) -> Self {
+        let cpu =
+            |class, count| WorkerPool::new(QueueOwner::Cpu(class), count, blocking_runtime.clone());
+        Self {
             scope: None,
             inner: Arc::new(ExecutorInner {
-                control_cpu: WorkerPool::new(
-                    CpuClass::Control.into(),
-                    validated.workers.control_cpu,
+                control_cpu: cpu(CpuClass::Control, validated.workers.control_cpu),
+                data_cpu: cpu(CpuClass::Data, validated.workers.data_cpu),
+                bulk_cpu: cpu(CpuClass::Bulk, validated.workers.bulk_cpu),
+                data_path: CpuPermits::new(CpuSemaphore::DataPath, validated.permits.data_path),
+                password: CpuPermits::new(CpuSemaphore::Password, validated.permits.password),
+                connector: blocking::ConnectorBlocking::new(
+                    validated.blocking.connector_permits().value().get(),
                 ),
-                credentials_cpu: WorkerPool::new(
-                    CpuClass::Credentials.into(),
-                    validated.workers.credentials_cpu,
-                ),
-                data_cpu: WorkerPool::new(CpuClass::Data.into(), validated.workers.data_cpu),
-                extension_cpu: WorkerPool::new(
-                    CpuClass::Extension.into(),
-                    validated.workers.extension_cpu,
-                ),
-                bulk_cpu: WorkerPool::new(CpuClass::Bulk.into(), validated.workers.bulk_cpu),
-                consensus_storage: WorkerPool::new(
-                    StorageClass::Consensus.into(),
-                    validated.workers.consensus_storage,
-                ),
-                filesystem_storage: WorkerPool::new(
-                    StorageClass::Filesystem.into(),
-                    validated.workers.filesystem_storage,
-                ),
-                connector_storage: WorkerPool::new(
-                    StorageClass::Connector.into(),
-                    *validated.workers.connector_storage.value(),
-                ),
+                ordinary_io: Arc::default(),
+                blocking_cleanups: TaskTracker::new(),
+                blocking_runtime,
                 management_memory: MemoryBudget::new(
                     MemoryClass::Management,
                     validated.budgets.management,
@@ -256,7 +280,7 @@ impl Executor {
                 limits: validated.limits,
             }),
             waits: None,
-        })
+        }
     }
 
     /// The per-operation maxima every decoder and writer bounds itself by.
@@ -304,6 +328,16 @@ impl Executor {
         bytes: u64,
     ) -> Result<Reservation, Report<AdmissionError>> {
         self.budget(class).reserve(bytes, self.waits.as_ref()).await
+    }
+
+    /// Charge `class` the admission token, [`ADMISSION_TOKEN_BYTES`], for a job whose memory the
+    /// caller cannot charge up front, waiting behind the operations already holding the class as
+    /// [`Self::reserve`] does.
+    pub async fn reserve_admission(
+        &self,
+        class: MemoryClass,
+    ) -> Result<Reservation, Report<AdmissionError>> {
+        self.reserve(class, ADMISSION_TOKEN_BYTES).await
     }
 
     /// Charge `class` for an allocation the caller already holds, and take ownership of it. The
@@ -376,51 +410,133 @@ impl Executor {
             .await
     }
 
-    /// Run one storage job on `class`'s workers. The consensus class has a single worker, so its
-    /// jobs execute in the order they were admitted.
+    /// Run one CPU job that cannot yield behind `semaphore`, holding `reservation` until the work
+    /// actually exits.
     ///
-    /// A job that finds every worker of `class` busy waits for one, as with [`Self::run_cpu`].
-    pub async fn run_storage<T>(
+    /// The job waits for one of the semaphore's permits holding no thread, behind every job that
+    /// asked before it, and nothing bounds how many jobs wait. Once granted a permit it runs on the
+    /// node's protected blocking threads, or, in a Turmoil build, as one task on the simulated
+    /// scheduler, and it gives the permit back before its caller hears the outcome. It is handed
+    /// the reservation it allocates under, and a [`Cancellation`] to check between its own bounded
+    /// units: when the caller stops awaiting, the flag is raised, but the charge and the permit
+    /// stay held until the job returns, because its work is still running. A caller that stops
+    /// awaiting before the job runs withdraws it, and the job's charge returns to its class.
+    pub async fn run_behind<T>(
         &self,
-        class: StorageClass,
+        semaphore: CpuSemaphore,
         reservation: Reservation,
         job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
     ) -> Result<T, Report<ExecutionError>>
     where
         T: Send + 'static,
     {
-        self.storage_pool(class)
-            .run(self.waits.as_ref(), reservation, job)
+        self.permits(semaphore)
+            .run(
+                &self.inner.blocking_runtime,
+                self.waits.as_ref(),
+                reservation,
+                job,
+            )
             .await
     }
 
-    /// Submit one storage job and return once it is running off the async workers.
-    ///
-    /// The job waits for a worker when every worker of `class` is busy, like every job. Unlike
-    /// [`Self::run_storage`], dropping the async caller after this returns does not cancel the job.
-    /// The job owns its reservation until it exits.
-    pub async fn submit_storage(
+    /// Run one CPU job behind `semaphore` that carries `state` for its caller, admitted as
+    /// [`Self::run_behind`] admits a job. The job hands the state back with its outcome, and the
+    /// state is the caller's again in `home` whenever the job ends without the caller losing it:
+    /// when the caller withdraws the job before it runs, and when the job returns. A caller that
+    /// moves state it must keep into a job, such as an inferencer's native session, therefore keeps
+    /// it however long the job waits for a permit, and no thread is held for it meanwhile. Only a
+    /// job that panicked takes the state with it.
+    pub async fn run_behind_carrying<S, T>(
         &self,
-        class: StorageClass,
+        semaphore: CpuSemaphore,
         reservation: Reservation,
-        job: impl FnOnce(Reservation) + Send + 'static,
-    ) -> Result<(), Report<ExecutionError>> {
-        self.storage_pool(class)
-            .submit(self.waits.as_ref(), reservation, job)
+        state: S,
+        home: &mut Option<S>,
+        job: impl FnOnce(S, Reservation, &Cancellation) -> (S, T) + Send + 'static,
+    ) -> Result<T, Report<ExecutionError>>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+    {
+        self.permits(semaphore)
+            .run_carrying(
+                &self.inner.blocking_runtime,
+                self.waits.as_ref(),
+                reservation,
+                state,
+                home,
+                job,
+            )
             .await
+    }
+
+    /// Run synchronous file or database work on the runtime's shared blocking threads.
+    /// The job keeps its working charge until it ends, including after caller cancellation.
+    pub async fn run_blocking<T: Send + 'static>(
+        &self,
+        reservation: Reservation,
+        job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
+    ) -> Result<T, Report<ExecutionError>> {
+        blocking::BlockingCallCounts::run(
+            &self.inner.ordinary_io,
+            &self.inner.blocking_runtime.shared,
+            reservation,
+            job,
+        )
+        .await
+    }
+
+    /// Register cleanup on the submitting runtime before creating a resource that needs blocking
+    /// cleanup. The resource can be released from any thread, including an executor worker.
+    pub fn defer_blocking_cleanup(&self) -> DeferredBlockingCleanup {
+        DeferredBlockingCleanup {
+            executor: self.clone(),
+            runtime: Handle::current(),
+            registration: self.inner.blocking_cleanups.token(),
+        }
+    }
+
+    /// After the owners that create resources have stopped, wait for their registered blocking
+    /// cleanups before tearing down the executor's runtime.
+    pub async fn wait_for_blocking_cleanups(&self) {
+        self.inner.blocking_cleanups.close();
+        self.inner.blocking_cleanups.wait().await;
+    }
+
+    /// Take the node-wide connector turn in FIFO order. The waiter takes no blocking thread.
+    pub async fn connector_blocking_permit(&self) -> ConnectorBlockingPermit {
+        self.inner
+            .connector
+            .acquire(self.waits.as_ref(), &self.inner.blocking_runtime.shared)
+            .await
+    }
+
+    pub fn blocking_capacity(&self) -> BlockingCapacity {
+        self.inner.blocking_runtime.capacity()
+    }
+
+    pub fn connector_blocking(&self) -> ConnectorBlockingSnapshot {
+        self.inner.connector.snapshot()
+    }
+
+    pub fn ordinary_blocking(&self) -> BlockingIoSnapshot {
+        self.inner.ordinary_io.snapshot()
+    }
+
+    /// Create the lane that one consensus store owns and shares with its log and state machine.
+    pub fn ordered_consensus_io(&self) -> crate::OrderedConsensusIo {
+        crate::OrderedConsensusIo::new(self.inner.blocking_runtime.clone(), self.waits.clone())
     }
 
     pub fn snapshot(&self) -> ExecutorSnapshot {
         ExecutorSnapshot {
             limits: self.inner.limits,
             control_cpu: self.inner.control_cpu.snapshot(),
-            credentials_cpu: self.inner.credentials_cpu.snapshot(),
             data_cpu: self.inner.data_cpu.snapshot(),
-            extension_cpu: self.inner.extension_cpu.snapshot(),
             bulk_cpu: self.inner.bulk_cpu.snapshot(),
-            consensus_storage: self.inner.consensus_storage.snapshot(),
-            filesystem_storage: self.inner.filesystem_storage.snapshot(),
-            connector_storage: self.inner.connector_storage.snapshot(),
+            data_path: self.inner.data_path.snapshot(),
+            password: self.inner.password.snapshot(),
             management_memory: self.inner.management_memory.snapshot(),
             commands_memory: self.inner.commands_memory.snapshot(),
             relay_memory: self.inner.relay_memory.snapshot(),
@@ -463,7 +579,14 @@ impl Executor {
         bytes: u64,
     ) -> Result<Executor, Report<AdmissionError>> {
         let share = self.reserve(class, bytes).await?;
-        Ok(Self {
+        Ok(self.allowance_of(share))
+    }
+
+    /// An executor through which every charge of `share`'s class is drawn from `share`, as through
+    /// one [`Self::reserve_allowance`] returns, for an operation that took its share together with
+    /// another charge of the class and split the two.
+    pub fn allowance_of(&self, share: Reservation) -> Executor {
+        Self {
             inner: Arc::clone(&self.inner),
             scope: Some(StdArc::new(AllowanceScope {
                 budget: MemoryBudget::allowance(share),
@@ -471,7 +594,7 @@ impl Executor {
             })),
             // Work drawn from the allowance still tells this handle's owner while it waits.
             waits: self.waits.clone(),
-        })
+        }
     }
 
     /// The budget a charge of `class` taken through this executor comes from: the innermost
@@ -495,7 +618,11 @@ impl Executor {
 
     /// The largest share a required charge of `class` taken through this executor found missing,
     /// when this executor is within an allowance of that class and one did.
-    pub(crate) fn allowance_shortfall(&self, class: MemoryClass) -> Option<u64> {
+    ///
+    /// The operation the allowance belongs to runs again within a larger share, whatever it made of
+    /// the refusal. An operation of independent steps reads this to stop at the step that ran short,
+    /// rather than take steps whose outcome is dropped.
+    pub fn allowance_shortfall(&self, class: MemoryClass) -> Option<u64> {
         let budget = self.budget(class);
         budget.allowance_hold()?.shortfall()
     }
@@ -518,18 +645,15 @@ impl Executor {
     pub(crate) fn cpu_pool(&self, class: CpuClass) -> &WorkerPool {
         match class {
             CpuClass::Control => &self.inner.control_cpu,
-            CpuClass::Credentials => &self.inner.credentials_cpu,
             CpuClass::Data => &self.inner.data_cpu,
-            CpuClass::Extension => &self.inner.extension_cpu,
             CpuClass::Bulk => &self.inner.bulk_cpu,
         }
     }
 
-    pub(crate) fn storage_pool(&self, class: StorageClass) -> &WorkerPool {
-        match class {
-            StorageClass::Consensus => &self.inner.consensus_storage,
-            StorageClass::Filesystem => &self.inner.filesystem_storage,
-            StorageClass::Connector => &self.inner.connector_storage,
+    fn permits(&self, semaphore: CpuSemaphore) -> &CpuPermits {
+        match semaphore {
+            CpuSemaphore::DataPath => &self.inner.data_path,
+            CpuSemaphore::Password => &self.inner.password,
         }
     }
 }

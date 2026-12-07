@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** A command's typed disposition, its message and diagnostics, the outcomes of the
 //!   statements of a multi-statement command, and the transaction binding, admitted operation,
-//!   typed transaction or WASM-state inspection, typed resource description and backup archive
-//!   summary a command reports.
+//!   typed transaction or WASM-state inspection, typed resource description, backup archive
+//!   summary, and drop and stop reports a command reports.
 //! - **Depends on.** The vocabulary for transaction status, admission, preview identity and
 //!   inspections, cluster node names and service URLs, and consensus for the ways a reused
 //!   execution reference can conflict and for the diagnostics its durable records keep.
@@ -27,9 +27,9 @@ use nervix_consensus::{
     TransactionDiagnostic,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterNodeName, NodeServiceUrl, ResourceDescription, RestoreReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus,
+    BackupArchiveSummary, ClusterNodeName, DropReport, NodeServiceUrl, ResourceDescription,
+    RestoreReport, StopReport, TransactionInspection, TransactionOperationAdmission,
+    TransactionPreviewIdentity, TransactionStatus,
 };
 
 /// What became of a command, or of one statement of a multi-statement command.
@@ -166,6 +166,23 @@ pub(in crate::application) struct RenderedStateInspection {
     pub(in crate::application) format: nervix_models::InspectionFormat,
 }
 
+/// Writes one complete part of a state read while the command is still running.
+pub(in crate::application) type WasmStateOutput<'a> = dyn FnMut(
+        nervix_client_wire::WasmStateRecord,
+        nervix_primitives::time::Instant,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(), nervix_models::StateInspectionRejection>,
+    > + Send
+    + 'a;
+
+pub(in crate::application) fn discard_wasm_state_record(
+    _record: nervix_client_wire::WasmStateRecord,
+    _deadline: nervix_primitives::time::Instant,
+) -> futures_util::future::BoxFuture<'static, Result<(), nervix_models::StateInspectionRejection>> {
+    Box::pin(std::future::ready(Ok(())))
+}
+
 /// The outcome of one session command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct CommandResult {
@@ -192,6 +209,11 @@ pub(in crate::application) struct CommandResult {
     /// What a restore applied, the step it failed at if one failed, or for a dry run what it
     /// would apply.
     pub(in crate::application) restore: Option<Box<RestoreReport>>,
+    /// What the nodes discarded for the entities the command dropped. A multi-statement command
+    /// reports every entity its statements dropped together.
+    pub(in crate::application) drop_report: Option<Box<DropReport>>,
+    /// How the stop the command requested ended and what it cut.
+    pub(in crate::application) stop_report: Option<Box<StopReport>>,
 }
 
 impl CommandResult {
@@ -211,7 +233,27 @@ impl CommandResult {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
+    }
+
+    /// The drops the statements of a multi-statement command reported, together, or `None` when
+    /// none of them dropped an entity that runs on nodes.
+    pub(in crate::application) fn statement_drops(
+        statements: &[CommandResult],
+    ) -> Option<Box<DropReport>> {
+        let mut drops: Option<Box<DropReport>> = None;
+        for statement in statements {
+            let Some(reported) = &statement.drop_report else {
+                continue;
+            };
+            match &mut drops {
+                Some(drops) => drops.merge(reported),
+                None => drops = Some(reported.clone()),
+            }
+        }
+        drops
     }
 
     /// Whether the command completed, whatever it found already present.
@@ -289,5 +331,76 @@ impl From<&CommandDiagnostic> for CommandExecutionDiagnostic {
 impl From<&CommandExecutionDiagnostic> for CommandDiagnostic {
     fn from(diagnostic: &CommandExecutionDiagnostic) -> Self {
         Self::from_durable(&diagnostic.message, diagnostic.span)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "command result tests observe what statements reported"
+    )
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use meticulous::ResultExt as _;
+    use nervix_models::{DiscardedWorkKind, DropReport, ModelKind, ModelName, NodeRef};
+
+    use super::{CommandDisposition, CommandResult};
+
+    fn statement(drop_report: Option<DropReport>) -> CommandResult {
+        CommandResult {
+            drop_report: drop_report.map(Box::new),
+            ..CommandResult::new(
+                CommandDisposition::Completed {
+                    already_existed: false,
+                },
+                "dropped".to_string(),
+            )
+        }
+    }
+
+    fn emitter(name: &str) -> NodeRef {
+        NodeRef::new(
+            ModelKind::Emitter,
+            ModelName::parse(name).assured("the test entity name is valid"),
+        )
+    }
+
+    fn discarded(entity: &NodeRef, items: u64) -> DropReport {
+        DropReport {
+            entities: BTreeMap::from([(
+                entity.clone(),
+                BTreeMap::from([(DiscardedWorkKind::UndeliveredRecords, items)]),
+            )]),
+            ..DropReport::default()
+        }
+    }
+
+    #[test]
+    fn a_multi_statement_command_reports_every_entity_its_statements_dropped() {
+        let published = emitter("published");
+        let archived = emitter("archived");
+        let drops = CommandResult::statement_drops(&[
+            statement(Some(discarded(&published, 2))),
+            statement(None),
+            statement(Some(discarded(&archived, 1))),
+        ]);
+
+        let mut expected = discarded(&published, 2);
+        expected.merge(&discarded(&archived, 1));
+        assert_eq!(drops.as_deref(), Some(&expected));
+        assert_eq!(expected.entities.len(), 2);
+    }
+
+    #[test]
+    fn statements_that_dropped_nothing_that_runs_report_no_drop() {
+        assert_eq!(CommandResult::statement_drops(&[]), None);
+        assert_eq!(
+            CommandResult::statement_drops(&[statement(None), statement(None)]),
+            None
+        );
     }
 }

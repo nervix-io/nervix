@@ -22,17 +22,20 @@ for the delivery consequences at each emitter.
 
 ## Stop Requests
 
-A node begins shutting down for exactly three reasons:
+A node begins shutting down for exactly four reasons:
 
 - It receives its first `SIGINT` or `SIGTERM`.
 - One of its public listeners stops, whether it failed or returned.
-- It is refused as it joins the cluster: a connection it dials is refused, before any has
-  completed, because the two nodes cannot run together; the leader's verdict refuses its run
-  because it cannot run beside a live voter; a live member of the membership it has applied
-  publishes prerequisites it cannot run beside before it is a member itself; or the clock of a peer
-  it completed a handshake with is beyond its tolerance.
-  [Prerequisites At Join](./node-settings.md#prerequisites-at-join) describes each. The refused
-  node requests its own stop; a node that has joined never stops because of a newcomer.
+- Its gossip server ends while the node is running. The node logs `stopping this node` at `error`
+  with why the server ended, and returns `AppError::GossipStopped`, because without gossip it no
+  longer learns which of its peers are live.
+- It is refused as it joins the cluster: a connection it dials is refused, before any has completed,
+  because the two nodes cannot run together; the leader's verdict refuses its run because it cannot
+  run beside a live voter, or because the membership already has its largest size; a live member of
+  the membership it has applied publishes prerequisites it cannot run beside before it is a member
+  itself; or the clock of a peer it completed a handshake with is beyond its tolerance.
+  [Prerequisites At Join](./node-settings.md#prerequisites-at-join) describes each. The refused node
+  requests its own stop; a node that has joined never stops because of a newcomer.
 
 A public listener stops when the node closes admission or when the server serving it fails. An
 accept that fails never stops it. A connection its client reset or abandoned before the listener
@@ -70,7 +73,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
 | Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
 | Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout |
-| Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, consensus, cluster membership, and interconnect, and releasing its storage |
+| Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
 stop request                                                    exit 0, or exit 1 when
@@ -138,14 +141,19 @@ Every other wait of a shutdown has a bound of its own:
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
 - Terminal teardown's final stops — the installation of the committed state still under way, the
-  runtime, consensus, cluster membership, and the interconnect — run to completion rather than
-  being cut short, because stopping them is what
-  releases the node's tasks, connections, and storage. The interconnect drains its transport within
-  its request timeout. Closing the node's databases synchronizes their journals and blocks until
-  their background workers have left, so the services that own them are dropped last, as one job on
-  the node's filesystem storage workers; a node that cannot take that job reports teardown
-  `Abandoned`. A background worker whose flush or compaction failed never holds that close open;
-  see [Terminal Teardown](#terminal-teardown).
+  runtime, failure detection, consensus, cluster membership, and the interconnect — run to
+  completion rather than being cut short, because stopping them is what releases the node's tasks,
+  connections, and storage. A wait of the runtime's stop on a peer ends when failure detection judges
+  that peer gone, which is why failure detection stops only after the runtime, and a task of an
+  execution no save stopped that is still running once the shutdown timeout has passed is ended
+  then, as [Saving What The Node Holds](#saving-what-the-node-holds) describes. A teardown that is
+  still running once the shutdown timeout has passed goes on, and the node reports the step it stays
+  on, as [Observability](#observability) describes. The interconnect drains its transport within the
+  task grace period. Closing the node's databases synchronizes their journals and blocks until their
+  background workers have left, so the services that own them are dropped last, as one job on the
+  node's blocking runtime; a node that cannot take that job reports teardown `Abandoned`.
+  A background worker whose flush or compaction failed never holds that close open; see [Terminal
+  Teardown](#terminal-teardown).
 
 Domain pacing never changes the physical length of any of them: a domain running a million times
 slower or faster than real time reaches the same physical limits. The shutdown timeout is a node
@@ -222,8 +230,15 @@ An administrative **cordon** is the other eligibility control, and the two are i
 | Cleared by | `UNCORDON NODE <node_id>` | Process exit |
 | Visible as | `raft.cordoned_nodes` in `SHOW CLUSTER STATUS` | `terminating: true` in node status |
 
-Both filters compose when the scheduler chooses an owner: a candidate must be a live Raft voter
-that is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
+**Lost** is the third state that keeps work away from a node, and its owner is the leader: it records
+that one run of the node is lost, and withdraws that, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) describes. It belongs to the run, is stored in replicated
+consensus state, and is visible as `raft.lost_nodes` in `SHOW CLUSTER STATUS`. No flow sets or clears
+a state another owns: a node that stops is never cordoned or lost for stopping, and one that is lost
+is neither cordoned nor terminating for it.
+
+The filters compose when the scheduler chooses an owner: a candidate must be a Raft voter that is not
+lost and is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
 the same checks in a fixed order and name the first one that fails — not a Raft member, then not a
 live Raft voter, then `node '<node_id>' is terminating`, then `node '<node_id>' is cordoned`.
 The planning snapshot retains terminating live voters separately from the composed destination
@@ -425,10 +440,10 @@ whose acknowledgement is still unresolved as of unknown outcome with cause `inte
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
 earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
 as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload whose unfolding was still waiting
-for the extension workers stays in the buffer, so the stop ends that wait at once and discards it
+for a data-path permit stays in the buffer, so the stop ends that wait at once and discards it
 with the rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a
-WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for the extension
-workers is work its ingestor admitted, so the save waits for it like work already admitted into the
+WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit
+is work its ingestor admitted, so the save waits for it like work already admitted into the
 graph. A payload the stop of its ingestor still finds waiting is not delivered and its positions
 stay unconfirmed: a transport that keeps positions presents it again, and one that keeps none loses
 it with the rest of its ingestor's in-flight input.
@@ -488,7 +503,7 @@ redelivers those rows after the restart, and the restored window admits them bes
 restored.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-concrete branch has a different endpoint: it drops the branch's retained rows and aggregate state
+branch has a different endpoint: it drops the branch's retained rows and aggregate state
 before the final checkpoint, so a later branch with the same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
@@ -555,8 +570,8 @@ never holds the save open:
 outcome: a retry can have begun one since the domain rested, and it ends when its destination
 answers or its client's own request deadline passes. It also lets every ingestor finish confirming
 on its transport the positions its graph acknowledged, such as a Kafka offset commit, which ends
-when the transport answers or the confirmation's own deadline passes, so a slow transport does not
-lose a confirmation to the ingestor's stop grace. It then records, domain by domain, what stopping
+when the transport answers or the confirmation's own deadline passes, so a slow transport costs the
+save time, never a confirmation. It then records, domain by domain, what stopping
 the execution is about to cut, and reports each cut at `warn` with its `domain`,
 `entity_kind`, `entity`, `kind` and `items`:
 
@@ -564,7 +579,7 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `window_acknowledgements`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
-| `graceful shutdown cut work that was still in motion as it saved` | `enforced` | A publish a retry put on the wire after the publishes on the wire had ended |
+| `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
@@ -580,31 +595,53 @@ timeout, every task ends, and every placement writes its final checkpoint.
 A WASM processor branch keeps the acknowledgements of its latest guest callback open until that
 callback's checkpoint reaches stable storage and every assigned replica, and its callback holds the
 work it took until then, so the save waits for that checkpoint as work in motion. The checkpoint has
-a ninety-second completion deadline. A checkpoint that cannot complete fails and negatively
-acknowledges what it held.
+no deadline of its own: replicas that are slow while they live cost the save time. A checkpoint that
+cannot complete, because the schedule assigns fewer replicas than it was captured for or the node no
+longer executes the processor, fails and negatively acknowledges what it held.
 
-Runtime teardown gives each processor task a stop grace, and the processor task gives each of its
-branch tasks one of its own. A processor task still stopping its branches when its grace ends is
-ended together with every branch task it holds. A branch still waiting for its checkpoint therefore
-never outlives its node: it cannot keep the node's runtime database open past terminal teardown,
-continue a checkpoint, or settle acknowledgements after the node stopped. Its unreleased
-acknowledgements are negatively acknowledged, and a restart finds whatever that checkpoint had
-already written to the node's storage, exactly as after a forced ending.
+No task has a stop limit of its own. Runtime teardown waits for each processor task, and each
+processor task for each of its branch tasks, until it has finished the work in its hands and ended,
+however long that takes: only the whole operation has a time limit, and the operation that tears a
+domain down decides how its tasks end. A parametrized ingestor or reingestor route finishes the
+delivery of every branch the same way: the save stops it as a completed domain stop's teardown
+does. A task still stopping after the node's `--runtime-stop-report-after` (two seconds by default)
+is reported once at `warn`, as `... is still finishing the work it holds; waiting for it`, and
+waited for further; the setting decides only when that report is written and never ends a stop.
 
-A deduplicator, window or stateful inferencer branch also has a snapshot task, which writes what
-the branch published last on every snapshot interval and once more as the branch stops. That task
-belongs to the runtime, not to its branch task, because it goes on after it: a branch ended at a
-stop grace
-before its own stop was reached published nothing as it went, so what it published before is the
-newest state a restart can restore, and the snapshot task still writes it. A branch that stops in
-time publishes its state first and waits for that write itself. A branch ended at its grace does
-not, so the stop of its domain waits for it instead.
+An enforced stop ends every task at once instead: a delivery a parametrized route still holds is
+cut, and a processor task ends together with every branch task it holds. An emitter or an
+ingestor's source is waited for even then: the enforced stop already told it to end at once, and it
+ends promptly on its own, closing its outside system's client within that client's own declared
+deadlines rather than being cut before its close confirms what was already settled.
+
+Terminal teardown of an execution no save stopped ends every parametrized route at once, as an
+enforced stop ends it: a delivery it still holds, such as one to a peer that is stopping with this
+node, is cut, as the save's cuts are. Its tasks still finish the work in their hands, as a graceful
+stop lets them, so a window or deduplicator branch publishes its state as it stops, but only within
+the limit of the node's termination: the shutdown timeout, counted from the end of the save. Its
+emitters and its ingestors' sources are waited for within that limit too. A task still running when
+that limit passes is ended at once, and a processor task together with every branch task it holds,
+and each task ended there is reported at `warn`, as [Observability](#observability) describes. A
+branch still waiting for its checkpoint therefore never outlives its node: it cannot keep the node's
+runtime database open past terminal teardown, continue a checkpoint, or settle acknowledgements
+after the node stopped. Its unreleased acknowledgements are negatively acknowledged, and a restart
+finds whatever that checkpoint had already written to the node's storage, exactly as after a forced
+ending.
+
+A deduplicator, window or stateful inferencer branch also has a snapshot task, which writes what the
+branch published last on every snapshot interval and once more as the branch stops. That task
+belongs to the runtime, not to its branch task, because it goes on after it: a branch ended at once,
+by an enforced stop or by the limit of the node's termination, before its own stop was reached
+published nothing as it went, so what it published before is the newest state a restart can restore,
+and the snapshot task still writes it. A branch that stops gracefully publishes its state first and
+waits for that write itself. A branch ended at once does not, so the stop of its domain waits for it
+instead.
 
 The state a node keeps for a scheduled node's placement has a checkpoint writer of the same kind:
 the materialized records of a relay, on its owner and on each replica, the offsets of a Kafka
 ingestor that keeps them by domain, and a node's branch-aggregated state. The writer writes the
 state on every snapshot interval and once more when the domain stops, and it belongs to the
-runtime too, so no stop grace aborts it. It makes that last write only once every task that
+runtime too, so no stop of a task ends it. It makes that last write only once every task that
 changes its state has ended, such as a materialized relay's state task, which goes on applying
 what the relay still delivers as it stops, or a replica's poll of its owner. The checkpoint
 therefore holds what the state held last, not what it held when the stop was first published. A
@@ -645,15 +682,24 @@ command after its effect is recorded, recovery resumes it with the original exec
 it does not admit the text as a fresh reset. The client receives success only after the replacement
 is usable, or a retained failure when that cannot be established.
 
-Resetting one concrete branch does not turn a sibling branch into shutdown work. Its scoped relay
+Resetting one branch does not turn a sibling branch into shutdown work. Its scoped relay
 gate and processor command lane select only that branch; sibling callbacks, checkpoints, outputs,
 ACKs, and timers continue until shutdown itself reaches them. Old timeout handles belong to the
-discarded branch instance and are never transferred to the fresh instance.
+discarded branch and are never transferred to the fresh instance.
 
 Payloads that other live nodes send into this node's relays while it saves are work in motion like any
 other. When every node terminates at once, each finds no other node to take its units, so each saves
 what it holds and stops, and work that reaches a peer after that peer saved is negatively
 acknowledged.
+
+A delivery from this node to a relay owner that left the cluster before the delivery reached it is
+not work in motion for a stopping node. A node that serves holds such a delivery until failover
+installs the route that replaces that owner, as [Cancellation And Branch
+Changes](interconnect.md#cancellation-and-branch-changes) describes. A stopping node awaits no such
+route: when every node stops, failover publishes none, and the save holds the node's installation
+turn, so none would reach the node while it saves. Once this node's intake closes, such a delivery
+therefore fails its rows at once, including one that was already waiting, so neither the node's
+moves nor its save wait for it.
 
 ## Moving The Node's Units
 
@@ -674,7 +720,7 @@ participant has prepared that revision, the destination activates it, the gate o
 counts as moved. A live node that runs none of the unit completes the revision through its own
 installation, and the leader does not wait for it, so a node that prepares slowly cannot spend the
 stopping node's budget. A participant that has not prepared the revision by the unit deadline fails
-the unit; the gate then stays shut until its lease ends at that same deadline, and the leader
+the unit; the hold then stays until every participant has applied the move, and the leader
 attempts other units while time remains. If no unit budget remains, the leader reports the
 unfinished drain. The stopping node's shutdown timeout bounds its wait for a leader even when that
 leader continues cleanup after the node stops waiting.
@@ -759,12 +805,14 @@ and processors finish the admitted work. Returning a drained ownership status pu
 participant's capture freeze under its retained hold. Capture verifies both the held operation and
 its exact freeze identity, so a pending flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
-deadline, distinct from the activation lease. A pending-drain timeout reports its node and counts,
+deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
+and counts,
 releases every attempted hold, and leaves independent schedule units available for later moves.
-Repeated engagement requests use the same identity and scope; a bounded reply timeout creates
-no additional flush and restarts no lease. A request whose interconnect stream broke is retried the
-same way within the preparation deadline, so one lost connection to any participant does not fail
-the unit while preparation time remains.
+An engagement or drain-status request waits for its participant's answer until the gate's own
+deadline; a participant that is slow while it lives costs the unit latency and creates no
+additional flush. A request whose interconnect stream broke is retried with the same identity and
+scope within the preparation deadline, so one lost connection to any participant does not fail the
+unit while preparation time remains.
 
 Every step of the handoff carries one coordination identity, composed of the coordinating node, its
 process incarnation, and a sequence. The receiver verifies that identity against the authenticated
@@ -773,19 +821,19 @@ coordinator process cannot replay it. Engagement binds the identity to one domai
 affected-entity set, and purpose; a retry succeeds only for the same identity and the complete
 scope.
 
-Gate leases are deadline-bound and release themselves if the coordinator disappears. The default
-lease is sixty seconds and a planned handoff budgets two of them, one for preparation and one for
-activation. Both are longer than the default shutdown timeout, so a gate a terminating node engaged
-on its peers can outlive that node's own process; the lease deadline, not the node, is what reopens
-them.
+No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
+Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
+engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
+process that resumes its leadership after a quick restart, ends it: each peer lets its part of the
+move go as soon as it runs what is committed of it.
 
-When activation fails after the schedule is committed, the gate stays shut until its lease expires
-rather than opening before the destination is ready.
+When activation fails after the schedule is committed, the hold stays until every participant has
+applied the move rather than opening before the destination is ready.
 
-The gate a node holds on itself ends with that node instead. Its lease is volatile state of the
+The hold a node keeps on itself ends with that node instead. Its lease is volatile state of the
 node's runtime, and runtime teardown ends every lease the node holds once the node's domain tasks
-have stopped, including a lease left held because a destination did not activate, then waits for
-the tasks that complete engagements and expire leases. A lease therefore keeps neither its relay
+have stopped, including a hold left because a destination did not activate, then waits for
+the tasks that complete engagements and end leases. A lease therefore keeps neither its relay
 gates nor the ingestors it quiesced, nor anything those retain, such as the node's metrics and the
 consensus observations they read, past the node's stop, and terminal teardown releases the node's
 storage as it does after any other drain. An engagement a peer requests after the node's runtime
@@ -838,8 +886,9 @@ ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
-the destination's checkpoint inventory under the destination's process incarnation and the complete
-target-schedule fingerprint, and applying staged checkpoints accepts only that exact preparation. A
+the destination's checkpoint inventory under the destination's process incarnation and the
+fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
+preparation. A
 relay that only forwards records owns zero durable checkpoints. The destination can install its
 committed move with an empty inventory after restarting. A stateful move with missing or mismatched
 preparation fails and leaves every saved checkpoint unchanged unless the schedule authorizes a
@@ -847,12 +896,20 @@ reset of every component. State is recreated only when the accepted decision eit
 recreated inventory or reports a reset for every state component the entity owns.
 
 The destination first waits for the execution schedule it validates to finish installing, within
-the existing five-second preparation deadline. Lifecycle state can be published before the graph,
-so recovery also orders its schedule read after local application completes. A missing startup
-execution is a wait for installation, rather than evidence that the replica lacks checkpoints.
-An installed schedule with a different fingerprint still refuses preparation. Expiry identifies
-the domain and scheduled entity as an installation deadline failure; the existing failed-preparation
-recreation policy remains in effect.
+the recovery's budget, the committed `FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
+state can be published before the graph, so recovery also orders its schedule read after local
+application completes. A missing startup execution is a wait for installation, rather than evidence
+that the replica lacks checkpoints. An installed schedule with a different fingerprint still
+refuses preparation.
+
+The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
+node still holds. When it passes before the destination has installed the schedule, before a live
+replica the destination asked has answered with its checkpoint, or before the destination has
+answered the coordinator, the attempt fails as a passed budget rather than as missing checkpoints:
+the coordinator does not publish the schedule, every replica keeps its checkpoints, and the next
+scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
+that answers that it holds nothing, is skipped, and the other failed-preparation policies below
+apply.
 
 A forced recovery of a WASM processor starts a new guest-state generation for every branch in the
 same schedule publication, and activation publishes the staged checkpoints in that generation. The
@@ -870,7 +927,8 @@ state; see [Forced Recovery](./wasm-state.md#forced-recovery).
 
 A forced recovery of a stateful inferencer stages, for every branch of the lifecycle it recovers,
 the newest tensor snapshot that survives on the destination or on another node the unit is
-assigned to, within the recovery's preparation deadline. A replica receives the generations its
+assigned to; a node assigned the unit that is live but has not answered when the recovery's budget
+passes fails the attempt, as above, instead of being passed over. A replica receives the generations its
 owner publishes, so a promoted replica continues each branch from at least the generation it last
 received. Recovery can skip updates made after that generation. Inference releases its input
 acknowledgement shares after dispatching output; another attached consumer can still hold the
@@ -962,8 +1020,8 @@ best-effort failures and replacement preparation. Node shutdown does not retire 
 
 An outbound WebSocket ingestor ending during shutdown or an ownership move sends a Close frame and
 waits for the peer's Close within a one-second send-and-reply budget. A failed or unanswered close
-is reported and the socket is released; the ingestor's stop grace still bounds the surrounding
-lifecycle. This protocol handshake does not acknowledge payload delivery or add redelivery.
+is reported and the socket is released; the ingestor's stop waits for that close, which its
+one-second budget bounds. This protocol handshake does not acknowledge payload delivery or add redelivery.
 
 An ingestor acknowledges or commits the work that reached its emitters before its session stops. A batch
 acknowledged through the graph stays outstanding until its ingestor has confirmed the batch's
@@ -984,10 +1042,10 @@ leaves the group, and a Pulsar subscription in `MODE NO ACK` only queues its ack
 For Kafka consumer groups, each acknowledged batch's commit has a thirty-second caller deadline.
 An unanswered commit fails the acknowledgement and remains the instance's one native commit until
 its coordinator answers; a later commit waits for that same answer first. Cancelling the caller
-does not cancel or replace that native job. An ingestor ended at its stop grace while its commit is
-unanswered can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
+does not cancel or replace that native job. An ingestor whose process ends while its commit is
+unanswered, as a forced exit ends it, can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
 assigned state replicas; it commits no consumer-group offset on Kafka. Neither mode's commit
-confirmation waits for native client destruction, which runs separately on the connector workers.
+confirmation waits for native client destruction, which runs separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -1007,7 +1065,7 @@ What that contract is depends on the ingestor, and three groups differ sharply:
 | Ingestor | Ingestor acknowledgement | Admitted work the save cut, or a forced ending |
 | --- | --- | --- |
 | Kafka, Pulsar, RabbitMQ, SQS, MQTT, and NATS STREAM in an `ACK` mode | The offset is committed, the broker acknowledged, or the message deleted only after the record is acknowledged through the graph | Redelivered after the restart |
-| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Read again by a later poll |
+| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Not redelivered. A later HTTP poll reads what the endpoint answers then, and a later Prometheus query asks for its own instant |
 | NATS SUBJECT, Redis Pub/Sub, ZeroMQ, WebSocket clients, Syslog | None exists; these ingestors offer no acknowledged mode | Lost, with nothing to redeliver it |
 | HTTP and WebSocket endpoints | `MODE NO ACK` confirms admission; `MODE ACK` holds its reply through the graph root | Held ACK replies report unavailable on intake stop; only the sender can retry, and admitted effects may duplicate |
 | Client ingestors | The producer receives each batch's outcome once its acknowledgement root resolves | Reported to its producer as of unknown outcome, or not at all when the producer's session ended first; the application decides whether to submit it again |
@@ -1027,8 +1085,9 @@ the emitter's records are in motion; records it holds for a retry are held work,
 An emitter whose buffer cannot drain by its configured deadline reports
 `emitter '<name>' did not drain before its configured deadline`. When an emitter's finish answers that
 it still holds records at that deadline, an emitter swap reports the emitter's own outcome and count;
-a finish that does not answer within half the supervisor's response grace reports the stop deadline.
-The emitter receives the original deadline, and a failed swap keeps the emitter task running. A
+a finish that reports success only after its deadline reports the stop deadline. The swap waits for
+that answer with no limit of its own, the emitter receives the original deadline, and a failed swap
+keeps the emitter task running. A
 batching emitter's drain also writes every batch payload an earlier attempt left unanswered, with
 the bytes and members it was first written with, as an OTEL
 emitter's drain sends every Export request it prepared and did not learn the outcome of, and the
@@ -1052,9 +1111,9 @@ not marked delivered. Its prepared bytes, selected destination, headers, and
 retry state are volatile and disappear when the process ends. An attached acknowledged ingestor can
 redeliver the record after restart; an unacknowledged endpoint ingestor cannot. A destination that
 applied a request whose successful response was lost can receive it again after that redelivery.
-Stopping the emitter's execution ends a task still waiting in an HTTP attempt once its stop grace
-passes. It does not wait for that client's full attempt timeout or turn the canceled request into a
-record-specific success or rejection.
+Stopping the emitter's execution cancels an HTTP attempt its task still waits in, at once. It does
+not wait for that client's full attempt timeout or turn the canceled request into a record-specific
+success or rejection.
 
 A `NO ACK` emitter on Kafka, Pulsar or MQTT QoS 0 reaches its completion point when its client
 takes a record, so the save can rest while the client still holds records it has not sent. Every
@@ -1083,8 +1142,9 @@ holds and does.
 
 The emitter's instance survives every transient failure, including during the save. The host suspends
 and resumes its transport with the same retained acknowledgements and stop deadline, then retries
-the unresolved work. Only after the terminal finish outcome does it call close, bounded by the task
-shutdown grace. An unsuccessful stop leaves the running instance available for another stop.
+the unresolved work. Only after the terminal finish outcome does it call close, which ends only
+what the connector holds and is waited for with no limit of its own. An unsuccessful stop leaves the
+running instance available for another stop.
 
 An emitter that stages what it accepts and publishes it later reaches its completion point at its
 commit instead. After the buffered batches are written into such an emitter, a force flush calls
@@ -1112,7 +1172,7 @@ per-emitter duplicate and loss conditions and the idempotency options each emitt
 
 ### Branch Isolation
 
-Branch isolation is preserved throughout. The save walks concrete branches one at a time,
+Branch isolation is preserved throughout. The save walks branches one at a time,
 branch-local state stays branch-local, and interleaved branches complete independently. Branch
 expiry is suspended while an entity is frozen for an ownership handoff, so a move cannot silently
 expire branch state mid-handoff. Nothing about shutdown merges branches or moves work between them.
@@ -1123,13 +1183,16 @@ Terminal teardown begins once the moves end, whatever they came to.
 
 It stops the node's background tasks, giving each at most the configured cooperative task-stop
 grace; the service work the node ended when it began turning off has already ended before the save.
+Failure detection, the application-health probes and the view of live peers they publish, is the one
+background task that does not stop then: it goes on judging the node's peers until the runtime has
+stopped, because a delivery the runtime's stop ends may wait for it to judge the receiver gone.
 An installation of the committed state that one of those tasks, a service task or a request handler
 had begun is not cut short with it: it runs in a task of the runtime admission that holds the node's
 installation turn. Terminal teardown takes that turn and keeps it before it stops the runtime, so it
 first waits for the installation still under way and no other begins afterwards
 ([Installation And Publication](./execution-plans.md#installation-and-publication)). It then stops
-the runtime, consensus, cluster membership, and the interconnect in that order, and finally releases
-the node's storage.
+the runtime, failure detection, consensus, cluster membership, and the interconnect in that order,
+and finally releases the node's storage.
 
 Gossip is the last of these a node gives up. A node with a live peer keeps gossiping until two
 gossip intervals, 1 second at the default gossip interval, have passed since it advertised that it
@@ -1140,22 +1203,44 @@ their health interval for it ended. A stop that already took that long waits not
 node with no live peer does not wait.
 
 A node that saved what it holds has already stopped every domain's execution, so runtime teardown
-finds none to stop; one that did not, because it never ran domain work, stops whatever it still
-runs the same way. Stopping a domain's execution goes one domain at a time. Before it publishes the
-domain's stop, it gives every emitter the deadline by which the emitter finishes its emitter once
-the stop ends its task: the domain drain timeout from that moment, the same for every domain. It then publishes the domain's stop to its processors,
-emitters, generators, reingestors, and the placement tasks that replicate state at once, and then
-waits for the domain's tasks kind by kind: relay owners and materialized relay state, each of which
-is told to stop when its turn comes, then processors, emitters, generators, reingestors, and the
-placement tasks that replicate state. A task that has not ended when its stop grace runs out is
-aborted. The node logs `shutdown task exceeded grace period; aborting` at `warn` with the domain,
-the task's kind, and its name, or `relay owner task did not stop cleanly` and
-`relay state task did not stop cleanly` for a relay's tasks. The branch and processor task grace is one fifteenth of the committed domain drain timeout, two seconds at its 30-second
-default; a relay owner and an emitter are given the domain drain timeout first. Once the domain's tasks have
-ended, its stop tells the checkpoint writer of each placement's state to make its last write, and
-waits for those writes and for the last write of each of its deduplicator, window and stateful
-inferencer branches, which a branch ended at its grace left to its snapshot task, before teardown
-moves to the next domain.
+finds none to stop; one that did not, because it never ran domain work, stops whatever it still runs
+the same way. Runtime teardown first closes the node's intake, as the save does when there is one,
+so the node admits no new work and a relay delivery that waits for the replacement of an owner that
+left the cluster, which it waits for only while its node runs on, ends at once: its rows are what
+terminal teardown cuts, and a generator or route flushing into such a relay as it stops never waits
+for a peer that has stopped. Stopping a domain's execution goes one domain at a time. Before it
+publishes the domain's stop, it gives every emitter the deadline by which the emitter finishes its
+emitter once the stop ends its task: the domain drain timeout from that moment, the same for every
+domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
+and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
+kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
+then processors, emitters, generators, reingestors, and the placement tasks that replicate state. No
+task has a stop limit of its own: each is waited for until it has finished the work in its hands and
+ended, and one still stopping after the node's `--runtime-stop-report-after` is reported once at
+`warn`, as `stopping task is still finishing the work it holds; waiting for it` with the domain, the
+task's kind and its name, or with the relay owner, relay state or processor branch wording for those
+tasks, and waited for further. Here, in terminal teardown, the node's termination limits that wait:
+a task still running once the shutdown timeout has passed is ended at once and reported, as [Saving
+What The Node Holds](#saving-what-the-node-holds) describes for an execution no save stopped. An
+emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait ends there,
+and the node's termination limits that wait too. Once the domain's tasks have ended, its stop tells
+the checkpoint writer of each placement's state to make its last write, and waits for those writes
+and for the last write of each of its deduplicator, window and stateful inferencer branches, which a
+branch ended at once left to its snapshot task, before teardown moves to the next domain.
+
+The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
+own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
+other tasks, and a reingestor's routes once the domain's other tasks have ended. Each route takes
+the input it was handed, waits for every branch's delivery in hand and every one queued behind it,
+writes its final branch snapshot and removes its branches, however long those deliveries wait. A
+delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges
+the peer gone. An enforced stop ends the routes at once instead: the delivery of every branch ends,
+every batch a route still holds is refused with a reason, and the route still writes its final
+branch snapshot and removes its branches. A delivery whose batch had already reached its receiver
+asks that receiver first whether it admitted the batch, and the receiver's answer is the batch's
+outcome. A receiver that has stopped never answers, so such a delivery ends once failure detection
+judges the receiver gone, as [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines)
+describes, and reports the batch's outcome as indeterminate.
 
 ### A Domain's Stop
 
@@ -1173,8 +1258,8 @@ does not answer a round within the request's deadline holds the domain stopping,
 work in motion does, and a request's clause still acts at its time: the owner abandons a round that
 a late node holds when an `ENFORCE AFTER`, a `CANCEL AFTER` or the
 licensing stop's fixed time comes due, acts on it, and drains again from a releasing round. The
-drain has no time limit: the domain drain timeout and the task grace bound neither it nor the
-publish attempts on the wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an
+drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
+wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an
 emitter's retry, a reorderer or correlator until its time or its partner, or a window until further
 input fills it, never holds it open. During a stop, an emitter that a generation finds waiting for
 a retry completes the generation at once, and one whose publish fails during a generation hands the
@@ -1189,21 +1274,24 @@ what it is about to cut, and then ends the domain's tasks with the final snapsho
 above. Each node records its cut while the domain's tasks still run, before it installs the stopped
 domain clock that the same committed revision carries, because a branch that loses its clock ends
 on its own and with it the count of what it held. An enforced stop's teardown, once a request's `ENFORCE AFTER` or the licensing stop's fixed
-time has passed, records what it cuts and ends the tasks at once: emitters get no time to finish,
-and each deduplicator, window, inferencer and WASM processor branch keeps the last snapshot it took
-before the stop instead of writing what it published since. Each node keeps what its teardown cut,
+time has passed, records what it cuts and ends the tasks at once, with no time of their own:
+emitters get no time to finish, every relay, processor, generator, reingestor and placement task
+ends where it is, and each deduplicator, window, inferencer and WASM processor branch keeps the last
+snapshot it took before the stop instead of writing what it published since. Each node keeps what its teardown cut,
 by entity and kind, until the owner collects it into the stop's report. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
-Generators and reingestors share their grace. A generator reads its source relay from the node that
-owns it, and both kinds publish to the node that owns their output relay, so while they work they
-wait on other nodes. When every node of a cluster stops at once those peers stop answering, and
-every generator and reingestor caught in such a call outlasts the grace at the same moment. Neither
-kind owns state that the node persists or replicates, so the waits of one kind run together. Each
-task still has the whole grace to release what its routes buffered, and a domain's generators cost
-its teardown one grace and its reingestors one more, however many of them a stopping peer holds up.
-The other kinds persist or replicate state they own, or drain an emitter, as they stop, and are waited
-for one after another, each with a grace of its own.
+Generators and reingestors are waited for together. A generator reads its source relay from the
+node that owns it, and both kinds publish to the node that owns their output relay, so while they
+work they wait on other nodes. When every node of a cluster stops at once, every generator and
+reingestor caught in such a call waits on the same stopping peers, until each peer answers or
+failure detection judges it gone. Neither kind owns state that the node persists or replicates, so
+the waits of one kind run together, and a domain's generators cost its teardown that wait once and
+its reingestors once more, however many of them a stopping peer holds up. The other kinds persist or
+replicate state they own, or drain an emitter, as they stop, and are waited for one after another.
+A domain's ingestor units stop together for the same reason: a source closes its outside system's
+client as it stops, within that client's own declared deadlines, and a source whose system does not
+answer costs the stop that wait once rather than once for each unit.
 
 Once every domain has stopped, runtime teardown tells the snapshot task of every deduplicator,
 window and stateful inferencer branch that is still waiting for its branch, one no domain stop
@@ -1223,18 +1311,18 @@ checkpoint written before it.
 
 Once those writes are done, runtime teardown ends every entity-gate lease the node holds, as
 [Ownership Handoff During Shutdown](#ownership-handoff-during-shutdown) describes, and waits for
-the tasks that finish engagements, releases and lease expiry. Each of them retains what its hold
-fences, which by then nothing dispatches through, so ending them only lifts that hold and lets the
-runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
+the tasks that finish engagements, releases and the end of each lease. Each of them retains what its
+hold fences, which by then nothing dispatches through, so ending them only lifts that hold and lets
+the runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
 of its own: an engagement still waiting for its relays stops waiting, and a lease stops waiting for
-its deadline.
+its end.
 
 Runtime teardown ends each resolved replication route before clearing its state registry. A
 retained route cannot attach to replacement state; a request already admitted through a borrowed
 checkpoint handle may finish on that exact state. After domain drain, closing the replication task
 owner cancels its announcers, including pending dispatches and retry waits, and waits for their
 retained handles to be released before these routes are cleared. Teardown does not wait for an
-announcement's remote dispatch timeout; synchronization supplies any missed availability hint.
+announcement's remote dispatch to end; synchronization supplies any missed availability hint.
 
 Closing a Kafka offset replica task also cancels its pending revision request or bulk checkpoint
 stream immediately. A partially received or cancelled conversion never publishes a checkpoint or
@@ -1272,10 +1360,15 @@ and peer protocol owners. An ending peer owner cancels unadmitted records and re
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back for room for its acknowledgement watches
 is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. Decoded metadata stays charged while a borrower keeps it. Runtime
+when the node stops; it is never admitted afterwards. The relay intake ends with the background
+tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
+for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
+back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
+before membership removes it takes them as a new run. Decoded metadata stays charged while a
+borrower keeps it. Runtime
 teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
 queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
-silence sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
+acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
 cancellation while one runs, and a sweep that overran the second between sweeps finds the next tick
 already due, which does not suspend the task. The task therefore returns to its executor after every
 sweep and observes the cancellation there, whatever the sweep took, so the join waits for the sweep
@@ -1285,15 +1378,15 @@ delivery to the forwarding node, so they return to the executor within their coo
 sweep, like the resolution that follows, visits only the correlation positions the node's deliveries
 and admissions have claimed, never its fixed capacity, which is what keeps it inside that second. No
 ACK owner state is stored for restart. The interconnect also retires the pool
-connections the node opened, giving their leased streams up to ten seconds before closing whatever
-remains. Connections that peers opened to the node close at once, together with the handlers still
+connections the node opened, giving their leased streams up to the task grace period,
+`--task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
 serving their streams, so a peer's request the node has not answered fails instead of completing.
 A forced ending skips this entirely, so peers observe the connections ending exactly as they do
 when a process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
-to its retirement on the connector storage workers; see
+to its retirement under the executor's connector semaphore; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait
 for those retirements. The process's runtime does, as it stops once the application has returned: a
 retirement already running finishes, within the five seconds a joined consumer's coordinator has to
@@ -1339,8 +1432,8 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch ended at its stop grace; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint |
-| Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch ended at its stop grace; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint |
+| Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch an enforced stop ended; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | WASM guest-state checkpoints | Every checkpoint that released an acknowledgement is already synchronized | Reopen at the newest checkpoint on the node's storage, which covers every acknowledged input |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
 | External ingestor offsets and emitter commits | Complete when the drain succeeds | Only the external connector's own delivery and transaction guarantee applies |
@@ -1399,8 +1492,8 @@ Durability is not uniform across those rows, and the difference is operationally
   [WASM Processor Guests](wasm-processor-guests.md#recovery-replay-and-duplicates) for what a
   recovered branch continues from and which inputs its ingestor redelivers.
 
-Branch-local processor state survives only to its latest publication. A branch task aborted after
-exceeding its grace period keeps what it had published and loses the changes it made afterwards.
+Branch-local processor state survives only to its latest publication. A branch task that an enforced
+stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
 Stateful inference publishes after every admitted batch. Eviction publishes an empty final
 generation, so a returning branch begins with `INITIAL`; dropping the inferencer removes its
 snapshots.
@@ -1425,8 +1518,8 @@ succeeds.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
-placement, state identities, passive recovery, and ownership handoff. The handoff fingerprint keeps
-the committed schedule's exact bytes. If an installation fails, the failed revision is not recorded
+placement, state identities, passive recovery, and ownership handoff. The ownership fingerprints it
+carries are those of the committed Models and unit records. If an installation fails, the failed revision is not recorded
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 
@@ -1484,16 +1577,18 @@ the typed join error. After startup, the ordinary shutdown phases handle the ref
 ### Whole-Cluster Restart Keeps Ownership
 
 When every node restarts, the first node to lead can form a quorum while the others are still
-starting and gossip has not observed them live yet. Its automatic scheduling therefore waits, for
-the first ten seconds of its reconciliation, while any current voter has never been observed live
-by this process's reconciliation task. A first heartbeat relayed by another peer can initially put
-the voter in Chitchat's dead set before sufficient heartbeat intervals establish liveness. That
-initial dead verdict keeps the voter unobserved during the grace.
-Each owner that returns in that time keeps its work and restores it from its own storage and
-replicas. Live observations made while following survive a leadership change, and the original
-ten-second deadline continues running. Once it expires, a voter that never returned is eligible for
-ordinary failover. The observation history is private to this process and is discarded after the
-grace. See
+starting. That moves no work: a voter is lost only once the leader's own health probes of its
+recorded run have failed for the whole node-unavailability timeout, ten seconds by default, and the
+leader that has just started has not probed anyone yet. Each owner that answers within that time, as
+its recorded run or as the new one the restart began, keeps its work and restores it from its own
+storage and replicas. No further grace exists, and gossip delays or shortens none of it: a voter
+whose first heartbeat reaches the leader through another peer, or not at all, is judged by its
+answers alone.
+
+A voter that never returns is recorded lost when the timeout ends and is then eligible for ordinary
+failover. A verdict recorded before the restart is still recorded after it: it ends when the node's
+new run commits its record, and a new leader acts on it only once its own probe of that run has
+failed. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost) and
 [Planned Ownership Handoffs And Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
 ### Restoring Processor Branches
@@ -1505,6 +1600,14 @@ records. A window branch therefore reopens the window its retained rows hold, an
 WASM branch resumes the state it checkpointed. The restore reads only the node's state and the
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
+
+A window reopens in the node's state-read memory, which it takes whole before it opens anything and
+gives back once its rows are the running window's. Any number of windows that reopen together
+therefore wait for each other and all reopen, as long as the pool holds the largest of them. A
+window the pool could never hold is refused at once: its processor logs the bytes the window needs
+beside the pool's size, and tries again after its backoff until the node is started with a larger
+[`--execution-state-read-memory-bytes`](sizing.md). A materialized relay's units start the same way,
+one after another on each node, so the pool need only hold the largest of them.
 
 The entity's branch-aggregate metric checkpoint also retains exact bytes for its revision, including
 elapsed metric fields. Capture, persistence and bulk transfer agree on those bytes while the handoff
@@ -1518,11 +1621,10 @@ after that.
 Opening a branch's retained state waits for capacity rather than being refused. A window decode
 that finds every bulk worker busy waits for one, ahead of any job that asks after it, and a charge
 or a storage job of an inferencer's carried state waits for room or a worker the same way. While
-the restore waits, the task answers its commands as one that has not restored its branches, as
-listed below, and the first worker that frees takes the waiting restore, which goes on without a
-retry. While the restore makes progress instead, the task answers
-nothing: a command that arrives as the task starts, such as the lifecycle checkpoint of an
-ownership handoff, is answered once an ordinary restore has installed every branch.
+the restore waits, the task handles commands as described below. The first worker that frees
+takes the waiting restore and continues the same attempt. While an ordinary restore makes
+progress, commands such as the lifecycle checkpoint of an ownership handoff wait until it has
+installed every branch.
 
 When a branch cannot be built, because storage cannot be read or a checkpoint does not decode, the
 task installs nothing and logs `failed to restore processor branches; their input waits for the
@@ -1530,16 +1632,16 @@ next attempt` at `warn` with the cause. It tries again after a backoff that star
 second and doubles up to thirty seconds. Until an attempt succeeds, whether the restore waits for
 capacity or for its next attempt:
 
-- The processor dequeues no input. Its relays keep their records and apply backpressure upstream,
-  so no record starts a new lifetime for a branch the restore resumes and discards its retained
-  state. Input a drain still delivers is negatively acknowledged.
-- A lifecycle checkpoint request is refused, so a backup capture or an ownership handoff that needs
-  one fails instead of recording a lifecycle without the processor's branches. A WASM guest-state
-  reset is refused the same way, and an inspection of the processor's state is refused as
-  `not_ready`.
-- A task that replaces it receives the branches it never installed, and restores them itself. A
-  replacement or a stop also ends a wait for capacity at once: the restore gives up its place in
-  line, nothing it built starts, and the next task builds those branches again.
+- Its relays keep their records and apply backpressure upstream. Each restored branch resumes
+  the lifetime and retained state recorded in its checkpoint before it handles any input.
+- A lifecycle checkpoint or WASM guest-state reset request is refused promptly while the input
+  stays queued. A state inspection answers `not_ready`.
+- A handover captures how many batches are already queued on each input. When there are waiting
+  batches, the old task finishes restoring, processes that finite set using its existing plan,
+  and hands over the resulting branch state. An empty handover passes the unrestored branches
+  straight to the replacement, which restores them itself.
+- A terminal stop can end a wait for capacity, releasing the restore's place in line and
+  resolving queued work under the stop's drain policy.
 
 A failure that persists, such as a checkpoint written in a shape the node no longer reads, keeps
 the processor waiting and repeats its warning on every attempt.
@@ -1659,6 +1761,7 @@ The phase records are the primary signal:
 | `info` | `no other node can take this node's units, so they stay saved here and a restart restores them` |
 | `error` | `this node's units did not all move before the shutdown timeout passed or their move failed, so the units left stay saved here and a restart restores them: a cluster disruption` |
 | `info` | `shutdown move phase finished` |
+| `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
@@ -1688,6 +1791,25 @@ or forced one. The record that the public listeners' connections are cut carries
 admission phase still finishes `Completed` when the cut lets the listeners close before the
 deadline.
 
+A terminal teardown still running once the shutdown timeout has passed records `terminal teardown is
+still running past the shutdown timeout` at `warn` for each step it stays on for the task grace
+period, with the `step`, the shutdown `timeout` and, while it stops the runtime, the runtime's own
+step as `runtime`. The record ends nothing and delays nothing: the teardown goes on. A teardown that
+begins only after the moves used the whole timeout, and goes on from step to step, records nothing.
+The steps are, in order:
+
+| `step` | What the teardown waits for |
+| --- | --- |
+| `stopping the background tasks` | The node's background tasks, failure detection excepted, each for at most the task grace period |
+| `ending the service tasks` | The service work the node still tracks |
+| `finishing the installation of the committed state` | The installation of the committed state still under way |
+| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers`, `ending the checkpoint announcements` or `finishing blocking cleanups` |
+| `stopping failure detection` | The application-health probes and the view of live peers they publish |
+| `stopping consensus` | Consensus |
+| `leaving cluster membership` | The terminating advertisement to propagate, and then gossip |
+| `stopping the interconnect` | The interconnect, which drains its transport within the task grace period |
+| `closing the stores` | The node's databases |
+
 An ingestor instance that stops before its transport confirmed positions it read records
 `ingestor instance stopped before its transport confirmed positions it read; the transport presents
 them again` at `info`, with the `domain`, the `ingestor`, the `instance` and the count of
@@ -1701,17 +1823,25 @@ and `interaction_stopped` when its relay interaction ended without either:
 `error`, which counts the records the client still held. That failure is also the emitter's
 transient error and an error event.
 
-Runtime teardown records every domain task it had to abort, at `warn`:
-`shutdown task exceeded grace period; aborting` carries the `domain`, the task's entity as
-`ingestor`, its `task_kind` (`scheduled node`, `scheduled emitter`, `generator`, `reingestor`, or
-`scheduled node placement`) and the `grace_period` it outlasted, and
-`relay owner task did not stop cleanly` and `relay state task did not stop cleanly` carry the
-`domain`, the `relay` and the `reason`. The generators and the reingestors of a domain that outlast
-their shared grace are recorded at the same moment, one record for each.
+Runtime teardown records, once at `warn`, every domain task still stopping after the node's
+`--runtime-stop-report-after`, and goes on waiting for it:
+`stopping task is still finishing the work it holds; waiting for it` carries the `domain`, the
+task's entity as `ingestor`, its `task_kind` (`scheduled node`, `scheduled emitter`, `generator`,
+`reingestor`, `scheduled node placement` or `domain execution`) and the time `waited`, and a relay's
+owner and state tasks and a processor's branch tasks record the same wording for their kind. The
+generators and the reingestors of a domain still stopping at the threshold are recorded at the
+same moment, one record for each. A task terminal teardown ends because the limit of the node's
+termination passed while it was still finishing its work is recorded once at `warn`:
+`stopping task was still finishing the work it holds when the limit of its stop passed; ending it`
+carries the same `domain`, `ingestor` and `task_kind`, an ingestor's source recording the
+`task_kind` `ingestor`. `relay owner task did not stop cleanly` and
+`relay state task did not stop cleanly` carry the `domain`, the `relay` and the `reason` of a relay
+task that failed as it ended, or that the limit ended, whose reason then says it
+`was still finishing the work it holds when the limit of its stop passed, and was ended`.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause
-label, so a shutdown hold is not distinguishable there from another hold. Live branch instances fall
+label, so a shutdown hold is not distinguishable there from another hold. Live branches fall
 without incrementing the eviction counter, because a stopping node is not evicting branches. A
 client ingestor's endpoint logs `ended the producers of a client ingestor` at `info` with the count
 and reason `shutting down`, its gauges fall to zero, and the batches it answered while draining are
@@ -1741,6 +1871,15 @@ Start from the outcome on each phase record.
   node, and their work stops until it restarts or the cluster gives them other nodes. Raise
   `--shutdown-timeout` together with the deployment grace period if the moves legitimately need
   longer.
+- **`terminal teardown is still running past the shutdown timeout`.** The shutdown timeout bounds
+  only the moves and the tasks of an execution no save stopped, so the record ends nothing else. It
+  names the `step` the node is still on and, while the node stops its runtime, the domain or the
+  service the runtime is on as `runtime`. A later record
+  with another `step` or `runtime`, or `shutdown terminal-teardown phase finished`, says that the
+  teardown went on. A stop of the runtime that waits on a peer ends once failure detection judges the
+  peer gone, within about `NODE_UNAVAILABILITY_TIMEOUT` of the peer's last answer. A step that lasts
+  longer than that waits for something else, such as storage that stopped answering or a peer that
+  is live and does not answer. The supervisor's grace period is what ends it.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
   destination is down. An ingestor with external acknowledgements redelivers the cut work after the

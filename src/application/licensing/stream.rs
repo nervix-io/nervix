@@ -133,8 +133,13 @@ pub(super) async fn run(service: SessionServiceImpl, hints: watch::Sender<Option
         let nanos = u64::try_from(backoff.as_nanos())
             .assured("validated u32-seconds duration fits u64 nanoseconds");
         sleep(Duration::from_nanos(nervix_crypto::random::u64() % nanos)).await;
-        backoff = backoff
-            .checked_mul(2)
+        let doubled = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the licensing stream's reconnect backoff keeps doubling until its repair task decides \
+             how it grows https://app.clickup.com/t/86bd8j4cq",
+            backoff.checked_mul(2)
+        );
+        backoff = doubled
             .assured("doubling the validated duration fits Duration")
             .min(maximum);
     }
@@ -146,23 +151,25 @@ async fn connect(
     cursor: &mut NotificationCursor,
     backoff: &mut Duration,
 ) -> error_stack::Result<(), StreamError> {
-    let Some(initialized) = service
-        .inner
-        .consensus
-        .observer()
-        .licensing_snapshot()
-        .initialized
-    else {
-        return Err(Report::new(StreamError::Ended));
+    // A leader that has not caught up would ask with an activation or a key its predecessor already
+    // replaced, and the service would refuse it.
+    let basis = match service.operation_basis().await {
+        Ok(basis) => basis,
+        // The coordinator ends this task with the tenure it belongs to.
+        Err(error) if error.current_context().is_leadership_loss() => {
+            tracing::debug!(error = %format_args!("{error:#}"), "licensing notification stream ends with its leadership");
+            return Ok(());
+        }
+        Err(error) => return Err(error.change_context(StreamError::Ended)),
     };
-    let LicensingMode::Activated(activation) = &initialized.record.mode else {
+    let LicensingMode::Activated(activation) = &basis.state.record.mode else {
         return Err(Report::new(StreamError::Ended));
     };
     let activation_id = activation.binding.activation_id;
     let client = LicensingClient::new(service)
         .await
         .change_context(StreamError::Read)?;
-    let response = match client.subscribe(&initialized, cursor.last).await {
+    let response = match client.subscribe(&basis.state, cursor.last).await {
         Ok(response) => response,
         Err(error) => {
             let outcome = match error.current_context() {

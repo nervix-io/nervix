@@ -13,8 +13,8 @@
 use super::*;
 
 /// This is a one-way projection: local refusal and downstream rejection deliberately have the
-/// same client cause, and a full window and full extension workers are both `busy`. Retry delay is
-/// an HTTP header, not part of this object.
+/// same client cause, and a full window and an unfolding the node cannot run are both `busy`. Retry
+/// delay is an HTTP header, not part of this object.
 #[test]
 fn bolero_endpoint_bodies_preserve_the_complete_client_outcome_object() {
     bolero::check!()

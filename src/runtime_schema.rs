@@ -55,14 +55,14 @@ use arrow_select::{
     take::take,
 };
 use base64_simd::AsOut as _;
-use bytes::Bytes;
 use chrono::{DateTime, FixedOffset};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto;
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_columnar_json::{FieldNulls, JsonColumnSpec, JsonColumns, NestedNulls};
-use nervix_jaq::{CompiledJaqProgram, JaqFormatError, JaqNativeFormat, JaqProgramError};
+use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Written};
+use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
     DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
@@ -97,10 +97,13 @@ mod client_batch;
 pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
+mod duration;
+#[cfg(test)]
+mod duration_codec_properties;
 #[cfg(test)]
 pub(crate) mod generated_batches;
 mod ipc_stream;
-mod jaq_unfold;
+mod payload_decoding;
 mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
@@ -113,7 +116,11 @@ pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
-pub use jaq_unfold::UnfoldPosition;
+pub use payload_decoding::UnfoldPosition;
+pub(crate) use payload_decoding::{
+    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
+    UnfoldedSet,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledSchema {
@@ -236,10 +243,8 @@ impl CompiledJaqTransformations {
         };
         match CompiledJaqProgram::compile(program) {
             Ok(compiled) => Ok(Some(Arc::new(compiled))),
-            Err(error) => Err(Report::new(CodecError::InvalidJaqTransformation {
+            Err(error) => Err(error.change_context(CodecError::InvalidJaqTransformation {
                 codec: codec.as_str().to_string(),
-                reason: error.to_string(),
-                report: error,
             })),
         }
     }
@@ -317,6 +322,8 @@ impl ProtobufDescriptorPool {
 struct CompiledJsonWireField<T> {
     ty: T,
     optional: bool,
+    /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
+    duration: Option<DurationForm>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +331,8 @@ struct CompiledAvroWireField {
     ty: AvroType,
     optional: bool,
     position: usize,
+    /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
+    duration: Option<DurationForm>,
 }
 
 /// One relay payload: an Arrow batch and nothing beside it.
@@ -505,20 +514,14 @@ pub enum CodecError {
         #[source]
         source: apache_avro::Error,
     },
-    #[error("failed to parse {format} payload for codec '{codec}': {reason}")]
-    JaqNativeDecode {
-        codec: String,
-        format: &'static str,
-        reason: String,
-        report: error_stack::Report<JaqFormatError>,
-    },
-    #[error("failed to encode {format} payload for codec '{codec}': {reason}")]
-    JaqNativeEncode {
-        codec: String,
-        format: &'static str,
-        reason: String,
-        report: error_stack::Report<JaqFormatError>,
-    },
+    /// A JAQ-native payload could not be read. The `JaqFormatError` beneath names the format and
+    /// keeps the reader's failure.
+    #[error("failed to parse payload for codec '{codec}'")]
+    JaqNativeDecode { codec: String },
+    /// A JAQ-native payload could not be written. The `JaqFormatError` beneath names the format
+    /// and keeps the writer's failure.
+    #[error("failed to encode payload for codec '{codec}'")]
+    JaqNativeEncode { codec: String },
     #[error("failed to write the encoded payload for codec '{codec}'")]
     PayloadWrite {
         codec: String,
@@ -527,12 +530,10 @@ pub enum CodecError {
     },
     #[error("failed to parse protobuf payload for codec '{codec}'")]
     ProtobufDecode { codec: String },
-    #[error("failed to parse protobuf payload for codec '{codec}': {reason}")]
-    ProtobufJaqInput {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A decoded protobuf message could not become the value its program runs on. The
+    /// `JaqProgramError` beneath keeps the conversion's failure.
+    #[error("failed to parse protobuf payload for codec '{codec}'")]
+    ProtobufJaqInput { codec: String },
     #[error("failed to encode protobuf payload for codec '{codec}'")]
     ProtobufEncode { codec: String },
     #[error("failed to parse syslog payload for codec '{codec}'")]
@@ -541,12 +542,10 @@ pub enum CodecError {
     SyslogEncode { codec: String },
     #[error("codec '{codec}' expected an object")]
     ExpectedObject { codec: String },
-    #[error("codec '{codec}' has invalid jaq transformation: {reason}")]
-    InvalidJaqTransformation {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A declared program does not compile. The `JaqProgramError` beneath keeps the compiler's
+    /// description.
+    #[error("codec '{codec}' has invalid jaq transformation")]
+    InvalidJaqTransformation { codec: String },
     #[error(
         "protobuf codec '{codec}' declares no BATCH MESSAGE, which a batching emitter publishes in"
     )]
@@ -560,12 +559,10 @@ pub enum CodecError {
         batch_message: String,
         message: String,
     },
-    #[error("codec '{codec}' jaq transformation failed: {reason}")]
-    JaqTransform {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A program failed on a value, or its output is not JSON. The `JaqProgramError` beneath
+    /// names the failure.
+    #[error("codec '{codec}' jaq transformation failed")]
+    JaqTransform { codec: String },
     #[error("codec '{codec}' ON INGESTION program evaluation failed")]
     JaqIngestionEvaluation {
         codec: String,
@@ -580,8 +577,11 @@ pub enum CodecError {
         position: UnfoldPosition,
         cause: Report<CodecError>,
     },
-    #[error("codec '{codec}' payload exceeds the unfold limit of {limit} messages")]
-    UnfoldLimit { codec: String, limit: usize },
+    /// One value of a payload, with the bytes of the payload it was read from and the messages it
+    /// unfolded into, needs more memory than its whole memory class holds, which no wait could
+    /// grant. The admission refusal beneath names the class and both sizes.
+    #[error("codec '{codec}' cannot hold one value of its payload in memory")]
+    ValueExceedsMemory { codec: String },
     #[error("codec '{codec}' missing field '{field}'")]
     MissingField { codec: String, field: String },
     #[error("codec '{codec}' has unexpected field '{field}'")]
@@ -625,7 +625,7 @@ impl CodecError {
             | Self::JaqTransform { .. }
             | Self::JaqIngestionEvaluation { .. }
             | Self::Unfold { .. }
-            | Self::UnfoldLimit { .. } => None,
+            | Self::ValueExceedsMemory { .. } => None,
         }
     }
 }
@@ -663,10 +663,14 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload on an extension worker panicked; the executor's report of it
-    /// is the cause beneath.
-    #[error("the payload's unfolding panicked on an extension worker")]
+    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
+    /// report of it is the cause beneath.
+    #[error("the payload's unfolding panicked behind the data-path semaphore")]
     UnfoldingPanicked,
+    /// A codec with an ON INGESTION program decodes a payload value by value through its
+    /// payload decoding, never in one call.
+    #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
+    DecodedValueByValue,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
     #[error("SYSLOG schema field '{field}' is outside the fixed field contract")]
@@ -731,6 +735,13 @@ pub(crate) enum FieldEncodeError {
     RequiredNull,
     #[error("field is not a {expected} column")]
     ColumnType { expected: ParseAsType },
+    /// The field's rule cannot write the `DURATION`; the conversion's refusal lies beneath.
+    #[error("the DURATION does not fit its rule")]
+    DurationWrite,
+    /// A `DURATION` field reached an encoder without a form, which the registry rules out for a
+    /// schemaful codec.
+    #[error("the DURATION field has no encoding rule")]
+    DurationRuleMissing,
 }
 
 impl CompiledSchema {
@@ -776,10 +787,7 @@ impl CompiledSchema {
                 .iter()
                 .map(|field| WasmProcessorField {
                     name: field.name.clone(),
-                    ty: WasmProcessorType::try_from(&field.ty).assured(
-                        "the registry refuses a WASM processor whose schemas hold a DURATION \
-                         before any plan is built from its Model",
-                    ),
+                    ty: WasmProcessorType::from(&field.ty),
                     optional: field.optional,
                 })
                 .collect(),
@@ -1015,7 +1023,7 @@ impl CompiledCodec {
         Report::new(issue).change_context(self.parse_field(field))
     }
 
-    /// The job that unfolded a payload through this codec on the node's extension workers
+    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
     /// panicking, with the executor's report of it beneath.
     pub(crate) fn unfolding_panicked<C: error_stack::Context>(
         &self,
@@ -1024,6 +1032,22 @@ impl CompiledCodec {
         panic
             .change_context(CodecContractError::UnfoldingPanicked)
             .change_context(self.invalid())
+    }
+
+    /// Whether this codec reads a payload in pieces: a JAQ JSON or CBOR codec with an ON INGESTION
+    /// program, whose payload's messages move on as each value is decoded. Every other codec reads
+    /// a payload whole.
+    pub(crate) fn decodes_in_pieces(&self) -> bool {
+        match &self.wire_schema {
+            CompiledWireSchema::JaqNative(native) => {
+                native.transformations.on_ingestion.is_some() && native.format.streaming().is_some()
+            }
+            CompiledWireSchema::Json(_)
+            | CompiledWireSchema::Cbor(_)
+            | CompiledWireSchema::Avro(_)
+            | CompiledWireSchema::Syslog(_)
+            | CompiledWireSchema::Protobuf(_) => false,
+        }
     }
 
     pub fn transforms_on_ingestion(&self) -> bool {
@@ -1188,8 +1212,8 @@ impl CompiledCodecBatchEncoder<'_> {
                     },
                 )?;
             }
-            CompiledWireSchema::Cbor(_) => {
-                cbor::write_row(self.codec, &row, output)?;
+            CompiledWireSchema::Cbor(wire_schema) => {
+                cbor::write_row(self.codec, wire_schema, &row, output)?;
             }
             CompiledWireSchema::Avro(wire_schema) => {
                 let value = row.to_avro_record(wire_schema)?;
@@ -1211,13 +1235,8 @@ impl CompiledCodecBatchEncoder<'_> {
                 native
                     .format
                     .write_value_into(&value, output)
-                    .map_err(|error| {
-                        Report::new(CodecError::JaqNativeEncode {
-                            codec: codec.to_string(),
-                            format: native.format.name(),
-                            reason: error.to_string(),
-                            report: error,
-                        })
+                    .change_context_lazy(|| CodecError::JaqNativeEncode {
+                        codec: codec.to_string(),
                     })?;
             }
             CompiledWireSchema::Protobuf(protobuf) => {
@@ -1942,6 +1961,7 @@ impl RuntimeRecordBatchBuilder {
     fn append_cbor_value(
         &mut self,
         value: &ciborium::value::Value,
+        duration: Option<DurationForm>,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let index = self.next_field_index()?;
         let field = &self.fields[index];
@@ -1952,6 +1972,7 @@ impl RuntimeRecordBatchBuilder {
             &field.ty,
             expected,
             value,
+            duration,
             &location,
         )?;
         self.next_column += 1;
@@ -1961,6 +1982,7 @@ impl RuntimeRecordBatchBuilder {
     fn append_borrowed_json_value(
         &mut self,
         value: &BorrowedValue<'_>,
+        duration: Option<DurationForm>,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let index = self.next_field_index()?;
         let field = &self.fields[index];
@@ -1971,6 +1993,7 @@ impl RuntimeRecordBatchBuilder {
             &field.ty,
             expected,
             value,
+            duration,
             &location,
         )?;
         self.next_column += 1;
@@ -1980,11 +2003,18 @@ impl RuntimeRecordBatchBuilder {
     fn append_avro_value(
         &mut self,
         value: &AvroValue,
+        duration: Option<DurationForm>,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
         let index = self.next_field_index()?;
         let field = &self.fields[index];
         let location = RuntimeValueLocationRef::CodecField { field: &field.name };
-        append_avro_value_to_arrow(self.builders[index].as_mut(), &field.ty, value, &location)?;
+        append_avro_value_to_arrow(
+            self.builders[index].as_mut(),
+            &field.ty,
+            value,
+            duration,
+            &location,
+        )?;
         self.next_column += 1;
         Ok(())
     }
@@ -2529,10 +2559,14 @@ pub enum RuntimeSchemaError {
         expected: ParseAsType,
         found: RuntimeValueKind,
     },
-    /// A codec reached a `DURATION` field, which no codec reads or writes; the registry refuses a
-    /// codec whose schema holds one before any of it is compiled.
-    #[error("{location} is a DURATION, which no codec reads or writes")]
-    CodecDuration { location: RuntimeValueLocation },
+    /// A codec reached a `DURATION` field its rules give no form; the registry refuses a schemaful
+    /// codec whose `DURATION` field has no rule before any of it is compiled.
+    #[error("{location} is a DURATION its codec declares no rule for")]
+    DurationRuleMissing { location: RuntimeValueLocation },
+    /// A wire value names no duration its field's rule reads; the conversion's refusal lies
+    /// beneath.
+    #[error("{location} cannot be read as a DURATION")]
+    DurationValue { location: RuntimeValueLocation },
     #[error("{location} holds a JSON {found}, which is incompatible with {expected:?}")]
     JsonValueTypeMismatch {
         location: RuntimeValueLocation,
@@ -3122,15 +3156,15 @@ pub(crate) fn compile_codec_spec_with_protobuf(
     protobuf_descriptors: Option<ProtobufCodecDescriptors>,
 ) -> error_stack::Result<Arc<CompiledCodec>, CodecError> {
     let wire_schema = match wire_format {
-        ResolvedCodecWireFormat::Json(schema_def) => {
-            CompiledWireSchema::Json(compile_json_wire_schema(schema_def, &schema))
-        }
-        ResolvedCodecWireFormat::Cbor(schema_def) => {
-            CompiledWireSchema::Cbor(cbor::CompiledCborWireSchema::compile(schema_def))
-        }
-        ResolvedCodecWireFormat::Avro(schema_def) => {
-            CompiledWireSchema::Avro(CompiledAvroWireSchema::compile(name, schema_def)?)
-        }
+        ResolvedCodecWireFormat::Json(schema_def) => CompiledWireSchema::Json(
+            compile_json_wire_schema(schema_def, &schema, encoding_rules),
+        ),
+        ResolvedCodecWireFormat::Cbor(schema_def) => CompiledWireSchema::Cbor(
+            cbor::CompiledCborWireSchema::compile(schema_def, encoding_rules),
+        ),
+        ResolvedCodecWireFormat::Avro(schema_def) => CompiledWireSchema::Avro(
+            CompiledAvroWireSchema::compile(name, schema_def, encoding_rules)?,
+        ),
         ResolvedCodecWireFormat::JaqNative {
             format,
             transformations,
@@ -3180,19 +3214,30 @@ pub(crate) fn compile_codec_spec_with_protobuf(
     }))
 }
 
-fn compile_json_wire_schema<T: Copy>(
-    schema_def: nervix_models::WireSchemaRef<'_, T>,
+fn compile_json_wire_schema(
+    schema_def: nervix_models::WireSchemaRef<'_, JsonType>,
     schema: &CompiledSchema,
-) -> CompiledJsonWireSchema<T> {
+    encoding_rules: &[CodecEncodingRule],
+) -> CompiledJsonWireSchema<JsonType> {
+    let rules = duration::FieldRules::new(encoding_rules);
     let fields = schema_def
         .fields
         .iter()
         .map(|field| {
+            let name = field.name.as_str();
+            let duration = match field.ty {
+                JsonType::String => rules.duration_form(name, duration::DurationWire::Text),
+                JsonType::Integer => rules.duration_form(name, duration::DurationWire::Integer),
+                JsonType::Number => rules.duration_form(name, duration::DurationWire::Float),
+                JsonType::Array => rules.duration_form(name, duration::DurationWire::Untyped),
+                JsonType::Boolean => None,
+            };
             (
-                field.name.as_str().to_string(),
+                name.to_string(),
                 CompiledJsonWireField {
                     ty: field.ty,
                     optional: field.optional,
+                    duration,
                 },
             )
         })
@@ -3214,7 +3259,14 @@ fn compile_json_wire_schema<T: Copy>(
             } else {
                 FieldNulls::Reject
             };
-            JsonColumnSpec::new(&field.name, nulls)
+            let spec = JsonColumnSpec::new(&field.name, nulls);
+            match fields
+                .get(&field.name)
+                .and_then(|wire_field| wire_field.duration)
+            {
+                Some(form) => spec.with_duration_form(form),
+                None => spec,
+            }
         })
         .collect();
     CompiledJsonWireSchema {
@@ -3225,13 +3277,13 @@ fn compile_json_wire_schema<T: Copy>(
     }
 }
 
-/// Decodes one payload into `builder` and answers how many messages it decoded into.
+/// Decodes one payload of a schemaful codec into `builder`, as the one message it holds.
 ///
-/// The builder belongs to the batch the messages join, so a batch of `n` payloads is decoded into
-/// one set of Arrow columns. A schemaful codec decodes a payload into exactly one message, and a
-/// JAQ-backed codec unfolds it into zero or more. A payload that fails to decode leaves the batch
-/// exactly as it was: every row it had started is closed and dropped, and the error names the
-/// payload that produced it.
+/// The builder belongs to the batch the message joins, so a batch of `n` payloads is decoded into
+/// one set of Arrow columns. A payload that fails to decode leaves the batch exactly as it was:
+/// the row it had started is closed and dropped, and the error names the payload that produced it.
+/// A codec with an ON INGESTION program reads a payload value by value through its
+/// [`PayloadDecoding`] instead.
 ///
 /// `decoder` belongs to the ingest group and reuses both the mutable input copy and simd-json's
 /// parser buffers across every schemaful JSON payload in that group.
@@ -3240,8 +3292,7 @@ pub(crate) fn decode_with_codec(
     payload: &[u8],
     decoder: &mut JsonDecoder,
     builder: &mut RuntimeRecordBatchBuilder,
-    unfold_limit: usize,
-) -> error_stack::Result<usize, CodecError> {
+) -> error_stack::Result<(), CodecError> {
     let appended = match &codec.wire_schema {
         CompiledWireSchema::Json(wire_schema) => {
             decode_json(codec, wire_schema, payload, decoder, builder)
@@ -3249,14 +3300,22 @@ pub(crate) fn decode_with_codec(
         CompiledWireSchema::Cbor(wire_schema) => cbor::decode(codec, wire_schema, payload, builder),
         CompiledWireSchema::Avro(wire_schema) => decode_avro(codec, wire_schema, payload, builder),
         CompiledWireSchema::Syslog(syslog) => syslog.decode(codec, payload, builder),
-        CompiledWireSchema::JaqNative(_) | CompiledWireSchema::Protobuf(_) => {
-            let unfolded =
-                codec.unfold_on_ingestion(Bytes::copy_from_slice(payload), unfold_limit)?;
-            return unfolded.append_to(codec, builder);
+        CompiledWireSchema::JaqNative(native) => {
+            let rule = match native.transformations.on_ingestion {
+                Some(_) => CodecContractError::DecodedValueByValue,
+                None => CodecContractError::JaqNativeOnIngestionRequired,
+            };
+            return Err(codec.contract_violation(rule));
+        }
+        CompiledWireSchema::Protobuf(protobuf) => {
+            let rule = match protobuf.transformations.on_ingestion {
+                Some(_) => CodecContractError::DecodedValueByValue,
+                None => CodecContractError::ProtobufOnIngestionRequired,
+            };
+            return Err(codec.contract_violation(rule));
         }
     };
-    finish_decoded_row(codec, builder, appended)?;
-    Ok(1)
+    finish_decoded_row(codec, builder, appended)
 }
 
 /// Commits the row a codec appended, or closes and drops the row a failed decode left behind.
@@ -3330,8 +3389,11 @@ impl<'a> ArrowCodecRow<'a> {
             };
             fields.push((
                 field.name.clone(),
-                self.value(field_index)
-                    .to_avro_wire_value(&wire_field.ty, wire_field.optional)?,
+                self.value(field_index).to_avro_wire_value(
+                    &wire_field.ty,
+                    wire_field.optional,
+                    wire_field.duration,
+                )?,
             ));
         }
         Ok(AvroValue::Record(fields))
@@ -3482,6 +3544,7 @@ impl<'a> ArrowCodecValue<'a> {
         &self,
         wire_ty: &AvroType,
         optional: bool,
+        duration: Option<DurationForm>,
     ) -> error_stack::Result<AvroValue, CodecError> {
         if self.is_null() {
             if optional {
@@ -3492,7 +3555,7 @@ impl<'a> ArrowCodecValue<'a> {
             }));
         }
 
-        let value = self.to_avro_present_value(wire_ty)?;
+        let value = self.to_avro_present_value(wire_ty, duration)?;
         if optional {
             Ok(AvroValue::Union(1, Box::new(value)))
         } else {
@@ -3500,11 +3563,16 @@ impl<'a> ArrowCodecValue<'a> {
         }
     }
 
-    /// This present value as the Avro type its field or enclosing array declares.
+    /// This present value as the Avro type its field or enclosing array declares, a `DURATION`
+    /// in the form its field's rule gives that type.
     fn to_avro_present_value(
         &self,
         wire_ty: &AvroType,
+        duration: Option<DurationForm>,
     ) -> error_stack::Result<AvroValue, CodecError> {
+        if *self.ty == ParseAsType::Duration && !matches!(wire_ty, AvroType::Array(_)) {
+            return self.to_avro_duration(duration);
+        }
         match wire_ty {
             AvroType::Boolean => self.to_avro_boolean(),
             AvroType::Int => self.to_avro_int(),
@@ -3516,8 +3584,41 @@ impl<'a> ArrowCodecValue<'a> {
                 let array = self.encoded_array::<BinaryArray>()?;
                 Ok(AvroValue::Bytes(array.value(self.row_index).to_vec()))
             }
-            AvroType::Array(item) => self.to_avro_array(item),
+            AvroType::Array(item) => self.to_avro_array(item, duration),
         }
+    }
+
+    /// This `DURATION` as the Avro value its form writes: a `long`, a `double` or ISO 8601 text.
+    fn to_avro_duration(
+        &self,
+        duration: Option<DurationForm>,
+    ) -> error_stack::Result<AvroValue, CodecError> {
+        let nanoseconds = self.duration_nanoseconds()?;
+        let Some(form) = duration else {
+            return Err(self.encode_failure(FieldEncodeError::DurationRuleMissing));
+        };
+        match form.write(nanoseconds) {
+            Ok(Written::Text(text)) => Ok(AvroValue::String(text.to_string())),
+            Ok(Written::Whole(whole)) => Ok(AvroValue::Long(whole)),
+            Ok(Written::Float(float)) => Ok(AvroValue::Double(float)),
+            Err(refusal) => Err(self.duration_refusal(refusal)),
+        }
+    }
+
+    /// The nanoseconds this `DURATION` value holds.
+    fn duration_nanoseconds(&self) -> error_stack::Result<i64, CodecError> {
+        let array = self.encoded_array::<DurationNanosecondArray>()?;
+        Ok(array.value(self.row_index))
+    }
+
+    /// This value's field failing to encode because its rule cannot write the duration.
+    fn duration_refusal(
+        &self,
+        refusal: Report<nervix_duration_interchange::WriteRefusal>,
+    ) -> Report<CodecError> {
+        refusal
+            .change_context(FieldEncodeError::DurationWrite)
+            .change_context(self.encode_context())
     }
 
     fn to_avro_boolean(&self) -> error_stack::Result<AvroValue, CodecError> {
@@ -3582,20 +3683,28 @@ impl<'a> ArrowCodecValue<'a> {
     }
 
     /// This list as an Avro array whose every element is written as the declared `item`.
-    fn to_avro_array(&self, item: &AvroType) -> error_stack::Result<AvroValue, CodecError> {
+    fn to_avro_array(
+        &self,
+        item: &AvroType,
+        duration: Option<DurationForm>,
+    ) -> error_stack::Result<AvroValue, CodecError> {
         let sequence = self
             .sequence()
             .change_context_lazy(|| self.encode_context())?;
-        Ok(AvroValue::Array(sequence.to_avro_values(item)?))
+        Ok(AvroValue::Array(sequence.to_avro_values(item, duration)?))
     }
 
-    fn to_avro_array_item(&self, item: &AvroType) -> error_stack::Result<AvroValue, CodecError> {
+    fn to_avro_array_item(
+        &self,
+        item: &AvroType,
+        duration: Option<DurationForm>,
+    ) -> error_stack::Result<AvroValue, CodecError> {
         if self.is_null() {
             return Err(self.encode_failure(FieldEncodeError::NullListElement {
                 index: self.row_index,
             }));
         }
-        self.to_avro_present_value(item)
+        self.to_avro_present_value(item, duration)
     }
 }
 
@@ -3652,10 +3761,13 @@ impl Serialize for ArrowCodecValue<'_> {
                         .to_rfc3339(),
                 )
             }
-            ParseAsType::Duration => Err(serde::ser::Error::custom(format!(
-                "field '{}' is a DURATION, which no codec writes",
-                self.field
-            ))),
+            // The JSON view of a JAQ or protobuf program shows a DURATION as ISO 8601 text.
+            ParseAsType::Duration => {
+                let array = self
+                    .typed::<DurationNanosecondArray>()
+                    .map_err(serde::ser::Error::custom)?;
+                serializer.collect_str(&Iso8601(array.value(self.row_index)))
+            }
             ParseAsType::F32 => serialize_primitive!(Float32Array, serialize_f32),
             ParseAsType::F64 => serialize_primitive!(Float64Array, serialize_f64),
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => self
@@ -3675,7 +3787,11 @@ struct ArrowCodecSequence<'a> {
 }
 
 impl ArrowCodecSequence<'_> {
-    fn to_avro_values(&self, item: &AvroType) -> error_stack::Result<Vec<AvroValue>, CodecError> {
+    fn to_avro_values(
+        &self,
+        item: &AvroType,
+        duration: Option<DurationForm>,
+    ) -> error_stack::Result<Vec<AvroValue>, CodecError> {
         self.rows
             .clone()
             .map(|row_index| {
@@ -3686,7 +3802,7 @@ impl ArrowCodecSequence<'_> {
                     field: self.field,
                     row_index,
                 }
-                .to_avro_array_item(item)
+                .to_avro_array_item(item, duration)
             })
             .collect()
     }
@@ -3786,7 +3902,7 @@ fn decode_json(
             ));
         }
         builder
-            .append_borrowed_json_value(value)
+            .append_borrowed_json_value(value, wire_field.duration)
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
@@ -3919,13 +4035,11 @@ fn run_jaq_transformation(
     program: &CompiledJaqProgram,
     input: JsonValue,
 ) -> error_stack::Result<JsonValue, CodecError> {
-    program.run_single(input).map_err(|error| {
-        Report::new(CodecError::JaqTransform {
+    program
+        .run_single(input)
+        .change_context_lazy(|| CodecError::JaqTransform {
             codec: codec.name.as_str().to_string(),
-            reason: error.to_string(),
-            report: error,
         })
-    })
 }
 
 fn decode_avro(
@@ -3986,7 +4100,7 @@ fn decode_avro(
             return Err(codec.field_decode_failure(&field.name, FieldDecodeError::RequiredNull));
         }
         builder
-            .append_avro_value(value)
+            .append_avro_value(value, wire_field.duration)
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
@@ -4068,9 +4182,19 @@ fn append_json_value_to_arrow(
                 None
             }
         ),
-        ParseAsType::Duration => Err(Report::new(RuntimeSchemaError::CodecDuration {
-            location: location.to_runtime_location(),
-        })),
+        // A JAQ or protobuf program's JSON view writes a DURATION as ISO 8601 text, whatever rule
+        // the codec declares.
+        ParseAsType::Duration => {
+            let text = value.as_str().ok_or_else(incompatible)?;
+            duration::append_duration(
+                builder,
+                expected,
+                Some(DurationForm::Text),
+                WireValue::Text(text),
+                location,
+                incompatible,
+            )
+        }
         ParseAsType::F32 => append_primitive!(Float32Builder, value.as_f64().map(json_number_f32)),
         ParseAsType::F64 => append_primitive!(Float64Builder, value.as_f64()),
         ParseAsType::Array { element, len } => {
@@ -4168,11 +4292,33 @@ fn json_number_f32(wide: f64) -> f32 {
     nearest
 }
 
+/// The wire value a JSON value holds for a `DURATION`: text, a float, or a whole number within a
+/// signed or an unsigned 64-bit integer. Any other value is not a duration's wire value.
+fn borrowed_json_duration_value<'value>(
+    value: &'value BorrowedValue<'_>,
+) -> Option<WireValue<'value>> {
+    if let Some(text) = value.as_str() {
+        return Some(WireValue::Text(text));
+    }
+    if value.is_f64() {
+        let float = value.cast_f64()?;
+        return Some(WireValue::Float(float));
+    }
+    if let Some(whole) = value.as_i64() {
+        return Some(WireValue::Whole(i128::from(whole)));
+    }
+    if let Some(whole) = value.as_u64() {
+        return Some(WireValue::Whole(i128::from(whole)));
+    }
+    None
+}
+
 fn append_borrowed_json_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
     expected: &ArrowDataType,
     value: &BorrowedValue<'_>,
+    duration: Option<DurationForm>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let incompatible = || {
@@ -4241,9 +4387,19 @@ fn append_borrowed_json_value_to_arrow(
                 .append_value(value);
             Ok(())
         }
-        ParseAsType::Duration => Err(Report::new(RuntimeSchemaError::CodecDuration {
-            location: location.to_runtime_location(),
-        })),
+        ParseAsType::Duration => {
+            let Some(wire_value) = borrowed_json_duration_value(value) else {
+                return Err(incompatible());
+            };
+            duration::append_duration(
+                builder,
+                expected,
+                duration,
+                wire_value,
+                location,
+                incompatible,
+            )
+        }
         ParseAsType::F32 => {
             append_primitive!(Float32Builder, value.cast_f64().map(json_number_f32))
         }
@@ -4273,6 +4429,7 @@ fn append_borrowed_json_value_to_arrow(
                     element,
                     element_expected,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_fixed_size_list(builder, element, len.get().arch_into());
@@ -4298,6 +4455,7 @@ fn append_borrowed_json_value_to_arrow(
                     element,
                     element_expected,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_list(builder);
@@ -4366,10 +4524,22 @@ fn sequence_element_data_type<'a>(
     }
 }
 
+/// The wire value an AVRO value holds for a `DURATION`: a `string`, a `long` or a `double`, the
+/// three types a duration binds. Any other value is not a duration's wire value.
+fn avro_duration_value(value: &AvroValue) -> Option<WireValue<'_>> {
+    match value {
+        AvroValue::String(text) => Some(WireValue::Text(text)),
+        AvroValue::Long(whole) => Some(WireValue::Whole(i128::from(*whole))),
+        AvroValue::Double(float) => Some(WireValue::Float(*float)),
+        _ => None,
+    }
+}
+
 fn append_avro_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
     value: &AvroValue,
+    duration: Option<DurationForm>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let value = avro_value_payload(value);
@@ -4443,9 +4613,19 @@ fn append_avro_value_to_arrow(
             }
             Ok(())
         }
-        ParseAsType::Duration => Err(Report::new(RuntimeSchemaError::CodecDuration {
-            location: location.to_runtime_location(),
-        })),
+        ParseAsType::Duration => {
+            let Some(wire_value) = avro_duration_value(value) else {
+                return Err(incompatible());
+            };
+            duration::append_duration(
+                builder,
+                &ty.arrow_data_type(),
+                duration,
+                wire_value,
+                location,
+                incompatible,
+            )
+        }
         ParseAsType::Datetime => append_primitive!(
             TimestampNanosecondBuilder,
             if let AvroValue::String(value) = value {
@@ -4501,6 +4681,7 @@ fn append_avro_value_to_arrow(
                     builder.values().as_mut(),
                     element,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_fixed_size_list(builder, element, len.get().arch_into());
@@ -4528,6 +4709,7 @@ fn append_avro_value_to_arrow(
                     builder.values().as_mut(),
                     element,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_list(builder);
@@ -5085,22 +5267,44 @@ impl CompiledAvroWireSchema {
     fn compile(
         name: &CodecName,
         schema_def: nervix_models::WireSchemaRef<'_, nervix_models::AvroType>,
+        encoding_rules: &[CodecEncodingRule],
     ) -> error_stack::Result<Self, CodecError> {
         let schema =
             AvroSchema::parse(&Self::record_declaration(schema_def)).map_err(|source| {
                 Report::new(source).change_context(CodecError::invalid_codec(name.as_str()))
             })?;
+        let rules = duration::FieldRules::new(encoding_rules);
         let fields = schema_def
             .fields
             .iter()
             .enumerate()
             .map(|(position, field)| {
+                // An Avro array names its items, so every element takes the form its innermost
+                // item type gives it, as a field of that type would.
+                let field_name = field.name.as_str();
+                let duration = match field.ty.innermost() {
+                    AvroType::String => {
+                        rules.duration_form(field_name, duration::DurationWire::Text)
+                    }
+                    AvroType::Long => {
+                        rules.duration_form(field_name, duration::DurationWire::Integer)
+                    }
+                    AvroType::Double => {
+                        rules.duration_form(field_name, duration::DurationWire::Float)
+                    }
+                    AvroType::Boolean
+                    | AvroType::Int
+                    | AvroType::Float
+                    | AvroType::Bytes
+                    | AvroType::Array(_) => None,
+                };
                 (
-                    field.name.as_str().to_string(),
+                    field_name.to_string(),
                     CompiledAvroWireField {
                         ty: field.ty.clone(),
                         optional: field.optional,
                         position,
+                        duration,
                     },
                 )
             })
@@ -6189,15 +6393,14 @@ mod tests {
         payload: &[u8],
     ) -> error_stack::Result<RuntimeRecordBatch, CodecError> {
         let mut builder = codec.schema.batch_builder(1);
+        if codec.transforms_on_ingestion() {
+            // A codec with an ON INGESTION program decodes through its payload decoding.
+            let codec = Arc::new(codec.clone());
+            PayloadDecoding::decode_all_for_tests(&codec, payload, &mut builder)?;
+            return builder.finish().change_context_lazy(|| codec.invalid());
+        }
         let mut decoder = JsonDecoder::default();
-        decode_with_codec(
-            codec,
-            payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )?;
+        decode_with_codec(codec, payload, &mut decoder, &mut builder)?;
         builder.finish().change_context_lazy(|| codec.invalid())
     }
 
@@ -6912,8 +7115,8 @@ mod tests {
         ));
         assert_eq!(
             format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked on an \
-             extension worker: the worker stopped"
+            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
+             data-path semaphore: the worker stopped"
         );
     }
 
@@ -7244,12 +7447,7 @@ mod tests {
             ResolvedCodecWireFormat::Json((&json_wire_schema()).into()),
         )
         .expect("codec should compile");
-        let error = json
-            .unfold_on_ingestion(
-                Bytes::new(),
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
+        let error = PayloadDecoding::new(&json, 0, PieceHistory::default())
             .expect_err("a schemaful codec has no program to unfold with");
         assert_eq!(
             format!("{error:#}"),
@@ -7479,15 +7677,8 @@ mod tests {
         let mut decoder = JsonDecoder::default();
         let payload = b"<34>1 2003-10-11T22:14:15.003Z edge-1 orders 123 ID47 - order accepted";
 
-        let error = decode_with_codec(
-            &codec,
-            payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect_err("the builder's column is not the Arrow type the SYSLOG field appends");
+        let error = decode_with_codec(&codec, payload, &mut decoder, &mut builder)
+            .expect_err("the builder's column is not the Arrow type the SYSLOG field appends");
 
         assert!(
             matches!(
@@ -8288,8 +8479,6 @@ mod tests {
             br#"{"cpu_last_64":[1.0,2.5,3.25],"labels":["prod"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the first payload should decode");
         let rejected = decode_with_codec(
@@ -8297,8 +8486,6 @@ mod tests {
             br#"{"cpu_last_64":[1.0,"two",3.25],"labels":["api"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect_err("an array element of the wrong type should be rejected");
         assert!(
@@ -8310,8 +8497,6 @@ mod tests {
             br#"{"cpu_last_64":[4.0,5.0,6.0],"labels":["batch"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the payload after the rejected one should decode");
 
@@ -8389,15 +8574,8 @@ mod tests {
             br#"{"matrix":[[1.0,2.0,3.0],[4.0,"five",6.0]],"samples":[[1.0,2.0]]}"#.as_slice(),
             br#"{"matrix":[[1.0,2.0,3.0],[4.0,5.0,6.0]],"samples":[[7.0,"eight"]]}"#.as_slice(),
         ] {
-            let rejected = decode_with_codec(
-                &codec,
-                payload,
-                &mut decoder,
-                &mut builder,
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .expect_err("an element of the wrong type should be rejected");
+            let rejected = decode_with_codec(&codec, payload, &mut decoder, &mut builder)
+                .expect_err("an element of the wrong type should be rejected");
             assert!(
                 matches!(rejected.current_context(), CodecError::ParseField { .. }),
                 "the rejection must name the field that did not decode: {rejected:?}"
@@ -8409,15 +8587,8 @@ mod tests {
         }
         let expected = multidimensional_array_record();
         let payload = encode_arrow_record(&codec, &expected).expect("must encode nested arrays");
-        decode_with_codec(
-            &codec,
-            &payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the payload after the rejected ones should decode");
+        decode_with_codec(&codec, &payload, &mut decoder, &mut builder)
+            .expect("the payload after the rejected ones should decode");
 
         assert_eq!(builder.rows(), 1);
         let batch = builder.finish().expect("the batch should build");
@@ -8445,15 +8616,8 @@ mod tests {
         let mut decoder = JsonDecoder::default();
         for label in ["prod", "api", "batch"] {
             let payload = format!(r#"{{"cpu_last_64":[1.0,2.5,3.25],"labels":["{label}"]}}"#);
-            decode_with_codec(
-                &codec,
-                payload.as_bytes(),
-                &mut decoder,
-                &mut builder,
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .expect("every payload should decode");
+            decode_with_codec(&codec, payload.as_bytes(), &mut decoder, &mut builder)
+                .expect("every payload should decode");
         }
 
         builder.abandon_rows_after(1);
@@ -8881,8 +9045,6 @@ mod tests {
             large_payload.as_bytes(),
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the first payload should decode");
         let input_allocation = decoder.input.as_ptr();
@@ -8893,8 +9055,7 @@ mod tests {
             &compiled_codec,
             br#"{"user_id":7,"tenant":"b","created_at":"2025-01-02T03:04:06+00:00","latency":1,"active":false}"#,
             &mut decoder,
-            &mut builder,
-         usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).assured("the current default fits usize"))
+            &mut builder)
         .expect("the second payload should decode into reused storage");
 
         assert_eq!(decoder.input.as_ptr(), input_allocation);
@@ -8933,8 +9094,7 @@ mod tests {
                 &compiled_codec,
                 payload,
                 &mut decoder,
-                &mut builder,
-             usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).assured("the current default fits usize"))
+                &mut builder)
             .expect_err("malformed JSON text must be rejected");
             assert!(matches!(
                 error.current_context(),
@@ -8943,15 +9103,8 @@ mod tests {
             assert_eq!(builder.rows(), 0);
         }
 
-        decode_with_codec(
-            &compiled_codec,
-            valid,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the decoder should recover on the next payload");
+        decode_with_codec(&compiled_codec, valid, &mut decoder, &mut builder)
+            .expect("the decoder should recover on the next payload");
         assert_eq!(builder.rows(), 1);
     }
 
@@ -9332,8 +9485,6 @@ mod tests {
             &cbor_payload(&value),
             &mut JsonDecoder::default(),
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect_err("the payload breaks the wire schema");
 
@@ -9766,6 +9917,173 @@ mod tests {
         );
     }
 
+    fn timed_schema() -> CreateSchema {
+        CreateSchema {
+            labels: Default::default(),
+            name: named("timed"),
+            fields: vec![
+                SchemaField {
+                    name: named("id"),
+                    ty: ParseAsType::String,
+                    optional: true,
+                    sensitive: false,
+                },
+                SchemaField {
+                    name: named("wait"),
+                    ty: ParseAsType::Duration,
+                    optional: true,
+                    sensitive: false,
+                },
+                SchemaField {
+                    name: named("count"),
+                    ty: ParseAsType::Duration,
+                    optional: true,
+                    sensitive: false,
+                },
+            ],
+        }
+    }
+
+    /// A JAQ program sees a `DURATION` as ISO 8601 text in the form a codec writes, and reads one
+    /// back from any spelling of it; a calendar unit is refused with the conversion's reason.
+    #[test]
+    fn a_jaq_codec_shows_a_duration_as_iso8601_text_both_ways() {
+        let compiled_schema = Arc::new(compile_schema(&timed_schema()));
+        let codec = jaq_native_identity_codec("timed_jaq", CodecJaqFormat::Json, "timed");
+        let wire_format = self_describing(&codec.wire_format);
+        let compiled =
+            compile_codec(&codec, compiled_schema, wire_format).expect("codec should compile");
+
+        let row = test_runtime_row([
+            ("id".to_string(), RuntimeValue::String("j1".to_string())),
+            (
+                "wait".to_string(),
+                RuntimeValue::Duration(DurationValue::from_nanoseconds(-86_400_500_000_000)),
+            ),
+            (
+                "count".to_string(),
+                RuntimeValue::Duration(DurationValue::from_nanoseconds(0)),
+            ),
+        ]);
+        let payload = encode_arrow_record(&compiled, &row).expect("must encode");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).expect("valid json"),
+            serde_json::json!({"id": "j1", "wait": "-PT24H0.5S", "count": "PT0S"})
+        );
+
+        let decoded = decode_one(&compiled, br#"{"id":"j2","wait":"P1DT0,25S"}"#)
+            .expect("ISO 8601 text reads");
+        assert_eq!(
+            single_batch_value(&decoded, "wait"),
+            Some(RuntimeValue::Duration(DurationValue::from_nanoseconds(
+                86_400_250_000_000
+            )))
+        );
+        // An unfolding payload keeps the typed report of the message that failed beneath its
+        // position in the payload.
+        let refused = decode_one(&compiled, br#"{"id":"j3","wait":"P1M"}"#)
+            .expect_err("a month has no fixed length");
+        let CodecError::Unfold { cause, .. } = refused.current_context() else {
+            panic!("a JAQ payload fails at its position in the unfolding: {refused:?}");
+        };
+        assert_eq!(
+            cause.downcast_ref::<nervix_duration_interchange::Iso8601Refusal>(),
+            Some(&nervix_duration_interchange::Iso8601Refusal::CalendarUnit {
+                unit: nervix_duration_interchange::CalendarUnit::Months
+            }),
+            "{refused:?}"
+        );
+    }
+
+    /// A `WIRE JSON` duration its rule cannot read refuses its payload with the conversion's typed
+    /// reason beneath the codec and field, whether text the grammar does not read or an integer past
+    /// the 64-bit nanosecond range as wide as JSON writes one, and the report never quotes it.
+    #[test]
+    fn a_wire_json_duration_its_rule_cannot_read_refuses_its_payload() {
+        let wire = CreateWireSchema {
+            labels: Default::default(),
+            name: named("timed_wire"),
+            strictness: Default::default(),
+            fields: vec![
+                WireSchemaField {
+                    name: named("id"),
+                    ty: JsonType::String,
+                    optional: true,
+                },
+                WireSchemaField {
+                    name: named("wait"),
+                    ty: JsonType::String,
+                    optional: true,
+                },
+                WireSchemaField {
+                    name: named("count"),
+                    ty: JsonType::Integer,
+                    optional: true,
+                },
+            ],
+        };
+        let codec = CreateCodec {
+            labels: Default::default(),
+            name: named("timed_codec"),
+            wire_format: CodecWireFormat::Json {
+                wire_schema: named("timed_wire"),
+            },
+            schema: named("timed"),
+            encoding_rules: vec![
+                CodecEncodingRule {
+                    field: named("wait"),
+                    encoding: CodecEncoding::Iso8601,
+                },
+                CodecEncodingRule {
+                    field: named("count"),
+                    encoding: CodecEncoding::Nanos,
+                },
+            ],
+        };
+        let compiled = compile_codec(
+            &codec,
+            Arc::new(compile_schema(&timed_schema())),
+            ResolvedCodecWireFormat::Json((&wire).into()),
+        )
+        .expect("codec should compile");
+
+        let read = decode_one(
+            &compiled,
+            br#"{"wait":"pt1m30.5s","count":18446744073709551}"#,
+        )
+        .expect("both durations read");
+        assert_eq!(
+            single_batch_value(&read, "wait"),
+            Some(RuntimeValue::Duration(DurationValue::from_nanoseconds(
+                90_500_000_000
+            )))
+        );
+        assert_eq!(
+            single_batch_value(&read, "count"),
+            Some(RuntimeValue::Duration(DurationValue::from_nanoseconds(
+                18_446_744_073_709_551
+            )))
+        );
+        for (payload, quoted) in [
+            (&br#"{"wait":"1m 30s"}"#[..], "1m 30s"),
+            (br#"{"count":18446744073709551615}"#, "18446744073709551615"),
+        ] {
+            let refused = decode_one(&compiled, payload).expect_err("the value names no duration");
+            assert!(
+                matches!(refused.current_context(), CodecError::ParseField { .. }),
+                "{refused:?}"
+            );
+            assert!(
+                refused.frames().any(|frame| matches!(
+                    frame.downcast_ref::<RuntimeSchemaError>(),
+                    Some(RuntimeSchemaError::DurationValue { .. })
+                )),
+                "{refused:?}"
+            );
+            assert!(!format!("{refused:#}").contains(quoted), "{refused:#}");
+        }
+    }
+
     #[test]
     fn jaq_native_codec_rejects_invalid_ingestion_jaq_program() {
         let compiled_schema = Arc::new(compile_schema(&schema()));
@@ -9866,17 +10184,10 @@ mod tests {
             0x08, 42, 0x12, 4, b'a', b'c', b'm', b'e', 0x1a, 5, b'h', b'e', b'l', b'l', b'o',
         ];
         let mut builder = compiled_codec.schema.batch_builder(2);
-        let mut decoder = JsonDecoder::default();
 
-        let decoded = decode_with_codec(
-            &compiled_codec,
-            &payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the message should unfold");
+        let decoded =
+            PayloadDecoding::decode_all_for_tests(&compiled_codec, &payload, &mut builder)
+                .expect("the message should unfold");
 
         assert_eq!(decoded, 2);
         let batch = builder.finish().expect("the batch should build");

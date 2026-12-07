@@ -8,7 +8,6 @@ use std::{
     collections::BTreeSet,
     future::Future,
     num::NonZeroUsize,
-    path::PathBuf,
     pin::Pin,
     task::{Context, Wake, Waker},
     time::Duration,
@@ -16,12 +15,12 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    AckConfirmation, BrokerPublishingMode, EmitterBoundedExecution, EmitterConnector as _,
-    EmitterEventReporter, EmitterFinish, EmitterFinishError, EmitterGeneralErrorHandler,
-    EmitterHost, EmitterLifecycle, EmitterRecord, EmitterRecordAcknowledgements, EmitterRecordId,
-    EmitterStagingDirectory, EmitterTransientErrorStatus, RecordEmitter, RecordEnvelope,
+    AckConfirmation, BrokerPublishingMode, EmitterConnector as _, EmitterFinish,
+    EmitterFinishError, EmitterLifecycle, EmitterRecord, EmitterRecordId, EmitterResume,
+    RecordEmitter, RecordEnvelope,
 };
-use nervix_models::{ClientConfigEntry, KafkaTopicName, Timestamp};
+use nervix_connector_fake::FakeEmitterHost;
+use nervix_models::{ClientConfigEntry, KafkaTopicName, RejectedErrorClass, Timestamp};
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -36,7 +35,7 @@ use rdkafka::{
     error::{KafkaError, RDKafkaErrorCode},
     message::{Message as _, Timestamp as KafkaTimestamp},
     mocking::MockCluster,
-    producer::DefaultProducerContext,
+    producer::{DefaultProducerContext, Producer as _},
     types::{RDKafkaApiKey, RDKafkaRespErr},
 };
 
@@ -83,62 +82,6 @@ const REFUSED_PRODUCE_REQUESTS: usize = 10_000;
 /// A payload larger than a [`ONE_KIB_QUEUE`] producer queue holds, so the producer can never take
 /// it into that queue, and larger than a [`THOUSAND_BYTE_MESSAGES`] message.
 const OVERSIZED_PAYLOAD_BYTES: usize = 2048;
-
-/// A host that records nothing, for an emitter whose publishes report everything in their outcome. It
-/// hands the emitter `executor`.
-pub(super) struct SilentHost {
-    executor: nervix_execution::Executor,
-}
-
-impl SilentHost {
-    pub(super) fn on(executor: nervix_execution::Executor) -> Self {
-        Self { executor }
-    }
-}
-
-impl EmitterTransientErrorStatus for SilentHost {
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {}
-
-    fn clear_transient_error(&self) {}
-}
-
-impl nervix_connector::EmitterReadiness for SilentHost {
-    fn mark_ready(&self) {}
-    fn mark_unready(&self) {}
-}
-
-impl EmitterEventReporter for SilentHost {
-    fn report_error(&self, _message: String) {}
-}
-
-impl nervix_connector::ConnectorEventProvider for SilentHost {}
-
-impl nervix_connector::EmitterPayloadObserver for SilentHost {
-    fn record_prepared_payload(&self, _measurement: nervix_connector::EmitterPayloadMeasurement) {}
-    fn record_payload_subdivisions(&self, _subdivisions: u64) {}
-}
-
-impl EmitterStagingDirectory for SilentHost {
-    fn staging_directory(&self) -> PathBuf {
-        std::env::temp_dir()
-    }
-}
-
-impl EmitterBoundedExecution for SilentHost {
-    fn executor(&self) -> nervix_execution::Executor {
-        self.executor.clone()
-    }
-}
-
-impl EmitterGeneralErrorHandler for SilentHost {
-    fn handle_general_error(
-        &self,
-        _acks: &EmitterRecordAcknowledgements,
-        _class: nervix_models::MessageErrorClass,
-        _reason: String,
-    ) {
-    }
-}
 
 /// A waker that holds the thread that wakes it until the test lets it go.
 ///
@@ -223,7 +166,8 @@ async fn emitter(
     .await
 }
 
-/// An emitter like [`emitter`]'s, whose host hands it `executor`.
+/// An emitter like [`emitter`]'s, whose host hands it `executor`, which is all a Kafka emitter
+/// takes from its node: its publishes report everything in their outcome.
 pub(super) async fn emitter_on(
     cluster: &MockCluster<'static, DefaultProducerContext>,
     entries: &[(&str, &str)],
@@ -232,7 +176,7 @@ pub(super) async fn emitter_on(
 ) -> KafkaTopicEmitter {
     let mut emitter = KafkaTopicEmitter::open(
         emitter_config(cluster, entries, mode),
-        EmitterHost::new(SilentHost::on(executor)),
+        FakeEmitterHost::on(executor).host(),
     )
     .await
     .assured("librdkafka accepts the test producer configuration");
@@ -328,7 +272,7 @@ struct ReadBack {
 }
 
 /// How many records partition 0 of the test topic stores, read from its watermarks.
-fn stored_records(cluster: &MockCluster<'static, DefaultProducerContext>) -> i64 {
+pub(super) fn stored_records(cluster: &MockCluster<'static, DefaultProducerContext>) -> i64 {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", cluster.bootstrap_servers())
         .create()
@@ -674,13 +618,20 @@ async fn a_record_its_broker_refuses_for_good_is_rejected() {
     let rejected = parts
         .rejected
         .iter()
-        .map(|rejected| (rejected.id, rejected.error.message.clone()))
+        .map(|rejected| {
+            (
+                rejected.id,
+                rejected.error.class,
+                rejected.error.message.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         rejected,
         vec![(
             EmitterRecordId::new(0),
-            format!("kafka rejected record: {refused}")
+            RejectedErrorClass::DestinationLimit,
+            format!("{refused:#}")
         )]
     );
     assert!(
@@ -718,13 +669,20 @@ async fn a_record_the_producer_refuses_for_its_own_size_is_rejected_and_the_publ
     let rejected = parts
         .rejected
         .iter()
-        .map(|rejected| (rejected.id, rejected.error.message.clone()))
+        .map(|rejected| {
+            (
+                rejected.id,
+                rejected.error.class,
+                rejected.error.message.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         rejected,
         vec![(
             EmitterRecordId::new(1),
-            format!("kafka rejected record: {refused}")
+            RejectedErrorClass::DestinationLimit,
+            format!("{refused:#}")
         )]
     );
     assert!(
@@ -851,6 +809,64 @@ async fn a_record_its_broker_refused_until_the_publish_gave_up_reaches_the_broke
     );
 }
 
+/// The host suspends and resumes an emitter after a publish failed. librdkafka connects to its
+/// brokers again by itself, so the emitter goes on with the producer its first resume created.
+#[nervix_primitives::test]
+async fn a_failed_publish_and_the_resume_after_it_keep_the_producer() {
+    let cluster = cluster(1, 1);
+    cluster
+        .broker_down(1)
+        .assured("the mock cluster takes broker 1 down");
+    let mut emitter = emitter(
+        &cluster,
+        &FAST_RECONNECT,
+        confirmed(1, Duration::from_secs(1)),
+    )
+    .await;
+    let created = emitter.producer().client().native_ptr();
+    let failed = emitter
+        .publish(vec![record(0, PARTITION_ZERO_KEYS[0], small_payload(0))])
+        .await
+        .into_parts();
+    assert!(
+        failed.infrastructure_error.is_some(),
+        "no broker answered the record within ACK TIMEOUT"
+    );
+
+    assert!(!emitter.needs_resume(), "the producer outlasts the failure");
+    emitter
+        .suspend()
+        .await
+        .assured("a producer that connects by itself has nothing to suspend");
+    let resumed = emitter
+        .resume()
+        .await
+        .assured("a producer that connects by itself has nothing to acquire");
+    assert_eq!(resumed, EmitterResume::Ready);
+    assert_eq!(emitter.producer().client().native_ptr(), created);
+
+    cluster
+        .broker_up(1)
+        .assured("the mock cluster brings broker 1 up");
+    let mut attempts = 0;
+    loop {
+        let outcome = emitter
+            .publish(vec![record(1, PARTITION_ZERO_KEYS[1], small_payload(1))])
+            .await
+            .into_parts();
+        if outcome.infrastructure_error.is_none() {
+            assert_eq!(outcome.delivered, vec![EmitterRecordId::new(1)]);
+            break;
+        }
+        attempts += 1;
+        assert!(
+            attempts < 30,
+            "a broker that is up takes the record within thirty attempts of a second"
+        );
+    }
+    assert_eq!(emitter.producer().client().native_ptr(), created);
+}
+
 #[nervix_primitives::test]
 async fn an_unconfirmed_publish_delivers_each_record_the_producer_takes() {
     let cluster = cluster(1, 1);
@@ -963,6 +979,54 @@ async fn finishing_sends_the_records_a_lingering_producer_still_queues() {
     );
 }
 
+/// Other work can hold every thread a finish could block: a connector worker's job can wait for a
+/// broker that never answers. A finish needs none of them. Here the runtime has one thread for
+/// blocking work, and the one connector worker's job holds it. Shuttle's runtime bounds none.
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn finishing_sends_the_queued_records_while_every_blocking_thread_is_held() {
+    use super::retirement_tests::{BusyConnectorWorker, single_connector_worker};
+
+    let runtime = nervix_primitives::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .assured("the test runtime starts");
+    runtime.block_on(async {
+        let cluster = cluster(1, 1);
+        let executor = single_connector_worker();
+        let mut emitter = emitter_on(
+            &cluster,
+            &[TWO_MINUTE_LINGER],
+            BrokerPublishingMode::NoAck,
+            executor.clone(),
+        )
+        .await;
+        let outcome = emitter
+            .publish(vec![
+                record(0, PARTITION_ZERO_KEYS[0], small_payload(0)),
+                record(1, PARTITION_ZERO_KEYS[1], small_payload(1)),
+            ])
+            .await;
+        assert_eq!(
+            outcome.into_parts().delivered,
+            vec![EmitterRecordId::new(0), EmitterRecordId::new(1)]
+        );
+        let held = BusyConnectorWorker::fill(&executor).await;
+
+        let finishing = emitter.finish(Instant::now() + Duration::from_secs(30));
+        let finished = timeout(Duration::from_secs(60), finishing).await;
+
+        held.release().await;
+        let finished = finished
+            .assured("the finish ends by its deadline")
+            .assured("the mock broker takes every queued record before the deadline");
+        assert_eq!(finished, EmitterFinish::Flushed);
+        assert_eq!(emitter.retained_records(), 0);
+    });
+}
+
 #[nervix_primitives::test]
 async fn finishing_a_producer_that_queues_nothing_has_nothing_to_send() {
     let cluster = cluster(1, 1);
@@ -1017,11 +1081,6 @@ async fn finishing_after_its_deadline_counts_the_records_the_producer_still_queu
             connector: "kafka",
             records: 3,
         }
-    );
-    assert_eq!(
-        unsent.downcast_ref::<KafkaError>(),
-        Some(&KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)),
-        "the flush's own timeout stays beneath the count"
     );
 }
 
@@ -1091,11 +1150,6 @@ async fn finishing_counts_the_queued_records_while_a_served_report_holds_the_pol
             connector: "kafka",
             records: 3,
         }
-    );
-    assert_eq!(
-        unsent.downcast_ref::<KafkaError>(),
-        Some(&KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)),
-        "the flush's own timeout stays beneath the count"
     );
     drop(hold.release);
 }
@@ -1261,10 +1315,12 @@ async fn finishing_counts_a_record_a_confirmed_publish_stopped_waiting_for() {
     );
 }
 
+/// A producer whose every record was reported holds none, also while librdkafka still holds the
+/// message whose report its polling thread serves, so a finish ends although that thread is held.
 #[nervix_primitives::test]
-async fn a_flush_that_gives_up_after_every_report_was_served_sent_every_record() {
+async fn a_finish_ends_once_every_report_was_served_while_the_last_holds_the_polling_thread() {
     let cluster = cluster(1, 1);
-    // The broker stays down until the finish waits in its flush, so both reports arrive during it.
+    // The broker stays down until the finish waits, so both reports arrive during it.
     cluster
         .broker_down(1)
         .expect("the mock cluster takes broker 1 down");
@@ -1289,30 +1345,86 @@ async fn a_flush_that_gives_up_after_every_report_was_served_sent_every_record()
         "no broker is up to answer the probe record yet"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut finishing = std::pin::pin!(emitter.finish(deadline));
     let started = finishing
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()));
     assert!(
         started.is_pending(),
-        "the finish waits in its flush for the two records the producer retains"
+        "the finish waits for the two records the producer retains"
     );
     cluster
         .broker_up(1)
         .expect("the mock cluster brings broker 1 up");
     // The polling thread serves record 0's report, then the probe's, and is held inside the
-    // probe's. librdkafka holds both messages until it has served their event, so the flush gives
-    // up at its deadline although neither record is retained any more.
+    // probe's. librdkafka holds both messages until it has served their event, but the producer
+    // retains neither record any more.
     let finished = finishing
         .await
         .expect("a producer whose every record was reported has sent them");
 
     assert_eq!(finished, EmitterFinish::Flushed);
+    assert!(
+        Instant::now() < deadline,
+        "the finish ends with the last report, long before its deadline"
+    );
     hold.held
         .await
-        .expect("the polling thread was held inside the probe's report before the flush gave up");
+        .expect("the polling thread was held inside the probe's report as the finish ended");
     drop(hold.release);
+}
+
+/// A finish its host stopped waiting for ends its flush, so what the producer still holds lingers
+/// again, and the next finish sends it.
+#[nervix_primitives::test]
+async fn a_finish_its_host_stopped_waiting_for_leaves_the_records_to_the_next_finish() {
+    let cluster = cluster(1, 1);
+    cluster
+        .broker_down(1)
+        .expect("the mock cluster takes broker 1 down");
+    let mut emitter = emitter(
+        &cluster,
+        &[TWO_MINUTE_LINGER, FAST_RECONNECT[0], FAST_RECONNECT[1]],
+        BrokerPublishingMode::NoAck,
+    )
+    .await;
+    let outcome = emitter
+        .publish(vec![record(0, PARTITION_ZERO_KEYS[0], small_payload(0))])
+        .await;
+    assert_eq!(
+        outcome.into_parts().delivered,
+        vec![EmitterRecordId::new(0)]
+    );
+    {
+        let mut finishing =
+            std::pin::pin!(emitter.finish(Instant::now() + Duration::from_secs(60)));
+        let started = finishing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(started.is_pending(), "no broker is up to take the record");
+    }
+    // The polling thread ends the round of the flush it is in, which lasts milliseconds, long before a
+    // broker could take the record.
+    sleep(Duration::from_secs(1)).await;
+    cluster
+        .broker_up(1)
+        .expect("the mock cluster brings broker 1 up");
+    // The record lingers for two minutes unless the abandoned finish still flushes.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        emitter.retained_records(),
+        1,
+        "the abandoned finish no longer flushes the producer"
+    );
+
+    let finished = emitter
+        .finish(Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("the mock broker takes the record before the deadline");
+
+    assert_eq!(finished, EmitterFinish::Flushed);
+    assert_eq!(emitter.retained_records(), 0);
 }
 
 #[nervix_primitives::test]

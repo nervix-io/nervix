@@ -1,9 +1,19 @@
-//! Unit evidence for the Iceberg table engine.
+//! Unit evidence for the Iceberg table emitter.
 //!
 //! Layer: test harness.
-//! - **Owns.** Table configuration, projection, staging and commit-owner tests.
-//! - **Depends on.** Parent table helpers, connector host fixtures, selected primitives and local transports.
-//! - **Must not know.** Server graph execution, registry state or another connector implementation.
+//! - **Owns.** Tests of the emitter's opening and the services it takes from its handle, the
+//!   storage properties it reads, its catalog client's resolver, TLS files and single attempts,
+//!   the outcome and external code of what its catalog and token endpoint answer or leave
+//!   unanswered, its staged schema and table-schema check, its commit bookkeeping, its
+//!   staged-commit answers and retained acknowledgements, the stand-in REST catalogs and token
+//!   endpoints those tests reach over local sockets, and the registered nested-datetime staging
+//!   property.
+//! - **Depends on.** The emitter and the modules beside it, the fake connector's emitter host, the
+//!   node's resolver with the DNS test authority, Iceberg's catalog, file I/O and specification
+//!   types, Arrow builders, Bolero, the primitives boundary's sockets and atomics, and Tokio's I/O
+//!   traits.
+//! - **Must not know.** A real catalog or object store, server graph execution, registry state or
+//!   another connector implementation.
 
 use ::iceberg::{
     TableIdent,
@@ -411,35 +421,8 @@ async fn iceberg_catalog_sends_a_request_its_connection_closes_unanswered_only_o
             }
         }),
     );
-    let catalog_config = [ClientConfigEntry {
-        key: "uri".to_string(),
-        value: format!("http://127.0.0.1:{catalog_port}"),
-    }];
-    let tls = IcebergClientTlsError::Catalog
-        .client_config(&catalog_config, &Default::default())
-        .assured("a catalog client without TLS files trusts the default roots");
-    let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
-    let storage =
-        DnsStorageFactory::new(IcebergStorageBackend::S3, &dns, &storage_root, None, &tls)
-            .assured("the object-store client can be built without a request");
-    let properties: BTreeMap<String, String> =
-        IcebergCatalogProperties::pair(IcebergStorageBackend::S3, &[], &catalog_config)
-            .assured("a catalog paired with an empty storage client sets no shared property")
-            .iter()
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect();
-    let connection = IcebergCatalogConnection {
-        name: "fixture",
-        properties: &properties,
-        tls: &tls,
-        storage,
-    };
-
     // The catalog fetches its configuration before its first operation, not when it is built.
-    let catalog = connection
-        .open(&dns)
-        .await
-        .assured("building the REST catalog sends no request");
+    let catalog = fixture_catalog(&dns, format!("http://127.0.0.1:{catalog_port}")).await;
     let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
 
     let loaded =
@@ -459,11 +442,403 @@ async fn iceberg_catalog_sends_a_request_its_connection_closes_unanswered_only_o
     catalog_server.abort();
 }
 
+#[nervix_primitives::test]
+async fn a_catalog_request_whose_connection_is_refused_carries_no_external_code_and_stays_transient()
+ {
+    use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    // A loopback port whose listener is gone refuses every connection, so no catalog answers the
+    // request.
+    let closed = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .assured("a loopback port can be bound");
+    let catalog_port = closed
+        .local_addr()
+        .assured("the bound port has an address")
+        .port();
+    drop(closed);
+    let catalog = fixture_catalog(&dns, format!("http://127.0.0.1:{catalog_port}")).await;
+    let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
+
+    let loaded =
+        nervix_primitives::time::timeout(Duration::from_secs(10), catalog.load_table(&table))
+            .await
+            .assured("a table load whose connection is refused ends");
+    let refused = match loaded {
+        Ok(_) => panic!("no catalog listens on the port"),
+        Err(error) => error,
+    };
+    let (outcome, report) = outcomes::classify(refused);
+
+    assert_eq!(outcome, ConnectorOutcome::Transient);
+    assert!(
+        report.downcast_ref::<ExternalErrorCode>().is_none(),
+        "a request no catalog answered carries no external code: {report:#}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_catalog_answer_the_declaration_does_not_name_carries_no_external_code_and_stays_transient()
+ {
+    use iceberg_catalog_rest::RestResponseError;
+    use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    // The catalog serves its configuration, then answers the table check with a server error, a
+    // status the declaration does not name.
+    let endpoint = StandInEndpoint::answering(vec![
+        StandInAnswer {
+            request_line: "get /v1/config http/1.1",
+            status: "200 OK",
+            body: r#"{"overrides":{},"defaults":{}}"#,
+        },
+        StandInAnswer {
+            request_line: "get /v1/namespaces/events/tables/orders http/1.1",
+            status: "500 Internal Server Error",
+            body: "",
+        },
+    ])
+    .await;
+    let catalog = fixture_catalog(&dns, format!("http://127.0.0.1:{}", endpoint.port)).await;
+    let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
+
+    let loaded =
+        nervix_primitives::time::timeout(Duration::from_secs(10), catalog.load_table(&table))
+            .await
+            .assured("the catalog answers the table load");
+    let Err(answered) = loaded else {
+        panic!("the catalog answers the table check with a server error");
+    };
+    let (outcome, report) = outcomes::classify(answered);
+
+    assert_eq!(outcome, ConnectorOutcome::Transient);
+    assert!(
+        report.downcast_ref::<ExternalErrorCode>().is_none(),
+        "an answer the declaration does not name carries no external code: {report:#}"
+    );
+    let answer = std::error::Error::source(report.current_context())
+        .and_then(|source| source.downcast_ref::<RestResponseError>())
+        .assured("the driver error keeps the catalog's answer");
+    assert_eq!(answer.status().as_u16(), 500);
+    endpoint.finished().await;
+}
+
+#[nervix_primitives::test]
+async fn a_credential_the_token_endpoint_refuses_carries_its_oauth_error_code_and_is_misconfigured()
+{
+    use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    // The token endpoint refuses the catalog client's credential with an OAuth error code the
+    // declaration names, so the catalog sends no other request.
+    let endpoint = StandInEndpoint::answering(vec![StandInAnswer {
+        request_line: "post /token http/1.1",
+        status: "400 Bad Request",
+        body: r#"{"error":"invalid_client","error_description":"client refused"}"#,
+    }])
+    .await;
+    let catalog_config = [
+        ClientConfigEntry {
+            key: "uri".to_string(),
+            value: format!("http://127.0.0.1:{}", endpoint.port),
+        },
+        ClientConfigEntry {
+            key: "credential".to_string(),
+            value: "client:secret".to_string(),
+        },
+        ClientConfigEntry {
+            key: "oauth2-server-uri".to_string(),
+            value: format!("http://127.0.0.1:{}/token", endpoint.port),
+        },
+    ];
+    let catalog = fixture_catalog_with_config(&dns, &catalog_config).await;
+    let table = TableIdent::from_strs(["events", "orders"]).assured("the fixture names a table");
+
+    let loaded =
+        nervix_primitives::time::timeout(Duration::from_secs(10), catalog.load_table(&table))
+            .await
+            .assured("the token endpoint answers the credential exchange");
+    let Err(refused) = loaded else {
+        panic!("the token endpoint refuses the catalog client's credential");
+    };
+    let (outcome, report) = outcomes::classify(refused);
+
+    assert_eq!(outcome, ConnectorOutcome::Misconfiguration);
+    assert_eq!(
+        report
+            .downcast_ref::<ExternalErrorCode>()
+            .map(ExternalErrorCode::as_str),
+        Some("invalid_client")
+    );
+    endpoint.finished().await;
+}
+
+/// One answer of a stand-in HTTP endpoint: the start of the request it expects, in lower case,
+/// and the status and body it answers with.
+struct StandInAnswer {
+    request_line: &'static str,
+    status: &'static str,
+    body: &'static str,
+}
+
+/// A loopback HTTP endpoint that answers one connection for each of its answers, in order, and
+/// then stops listening.
+struct StandInEndpoint {
+    port: u16,
+    server: nervix_primitives::task::JoinHandle<()>,
+}
+
+impl StandInEndpoint {
+    async fn answering(answers: Vec<StandInAnswer>) -> Self {
+        let listener =
+            nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .assured("a stand-in endpoint can bind a loopback port");
+        let port = listener
+            .local_addr()
+            .assured("the bound port has an address")
+            .port();
+        let server = nervix_primitives::task::spawn(async move {
+            for answer in answers {
+                nervix_primitives::task::consume_budget().await;
+                let (mut stream, _) = listener
+                    .accept()
+                    .await
+                    .assured("the client connects once for each answer");
+                let mut bytes = [0_u8; 4096];
+                let length = stream
+                    .read(&mut bytes)
+                    .await
+                    .assured("the request is readable");
+                let request = String::from_utf8_lossy(&bytes[..length]).to_ascii_lowercase();
+                assert!(request.starts_with(answer.request_line), "{request}");
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.status,
+                    answer.body.len(),
+                    answer.body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .assured("the answer can be written");
+            }
+        });
+        Self { port, server }
+    }
+
+    /// Waits until the endpoint has given every answer, each to the request it expected.
+    async fn finished(self) {
+        self.server
+            .await
+            .assured("the stand-in endpoint gives every answer");
+    }
+}
+
+/// The REST catalog of an emitter whose catalog client's `uri` is `uri`, paired with an empty S3
+/// storage client and built as `resume` builds it. Building it sends no request.
+async fn fixture_catalog(dns: &DnsResolver, uri: String) -> RestCatalog {
+    let catalog_config = [ClientConfigEntry {
+        key: "uri".to_string(),
+        value: uri,
+    }];
+    fixture_catalog_with_config(dns, &catalog_config).await
+}
+
+/// The REST catalog of an emitter whose catalog client sets `catalog_config`, paired with an empty
+/// S3 storage client and built as `resume` builds it. Building it sends no request.
+async fn fixture_catalog_with_config(
+    dns: &DnsResolver,
+    catalog_config: &[ClientConfigEntry],
+) -> RestCatalog {
+    let tls = IcebergClientTlsError::Catalog
+        .client_config(catalog_config, &Default::default())
+        .assured("a catalog client without TLS files trusts the default roots");
+    let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
+    let storage = DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)
+        .assured("the object-store client can be built without a request");
+    let properties: BTreeMap<String, String> =
+        IcebergCatalogProperties::pair(IcebergStorageBackend::S3, &[], catalog_config)
+            .assured("a catalog paired with an empty storage client sets no shared property")
+            .iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+    let connection = IcebergCatalogConnection {
+        name: "fixture",
+        properties: &properties,
+        tls: &tls,
+        storage,
+    };
+    connection
+        .open(dns)
+        .await
+        .assured("building the REST catalog sends no request")
+}
+
 fn commit_policy(interval_millis: u64, max_size: u64) -> IcebergCommitPolicy {
     IcebergCommitPolicy {
         interval: Duration::from_millis(interval_millis),
         max_size,
     }
+}
+
+/// What an emitter of the fixture table opens with. Opening sends no request, so neither the
+/// catalog nor the bucket it names has to exist.
+fn table_emitter_config() -> IcebergTableEmitterConfig {
+    IcebergTableEmitterConfig {
+        backend: IcebergStorageBackend::S3,
+        storage_config: Vec::new(),
+        catalog_name: "fixture".to_string(),
+        catalog_config: vec![ClientConfigEntry {
+            key: "uri".to_string(),
+            value: "http://127.0.0.1:1".to_string(),
+        }],
+        namespace: nervix_models::IcebergNamespace::parse("events")
+            .assured("the fixture namespace is a valid catalog namespace"),
+        table: IcebergTableName::parse("orders")
+            .assured("the fixture table is a valid catalog table name"),
+        location: "s3://bucket/table".to_string(),
+        mapped_schema: StdArc::new(arrow_schema::Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )])),
+        batch: None,
+        commit: commit_policy(100, 1_024),
+        writer: "fixture".to_string(),
+    }
+}
+
+#[nervix_primitives::test]
+async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+    let opened = <IcebergTableEmitter as nervix_connector::EmitterConnector>::open(
+        table_emitter_config(),
+        nervix_connector_fake::FakeEmitterHost::default().host(),
+    )
+    .await;
+    let error = match opened {
+        Ok(_) => panic!("an emitter that dials by name needs its node's resolver"),
+        Err(error) => error,
+    };
+
+    // The failure is the node's, not the configuration's, so the host opens the emitter again.
+    assert_eq!(
+        *error.current_context(),
+        EmitterOpenError::Initialize { connector: ICEBERG }
+    );
+    assert_eq!(
+        error
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+        Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_emitter_takes_its_resolver_and_tls_policy_from_the_handle_it_is_opened_with() {
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    let mut opened = <IcebergTableEmitter as nervix_connector::EmitterConnector>::open(
+        table_emitter_config(),
+        nervix_connector_fake::FakeEmitterHost::on(Executor::default())
+            .with_dns(dns)
+            .host(),
+    )
+    .await
+    .expect("the node provides the resolver the clients dial through");
+
+    // Opening prepares both clients and reaches neither the catalog nor the bucket.
+    assert!(opened.needs_resume());
+    assert!(opened.prepared.is_some());
+    assert_eq!(
+        opened
+            .resume()
+            .await
+            .expect("the catalog client builds locally"),
+        EmitterResume::Ready
+    );
+    assert!(opened.needs_resume(), "the table still needs verification");
+}
+
+#[nervix_primitives::test]
+async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unverified() {
+    let dns = DnsResolver::load(
+        DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .assured("the host's resolver configuration loads");
+    let mut config = table_emitter_config();
+    config.catalog_config.clear();
+    let mut opened = <IcebergTableEmitter as nervix_connector::EmitterConnector>::open(
+        config,
+        nervix_connector_fake::FakeEmitterHost::on(Executor::default())
+            .with_dns(dns)
+            .host(),
+    )
+    .await
+    .expect("opening prepares the clients");
+    let report = opened
+        .resume()
+        .await
+        .expect_err("the driver requires a catalog URI");
+    assert_eq!(
+        *report.current_context(),
+        EmitterLifecycleError::Resume { connector: ICEBERG }
+    );
+    assert!(matches!(
+        report.downcast_ref::<IcebergEmitterError>(),
+        Some(IcebergEmitterError::OpenCatalog { .. })
+    ));
+    assert_eq!(
+        report
+            .downcast_ref::<IcebergError>()
+            .map(IcebergError::kind),
+        Some(IcebergErrorKind::DataInvalid)
+    );
+    assert!(opened.needs_resume());
+}
+
+#[test]
+fn a_staging_directory_failure_keeps_the_filesystem_error() {
+    let file = tempfile::NamedTempFile::new().assured("the fixture can create a file");
+    let report = IcebergTableEmitter::create_staging_dir(file.path().to_path_buf())
+        .expect_err("the staging root is a file");
+    assert_eq!(
+        report.current_context(),
+        &EmitterOpenError::Initialize { connector: ICEBERG }
+    );
+    let failure = report
+        .downcast_ref::<IcebergEmitterError>()
+        .assured("the report names the failed staging step");
+    let IcebergEmitterError::StagingDirectory { root } = failure else {
+        panic!("expected a staging directory failure, got {failure:?}");
+    };
+    assert_eq!(root, file.path());
+    let cause = report
+        .downcast_ref::<std::io::Error>()
+        .assured("the report retains the original filesystem error");
+    assert_eq!(cause.kind(), std::io::ErrorKind::AlreadyExists);
 }
 
 /// What one acknowledgement handover was resolved as, counted by the test that shares it.
@@ -613,6 +988,7 @@ async fn installing_catalog_metadata_retains_the_initialized_storage() {
         table,
         file_name_prefix: "fixture".to_string(),
         data_file_sequence: 0,
+        needs_verification: false,
     };
     client
         .install_table(refreshed)
@@ -847,10 +1223,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let wrong_type = arrow_schema::Schema::new(vec![Field::new("user_id", DataType::Utf8, true)]);
     let error = IcebergTableEmitter::validate_table_schema(&wrong_type, &table)
         .expect_err("a mapped type the table cannot write fails at open");
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert!(matches!(
+        error.current_context(),
+        IcebergColumnError::TypeMismatch { .. }
+    ));
     assert!(
         format!("{error:?}").contains(
             "mapped column 'user_id' has Iceberg type string, but the table requires long"
@@ -861,8 +1237,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let error = IcebergTableEmitter::validate_table_schema(&missing, &table)
         .expect_err("a column absent from the table fails at open");
     assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        error.current_context(),
+        &IcebergColumnError::Missing {
+            column: "unknown".to_string()
+        }
     );
 }
 
@@ -941,10 +1319,10 @@ fn iceberg_open_checks_nested_column_names_and_types() {
         let mapped = arrow_schema::Schema::new(vec![field]);
         let error = IcebergTableEmitter::validate_table_schema(&mapped, &table)
             .expect_err("an incompatible nested column must fail before staging");
-        assert_eq!(
-            *error.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-        );
+        assert!(matches!(
+            error.current_context(),
+            IcebergColumnError::TypeMismatch { .. } | IcebergColumnError::UnwritableLayout { .. }
+        ));
         assert!(format!("{error:?}").contains(&format!("mapped column '{name}'")));
     }
 }
@@ -963,10 +1341,7 @@ fn iceberg_open_retains_the_schema_conversion_cause() {
     let error = IcebergTableEmitter::validate_table_schema(&unsupported, &table)
         .expect_err("an unsupported mapped type fails at open");
 
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert_eq!(error.current_context(), &IcebergColumnError::MappedSchema);
     assert!(error.contains::<::iceberg::Error>());
 }
 
@@ -1236,7 +1611,7 @@ fn iceberg_retained_acknowledgements_resolve_every_staged_batch_at_once() {
 }
 
 #[nervix_primitives::test]
-async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_their_charge() {
+async fn staged_batches_are_appended_and_loaded_in_ordinary_blocking_calls_under_their_charge() {
     let executor = Executor::default();
     let directory = tempfile::tempdir().assured("the staging directory is created");
     let path = directory.path().join("staging-1.arrow");
@@ -1258,7 +1633,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
         vec![batch.clone()],
     )
     .await
-    .assured("the filesystem workers append the staged batch to a new staging file");
+    .assured("the blocking job appends the staged batch to a new staging file");
     let range = staged.appended.ranges[0].clone();
     let written = range.end - range.start;
     let host = nervix_connector_fake::FakeEmitterHost::on(executor.clone()).host();
@@ -1275,7 +1650,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
         IcebergLoadCharge::Staged { bytes: written },
     )
     .await
-    .assured("the filesystem workers read the staged batch back");
+    .assured("the blocking job reads the staged batch back");
 
     assert!(written > 0);
     assert_eq!(batches, vec![batch]);
@@ -1283,7 +1658,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
     assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, written);
     drop(charge);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.filesystem_storage.admitted, 2);
-    assert_eq!(snapshot.filesystem_storage.completed, 2);
+    assert_eq!(executor.ordinary_blocking().submitted, 2);
+    assert_eq!(executor.ordinary_blocking().completed, 2);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
 }

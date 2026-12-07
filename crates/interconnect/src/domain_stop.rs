@@ -16,7 +16,7 @@
     )
 )]
 
-use nervix_models::{CoordinationIdentity, DomainName, NodeRef, StopCut};
+use nervix_models::{CoordinationIdentity, DomainName, NodeRef, StopCuts};
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
@@ -149,7 +149,6 @@ impl InterconnectRequest for StopDrainRequest {
     const NAME: &'static str = "domain_stop_drain";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-    const DEADLINE: crate::RequestDeadline = crate::RequestDeadline::Coordination;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
         Some(&self.coordination)
@@ -164,7 +163,7 @@ pub enum StopReportAnswer {
     /// The node holds no report for that stop: it restarted, or never ran the domain.
     Unknown,
     /// Every cut of the node's teardown; empty when it cut nothing.
-    Reported(Vec<StopCut>),
+    Reported(StopCuts),
 }
 
 /// The report the leader's stop owner collects from a node once the stop ended.
@@ -180,7 +179,6 @@ impl InterconnectRequest for StopReportRequest {
     const NAME: &'static str = "domain_stop_report";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-    const DEADLINE: crate::RequestDeadline = crate::RequestDeadline::Coordination;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
         Some(&self.coordination)

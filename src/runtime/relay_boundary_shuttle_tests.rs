@@ -20,7 +20,35 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime_ack::AckOutcome;
+use crate::{
+    runtime::{
+        branch_buffering::RuntimeWake,
+        processor_branch_task::ProcessorNodeCommand,
+        relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
+    },
+    runtime_ack::AckOutcome,
+};
+
+#[test]
+fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
+    check_dfs(
+        || {
+            shuttle::future::block_on(async {
+                let held = Arc::new(RelayHeldMessages::new());
+                held.capture_departures();
+                let hold = RelayHeldMessages::admit_local(&held, 3).expect("the relay is active");
+                let expected = hold.first().span(3).expect("the test span fits");
+                let consumer = nervix_primitives::task::spawn(async move {
+                    hold.record_departure();
+                    drop(hold);
+                });
+                assert_eq!(held.discard(), [expected]);
+                consumer.await.expect("the consumer finishes its departure");
+            });
+        },
+        Some(128),
+    );
+}
 
 #[test]
 fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
@@ -666,6 +694,80 @@ fn received_batches(consumer: &mut RelayRuntimeFanIn) -> usize {
     received
 }
 
+/// Sends the production handover command to a restoring processor's relay interaction. The
+/// model releases the restore's capacity after the first poll so the already captured cut must
+/// survive dropping that poll's wait. An empty cut can hand over while the restore still waits.
+async fn drain_restoring_processor(consumer: RelayRuntimeFanIn) -> usize {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (commands, commands_rx) = nervix_primitives::sync::mpsc::channel(1);
+    let (response, _handover) = oneshot::channel();
+    let queued = consumer.pending_len();
+    commands
+        .send(ProcessorNodeCommand::Handoff { response })
+        .await
+        .assured("the processor accepts its one handover command");
+    let mut interaction = RelayInteraction::with_commands(
+        vec![RelayInteractionInput::immediate(named("orders"), consumer)],
+        shutdown_rx,
+        None,
+        None,
+        commands_rx,
+    )
+    .assured("one input is a valid processor interaction");
+
+    {
+        let deferred =
+            interaction.next_with_command_drain(RuntimeWake::never(), false, |command| {
+                command.input_drain(true)
+            });
+        let mut deferred = std::pin::pin!(deferred);
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut deferred) {
+            let (event, _) = result
+                .assured("the drain reports its next event")
+                .into_parts();
+            assert_eq!(
+                queued, 0,
+                "input waits for the processor's restored branches"
+            );
+            assert!(matches!(
+                event,
+                RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. })
+            ));
+            return 0;
+        }
+    }
+
+    // The unit's restore can make progress in its own select arm. Its next call allows the
+    // interaction to finish handing over the cut it already owns.
+    let mut deliveries = 0_usize;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let (event, _) = interaction
+            .next_with_command_drain(RuntimeWake::never(), true, |command| {
+                command.input_drain(false)
+            })
+            .await
+            .assured("restored input can be drained")
+            .into_parts();
+        match event {
+            RelayInteractionEvent::Batch { batch, .. } => {
+                batch.ack_success();
+                deliveries = deliveries
+                    .checked_add(1)
+                    .assured("the model sends one batch");
+            }
+            RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. }) => break,
+            _ => panic!("a handover drain delivers its input and its command"),
+        }
+    }
+    drop(shutdown);
+    assert_eq!(
+        deliveries, queued,
+        "the handover drains its original cut exactly once"
+    );
+    deliveries
+}
+
 /// A batch the owner publishes across a failed entity swap's hold reaches the unit's consumer
 /// exactly once and is acknowledged: the previous consumer before the fence, or the restored one
 /// after the hold, for which the batch waits. The swap stops the unit's previous task after the
@@ -719,7 +821,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                 .unit_dispatch_gate(unit)
                                 .assured("a partition has a dispatch gate"),
                         };
-                        let mut previous =
+                        let previous =
                             services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
                         let publishing = services.clone();
                         let (owner_runs, owner_stop) = watch::channel(false);
@@ -742,10 +844,9 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                             "failed entity swap",
                         );
                         assert!(lease.wait_quiescent().await);
-                        // The previous task handles what reached it before it hands its branches
-                        // over, and its receiver ends with it.
-                        let mut deliveries = received_batches(&mut previous);
-                        drop(previous);
+                        // The previous task may still be restoring. Its real interaction keeps
+                        // the cut at the receiver until the branch lifetimes can take it.
+                        let mut deliveries = drain_restoring_processor(previous).await;
                         let mut restored = if replacement_attached {
                             services.remove_local_unit_runtime_consumer(AckMode::Attached, unit);
                             let replacement =
@@ -775,5 +876,124 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
             });
         },
         Some(512),
+    );
+}
+
+/// A swap that holds a relay's producers and its owner's hand-on waits only for dispatches that
+/// can finish while it holds them. Three producers race into a relay whose owner buffer holds one
+/// batch, its owner takes and hands on one batch at a time, and a swap engages its hold among them.
+/// Whatever the interleaving, the swap's fence completes, and every batch then reaches the relay's
+/// consumer exactly once and is acknowledged: a producer that finds the owner's buffer full waits
+/// for room outside the gates, never inside them while the owner waits for the swap.
+#[test]
+fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer() {
+    const BATCHES: usize = 3;
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let owner_domain = domain("default");
+                let relay = named::<RelayName>("events");
+                // A relay declared without CAPACITY keeps the default relay buffer of one batch.
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
+                    &owner_domain,
+                    &relay,
+                    Unit::SINGLE,
+                    None,
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    None,
+                );
+                let (mut owner_receiver, _owner_buffer) =
+                    services.activate_owner_buffer(Unit::SINGLE, metrics);
+
+                let mut completions = Vec::with_capacity(BATCHES);
+                let mut producers = Vec::with_capacity(BATCHES);
+                for _ in 0..BATCHES {
+                    let (root, completion) = AckSet::root();
+                    completions.push(completion);
+                    let mut batch = quiesce_test_batch();
+                    batch.acks = vec![root];
+                    let producing = services.clone();
+                    producers.push(nervix_primitives::task::spawn(async move {
+                        let admitted = producing.enqueue_owner_batch(&batch, Unit::SINGLE).await;
+                        // The producer's own share, as a route resolves it after its dispatch.
+                        batch.ack_success();
+                        admitted.is_ok()
+                    }));
+                }
+
+                // The owner takes one batch at a time from its buffer and hands it on, as its task
+                // does, waiting while the swap holds its hand-on back.
+                let handing_on = services.clone();
+                let (_owner_runs, owner_stop) = watch::channel(false);
+                let owner = nervix_primitives::task::spawn(async move {
+                    for _ in 0..BATCHES {
+                        let batch = owner_receiver
+                            .recv()
+                            .await
+                            .assured("the owner buffer outlives the owner's loop");
+                        handing_on
+                            .fanout_owner_batch(
+                                &domain("default"),
+                                &named("events"),
+                                Unit::SINGLE,
+                                &batch,
+                                &ConfiguredFaultInjection::default(),
+                                &owner_stop,
+                            )
+                            .await
+                            .assured("the relay keeps its one attached consumer");
+                    }
+                });
+
+                let swapping = services.clone();
+                let swap = nervix_primitives::task::spawn(async move {
+                    let mut hold = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "local scheduled node swap",
+                    );
+                    let fenced = hold.wait_quiescent().await;
+                    drop(hold);
+                    fenced
+                });
+
+                for _ in 0..BATCHES {
+                    consumer
+                        .recv()
+                        .await
+                        .assured("each batch reaches the relay's consumer")
+                        .ack_success();
+                }
+                assert!(
+                    swap.await.assured("the swap's hold ends"),
+                    "the swap's fence completes while it holds the owner's hand-on"
+                );
+                owner.await.assured("the owner hands every batch on");
+                for producer in producers {
+                    assert!(
+                        producer.await.assured("every producer finishes"),
+                        "the hold refuses no batch"
+                    );
+                }
+                assert!(
+                    matches!(consumer.try_recv(), RelayTryRecv::Empty),
+                    "every batch reaches the relay's consumer exactly once"
+                );
+                for completion in completions {
+                    assert_eq!(completion.wait().await, AckOutcome::Ack);
+                }
+            });
+        },
+        1_000,
     );
 }

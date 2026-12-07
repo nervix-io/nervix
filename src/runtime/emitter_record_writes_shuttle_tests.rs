@@ -6,11 +6,11 @@
 //!   a retry, a cancelled attempt, terminal shutdown, a sibling emitter and a drain race one
 //!   another: every member resolves once, no ingestor acknowledgement completes before every
 //!   attached emitter confirmed it, a retry writes a retained payload with exactly the bytes and
-//!   the envelope it was first written with, and a drain never reads the emitter empty while one of
-//!   its members is unresolved.
+//!   the envelope it was first written with, a drain never reads the emitter empty while one of its
+//!   members is unresolved, and a stop never leaves out a member whose source was not answered.
 //! - **Depends on.** The emitter's buffer, its buffered batches and their row states, its retained
-//!   batch payloads and the answers applied to them, acknowledgement sets, and the server Shuttle
-//!   runner.
+//!   batch payloads and the answers applied to them, acknowledgement sets, the retry policy and
+//!   the server Shuttle runner.
 //! - **Must not know.** Which connector writes a payload, how rows are encoded or packed, or how the
 //!   emitter task schedules its attempts.
 
@@ -29,12 +29,17 @@ use nervix_connector::{
 use nervix_connector_fake::{FakeEmitter, PublishAnswer, Records};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::{
-    sync::{StdArc, atomic as selected},
+    sync::StdArc,
     unmodeled::sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use super::*;
-use crate::{runtime::test_fixtures::input_schema, runtime_ack::AckProgress};
+use crate::{
+    runtime::{
+        RuntimeReconnectBackoff, emitter_retry::emitter_retry_wait, test_fixtures::input_schema,
+    },
+    runtime_ack::AckProgress,
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -117,10 +122,78 @@ fn answered(records: &[EmitterRecord]) -> PerRecordOutcome<EmitterRecordId> {
         if record.payload == CONFIRMED_PAYLOAD {
             outcome.deliver(record.id);
         } else {
-            outcome.reject(record.rejected("refused".to_string()));
+            outcome.reject(record.rejected("refused".to_string(), None));
         }
     }
     outcome
+}
+
+#[test]
+fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_backoff() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let (ack, completion) = AckSet::root();
+            let confirmed = StdArc::new(AtomicBool::new(false));
+            let observed_confirmation = confirmed.clone();
+            let acknowledgement = nervix_primitives::task::spawn(async move {
+                let outcome = completion.wait().await;
+                assert!(
+                    observed_confirmation.load(Ordering::SeqCst),
+                    "the held record resolves only after the destination confirms it"
+                );
+                outcome
+            });
+            let mut batches = [one_batch(vec![ack])];
+            let mut retained = PreparedPayloads::default();
+            retained
+                .retain(payload(&[0], CONFIRMED_PAYLOAD), &mut batches)
+                .assured("the payload starts with one pending row");
+            let mut connector = FakeEmitter::<Records>::new([
+                PublishAnswer::Misconfigured,
+                PublishAnswer::Misconfigured,
+                PublishAnswer::ConfirmAll,
+            ]);
+            let maximum = std::time::Duration::from_millis(100);
+            let mut backoff = RuntimeReconnectBackoff::from_policy(
+                nervix_connector::ParsedRetryPolicy {
+                    backoff: std::time::Duration::from_millis(10),
+                    max_backoff: maximum,
+                },
+                nervix_connector::RetryBackoffSettings::default(),
+            );
+
+            for _ in 0..2 {
+                let write = retained.next_write();
+                assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
+                let outcome = connector.publish(write.records).await;
+                let answers = retained
+                    .answers(&mut batches, write.payloads, outcome, None)
+                    .assured("the fake destination only answers records of this write");
+                assert!(answers.rejected.is_empty());
+                let error = answers
+                    .unresolved
+                    .assured("the setup refusal leaves the record unresolved");
+                assert_eq!(emitter_retry_wait(&mut backoff, &error).wait, maximum);
+                assert_eq!(batches[0].resolved_rows(), [false]);
+                nervix_primitives::task::yield_now().await;
+            }
+
+            let write = retained.next_write();
+            assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
+            let outcome = connector.publish(write.records).await;
+            confirmed.store(true, Ordering::SeqCst);
+            let answers = retained
+                .answers(&mut batches, write.payloads, outcome, None)
+                .assured("the repaired destination confirms the retained record");
+            assert!(answers.unresolved.is_none());
+            assert!(answers.rejected.is_empty());
+            assert!(retained.next_write().records.is_empty());
+            assert_eq!(
+                acknowledgement.await.assured(MODEL_TASK_JOINS),
+                AckOutcome::Ack
+            );
+        });
+    });
 }
 
 /// How the sibling emitter that shares every source message ends.
@@ -184,7 +257,7 @@ fn fanned_in_members_resolve_once(sibling_end: SiblingEnd) {
             nervix_primitives::task::yield_now().await;
             let failed = connector.publish(first.records).await;
             let answers = prepared
-                .answers(&mut batches, first.payloads, failed)
+                .answers(&mut batches, first.payloads, failed, None)
                 .assured("a stalled write answers for no record");
             assert!(
                 answers.unresolved.is_some(),
@@ -206,7 +279,7 @@ fn fanned_in_members_resolve_once(sibling_end: SiblingEnd) {
             emitter_confirmed.store(true, Ordering::SeqCst);
             let confirmed = connector.publish(retry.records).await;
             let answers = prepared
-                .answers(&mut batches, retry.payloads, confirmed)
+                .answers(&mut batches, retry.payloads, confirmed, None)
                 .assured("the confirmation names the one record of the retry");
             assert!(answers.unresolved.is_none());
             assert!(prepared.is_empty());
@@ -324,7 +397,7 @@ async fn attempt(
     nervix_primitives::task::yield_now().await;
     let outcome = answered(&write.records);
     let answers = prepared
-        .answers(batches, write.payloads, outcome)
+        .answers(batches, write.payloads, outcome, None)
         .assured("the modeled emitter answers once for each record of the write");
     record
         .answered
@@ -506,8 +579,8 @@ fn shuttle_terminal_shutdown_leaves_an_unanswered_request_unacknowledged() {
 /// retained payload is unresolved: the members resolve before the buffer lets its batch go.
 fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
     shuttle::future::block_on(async {
-        let reported = Arc::new(selected::AtomicUsize::new(0));
-        let buffered = Arc::new(EmitterBufferedMessages::new(reported.clone()));
+        let held = Arc::new(EmitterHeldMessages::default());
+        let buffered = Arc::new(EmitterBufferedMessages::new(held.clone()));
         let mut shares = Vec::with_capacity(2);
         let mut completions = Vec::with_capacity(2);
         for _ in 0..2 {
@@ -538,7 +611,7 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
             let first = prepared.next_write();
             nervix_primitives::task::yield_now().await;
             let answers = prepared
-                .answers(batches, first.payloads, stalled())
+                .answers(batches, first.payloads, stalled(), None)
                 .assured("a stalled write answers for no record");
             assert!(answers.unresolved.is_some());
 
@@ -555,7 +628,7 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
             let mut confirmed = PerRecordOutcome::with_capacity(1);
             confirmed.deliver(EmitterRecordId::new(0));
             let answers = prepared
-                .answers(batches, retry.payloads, confirmed)
+                .answers(batches, retry.payloads, confirmed, None)
                 .assured("the confirmation names the one record of the flush");
             assert!(answers.unresolved.is_none());
             // A publish that resolved everything lets the buffer go, as the flush does.
@@ -571,7 +644,7 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
         // waits for: the depth-first search runs the lowest-numbered runnable task first.
         let drain = nervix_primitives::task::spawn(async move {
             let mut completions = completions;
-            while reported.load(Ordering::SeqCst) != 0 {
+            while held.held() != 0 {
                 nervix_primitives::task::yield_now().await;
             }
             for completion in &mut completions {
@@ -593,4 +666,99 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
 #[test]
 fn shuttle_a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
     check_interleavings(a_drain_never_finds_the_emitter_empty_while_a_member_is_retained);
+}
+
+/// A stop reads the count of undelivered records while the emitter publishes a batch whose members
+/// three answers resolve: one confirmed alone, one rejected, and one confirmed by a later attempt.
+/// The count never leaves out a member whose source was not answered yet, and an emitter that still
+/// has the batch to finish never reads as holding nothing, however few members are left.
+fn a_stop_never_leaves_out_a_member_its_source_was_not_answered_for() {
+    shuttle::future::block_on(async {
+        let held = Arc::new(EmitterHeldMessages::default());
+        let buffered = Arc::new(EmitterBufferedMessages::new(held.clone()));
+        let mut shares = Vec::with_capacity(3);
+        let mut completions = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (share, completion) = AckSet::root();
+            shares.push(share);
+            completions.push(completion);
+        }
+        let mut buffer = EmitterBatchBuffer::reporting_to(
+            buffered,
+            RuntimeFlushPolicy::Immediate {
+                minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+            },
+        );
+        buffer
+            .retain_without_cadence(one_batch(shares))
+            .assured("the modeled buffer has a flush policy");
+        assert_eq!(held.undelivered(), 3);
+        let finished = StdArc::new(AtomicBool::new(false));
+
+        let emitter_finished = finished.clone();
+        let emitter = nervix_primitives::task::spawn(async move {
+            let batches = buffer.publication_mut().batches;
+            let [batch] = batches else {
+                panic!("the modeled buffer holds one batch");
+            };
+            batch
+                .mark_delivered(0, DeliveredAcknowledgements::Host)
+                .assured(MODEL_ROWS);
+            nervix_primitives::task::yield_now().await;
+            let source = batch.relay_batch().acks.get(1).cloned().assured(MODEL_ROWS);
+            batch
+                .mark_rejected_after_delivery(1, async move {
+                    nervix_primitives::task::yield_now().await;
+                    source.no_ack("rejected");
+                })
+                .await
+                .assured(MODEL_ROWS);
+            nervix_primitives::task::yield_now().await;
+            batch
+                .mark_delivered(2, DeliveredAcknowledgements::Host)
+                .assured(MODEL_ROWS);
+            nervix_primitives::task::yield_now().await;
+            // The last member is resolved, and the batch is the emitter's until it lets it go.
+            emitter_finished.store(true, Ordering::Release);
+            buffer.clear();
+        });
+        // The stop spins until the emitter holds nothing, so it is spawned after the task it waits
+        // for: the depth-first search runs the lowest-numbered runnable task first.
+        let stop = nervix_primitives::task::spawn(async move {
+            let mut answered = 0;
+            loop {
+                let holding = held.held();
+                let undelivered = held.undelivered();
+                let mut unanswered = Vec::with_capacity(completions.len());
+                for mut completion in completions {
+                    match completion.wait_for_progress().now_or_never() {
+                        Some(AckProgress::Complete(_)) => answered += 1,
+                        Some(AckProgress::Alive) | None => unanswered.push(completion),
+                    }
+                }
+                completions = unanswered;
+                assert!(
+                    undelivered + answered >= 3,
+                    "a stop left out a member whose source was not answered: {undelivered} \
+                     undelivered, {answered} answered"
+                );
+                if holding == 0 {
+                    assert!(
+                        finished.load(Ordering::Acquire),
+                        "the emitter read as holding nothing before it finished its batch"
+                    );
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        });
+
+        emitter.await.assured(MODEL_TASK_JOINS);
+        stop.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_stop_never_leaves_out_a_member_its_source_was_not_answered_for() {
+    check_interleavings(a_stop_never_leaves_out_a_member_its_source_was_not_answered_for);
 }

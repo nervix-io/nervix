@@ -11,7 +11,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,8 @@ use strum::{AsRefStr, IntoStaticStr};
 use crate::{
     CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor, CreateJunction,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateWireSchema, EmitterName,
-    IngestorInput, MessageErrorPolicy, Model, ModelKind, ModelName, NodeRef, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName, VhostName, WasmStateReset,
+    IngestorInput, Model, ModelKind, ModelName, NodeRef, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayName, VhostName, WasmStateReset,
 };
 
 mod commit;
@@ -212,19 +212,19 @@ declare_model_change_aspects! {
     EntityLabels => Dynamic, None, true;
     RelayCapacity => Dynamic, None, false;
     RelaySchema => DomainPause, None, false;
-    RelayBranching => DomainPause, None, false;
+    RelayParametrization => DomainPause, None, false;
     RelayMaterializedState => EntityPause, None, false;
     ProcessorFilter => Dynamic, None, false;
     ProcessorInputWhere => Dynamic, None, false;
     ProcessorRouteConstruction => Dynamic, None, false;
     ProcessorRouteFlushPolicy => Dynamic, None, false;
     ProcessorCollectPolicy => Dynamic, None, false;
-    ProcessorMessageErrorPolicy => Dynamic, None, false;
+    ProcessorErrorArms => Dynamic, None, false;
     ProcessorErrorRouteTargets => EntityPause, None, false;
     ProcessorInputs => EntityPause, None, false;
     ProcessorRoutes => EntityPause, None, false;
     ProcessorMode => EntityPause, None, false;
-    ProcessorBranching => EntityPause, None, false;
+    ProcessorParametrization => EntityPause, None, false;
     ProcessorMaterializedState => EntityPause, None, false;
     DeduplicatorKeyspace => EntityPause, Some(StatePurge::DeduplicatorKeyspace), false;
     DeduplicatorMaxTime => Dynamic, None, false;
@@ -241,7 +241,8 @@ declare_model_change_aspects! {
     EmitterFlushPolicy => Dynamic, None, false;
     EmitterBatchPolicy => EntityPause, None, false;
     EmitterConstruction => EntityPause, None, false;
-    EmitterErrorPolicies => EntityPause, None, false;
+    EmitterErrorArms => EntityPause, None, false;
+    EmitterGeneralError => EntityPause, None, false;
     EmitterMaterializedState => EntityPause, None, false;
     EmitterInstances => EntityPause, None, false;
     IngestorSource => EntityPause, None, false;
@@ -257,7 +258,7 @@ declare_model_change_aspects! {
     ReingestorMaterializedState => EntityPause, None, false;
     GeneratorMaterializedState => EntityPause, None, false;
     GeneratorCadence => EntityPause, None, false;
-    GeneratorBranching => EntityPause, None, false;
+    GeneratorParametrization => EntityPause, None, false;
     GeneratorRoutes => EntityPause, None, false;
     CorrelatorCorrelation => EntityPause, Some(StatePurge::CorrelationBuffer), false;
     CorrelatorMatchPolicy => EntityPause, Some(StatePurge::CorrelationBuffer), false;
@@ -560,7 +561,7 @@ fn generator_change_aspects(
         labels: _,
         name: base_name,
         materialized_relay: base_materialized_relay,
-        branched_by: base_branching,
+        parametrized_by: base_parametrization,
         each: base_each,
         output_routes: base_outputs,
     } = base;
@@ -568,7 +569,7 @@ fn generator_change_aspects(
         labels: _,
         name: candidate_name,
         materialized_relay: candidate_materialized_relay,
-        branched_by: candidate_branching,
+        parametrized_by: candidate_parametrization,
         each: candidate_each,
         output_routes: candidate_outputs,
     } = candidate;
@@ -584,8 +585,8 @@ fn generator_change_aspects(
     if base_each != candidate_each {
         changes.push(ModelChangeAspect::GeneratorCadence);
     }
-    if base_branching != candidate_branching {
-        changes.push(ModelChangeAspect::GeneratorBranching);
+    if base_parametrization != candidate_parametrization {
+        changes.push(ModelChangeAspect::GeneratorParametrization);
     }
     if base_outputs != candidate_outputs {
         changes.push(ModelChangeAspect::GeneratorRoutes);
@@ -657,7 +658,7 @@ fn relay_change_aspects(base: &CreateRelay, candidate: &CreateRelay) -> ModelCha
         name: base_name,
         schema: base_schema,
         buffer: base_buffer,
-        branching: base_branching,
+        parametrization: base_parametrization,
         materialized_state: base_materialized_state,
     } = base;
     let CreateRelay {
@@ -665,7 +666,7 @@ fn relay_change_aspects(base: &CreateRelay, candidate: &CreateRelay) -> ModelCha
         name: candidate_name,
         schema: candidate_schema,
         buffer: candidate_buffer,
-        branching: candidate_branching,
+        parametrization: candidate_parametrization,
         materialized_state: candidate_materialized_state,
     } = candidate;
 
@@ -686,8 +687,8 @@ fn relay_change_aspects(base: &CreateRelay, candidate: &CreateRelay) -> ModelCha
     if base_schema != candidate_schema {
         changes.push(ModelChangeAspect::RelaySchema);
     }
-    if base_branching != candidate_branching {
-        changes.push(ModelChangeAspect::RelayBranching);
+    if base_parametrization != candidate_parametrization {
+        changes.push(ModelChangeAspect::RelayParametrization);
     }
     if base_materialized_state != candidate_materialized_state {
         changes.push(ModelChangeAspect::RelayMaterializedState);
@@ -704,7 +705,7 @@ fn junction_change_aspects(
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
-        branched_by: base_branching,
+        parametrized_by: base_parametrization,
         mode: base_mode,
         filter_where: base_filter,
         materialized_state: base_materialized_state,
@@ -714,7 +715,7 @@ fn junction_change_aspects(
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
-        branched_by: candidate_branching,
+        parametrized_by: candidate_parametrization,
         mode: candidate_mode,
         filter_where: candidate_filter,
         materialized_state: candidate_materialized_state,
@@ -730,7 +731,7 @@ fn junction_change_aspects(
         ProcessorConfigView {
             from: base_from,
             outputs: base_outputs,
-            branching: base_branching,
+            parametrization: base_parametrization,
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
@@ -738,7 +739,7 @@ fn junction_change_aspects(
         ProcessorConfigView {
             from: candidate_from,
             outputs: candidate_outputs,
-            branching: candidate_branching,
+            parametrization: candidate_parametrization,
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
@@ -764,7 +765,7 @@ fn deduplicator_change_aspects(
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
-        branched_by: base_branching,
+        parametrized_by: base_parametrization,
         deduplicate_on: base_deduplicate_on,
         max_time: base_max_time,
         mode: base_mode,
@@ -776,7 +777,7 @@ fn deduplicator_change_aspects(
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
-        branched_by: candidate_branching,
+        parametrized_by: candidate_parametrization,
         deduplicate_on: candidate_deduplicate_on,
         max_time: candidate_max_time,
         mode: candidate_mode,
@@ -794,7 +795,7 @@ fn deduplicator_change_aspects(
         ProcessorConfigView {
             from: base_from,
             outputs: base_outputs,
-            branching: base_branching,
+            parametrization: base_parametrization,
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
@@ -802,7 +803,7 @@ fn deduplicator_change_aspects(
         ProcessorConfigView {
             from: candidate_from,
             outputs: candidate_outputs,
-            branching: candidate_branching,
+            parametrization: candidate_parametrization,
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
@@ -835,7 +836,7 @@ fn reorderer_change_aspects(
         name: base_name,
         from: base_from,
         output_routes: base_outputs,
-        branched_by: base_branching,
+        parametrized_by: base_parametrization,
         order_by: base_order_by,
         max_time: base_max_time,
         mode: base_mode,
@@ -847,7 +848,7 @@ fn reorderer_change_aspects(
         name: candidate_name,
         from: candidate_from,
         output_routes: candidate_outputs,
-        branched_by: candidate_branching,
+        parametrized_by: candidate_parametrization,
         order_by: candidate_order_by,
         max_time: candidate_max_time,
         mode: candidate_mode,
@@ -865,7 +866,7 @@ fn reorderer_change_aspects(
         ProcessorConfigView {
             from: base_from,
             outputs: base_outputs,
-            branching: base_branching,
+            parametrization: base_parametrization,
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
@@ -873,7 +874,7 @@ fn reorderer_change_aspects(
         ProcessorConfigView {
             from: candidate_from,
             outputs: candidate_outputs,
-            branching: candidate_branching,
+            parametrization: candidate_parametrization,
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
@@ -931,8 +932,8 @@ fn correlator_change_aspects(
         changes.push(ModelChangeAspect::ProcessorFilter);
         has_dynamic_change = true;
     }
-    if base.branched_by != candidate.branched_by {
-        changes.push(ModelChangeAspect::ProcessorBranching);
+    if base.parametrized_by != candidate.parametrized_by {
+        changes.push(ModelChangeAspect::ProcessorParametrization);
     }
     if base.mode != candidate.mode {
         changes.push(ModelChangeAspect::ProcessorMode);
@@ -975,7 +976,7 @@ fn window_processor_change_aspects(
         ProcessorConfigView {
             from: &base.from,
             outputs: &base.output_routes,
-            branching: &base.branched_by,
+            parametrization: &base.parametrized_by,
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
@@ -983,7 +984,7 @@ fn window_processor_change_aspects(
         ProcessorConfigView {
             from: &candidate.from,
             outputs: &candidate.output_routes,
-            branching: &candidate.branched_by,
+            parametrization: &candidate.parametrized_by,
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
@@ -1020,7 +1021,7 @@ fn inferencer_change_aspects(
         ProcessorConfigView {
             from: &base.from,
             outputs: &base.output_routes,
-            branching: &base.branched_by,
+            parametrization: &base.parametrized_by,
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
@@ -1028,7 +1029,7 @@ fn inferencer_change_aspects(
         ProcessorConfigView {
             from: &candidate.from,
             outputs: &candidate.output_routes,
-            branching: &candidate.branched_by,
+            parametrization: &candidate.parametrized_by,
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
@@ -1074,7 +1075,7 @@ fn wasm_processor_change_aspects(
         ProcessorConfigView {
             from: &base.from,
             outputs: &base.output_routes,
-            branching: &base.branched_by,
+            parametrization: &base.parametrized_by,
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
@@ -1082,7 +1083,7 @@ fn wasm_processor_change_aspects(
         ProcessorConfigView {
             from: &candidate.from,
             outputs: &candidate.output_routes,
-            branching: &candidate.branched_by,
+            parametrization: &candidate.parametrized_by,
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
@@ -1186,7 +1187,7 @@ fn definition_change_aspect(aspect: ModelChangeAspect) -> ModelChangeAspects {
 struct ProcessorConfigView<'a> {
     from: &'a ProcessorInputs,
     outputs: &'a ProcessorOutputs,
-    branching: &'a crate::BranchSelection,
+    parametrization: &'a crate::NodeParametrization,
     mode: &'a crate::AckMode,
     filter: &'a Option<crate::Expression>,
     materialized_state: &'a [crate::MaterializedStateDependency],
@@ -1204,8 +1205,8 @@ fn compare_processor_common(
     }
     compare_processor_inputs(base.from, candidate.from, changes, has_dynamic_change);
     compare_processor_outputs(base.outputs, candidate.outputs, changes, has_dynamic_change);
-    if base.branching != candidate.branching {
-        changes.push(ModelChangeAspect::ProcessorBranching);
+    if base.parametrization != candidate.parametrization {
+        changes.push(ModelChangeAspect::ProcessorParametrization);
     }
     if base.mode != candidate.mode {
         changes.push(ModelChangeAspect::ProcessorMode);
@@ -1271,7 +1272,7 @@ fn compare_processor_outputs(
         return;
     }
 
-    if message_error_targets(base_routes) != message_error_targets(candidate_routes) {
+    if error_route_targets(base_routes) != error_route_targets(candidate_routes) {
         changes.push(ModelChangeAspect::ProcessorErrorRouteTargets);
     }
 
@@ -1280,15 +1281,15 @@ fn compare_processor_outputs(
             relay: base_relay,
             construction: base_construction,
             flush_policy: base_flush,
-            message_error_policy: base_message_error,
-            branch: base_branch,
+            error_arms: base_error_arms,
+            parametrization: base_branch,
         } = base;
         let ProcessorOutput {
             relay: candidate_relay,
             construction: candidate_construction,
             flush_policy: candidate_flush,
-            message_error_policy: candidate_message_error,
-            branch: candidate_branch,
+            error_arms: candidate_error_arms,
+            parametrization: candidate_branch,
         } = candidate;
         debug_assert_eq!(base_relay, candidate_relay);
         if base_branch != candidate_branch {
@@ -1302,12 +1303,12 @@ fn compare_processor_outputs(
             changes.push(ModelChangeAspect::ProcessorRouteFlushPolicy);
             *has_dynamic_change = true;
         }
-        if base_message_error != candidate_message_error
+        if base_error_arms != candidate_error_arms
             && !changes
                 .aspects
                 .contains(&ModelChangeAspect::ProcessorErrorRouteTargets)
         {
-            changes.push(ModelChangeAspect::ProcessorMessageErrorPolicy);
+            changes.push(ModelChangeAspect::ProcessorErrorArms);
             *has_dynamic_change = true;
         }
     }
@@ -1331,16 +1332,12 @@ fn routes_are_permutation(base: &[ProcessorOutput], candidate: &[ProcessorOutput
     true
 }
 
-fn message_error_targets(routes: &[ProcessorOutput]) -> Vec<&RelayName> {
-    let mut targets = routes
-        .iter()
-        .filter_map(|route| match &route.message_error_policy {
-            MessageErrorPolicy::Dlq { relay, .. } => Some(relay),
-            MessageErrorPolicy::Ignore | MessageErrorPolicy::Log => None,
-        })
-        .collect::<Vec<_>>();
-    targets.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-    targets.dedup();
+/// Every relay an error arm of a route sends to, once each.
+fn error_route_targets(routes: &[ProcessorOutput]) -> BTreeSet<&RelayName> {
+    let mut targets = BTreeSet::new();
+    for route in routes {
+        targets.extend(route.error_arms.send_relays());
+    }
     targets
 }
 
@@ -1355,7 +1352,8 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         connector: base_emitter,
         batch: base_batch,
         flush_policy: base_flush_policy,
-        error_policies: base_error_policies,
+        error_arms: base_error_arms,
+        general_error_policy: base_general_error_policy,
         mode: base_mode,
         construction: base_construction,
         materialized_state: base_materialized_state,
@@ -1370,7 +1368,8 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         connector: candidate_emitter,
         batch: candidate_batch,
         flush_policy: candidate_flush_policy,
-        error_policies: candidate_error_policies,
+        error_arms: candidate_error_arms,
+        general_error_policy: candidate_general_error_policy,
         mode: candidate_mode,
         construction: candidate_construction,
         materialized_state: candidate_materialized_state,
@@ -1410,8 +1409,11 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
     if base_construction != candidate_construction {
         changes.push(ModelChangeAspect::EmitterConstruction);
     }
-    if base_error_policies != candidate_error_policies {
-        changes.push(ModelChangeAspect::EmitterErrorPolicies);
+    if base_error_arms != candidate_error_arms {
+        changes.push(ModelChangeAspect::EmitterErrorArms);
+    }
+    if base_general_error_policy != candidate_general_error_policy {
+        changes.push(ModelChangeAspect::EmitterGeneralError);
     }
     if base_materialized_state != candidate_materialized_state {
         changes.push(ModelChangeAspect::EmitterMaterializedState);
@@ -1454,15 +1456,16 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use crate::{
-        AckMode, BranchSelection, CreateDeduplicator, CreateEmitter, CreateGenerator,
-        CreateIngestor, CreateJunction, CreateReingestor, CreateRelay, CreateReorderer,
-        EmitterBody, EmitterEntity, EndpointIngestMode, ErrorPolicies, FlushPolicy,
-        GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor, IngestTimestampSource,
-        IngestorEntity, InputCollectPolicy, Literal, MaterializedRelayState,
-        MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy, Model,
-        ModelChangeAspect, ModelKind, NatsEmitter, NatsSubjectEmitter, ProcessorInputWhere,
-        ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayBranching,
-        RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor,
+        CreateJunction, CreateReingestor, CreateRelay, CreateReorderer, EmitterBody, EmitterEntity,
+        EndpointIngestMode, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArmPosition, ErrorArms,
+        ErrorArmsAlteration, ErrorClassSelector, FlushPolicy, GeneralErrorPolicy,
+        HttpEndpointIngestor, HttpIngestor, IngestTimestampSource, IngestorEntity,
+        InputCollectPolicy, Literal, MaterializedRelayState, MaterializedStateDependency,
+        MaterializedStatePolicy, MessageErrorClassGroup, Model, ModelChangeAspect, ModelKind,
+        NatsEmitter, NatsSubjectEmitter, NodeParametrization, ProcessorInputWhere, ProcessorInputs,
+        ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayParametrization, RetryPolicy,
+        ZeroMqEmitter, ZeroMqPushEmitter,
     };
 
     fn named<N>(raw: &str) -> N
@@ -1479,7 +1482,7 @@ mod tests {
             name: named("events"),
             schema: named("event"),
             buffer: nonzero!(1usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }
     }
@@ -1496,7 +1499,7 @@ mod tests {
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -1515,7 +1518,7 @@ mod tests {
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             deduplicate_on: vec![crate::Expression::Literal(Literal::I64(1))],
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
@@ -1536,7 +1539,7 @@ mod tests {
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             order_by: vec![crate::Expression::Literal(Literal::I64(1))],
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
@@ -1564,6 +1567,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("emitter"),
@@ -1574,7 +1578,8 @@ mod tests {
                 interval: "1s".to_string(),
                 max_batch_size: "1MiB".to_string(),
             },
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: crate::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -1604,7 +1609,7 @@ mod tests {
             labels: Default::default(),
             name: named("synth"),
             materialized_relay: named("state"),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             each: "1s"
                 .parse()
                 .assured("the fixture cadence is a positive duration"),
@@ -1687,12 +1692,12 @@ mod tests {
             QuiesceLevel::DomainPause,
         );
 
-        let mut branching = base.clone();
-        branching.branching = RelayBranching::branched_by(named("tenant"));
+        let mut parametrization = base.clone();
+        parametrization.parametrization = RelayParametrization::parametrized_by(named("tenant"));
         assert_single_aspect(
             Model::Relay(base.clone()),
-            Model::Relay(branching),
-            ModelChangeAspect::RelayBranching,
+            Model::Relay(parametrization),
+            ModelChangeAspect::RelayParametrization,
             QuiesceLevel::DomainPause,
         );
 
@@ -1766,12 +1771,16 @@ mod tests {
             QuiesceLevel::Dynamic,
         );
 
-        let mut error_policy = base.clone();
-        error_policy.output_routes.routes[0].message_error_policy = MessageErrorPolicy::Ignore;
+        let mut error_arms = base.clone();
+        error_arms.output_routes.routes[0].error_arms = ErrorArms::new(vec![ErrorArm {
+            class: ErrorClassSelector::Any,
+            where_clause: None,
+            body: ErrorArmBody::Handle(ErrorArmAction::Drop.into()),
+        }]);
         assert_single_aspect(
             Model::Junction(base),
-            Model::Junction(error_policy),
-            ModelChangeAspect::ProcessorMessageErrorPolicy,
+            Model::Junction(error_arms),
+            ModelChangeAspect::ProcessorErrorArms,
             QuiesceLevel::Dynamic,
         );
     }
@@ -1824,12 +1833,12 @@ mod tests {
             QuiesceLevel::EntityPause,
         );
 
-        let mut branching = base.clone();
-        branching.branched_by = BranchSelection::branched_by(named("tenant"));
+        let mut parametrization = base.clone();
+        parametrization.parametrized_by = NodeParametrization::parametrized_by(named("tenant"));
         assert_single_aspect(
             Model::Junction(base.clone()),
-            Model::Junction(branching),
-            ModelChangeAspect::ProcessorBranching,
+            Model::Junction(parametrization),
+            ModelChangeAspect::ProcessorParametrization,
             QuiesceLevel::EntityPause,
         );
 
@@ -1847,16 +1856,43 @@ mod tests {
             QuiesceLevel::EntityPause,
         );
 
-        let mut dlq = base;
-        dlq.output_routes.routes[0].message_error_policy = MessageErrorPolicy::Dlq {
-            relay: named("errors"),
-            assignments: Vec::new(),
-        };
+        let mut error_route = base;
+        error_route.output_routes.routes[0].error_arms = ErrorArms::new(vec![ErrorArm {
+            class: ErrorClassSelector::Any,
+            where_clause: None,
+            body: ErrorArmBody::Handle(
+                ErrorArmAction::SendTo {
+                    relay: named("errors"),
+                    assignments: Vec::new(),
+                }
+                .into(),
+            ),
+        }]);
         assert_single_aspect(
             Model::Junction(junction()),
-            Model::Junction(dlq),
+            Model::Junction(error_route.clone()),
             ModelChangeAspect::ProcessorErrorRouteTargets,
             QuiesceLevel::EntityPause,
+        );
+
+        // The relays are the same, so what changed is only which errors reach them.
+        let mut narrower = error_route.clone();
+        narrower.output_routes.routes[0]
+            .error_arms
+            .apply_alteration(&ErrorArmsAlteration::Add {
+                arm: ErrorArm {
+                    class: ErrorClassSelector::Group(MessageErrorClassGroup::Failed),
+                    where_clause: None,
+                    body: ErrorArmBody::Rethrow(Vec::new()),
+                },
+                position: Some(ErrorArmPosition::new(nonzero!(1u64))),
+            })
+            .expect("an arm is added above the first");
+        assert_single_aspect(
+            Model::Junction(error_route),
+            Model::Junction(narrower),
+            ModelChangeAspect::ProcessorErrorArms,
+            QuiesceLevel::Dynamic,
         );
     }
 
@@ -1941,6 +1977,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter_two"),
@@ -1963,18 +2000,23 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: Some(crate::LostInFlightAction::Resend),
                     },
                 },
                 client: named("emitter"),
                 subject: named("events"),
             },
         )));
-        assert_single_aspect(
-            Model::Emitter(base.clone()),
-            Model::Emitter(connector),
-            ModelChangeAspect::EmitterConnector,
-            QuiesceLevel::EntityPause,
+        let changes =
+            Model::Emitter(base.clone()).change_aspects_against(&Model::Emitter(connector));
+        assert_eq!(
+            changes.aspects(),
+            &[
+                ModelChangeAspect::EmitterConnector,
+                ModelChangeAspect::EmitterPublishingMode,
+            ]
         );
+        assert_eq!(changes.quiesce_level(), QuiesceLevel::EntityPause);
 
         // The envelope is written in the destination's section, so a changed envelope is a
         // changed destination.
@@ -2057,6 +2099,7 @@ mod tests {
                     max_backoff: "45s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         };
         assert_single_aspect(
@@ -2266,10 +2309,11 @@ mod tests {
             (
                 {
                     let mut candidate = base.clone();
-                    candidate.branched_by = BranchSelection::branched_by(named("tenant"));
+                    candidate.parametrized_by =
+                        NodeParametrization::parametrized_by(named("tenant"));
                     candidate
                 },
-                ModelChangeAspect::GeneratorBranching,
+                ModelChangeAspect::GeneratorParametrization,
             ),
             (
                 {
@@ -2305,13 +2349,13 @@ mod catch_all_kind_tests {
     use nonzero_ext::nonzero;
 
     use crate::{
-        AckMode, ActivationAction, BranchSelection, CodecWireFormat, CorrelationTimeoutAction,
+        AckMode, ActivationAction, CodecWireFormat, CorrelationTimeoutAction,
         CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCodec, CreateCorrelator,
         CreateInferencer, CreateParametrizer, CreateVhost, CreateWasmProcessor,
         CreateWindowProcessor, DynamicModelUpdate, FlushPolicy, GeneralErrorPolicy,
-        InferencerWorkingMemory, Literal, Model, ModelChangeAspect, ModelKind, ModelName, NodeRef,
-        ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel, VhostTlsResource,
-        WasmProcessorLimits, WindowBound,
+        InferencerWorkingMemory, Literal, Model, ModelChangeAspect, ModelKind, ModelName,
+        NodeParametrization, NodeRef, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+        QuiesceLevel, VhostTlsResource, WasmProcessorLimits, WindowBound,
     };
 
     fn named<N>(raw: &str) -> N
@@ -2354,7 +2398,7 @@ mod catch_all_kind_tests {
             left: ProcessorInputs::single(named("left_input")),
             right: ProcessorInputs::single(named("right_input")),
             output_routes: outputs(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             correlate_where: expression(1),
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "1m".to_string(),
@@ -2419,7 +2463,7 @@ mod catch_all_kind_tests {
             name: named("window"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             width: WindowBound {
                 messages: Some(10),
                 duration: None,
@@ -2453,7 +2497,7 @@ mod catch_all_kind_tests {
             name: named("guest"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("guest_bundle"),
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),
@@ -2485,7 +2529,7 @@ mod catch_all_kind_tests {
             name: named("guest"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("guest_bundle"),
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),
@@ -2526,7 +2570,7 @@ mod catch_all_kind_tests {
             name: named("score"),
             from: ProcessorInputs::single(named("input")),
             output_routes: outputs(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("model_bundle"),
             resource_version: 1,
             file: "models/score.onnx".to_string(),

@@ -1,11 +1,10 @@
 //! The composition root of the emitter host's connectors.
 //!
 //! Layer: data plane.
-//! - **Owns.** Mapping each variant of an emitter's connector plan to its connector crate's constructor,
-//!   and pairing the connector it opens with the input the host prepares for its contract. It is
-//!   the only place that names every emitter crate.
-//! - **Depends on.** The emitter start plan, the connector crates and their contract, the host's
-//!   values projection, record encoding and request preparation, and the pooled client leases.
+//! - **Owns.** Selecting the start plan each variant of an emitter's connector plan carries, whose
+//!   connector the composition path opens. It is the only place that names every emitter entity.
+//! - **Depends on.** The emitter start plan, the composition path and the conversion each entity's
+//!   start plan supplies.
 //! - **Must not know.** When the emitter publishes, how it buffers or retries, or how a batch is
 //!   encoded or mapped.
 
@@ -14,8 +13,16 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+mod broker_publication;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod broker_publication_properties;
 mod clickhouse;
 mod client;
+mod composition;
 mod http;
 mod iceberg;
 mod kafka;
@@ -24,89 +31,57 @@ mod mqtt;
 mod mysql;
 mod nats;
 mod otel;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "verifies the connector plan conversions")
+)]
+mod plan_properties;
 mod postgres;
 mod pulsar;
 mod rabbitmq;
 mod redis;
+#[cfg(feature = "testing")]
+mod scripted_topic;
 mod sentry;
 mod sqs;
 mod syslog;
 mod zeromq;
 
-use error_stack::ResultExt as _;
-use nervix_connector::{EmitterStartResult, RecordEmitter, RowEmitter, RowRequestEmitter};
-use nervix_connector_clickhouse::{ClickHouseTableEmitter, ClickHouseTableEmitterConfig};
-use nervix_connector_http::{HttpRequestEmitter, HttpRequestEmitterConfig};
-use nervix_connector_iceberg::{IcebergTableEmitter, IcebergTableEmitterConfig};
-use nervix_connector_kafka::{KafkaTopicEmitter, KafkaTopicEmitterConfig};
-use nervix_connector_mongodb::{MongoDbCollectionEmitter, MongoDbCollectionEmitterConfig};
-use nervix_connector_mqtt::{MqttTopicEmitter, MqttTopicEmitterConfig};
-use nervix_connector_mysql::{MySqlTableEmitter, MySqlTableEmitterConfig};
-use nervix_connector_nats::{
-    NatsStreamEmitter, NatsStreamEmitterConfig, NatsSubjectEmitter, NatsSubjectEmitterConfig,
-};
-use nervix_connector_otel::{
-    OtelExportConfig, OtelLogsEmitter, OtelLogsEmitterConfig, OtelMetricsEmitter,
-    OtelMetricsEmitterConfig, OtelTracesEmitter, OtelTracesEmitterConfig,
-};
-use nervix_connector_postgres::{PostgresTableEmitter, PostgresTableEmitterConfig};
-use nervix_connector_pulsar::{PulsarTopicEmitter, PulsarTopicEmitterConfig};
-use nervix_connector_rabbitmq::{
-    RabbitMqExchangeEmitter, RabbitMqExchangeEmitterConfig, RabbitMqQueueEmitter,
-    RabbitMqQueueEmitterConfig,
-};
-use nervix_connector_redis::{RedisPubSubEmitter, RedisPubSubEmitterConfig};
-use nervix_connector_sentry::{SentryEventEmitter, SentryEventEmitterConfig};
-use nervix_connector_sqs::{SqsQueueEmitter, SqsQueueEmitterConfig};
-use nervix_connector_syslog::{SyslogCollectorEmitter, SyslogCollectorEmitterConfig};
-use nervix_connector_zeromq::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
-use nervix_models::EmitterBatchPolicy;
+use composition::{ComposedEmitter, EmitterUnit};
 
-use super::{
-    emitter_http_requests::{HttpRequestBody, PreparedRequestEmitter},
-    pooled_emitter_clients::PooledEmitterClient,
-    *,
-};
+use super::*;
 
-/// The composition root of the emitter side, and the only place that names every emitter crate.
-///
-/// Each variant of an emitter's connector plan maps to its crate's constructor, and the connector that
-/// constructor opens is paired with what the host prepares its input with: a record emitter with the
-/// codec its records are encoded by, a row emitter or a row request emitter with the projection that maps
-/// its columns, and an HTTP emitter with the body its requests carry.
+/// The composition root of the emitter side: one selection of a plan's variant, and one path for
+/// every connector behind it.
 pub(super) struct EmitterConnectorStarter;
 
 impl EmitterConnectorStarter {
-    /// Rejects, while the emitter is built, a client configuration its connector can already tell
-    /// will never open.
-    ///
-    /// Only Syslog reads everything it needs from its configuration alone, so it is the only emitter
-    /// checked before its task starts; every other emitter reports its client when it opens.
-    pub(super) fn check_client_config(plan: &EmitterStartPlan) -> EmitterRuntimeResult<()> {
-        match &plan.connector {
-            EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(connector)) => {
-                SyslogCollectorEmitter::check_client_config(&connector.client.config.entries)
-                    .change_context(EmitterRuntimeError::InvalidConnectorConfig)
-            }
-            EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(_))
-            | EmitterConnectorPlan::Http(HttpEmitterPlan::Request(_))
-            | EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(_))
-            | EmitterConnectorPlan::Pulsar(PulsarEmitterPlan::Topic(_))
-            | EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Queue(_))
-            | EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Exchange(_))
-            | EmitterConnectorPlan::Redis(RedisEmitterPlan::PubSub(_))
-            | EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(_))
-            | EmitterConnectorPlan::Nats(NatsEmitterPlan::Subject(_))
-            | EmitterConnectorPlan::Nats(NatsEmitterPlan::Stream(_))
-            | EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(_))
-            | EmitterConnectorPlan::Sqs(SqsEmitterPlan::Queue(_))
-            | EmitterConnectorPlan::Sentry(SentryEmitterPlan::Event(_))
-            | EmitterConnectorPlan::Otel(_)
-            | EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(_))
-            | EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(_))
-            | EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(_))
-            | EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(_))
-            | EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(_)) => Ok(()),
+    /// The start plan `connector` carries. An emitter plan's variant selects a connector only here.
+    fn composed(connector: &EmitterConnectorPlan) -> &dyn ComposedEmitter {
+        match connector {
+            EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(plan)) => plan,
+            EmitterConnectorPlan::Http(HttpEmitterPlan::Request(plan)) => plan,
+            EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(plan)) => plan,
+            EmitterConnectorPlan::Pulsar(PulsarEmitterPlan::Topic(plan)) => plan,
+            EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => plan,
+            EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => plan,
+            EmitterConnectorPlan::Redis(RedisEmitterPlan::PubSub(plan)) => plan,
+            EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(plan)) => plan,
+            EmitterConnectorPlan::Nats(NatsEmitterPlan::Subject(plan)) => plan,
+            EmitterConnectorPlan::Nats(NatsEmitterPlan::Stream(plan)) => plan,
+            EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(plan)) => plan,
+            EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(plan)) => plan,
+            EmitterConnectorPlan::Sqs(SqsEmitterPlan::Queue(plan)) => plan,
+            EmitterConnectorPlan::Sentry(SentryEmitterPlan::Event(plan)) => plan,
+            EmitterConnectorPlan::Otel(OtelEmitterPlan::Logs(plan)) => plan,
+            EmitterConnectorPlan::Otel(OtelEmitterPlan::Traces(plan)) => plan,
+            EmitterConnectorPlan::Otel(OtelEmitterPlan::Metrics(plan)) => plan,
+            EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(plan)) => plan,
+            EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(plan)) => plan,
+            EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(plan)) => plan.as_ref(),
         }
     }
 
@@ -126,162 +101,25 @@ impl EmitterConnectorStarter {
         output_schema: &Arc<CompiledSchema>,
         codec: Option<&Arc<CompiledCodec>>,
     ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let label = &plan.label;
         context
             .runtime
             .inner
             .fault_injection
             .record_emitter_open(&context.emitter);
-        let batch = plan.connector.batch();
-        let connector: Box<dyn EmitterConnector> = match &plan.connector {
-            EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(connector)) => {
-                Self::client(connector, context, output_schema, plan)?
-            }
-            EmitterConnectorPlan::Http(HttpEmitterPlan::Request(connector)) => {
-                Self::http(connector, context, codec).await?
-            }
-            EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(connector)) => {
-                Self::kafka(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Pulsar(PulsarEmitterPlan::Topic(connector)) => {
-                Self::pulsar(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Queue(connector)) => {
-                Self::rabbitmq(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::RabbitMq(RabbitMqEmitterPlan::Exchange(connector)) => {
-                Self::rabbitmq_exchange(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Redis(RedisEmitterPlan::PubSub(connector)) => {
-                Self::redis(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(connector)) => {
-                Self::mqtt(connector, context, codec, label, batch, plan).await?
-            }
-            EmitterConnectorPlan::Nats(NatsEmitterPlan::Subject(connector)) => {
-                Self::nats(connector, context, codec, label, batch, plan).await?
-            }
-            EmitterConnectorPlan::Nats(NatsEmitterPlan::Stream(connector)) => {
-                Self::nats_stream(connector, context, codec, label, batch, plan).await?
-            }
-            EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(connector)) => {
-                Self::zeromq(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(connector)) => {
-                Self::syslog(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Sqs(SqsEmitterPlan::Queue(connector)) => {
-                Self::sqs(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Sentry(SentryEmitterPlan::Event(connector)) => {
-                Self::sentry(connector, context, codec, label, batch).await?
-            }
-            EmitterConnectorPlan::Otel(connector) => {
-                Self::otel(connector, context, input_schema).await?
-            }
-            EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(connector)) => {
-                Self::clickhouse(connector, context, input_schema).await?
-            }
-            EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(connector)) => {
-                Self::postgres(connector, context, input_schema).await?
-            }
-            EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(connector)) => {
-                Self::mysql(connector, context, input_schema).await?
-            }
-            EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(connector)) => {
-                Self::mongodb(connector, context, input_schema).await?
-            }
-            EmitterConnectorPlan::Iceberg(IcebergEmitterPlan::Table(connector)) => {
-                Self::iceberg(connector, context, input_schema).await?
-            }
+        let unit = EmitterUnit {
+            plan,
+            context,
+            input_schema,
+            output_schema,
+            codec,
         };
-        Ok(connector)
-    }
-
-    /// Pairs a record emitter with the codec the host encodes its records with, and with the `BATCH`
-    /// clause whose payloads it publishes when the emitter declares one.
-    ///
-    /// The registry requires `ENCODE USING` on exactly the emitters that publish encoded records, so a
-    /// record emitter always receives its codec here.
-    fn record<T>(
-        label: &str,
-        codec: Option<&Arc<CompiledCodec>>,
-        batch: Option<EmitterBatchPolicy>,
-        started: EmitterStartResult<T>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>>
-    where
-        T: RecordEmitter + 'static,
-    {
-        let connector = started.change_context(EmitterRuntimeError::InitializeConnector)?;
-        let Some(codec) = codec else {
-            return Err(Report::new(EmitterRuntimeError::InvalidConnectorConfig)
-                .attach_printable(format!("{label} emitter requires an encoding codec")));
-        };
-        let connector: Box<dyn EmitterConnector> = Box::new(EncodedRecordEmitter {
-            connector: Box::new(connector),
-            codec: codec.clone(),
-            batch,
-        });
-        Ok(connector)
-    }
-
-    /// Pairs an HTTP emitter with the body the host prepares each of its requests with: the bytes of
-    /// the codec an emitter encodes its records with, or no content for an emitter declared
-    /// `WITHOUT BODY`, which names no codec.
-    fn http_request<T>(
-        codec: Option<&Arc<CompiledCodec>>,
-        started: EmitterStartResult<T>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>>
-    where
-        T: nervix_connector::HttpRequestEmitter + 'static,
-    {
-        let connector = started.change_context(EmitterRuntimeError::InitializeConnector)?;
-        let body = match codec {
-            Some(codec) => HttpRequestBody::Encoded(codec.clone()),
-            None => HttpRequestBody::Absent,
-        };
-        let connector: Box<dyn EmitterConnector> =
-            Box::new(PreparedRequestEmitter::new(Box::new(connector), body));
-        Ok(connector)
-    }
-
-    /// Pairs a row emitter with the projection whose mapped columns it writes.
-    fn row<T>(
-        projection: MappedValuesProjection,
-        started: EmitterStartResult<T>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>>
-    where
-        T: RowEmitter + 'static,
-    {
-        let connector = started.change_context(EmitterRuntimeError::InitializeConnector)?;
-        let connector: Box<dyn EmitterConnector> =
-            Box::new(MappedRowEmitter::new(Box::new(connector), projection));
-        Ok(connector)
-    }
-
-    /// Pairs a row request emitter with the projection whose mapped columns it prepares requests from.
-    fn row_request<T>(
-        projection: MappedValuesProjection,
-        started: EmitterStartResult<T>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>>
-    where
-        T: RowRequestEmitter + 'static,
-    {
-        let connector = started.change_context(EmitterRuntimeError::InitializeConnector)?;
-        let connector: Box<dyn EmitterConnector> =
-            Box::new(MappedRequestEmitter::new(Box::new(connector), projection));
-        Ok(connector)
-    }
-
-    /// Compiles one row emitter's `VALUES` mapping before the emitter it feeds is opened.
-    ///
-    /// A mapping that cannot compile never produces a column, so the emitter reports the failure
-    /// the same way it reports a client it could not open and recompiles on its next attempt.
-    fn projection(
-        init: MappedValuesProjectionInit<'_>,
-    ) -> EmitterRuntimeResult<MappedValuesProjection> {
-        MappedValuesProjection::compile(init)
-            .change_context(EmitterRuntimeError::InitializeConnector)
+        #[cfg(feature = "testing")]
+        if let EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(_)) = &plan.connector
+            && let Some(topic) = scripted_topic::ScriptedKafkaTopic::of(context)
+        {
+            return ComposedEmitter::open(&topic, &unit).await;
+        }
+        Self::composed(&plan.connector).open(&unit).await
     }
 }
 
@@ -291,13 +129,22 @@ impl EmitterConnectorStarter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterOpenError, ParsedRetryPolicy, ResolvedClientConfig};
-    use nervix_models::ClientConfigEntry;
+    use nervix_connector::{
+        EmitterOpenError, EmitterStartResult, ParsedRetryPolicy, ResolvedClientConfig,
+    };
+    use nervix_connector_fake::{EmitterLifecycleOperation, FakeEmitter, Records, Rows};
+    use nervix_models::{ClientConfigEntry, ConnectorKind};
+    use nervix_primitives::sync::blocking::Mutex;
 
-    use super::*;
-    use crate::runtime::test_fixtures::named;
+    use super::{
+        composition::{EmitterComposition, EncodedRecords, MappedEmitter, MappedRows},
+        *,
+    };
+    use crate::runtime::test_fixtures::{
+        EntrypointTestDomain, emitter_context, input_schema, named,
+    };
 
-    fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
+    pub(super) fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
         EmitterStartPlan {
             label: connector.kind().connector().keyword().to_ascii_lowercase(),
             retry_policy: ParsedRetryPolicy {
@@ -305,11 +152,12 @@ mod tests {
                 max_backoff: Duration::from_millis(100),
             },
             give_up_after: None,
+            lost_in_flight: None,
             connector,
         }
     }
 
-    fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
+    pub(super) fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
         EmitterClientSpec {
             name: named("collector"),
             config: ResolvedClientConfig {
@@ -325,63 +173,149 @@ mod tests {
         }
     }
 
-    /// Syslog reads its transport from its configuration alone, so a configuration it could never
-    /// open is rejected while the emitter is built, and every other emitter reports its client only
-    /// when it opens.
-    #[test]
-    fn only_a_syslog_client_that_could_never_open_is_rejected_before_the_emitter_starts() {
-        let valid = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "udp"), ("addr", "127.0.0.1:5514")]),
-                batch: None,
-            },
-        )));
-        assert!(EmitterConnectorStarter::check_client_config(&valid).is_ok());
-
-        let unopenable = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "tcp"), ("addr", "missing-port")]),
-                batch: None,
-            },
-        )));
-        let Err(error) = EmitterConnectorStarter::check_client_config(&unopenable) else {
-            panic!("a Syslog address without a port must fail the client check")
+    /// A Sentry client whose DSN names no project makes no plan, so nothing of its connector opens,
+    /// and the host judges it as the connector would: a configuration it never opens again.
+    #[nervix_primitives::test]
+    async fn a_dsn_that_names_no_project_is_refused_before_its_connector_opens() {
+        let unopenable = SentryEventEmitterPlan {
+            client: client(&[
+                ("dsn", "https://private-key@sentry.invalid/"),
+                ("timeout_ms", "1000"),
+            ]),
+            batch: None,
+            platform: nervix_models::SENTRY_DEFAULT_PLATFORM.to_string(),
+        };
+        let Err(error) = open(&unopenable, None).await else {
+            panic!("a DSN that names no project makes no plan");
         };
         assert_eq!(
             *error.current_context(),
-            EmitterRuntimeError::InvalidConnectorConfig
+            EmitterRuntimeError::InitializeConnector
+        );
+        let connector = ConnectorKind::Sentry.keyword();
+        assert_eq!(
+            error.downcast_ref::<EmitterOpenError>(),
+            Some(&EmitterOpenError::InvalidConfiguration { connector })
+        );
+        assert!(
+            crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
+                &error
+            )
         );
         let reason = emitter_error_message(&error);
+        assert_eq!(reason, format!("invalid {connector} emitter configuration"));
         assert!(
-            reason.contains("addr"),
-            "the rejection names the key the connector refused: {reason}"
+            !format!("{error:#}").contains("private-key"),
+            "a refused DSN is never shown: {error:#}"
         );
+    }
 
-        let unchecked = plan(EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(
+    /// A record emitter's start plan whose scripted connector the test keeps the observations of.
+    struct ScriptedRecords(Mutex<Option<FakeEmitter<Records>>>);
+
+    impl ScriptedRecords {
+        fn opening(emitter: FakeEmitter<Records>) -> Self {
+            Self(Mutex::new(Some(emitter)))
+        }
+    }
+
+    impl EmitterComposition for ScriptedRecords {
+        type Connector = FakeEmitter<Records>;
+        type Input = EncodedRecords;
+
+        fn connector_plan(
+            &self,
+            _unit: &EmitterUnit<'_>,
+            _input: &EncodedRecords,
+        ) -> EmitterStartResult<FakeEmitter<Records>> {
+            Ok(self
+                .0
+                .lock()
+                .take()
+                .assured("each test opens its scripted plan once"))
+        }
+    }
+
+    /// A row emitter's start plan whose scripted connector the test keeps the observations of.
+    struct ScriptedRows {
+        emitter: Mutex<Option<FakeEmitter<Rows>>>,
+        mapping: MappedValuesPlan,
+    }
+
+    impl MappedEmitter for ScriptedRows {
+        fn mapping(&self) -> &MappedValuesPlan {
+            &self.mapping
+        }
+    }
+
+    impl EmitterComposition for ScriptedRows {
+        type Connector = FakeEmitter<Rows>;
+        type Input = MappedRows;
+
+        fn connector_plan(
+            &self,
+            _unit: &EmitterUnit<'_>,
+            _input: &MappedRows,
+        ) -> EmitterStartResult<FakeEmitter<Rows>> {
+            Ok(self
+                .emitter
+                .lock()
+                .take()
+                .assured("each test opens its scripted plan once"))
+        }
+    }
+
+    /// Opens `composed` through the one path, over the one-field schema the fixture's batches carry,
+    /// with `codec`.
+    async fn open(
+        composed: &dyn ComposedEmitter,
+        codec: Option<&Arc<CompiledCodec>>,
+    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
+        let plan = plan(EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(
             ZeroMqPushEmitterPlan {
                 client: client(&[]),
                 batch: None,
             },
         )));
-        assert!(EmitterConnectorStarter::check_client_config(&unchecked).is_ok());
+        let context = emitter_context();
+        let schema = input_schema();
+        composed
+            .open(&EmitterUnit {
+                plan: &plan,
+                context: &context,
+                input_schema: &schema,
+                output_schema: &schema,
+                codec,
+            })
+            .await
+    }
+
+    /// The `VALUES` of a row emitter that maps `expression` to one column.
+    fn mapping(expression: &str) -> MappedValuesPlan {
+        MappedValuesPlan::decide(
+            &named("output"),
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &[nervix_models::EmitterValueMapping {
+                column: "mapped".to_string(),
+                expression: crate::runtime::test_fixtures::expression(expression),
+            }],
+        )
+        .assured("the mapping lowers whatever schema it reads")
     }
 
     /// A connector decides why its own configuration is unusable, so the host states only that the
     /// emitter could not be initialized and reports the connector's message as the reason it is
     /// unavailable.
-    #[test]
-    fn a_connector_start_failure_leaves_the_emitter_unavailable_with_its_own_message() {
-        let started = EmitterConnectorStarter::record::<NatsSubjectEmitter>(
-            "nats",
-            None,
-            None,
-            Err(
-                Report::new(EmitterOpenError::InvalidConfiguration { connector: "NATS" })
-                    .attach_printable("missing NATS client config key 'servers'"),
-            ),
+    #[nervix_primitives::test]
+    async fn a_connector_start_failure_leaves_the_emitter_unavailable_with_its_own_message() {
+        let mut emitter = FakeEmitter::<Records>::new([]);
+        emitter.open_refusal = Some(
+            Report::new(EmitterOpenError::InvalidConfiguration { connector: "NATS" })
+                .attach_printable("missing NATS client config key 'servers'"),
         );
-
-        let Err(error) = started else {
+        let Err(error) = open(&ScriptedRecords::opening(emitter), None).await else {
             panic!("a start failure must leave the emitter unavailable")
         };
         assert_eq!(
@@ -391,6 +325,83 @@ mod tests {
         assert_eq!(
             emitter_error_message(&error),
             "missing NATS client config key 'servers'"
+        );
+    }
+
+    /// A record emitter's connector opens before the host pairs it with its codec, so one without a
+    /// codec is refused by the host once its connector opened.
+    #[nervix_primitives::test]
+    async fn a_record_emitter_is_paired_with_its_codec_once_its_connector_opened() {
+        let emitter = FakeEmitter::<Records>::new([]);
+        let observations = emitter.observations();
+        let Err(error) = open(&ScriptedRecords::opening(emitter), None).await else {
+            panic!("a record emitter needs its codec")
+        };
+        assert_eq!(
+            *error.current_context(),
+            EmitterRuntimeError::InvalidConnectorConfig
+        );
+        assert_eq!(
+            emitter_error_message(&error),
+            "zeromq emitter requires an encoding codec"
+        );
+        assert_eq!(
+            observations.lock().lifecycle,
+            [EmitterLifecycleOperation::Open]
+        );
+
+        let codec = EntrypointTestDomain {
+            relays: &[],
+            fields: &[("value", ParseAsType::I64)],
+            branch_fields: &[],
+        }
+        .codec();
+        let emitter = FakeEmitter::<Records>::new([]);
+        let observations = emitter.observations();
+        if let Err(error) = open(&ScriptedRecords::opening(emitter), Some(&codec)).await {
+            panic!("a record emitter with its codec opens: {error:#}");
+        }
+        assert_eq!(
+            observations.lock().lifecycle,
+            [EmitterLifecycleOperation::Open]
+        );
+    }
+
+    /// The columns a row emitter maps are compiled before its connector opens, so a mapping that
+    /// cannot compile is the failure and nothing of the connector runs.
+    #[nervix_primitives::test]
+    async fn a_mapping_that_does_not_compile_fails_before_its_connector_opens() {
+        let emitter = FakeEmitter::<Rows>::new([]);
+        let observations = emitter.observations();
+        let unmapped = ScriptedRows {
+            emitter: Mutex::new(Some(emitter)),
+            mapping: mapping("input.absent"),
+        };
+        let Err(error) = open(&unmapped, None).await else {
+            panic!("a mapping of an absent field does not compile")
+        };
+        assert_eq!(
+            *error.current_context(),
+            EmitterRuntimeError::InitializeConnector
+        );
+        assert!(
+            error.contains::<crate::runtime::emitter_values::MappedValuesError>(),
+            "{error:#}"
+        );
+        assert!(observations.lock().lifecycle.is_empty());
+
+        let emitter = FakeEmitter::<Rows>::new([]);
+        let observations = emitter.observations();
+        let mapped = ScriptedRows {
+            emitter: Mutex::new(Some(emitter)),
+            mapping: mapping("input.value"),
+        };
+        if let Err(error) = open(&mapped, None).await {
+            panic!("a row emitter whose mapping compiles opens: {error:#}");
+        }
+        assert_eq!(
+            observations.lock().lifecycle,
+            [EmitterLifecycleOperation::Open]
         );
     }
 }

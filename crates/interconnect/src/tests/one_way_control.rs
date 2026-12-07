@@ -22,7 +22,7 @@ fn placement() -> StatePlacementEnvelope {
         kind: ModelKind::Ingestor,
         identifier: ModelName::parse("source").expect("the fixture ingestor name is valid"),
         unit: nervix_models::Unit::SINGLE,
-        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
     }
 }
 
@@ -145,8 +145,14 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             )
             .await;
         }
-        transports.transport_a.shutdown().await;
-        transports.transport_b.shutdown().await;
+        transports
+            .transport_a
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
+        transports
+            .transport_b
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
     }
 }
 

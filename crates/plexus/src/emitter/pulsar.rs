@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], PulsarTopicPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(PulsarTopicPublishingMode)
+    broker_mode!(PulsarTopicPublishingMode, PulsarTopicEmitter)
 }
 
 pub(super) fn topic_body<'src>(
@@ -73,8 +73,8 @@ mod tests {
     fn statement(topic: &str, mode: &str) -> String {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC '{topic}' \
-             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-             LOG ON GENERAL ERROR LOG;"
+             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
+             LOG;"
         )
     }
 
@@ -96,7 +96,7 @@ mod tests {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC 'orders' \
              MODE {NO_ACK} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 

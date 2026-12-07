@@ -2,9 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading `addr` into the broker it names, the same way before a client is committed
-//!   and for every connection: its scheme, its host as the URL grammar reads it and its port, which
-//!   Nervix checks, and the credentials, virtual host and query options Lapin's URI grammar reads.
+//! - **Owns.** Reading `addr` into the broker it names, the same way before a client is committed,
+//!   when an emitter opens and for every connection of an ingestor instance: its scheme, its host as
+//!   the URL grammar reads it and its port, which Nervix checks, and the credentials, virtual host
+//!   and query options Lapin's URI grammar reads.
 //! - **Depends on.** The URL grammar, Lapin's AMQP URI grammar and `error-stack`.
 //! - **Must not know.** Connections, TLS, queues or Models.
 //!
@@ -36,20 +37,26 @@ use url::{Host, Url};
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum RabbitMqAddressError {
     /// The address is not a URL.
-    #[error("the RabbitMQ address is not a URL")]
+    #[error("the {connector} address is not a URL", connector = crate::CONNECTOR)]
     NotUrl,
     /// The address's scheme is neither `amqp` nor `amqps`. The scheme is not repeated: an address
     /// written without one, such as `user:password@host`, reads its user name as the scheme.
-    #[error("the RabbitMQ address scheme is neither 'amqp' nor 'amqps'")]
+    #[error(
+        "the {connector} address scheme is neither 'amqp' nor 'amqps'",
+        connector = crate::CONNECTOR
+    )]
     Scheme,
     /// The address names no host, which Lapin would read as `localhost`.
-    #[error("the RabbitMQ address names no host")]
+    #[error("the {connector} address names no host", connector = crate::CONNECTOR)]
     MissingHost,
     /// The address names port 0, which no broker listens on.
-    #[error("the RabbitMQ address names port 0")]
+    #[error("the {connector} address names port 0", connector = crate::CONNECTOR)]
     ZeroPort,
     /// Lapin's URI grammar cannot read the address's credentials, virtual host or query options.
-    #[error("the RabbitMQ address has credentials, a virtual host or options Lapin cannot read")]
+    #[error(
+        "the {connector} address has credentials, a virtual host or options Lapin cannot read",
+        connector = crate::CONNECTOR
+    )]
     Driver,
 }
 

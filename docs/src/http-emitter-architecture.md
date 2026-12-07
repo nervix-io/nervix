@@ -73,7 +73,6 @@ CREATE HTTP REQUEST EMITTER deliver_event
          write_header('X-Body-Event', output.event_id),
          write_header('Idempotency-Key', input.event_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -100,7 +99,6 @@ CREATE HTTP REQUEST EMITTER delete_event
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -120,9 +118,9 @@ Method, path, header-name, and header-value expressions must have exact, statica
 materialized state. A bodyless route has `input` and source-valued `message`, but no `output` or
 `partial_output` schema. Bare fields follow `message`. Branch fields, relay-name qualifiers,
 and source-envelope header reads are unavailable. A route may consume multiple source relays
-with the same payload schema, keeping each relay and concrete branch's collection separate.
+with the same payload schema, keeping each relay and branch's collection separate.
 Materialized dependencies and message-error targets must be compatible with every source's exact
-branch declaration.
+parametrization.
 
 For an admitted batch, the host resolves materialized dependencies and takes one domain execution
 snapshot. Each eligible record then passes through this sequence:
@@ -196,11 +194,12 @@ bytes are frozen for local retries. Nondeterministic expressions and codecs do n
 Retained encoded bodies count toward node memory pressure; `FLUSH MAX BATCH SIZE` measures
 logical Arrow bytes and is not an encoded HTTP body limit.
 
-The connector sends prepared requests sequentially, with at most one awaiting final response
-headers per active emitter execution across its served relays and branches. Requests released by
-one flush preserve their publication order, and unresolved work stays ahead of later work. There
-is no total order across independent executions, relays, or branches, nor an ordering promise for
-effects an endpoint applies after a connection is lost. Each request uses a fresh connection, over
+The host hands the connector one prepared request at a time and resolves its record from the
+response before it hands over the next, so at most one request awaits final response headers per
+active emitter execution across its served relays and branches. Requests released by one flush
+preserve their publication order, and unresolved work stays ahead of later work. There is no total
+order across independent executions, relays, or branches, nor an ordering promise for effects an
+endpoint applies after a connection is lost. Each request uses a fresh connection, over
 which hyper speaks HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, closed after
 final headers, so an unread response body cannot become the next response. hyper's HTTP/2 client
 runs the connection itself, the request's body and the wait for its response as tasks of their
@@ -305,11 +304,11 @@ the status line is `200`.
 | `200`–`299`, including `202` and `204` | Deliver exactly this source record when final headers are complete. `202` does not promise later endpoint processing. |
 | `408`, `425`, `429`, or `500`–`599` | Retain the request and all later work; retry after the host's wait. |
 | `401`, `403`, or `407` | Retain and retry, reporting an authentication or authorization infrastructure cause. |
-| Other `300`–`499`, or `101` | Reject only that record through `ON MESSAGE ERROR`, then continue after the policy completes. A redirect the client does not follow is such a status, and its `Location` receives no request; `304` and `409` are not delivery. |
+| Other `300`–`499`, or `101` | Reject only that record through the emitter's error arms, then continue once they resolved it. A redirect the client does not follow is such a status, and its `Location` receives no request; `304` and `409` are not delivery. |
 | DNS, connection, TLS, send, timeout, malformed response, oversized head, or loss before complete final headers | Retain and retry as an infrastructure failure. |
 
 A delivered record leaves the pending set and is never included in a later local retry. A
-definitively rejected record follows its route's message error policy and likewise leaves the
+definitively rejected record follows the emitter's error arms and likewise leaves the
 pending set. Only unresolved prepared requests are sent again. A transient failure holds the
 current request and later records behind it, across the execution's relays and branches. The HTTP
 connector keeps its client after a failed publish, allowing the host to retain the reported
@@ -317,9 +316,10 @@ failure while the next attempt is in flight.
 
 The first physical backoff is `BACKOFF`, doubles on repeated failures up to `MAX`, and resets
 after a flush completes. There is no attempt cap. On a retryable final status, exactly one valid
-`Retry-After` can extend the next wait: ASCII whole seconds, or an IMF-fixdate, RFC 850, or
-asctime HTTP date compared with actual UTC when received. A past date contributes zero. The host
-waits for the larger of this delay and its backoff, even if the server delay exceeds `MAX`.
+`Retry-After` can extend the next wait, read through the connector contract's one reading:
+ASCII whole seconds, or an IMF-fixdate, RFC 850, or asctime HTTP date compared with actual UTC
+when received. A past date contributes nothing. The host waits for the larger of this delay and
+its backoff, up to `MAX` and no further.
 Missing, repeated, malformed, or unrepresentable values (including a delay ending after the
 supported year 2262 timestamp range) add no delay, and an interim head or a
 terminal response cannot change this classification. The connector's
@@ -328,8 +328,8 @@ actual UTC and monotonic waits from domain time. `TIME RATE` scales `COLLECT FOR
 and the expression snapshot; it never scales HTTP timeouts, backoff, or `Retry-After`.
 `FLUSH IMMEDIATE` uses the existing physical minimum batching window.
 
-`ATTACHED` keeps each unresolved record's upstream ACK lease until HTTP delivery or its message
-error policy resolves it. `DETACHED` acknowledges the ingestor at relay fan-out, but still confirms
+`ATTACHED` keeps each unresolved record's upstream ACK lease until HTTP delivery or its error arms
+resolve it. `DETACHED` acknowledges the ingestor at relay fan-out, but still confirms
 HTTP responses, retries unresolved requests, applies backpressure, and routes terminal errors.
 Ingestor recovery depends on that ingestor's own acknowledged-delivery contract. A lost final response
 may mean the endpoint already applied the request; retrying it can duplicate the external effect.
@@ -347,8 +347,8 @@ errors use operation `publish` and name `method` or `path`. A header failure use
 zero-based invocation index. Codec failures use `encode`. A terminal response uses class
 `refused`, operation `publish`, and its numeric status. These errors identify the emitter and
 safe operation or field without quoting the evaluated method, target, header value, credential,
-request body, or response body. A message-error route sees the original eligible input and the
-captured materialized-state snapshot; a codec route also offers the attempted record as an
+request body, or response body. An error arm sees the original eligible input and the captured
+materialized-state snapshot; a codec route also offers the attempted record as an
 all-optional `partial_output`. The error stays in its source branch. A bodyless route has no
 `partial_output`. [Errors And Diagnostics](./errors-and-diagnostics.md#runtime-message-errors)
 owns the typed propagation and public redaction contract.
@@ -408,16 +408,18 @@ it does not move pending requests to a new endpoint. `DESCRIBE TRANSACTION` repo
 scope and actual engagement under [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md).
 When a destination cannot be repaired in place, an operator can stop the domain, alter the
 stopped emitter, and start the domain again. The stop lets a request already on the wire run to its
-outcome and does not wait for records held for a retry: it cuts them and its answer lists them. That
-path discards volatile prepared attempts and relies on the ingestor's replay contract; it can repeat
-an effect the destination already applied.
+outcome and does not wait for records held for a retry: it cuts them and its answer counts them,
+without the records whose successful response arrived. That path discards volatile prepared attempts
+and relies on the ingestor's replay contract; it can repeat an effect the destination already
+applied.
 The [Control Plane](./control-plane.md) chapter owns mutation and drain decisions.
 
 Graceful node shutdown stops intake, force-flushes buffered HTTP work, and waits for eligible
 requests only within the existing physical drain deadline. Expiry or forced ending cancels an
-in-flight attempt without marking it delivered. Prepared method, target, headers, body, retry
-position, and ACK state are volatile. An attached acknowledged ingestor can redeliver after restart;
-an unacknowledged ingestor cannot recover a record it has lost. The
+in-flight request without marking it delivered; the requests answered before it stay resolved.
+Prepared method, target, headers, body, retry position, and ACK state are volatile. An attached
+acknowledged ingestor can redeliver after restart; an unacknowledged ingestor cannot recover a record
+it has lost. The
 [Shutdown And Recovery](./shutdown.md) chapter owns stop phases, the former-owner fence, and the
 ingestor recovery boundary; this chapter adds no alternate shutdown protocol.
 

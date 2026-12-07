@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], KafkaTopicPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(KafkaTopicPublishingMode)
+    broker_mode!(KafkaTopicPublishingMode, KafkaTopicEmitter)
 }
 
 pub(super) fn topic_body<'src>(
@@ -77,7 +77,7 @@ mod tests {
     fn statement(topic: &str, mode: &str) -> String {
         format!(
             "{HEAD} '{topic}' MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 

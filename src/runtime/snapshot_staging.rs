@@ -37,7 +37,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, StorageClass};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass};
 use nervix_primitives::sync::OwnedSemaphorePermit;
 use thiserror::Error;
 
@@ -212,8 +212,7 @@ impl SnapshotStaging {
         let root = self.root.clone();
         let executor = self.executor.clone();
         let file = executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 self.executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, cancellation| {
                     if cancellation.is_cancelled() {
@@ -292,32 +291,28 @@ impl StagedSnapshotWriter {
             .assured("a staging writer holds its hasher between completed storage jobs");
         let write = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    let mut file = file;
-                    let mut hasher = hasher;
-                    let result = if cancellation.is_cancelled() {
-                        Err(Report::new(SnapshotStagingError::Cancelled))
-                    } else {
-                        match file.write_all(chunk.as_ref()) {
-                            Ok(()) => {
-                                hasher.update(chunk.as_ref());
-                                Ok(())
-                            }
-                            Err(error) => {
-                                Err(Report::new(error).change_context(SnapshotStagingError::Write))
-                            }
+            .run_blocking(reservation, move |_charge, cancellation| {
+                let mut file = file;
+                let mut hasher = hasher;
+                let result = if cancellation.is_cancelled() {
+                    Err(Report::new(SnapshotStagingError::Cancelled))
+                } else {
+                    match file.write_all(chunk.as_ref()) {
+                        Ok(()) => {
+                            hasher.update(chunk.as_ref());
+                            Ok(())
                         }
-                    };
-                    StagedWrite {
-                        file,
-                        hasher,
-                        result,
+                        Err(error) => {
+                            Err(Report::new(error).change_context(SnapshotStagingError::Write))
+                        }
                     }
-                },
-            )
+                };
+                StagedWrite {
+                    file,
+                    hasher,
+                    result,
+                }
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?;
         self.file = Some(write.file);
@@ -353,28 +348,24 @@ impl StagedSnapshotWriter {
         let executor = self.executor.clone();
         let length = self.declared;
         let file = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(SnapshotStagingError::Cancelled));
-                    }
-                    if *hasher.finalize().as_bytes() != digest {
-                        return Err(Report::new(SnapshotStagingError::DigestMismatch));
-                    }
-                    let mut file = file;
-                    file.as_file_mut()
-                        .sync_all()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Write)?;
-                    file.as_file_mut()
-                        .seek(SeekFrom::Start(0))
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    Ok(file)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(SnapshotStagingError::Cancelled));
+                }
+                if *hasher.finalize().as_bytes() != digest {
+                    return Err(Report::new(SnapshotStagingError::DigestMismatch));
+                }
+                let mut file = file;
+                file.as_file_mut()
+                    .sync_all()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Write)?;
+                file.as_file_mut()
+                    .seek(SeekFrom::Start(0))
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                Ok(file)
+            })
             .await
             .change_context(SnapshotStagingError::Execution)??;
         Ok(StagedSnapshot {
@@ -412,21 +403,17 @@ impl StagedSnapshotWriter {
             .assured("an unfinished staging writer owns its hasher");
         let executor = self.executor.clone();
         let file = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(SnapshotStagingError::Cancelled));
-                    }
-                    let mut file = file;
-                    file.as_file_mut()
-                        .sync_all()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Write)?;
-                    Ok(file)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(SnapshotStagingError::Cancelled));
+                }
+                let mut file = file;
+                file.as_file_mut()
+                    .sync_all()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Write)?;
+                Ok(file)
+            })
             .await
             .change_context(SnapshotStagingError::Execution)??;
         Ok(StagedArtifact {
@@ -484,18 +471,14 @@ impl StagedArtifact {
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let path = self.file.path().to_path_buf();
         let file = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(Report::new(SnapshotStagingError::Cancelled));
-                    }
-                    std::fs::File::open(path)
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                if cancellation.is_cancelled() {
+                    return Err(Report::new(SnapshotStagingError::Cancelled));
+                }
+                std::fs::File::open(path)
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)
+            })
             .await
             .change_context(SnapshotStagingError::Execution)??;
         Ok(StagedArtifactReader {
@@ -573,19 +556,15 @@ impl StagedArtifactReader {
             .assured("an artifact reader holds its file between completed storage jobs");
         let read = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |charge, cancellation| {
-                    let mut file = file;
-                    let result = if cancellation.is_cancelled() {
-                        Err(Report::new(SnapshotStagingError::Cancelled))
-                    } else {
-                        read_artifact_chunk(&mut file, charge, length)
-                    };
-                    ArtifactRead { file, result }
-                },
-            )
+            .run_blocking(reservation, move |charge, cancellation| {
+                let mut file = file;
+                let result = if cancellation.is_cancelled() {
+                    Err(Report::new(SnapshotStagingError::Cancelled))
+                } else {
+                    read_artifact_chunk(&mut file, charge, length)
+                };
+                ArtifactRead { file, result }
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?;
         self.file = Some(read.file);
@@ -693,23 +672,17 @@ impl StagedSnapshot {
         let rewound = std::mem::take(&mut self.rewound);
         let read = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |charge, cancellation| {
-                    let mut file = file;
-                    let result = if cancellation.is_cancelled() {
-                        Err(Report::new(SnapshotStagingError::Cancelled))
-                    } else if rewound
-                        && let Err(error) = file.as_file_mut().seek(SeekFrom::Start(0))
-                    {
-                        Err(Report::new(error).change_context(SnapshotStagingError::Read))
-                    } else {
-                        read_exact(&mut file, charge, length, block_bound, cancellation)
-                    };
-                    StagedRead { file, result }
-                },
-            )
+            .run_blocking(reservation, move |charge, cancellation| {
+                let mut file = file;
+                let result = if cancellation.is_cancelled() {
+                    Err(Report::new(SnapshotStagingError::Cancelled))
+                } else if rewound && let Err(error) = file.as_file_mut().seek(SeekFrom::Start(0)) {
+                    Err(Report::new(error).change_context(SnapshotStagingError::Read))
+                } else {
+                    read_exact(&mut file, charge, length, block_bound, cancellation)
+                };
+                StagedRead { file, result }
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?;
         self.file = Some(read.file);

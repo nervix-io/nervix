@@ -355,7 +355,7 @@ impl Event {
             Part::BranchKey => PartCells::BranchKey(
                 batch
                     .branch_key()
-                    .assured("a conforming batch of a branched relay carries its branch key"),
+                    .assured("a conforming batch of a parametrized relay carries its branch key"),
             ),
         };
         Ok((cells, field_type))

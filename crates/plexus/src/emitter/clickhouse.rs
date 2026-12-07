@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], ClickHouseTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(ClickHouseTablePublishingMode)
+    request_mode!(ClickHouseTablePublishingMode, ClickHouseTableEmitter)
 }
 pub(super) fn table_body<'src>() -> impl Parser<
     'src,
@@ -30,7 +30,7 @@ pub(super) fn table_body<'src>() -> impl Parser<
             .then_ignore(kw(Identifier::Mode))
             .then(mode())
             .then_ignore(kw(Identifier::Values))
-            .then(clickhouse_values())
+            .then(value_mappings())
             .map(|(((client, table), mode), values)| ClickHouseTableEmitter {
                 client,
                 table,

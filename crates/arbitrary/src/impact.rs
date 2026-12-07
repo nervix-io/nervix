@@ -10,26 +10,30 @@
 //! incompletely. Each report therefore passes the vocabulary's own validation, and a commit plan
 //! pairs every step of a report commit admission froze with the decision its operations call for.
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, CommandExecutionReference, ConcreteBranchCoverage, ConfigurationImpact,
-    ConfigurationTransition, DomainName, DomainSchedule, ExecutionStepImpactReport,
-    ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
-    ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
-    ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge,
-    ModelChangeAspect, ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport,
-    OwnershipMoveImpact, PauseRequirement, PlacementGroupSchedule, PlannedExecutionStepImpact,
-    QuiesceSubgraph, QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName,
-    RequestedResourceVersion, ResetWasmState, ResourceBindingImpact, ResourceCatalogAction,
-    ResourceCatalogImpact, ScheduledNode, SchemaFingerprint, StatePurge, StateResetImpact,
-    Statement, TransactionCommitPlan, TransactionCommitPlanStep, TransactionCommitStepKind,
+    CanonicalImpactSet, ChangeDependencies, CommandExecutionReference, ConcreteBranchCoverage,
+    ConfigurationImpact, ConfigurationTransition, DomainName, DomainWrites,
+    ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution,
+    ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary,
+    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology,
+    ImpactTopologyEdge, ModelChangeAspect, ModelKind, ModelName, ModelsWrite, NodeRef,
+    NodeSchedule, NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
+    PauseRequirement, PlacementGroup, PlannedExecutionStepImpact, QuiesceSubgraph,
+    QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName, RequestedResourceVersion,
+    ResetWasmState, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    ScheduledDomain, SchemaFingerprint, StatePurge, StateResetImpact, Statement,
+    TransactionCommitPlan, TransactionCommitPlanStep, TransactionCommitStepKind,
     TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
     TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
-    TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
+    TransactionPosition, TransactionPreviewIdentity, UnitWrite, WasmProcessorName,
 };
 
 use crate::{Arbitrary, ModelVariant, StatementVariant};
@@ -96,23 +100,23 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
-    ModelChangeAspect::RelayBranching,
+    ModelChangeAspect::RelayParametrization,
     ModelChangeAspect::RelayMaterializedState,
     ModelChangeAspect::ProcessorFilter,
     ModelChangeAspect::ProcessorInputWhere,
     ModelChangeAspect::ProcessorRouteConstruction,
     ModelChangeAspect::ProcessorRouteFlushPolicy,
     ModelChangeAspect::ProcessorCollectPolicy,
-    ModelChangeAspect::ProcessorMessageErrorPolicy,
+    ModelChangeAspect::ProcessorErrorArms,
     ModelChangeAspect::ProcessorErrorRouteTargets,
     ModelChangeAspect::ProcessorInputs,
     ModelChangeAspect::ProcessorRoutes,
     ModelChangeAspect::ProcessorMode,
-    ModelChangeAspect::ProcessorBranching,
+    ModelChangeAspect::ProcessorParametrization,
     ModelChangeAspect::ProcessorMaterializedState,
     ModelChangeAspect::DeduplicatorKeyspace,
     ModelChangeAspect::DeduplicatorMaxTime,
@@ -129,7 +133,8 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EmitterFlushPolicy,
     ModelChangeAspect::EmitterBatchPolicy,
     ModelChangeAspect::EmitterConstruction,
-    ModelChangeAspect::EmitterErrorPolicies,
+    ModelChangeAspect::EmitterErrorArms,
+    ModelChangeAspect::EmitterGeneralError,
     ModelChangeAspect::EmitterMaterializedState,
     ModelChangeAspect::EmitterInstances,
     ModelChangeAspect::IngestorSource,
@@ -145,7 +150,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::ReingestorMaterializedState,
     ModelChangeAspect::GeneratorMaterializedState,
     ModelChangeAspect::GeneratorCadence,
-    ModelChangeAspect::GeneratorBranching,
+    ModelChangeAspect::GeneratorParametrization,
     ModelChangeAspect::GeneratorRoutes,
     ModelChangeAspect::CorrelatorCorrelation,
     ModelChangeAspect::CorrelatorMatchPolicy,
@@ -348,11 +353,11 @@ impl Arbitrary<'_> {
         NodeRef::new(kind, self.name::<ModelName>())
     }
 
-    /// Which concrete executions of a node an impact covers: the unbranched one, every one, every
+    /// Which concrete executions of a node an impact covers: the unparametrized one, every one, every
     /// key of a declared branch, or one through three fingerprinted keys of it.
-    pub fn concrete_branch_coverage(&mut self) -> ConcreteBranchCoverage {
+    pub fn branch_coverage(&mut self) -> ConcreteBranchCoverage {
         match self.entropy.byte() % 4 {
-            0 => ConcreteBranchCoverage::Unbranched,
+            0 => ConcreteBranchCoverage::Unparametrized,
             1 => ConcreteBranchCoverage::All,
             2 => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
@@ -373,7 +378,7 @@ impl Arbitrary<'_> {
     /// An execution node with the concrete executions an impact covers.
     pub fn execution_node_coverage(&mut self) -> ImpactNodeCoverage {
         let node = self.execution_node_ref();
-        let branches = self.concrete_branch_coverage();
+        let branches = self.branch_coverage();
         ImpactNodeCoverage::execution(node, branches)
     }
 
@@ -448,7 +453,7 @@ impl Arbitrary<'_> {
         let mut gate_boundaries = Vec::with_capacity(gate_count);
         for _ in 0..gate_count {
             let relay = self.name::<RelayName>();
-            let branches = self.concrete_branch_coverage();
+            let branches = self.branch_coverage();
             let attribution = self.impact_attribution(operations);
             gate_boundaries.push(AttributedGateBoundary {
                 boundary: ImpactGateBoundary { relay, branches },
@@ -1097,7 +1102,7 @@ impl Arbitrary<'_> {
     }
 
     /// The reset a `RESET WASM PROCESSOR ... STATE` statement requests for `processor` in its
-    /// transaction's domain: its unbranched state, every branch, or the branch its fields select.
+    /// transaction's domain: its unparametrized state, every branch, or the branch its fields select.
     fn requested_reset(&mut self, processor: &WasmProcessorName) -> ResetWasmState {
         let statement = self.statement_of(StatementVariant::ResetWasmState);
         let scope = match statement {
@@ -1118,10 +1123,10 @@ impl Arbitrary<'_> {
             .assured("a UUID's text holds only hexadecimal digits and hyphens")
     }
 
-    /// One entry of a published schedule: a stored Model of an execution family, its schema
-    /// fingerprint, and up to three distinct cluster nodes it is assigned to, one of which may
-    /// be its primary.
-    fn schedule_entry(&mut self) -> ScheduledNode {
+    /// One node a step schedules: a stored Model of an execution family, its schema fingerprint,
+    /// and up to three distinct cluster nodes its units are assigned to, one of which may be their
+    /// primary.
+    fn scheduled_entry(&mut self) -> NodeSchedule {
         let family = self.entropy.pick(EXECUTION_FAMILIES);
         let requested = self.model_of(family);
         let model = self.pinned(requested);
@@ -1139,57 +1144,60 @@ impl Arbitrary<'_> {
             let chosen = self.entropy.index(placements);
             primary = assigned.get(chosen).cloned();
         }
-        ScheduledNode::new(model, fingerprint).placed_on(primary, assigned)
+        NodeSchedule::new(model, fingerprint).placed_on(primary, assigned)
     }
 
-    /// A placement group of a schedule: any of the scheduled `identities`, and the cluster node it
-    /// shares, or none.
-    fn schedule_group(
-        &mut self,
-        identities: &[nervix_models::NodeUnitRef],
-    ) -> PlacementGroupSchedule {
+    /// A placement group of a schedule: any of the scheduled `identities`.
+    fn schedule_group(&mut self, identities: &[NodeUnitRef]) -> PlacementGroup {
         let mut members = Vec::new();
         for identity in identities {
             if self.entropy.flag() {
                 members.push(identity.clone());
             }
         }
-        let primary_node = if self.entropy.flag() {
-            Some(self.cluster_node())
-        } else {
-            None
-        };
-        PlacementGroupSchedule {
-            members,
-            primary_node,
-        }
+        PlacementGroup { members }
     }
 
-    /// A schedule a step publishes for `domain`: up to three entries and up to three
-    /// placement groups of them.
-    fn published_schedule(&mut self, domain: &DomainName) -> DomainSchedule {
+    /// `domain` as a step leaves it: up to three nodes with their units and up to three placement
+    /// groups of them.
+    fn published_domain(&mut self, domain: &DomainName) -> ScheduledDomain {
         let entry_count = self.entropy.count(ITEMS);
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
-            entries.push(self.schedule_entry());
+            entries.push(self.scheduled_entry());
         }
-        let mut schedule = DomainSchedule::new(domain.clone(), entries, Vec::new());
-        let identities = schedule
-            .nodes
-            .iter()
-            .flat_map(|(node, scheduled)| {
-                scheduled
-                    .units
-                    .keys()
-                    .map(|unit| nervix_models::NodeUnitRef::new(node.clone(), *unit))
-            })
+        let mut published = ScheduledDomain::new(domain.clone(), entries, Vec::new());
+        let identities = published
+            .placement
+            .units()
+            .map(|(unit, _)| unit)
             .collect::<Vec<_>>();
         let group_count = self.entropy.count(ITEMS);
         for _ in 0..group_count {
             let group = self.schedule_group(&identities);
-            schedule.placement_groups.push(group);
+            published.schedule.placement_groups.push(group);
         }
-        schedule
+        published
+    }
+
+    /// What a step writes of `domain`: the Models it replaces, clears or keeps, and up to three
+    /// units it places and up to three it removes.
+    pub fn domain_writes(&mut self, domain: &DomainName) -> DomainWrites {
+        let published = self.published_domain(domain);
+        let mut units = BTreeMap::new();
+        for (unit, placed) in published.placement.units() {
+            units.insert(unit, UnitWrite::Place(Box::new(placed.clone())));
+        }
+        let removed = self.published_domain(domain);
+        for (unit, _) in removed.placement.units() {
+            units.entry(unit).or_insert(UnitWrite::Remove);
+        }
+        let models = match self.entropy.byte() % 3 {
+            0 => ModelsWrite::Keep,
+            1 => ModelsWrite::Replace(Box::new(published.schedule)),
+            _ => ModelsWrite::Clear,
+        };
+        DomainWrites { models, units }
     }
 
     /// Up to three operations of `operations` that changed nothing, ascending and named once.
@@ -1206,8 +1214,8 @@ impl Arbitrary<'_> {
     }
 
     /// The decision for a Model run over `operations` of `domain`: up to three Model
-    /// transitions, the schedule it publishes or none, the operations that changed nothing, and the
-    /// gates its Model and ownership changes engage.
+    /// transitions, what it writes of the domain's schedule, the operations that changed nothing,
+    /// and the gates its Model and ownership changes engage.
     fn models_commit_step(
         &mut self,
         domain: &DomainName,
@@ -1218,37 +1226,52 @@ impl Arbitrary<'_> {
         for _ in 0..transition_count {
             transitions.push(self.transaction_model_transition());
         }
-        let schedule = if self.entropy.flag() {
-            Some(Box::new(self.published_schedule(domain)))
-        } else {
-            None
-        };
+        let writes = Box::new(self.domain_writes(domain));
+        let depends_on = self.change_dependencies();
         let no_op_operations = self.no_op_operations(operations);
         let model_gate = self.transaction_entity_gate_plan();
         let ownership_gate = self.transaction_entity_gate_plan();
         TransactionCommitStepKind::Models {
             transitions,
-            schedule,
+            writes,
+            depends_on,
             no_op_operations,
             model_gate,
             ownership_gate,
         }
     }
 
-    /// The decision for a reset of `processor` of `domain`: the reset requested, the reference of
-    /// its request, and the schedule it publishes.
-    fn reset_commit_step(
-        &mut self,
-        domain: &DomainName,
-        processor: &WasmProcessorName,
-    ) -> TransactionCommitStepKind {
+    /// Up to three units a decision leaves where they are, and up to three nodes whose runs it
+    /// counts on.
+    pub fn change_dependencies(&mut self) -> ChangeDependencies {
+        let mut dependencies = ChangeDependencies::default();
+        for _ in 0..self.entropy.count(ITEMS) {
+            let node = NodeRef::new(self.model_kind(), self.rule_name::<ModelName>());
+            let unit = NodeUnitRef::new(node, self.unit());
+            dependencies.units.insert(unit);
+        }
+        for _ in 0..self.entropy.count(ITEMS) {
+            let node = self.rule_name();
+            dependencies.runs.insert(node);
+        }
+        dependencies
+    }
+
+    /// The decision for a reset of `processor`: the reset requested, the reference of its request,
+    /// and the units whose guest state it resets.
+    fn reset_commit_step(&mut self, processor: &WasmProcessorName) -> TransactionCommitStepKind {
         let reset = self.requested_reset(processor);
         let request = self.reset_request();
-        let schedule = self.published_schedule(domain);
+        let node = NodeRef::new(ModelKind::WasmProcessor, processor);
+        let unit_count = self.entropy.count(ITEMS);
+        let mut units = BTreeSet::new();
+        for _ in 0..unit_count {
+            units.insert(NodeUnitRef::new(node.clone(), self.unit()));
+        }
         TransactionCommitStepKind::ResetWasmState {
             reset: Box::new(reset),
             request,
-            schedule: Box::new(schedule),
+            units: units.into_iter().collect(),
         }
     }
 
@@ -1282,8 +1305,8 @@ impl Arbitrary<'_> {
                     labels: self.entity_labels(),
                 }
             }
-            TransactionOperation::ResetWasmState { domain, processor } => {
-                self.reset_commit_step(domain, processor)
+            TransactionOperation::ResetWasmState { processor, .. } => {
+                self.reset_commit_step(processor)
             }
         }
     }
@@ -1333,15 +1356,15 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         ActivationAction, ActualExecutionStepImpact, ConcreteBranchCoverage,
-        ConfigurationTransition, DomainName, DomainSchedule, ExecutionStepImpactReport,
+        ConfigurationTransition, DomainName, DomainWrites, ExecutionStepImpactReport,
         ExecutionStepOutcome, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
         ImpactEdgeKind, ImpactEffects, ImpactNodeCoverage, ImpactReportCompleteness,
-        ImpactTopology, ModelChangeAspect, ModelKind, OperationImpactReason, OperationImpactReport,
-        PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
+        ImpactTopology, ModelChangeAspect, ModelKind, ModelsWrite, NodeRef, OperationImpactReason,
+        OperationImpactReport, PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
         RequestedResourceVersion, ResourceCatalogAction, StatePurge, TransactionCommitPlan,
         TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
         TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
-        TransactionOperationRange,
+        TransactionOperationRange, UnitWrite,
     };
     use rkyv::{
         Archive, Deserialize,
@@ -1365,7 +1388,7 @@ mod tests {
     const BYTES: usize = 8192;
 
     /// Every variant, family and shape the generators promise to reach, as [`Walk`] names them.
-    const EXPECTED: [&str; 93] = [
+    const EXPECTED: [&str; 101] = [
         "TransactionImpactReport::empty",
         "TransactionOperationRange::single",
         "TransactionOperationRange::several",
@@ -1396,7 +1419,7 @@ mod tests {
         "PauseRequirement::Domain",
         "QuiesceSubgraph::gate_boundaries",
         "ConcreteBranchCoverage::All",
-        "ConcreteBranchCoverage::Unbranched",
+        "ConcreteBranchCoverage::Unparametrized",
         "ConcreteBranchCoverage::AllOfParametrizer",
         "ConcreteBranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
@@ -1457,8 +1480,16 @@ mod tests {
         "EntityGateTargets::Entities",
         "EntityGateTargets::Units",
         "TransactionEntityGatePlan::relays",
+        "ModelsWrite::Keep",
+        "ModelsWrite::Replace",
+        "ModelsWrite::Clear",
         "DomainSchedule::entries",
         "DomainSchedule::placement_groups",
+        "UnitWrite::Place",
+        "UnitWrite::Remove",
+        "ChangeDependencies::units",
+        "ChangeDependencies::runs",
+        "TransactionCommitStepKind::ResetWasmState::units",
     ];
 
     /// Bytes that differ from seed to seed and from stream to stream. SplitMix64 spreads them
@@ -1560,8 +1591,8 @@ mod tests {
         fn branches(&mut self, branches: &ConcreteBranchCoverage) {
             match branches {
                 ConcreteBranchCoverage::All => self.see("ConcreteBranchCoverage::All"),
-                ConcreteBranchCoverage::Unbranched => {
-                    self.see("ConcreteBranchCoverage::Unbranched");
+                ConcreteBranchCoverage::Unparametrized => {
+                    self.see("ConcreteBranchCoverage::Unparametrized");
                 }
                 ConcreteBranchCoverage::AllOfParametrizer { .. } => {
                     self.see("ConcreteBranchCoverage::AllOfParametrizer");
@@ -2074,9 +2105,39 @@ mod tests {
             }
         }
 
-        /// The schedule is of `domain`, places execution nodes on distinct cluster nodes with any
-        /// primary among them, and groups only nodes it places.
-        fn schedule(&mut self, schedule: &DomainSchedule, domain: &DomainName) {
+        /// A change replaces the Models of `domain` alone, places units of execution nodes on
+        /// distinct cluster nodes with any primary among them, and groups only units it places.
+        fn writes(&mut self, writes: &DomainWrites, domain: &DomainName) {
+            for (unit, write) in &writes.units {
+                assert!(EXECUTION_KINDS.contains(&unit.node.kind), "{unit:?}");
+                let UnitWrite::Place(placed) = write else {
+                    self.see("UnitWrite::Remove");
+                    continue;
+                };
+                self.see("UnitWrite::Place");
+                assert!(
+                    placed
+                        .assigned_nodes
+                        .is_sorted_by(|left, right| left < right)
+                );
+                if let Some(primary) = &placed.primary_node {
+                    assert!(placed.is_assigned_to(primary), "{unit:?}");
+                }
+            }
+            let schedule = match &writes.models {
+                ModelsWrite::Keep => {
+                    self.see("ModelsWrite::Keep");
+                    return;
+                }
+                ModelsWrite::Clear => {
+                    self.see("ModelsWrite::Clear");
+                    return;
+                }
+                ModelsWrite::Replace(schedule) => {
+                    self.see("ModelsWrite::Replace");
+                    schedule
+                }
+            };
             assert_eq!(&schedule.domain, domain);
             if !schedule.nodes.is_empty() {
                 self.see("DomainSchedule::entries");
@@ -2087,20 +2148,12 @@ mod tests {
             for (identity, node) in &schedule.nodes {
                 assert_eq!(identity, &node.identity());
                 assert!(EXECUTION_KINDS.contains(&node.kind()), "{identity:?}");
-                for unit in node.units.values() {
-                    assert!(unit.assigned_nodes.is_sorted_by(|left, right| left < right));
-                }
-                if let Some(primary) = node.primary_node() {
-                    assert!(node.is_assigned_to(primary), "{identity:?}");
-                }
             }
             for group in &schedule.placement_groups {
                 for member in &group.members {
+                    assert!(schedule.nodes.contains_key(&member.node), "{member:?}");
                     assert!(
-                        schedule
-                            .nodes
-                            .get(&member.node)
-                            .is_some_and(|node| node.units.contains_key(&member.unit)),
+                        matches!(writes.units.get(member), Some(UnitWrite::Place(_))),
                         "{member:?}"
                     );
                 }
@@ -2128,7 +2181,8 @@ mod tests {
                     (
                         TransactionCommitStepKind::Models {
                             transitions,
-                            schedule,
+                            writes,
+                            depends_on,
                             no_op_operations,
                             model_gate,
                             ownership_gate,
@@ -2140,8 +2194,12 @@ mod tests {
                         for transition in transitions {
                             self.transition(transition);
                         }
-                        if let Some(schedule) = schedule {
-                            self.schedule(schedule, domain);
+                        self.writes(writes, domain);
+                        if !depends_on.units.is_empty() {
+                            self.see("ChangeDependencies::units");
+                        }
+                        if !depends_on.runs.is_empty() {
+                            self.see("ChangeDependencies::runs");
                         }
                         assert!(no_op_operations.is_sorted_by(|left, right| left < right));
                         for number in no_op_operations {
@@ -2169,14 +2227,19 @@ mod tests {
                         assert_eq!(resource, named);
                     }
                     (
-                        TransactionCommitStepKind::ResetWasmState {
-                            reset, schedule, ..
-                        },
+                        TransactionCommitStepKind::ResetWasmState { reset, units, .. },
                         TransactionOperation::ResetWasmState { processor, .. },
                     ) => {
                         self.see("TransactionCommitStepKind::ResetWasmState");
                         assert_eq!(&reset.processor, processor);
-                        self.schedule(schedule, domain);
+                        assert!(units.is_sorted_by(|left, right| left < right));
+                        for unit in units {
+                            self.see("TransactionCommitStepKind::ResetWasmState::units");
+                            assert_eq!(
+                                unit.node,
+                                NodeRef::new(ModelKind::WasmProcessor, processor)
+                            );
+                        }
                     }
                     (kind, operation) => panic!("{operation:?} was paired with {kind:?}"),
                 }

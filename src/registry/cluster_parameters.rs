@@ -281,10 +281,10 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         AckMode, BuiltinFunctionName, ClientName, ClusterParameterChange, ClusterParameterUpdates,
-        CreateEmitter, EmitterBody, EmitterEntity, EmitterName, ErrorPolicies, Expression,
-        FieldName, FieldReference, FieldScope, FlushPolicy, HttpEmitter, HttpRequestEmitter,
-        HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs, RelayName, RetryPolicy,
-        RouteConstruction,
+        CreateEmitter, EmitterBody, EmitterEntity, EmitterName, Expression, FieldName,
+        FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, HttpEmitter,
+        HttpRequestEmitter, HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs,
+        RelayName, RetryPolicy, RouteConstruction,
     };
 
     use super::*;
@@ -326,6 +326,7 @@ mod tests {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: ClientName::parse("api").assured("the fixture client name is valid"),
@@ -336,7 +337,8 @@ mod tests {
             batch: None,
             envelope: Default::default(),
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction {
                 invocations,
@@ -367,7 +369,7 @@ mod tests {
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
             name: IngestorName::parse("polling").assured("the fixture name is valid"),
-            output_routes: crate::registry::test_fixtures::unbranched_transforming_outputs(
+            output_routes: crate::registry::test_fixtures::unparametrized_transforming_outputs(
                 "events",
             ),
             input: IngestorInput::Transport(TransportIngestorInput {
@@ -526,6 +528,7 @@ mod tests {
         for (value, minimum_bytes) in [("bb", 7), ("{{ token }}", 5)] {
             let client = Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: ClientName::parse("api").assured("the fixture client is valid"),
                 mount: None,
                 config: vec![
@@ -572,6 +575,7 @@ mod tests {
         }]);
         let client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("api").assured("the fixture client is valid"),
             mount: None,
             config: vec![

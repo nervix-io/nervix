@@ -4,6 +4,85 @@ Feature: Kafka topic declarations
   reach a broker, and the one name a Kafka client accepts for each librdkafka property, apply at
   CREATE without contacting a broker.
 
+  @kafka_client_config_patch
+  Scenario Outline: A client config patch updates the named keys in the transaction and keeps the other settings
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Given client "editor" is connected to the leader node
+    When client "editor" executes these Plexus commands
+      """
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '127.0.0.1:1',
+        'client.id' = 'first-reader'
+      } LABELS { 'owner' = 'Operations' };
+      BEGIN;
+      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader', 'linger.ms' = 5 };
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'client.id' = 'first-reader'
+      """
+    And the last command output does not contain
+      """
+      'linger.ms'
+      """
+    When client "editor" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'bootstrap.servers' = '127.0.0.1:1',
+      """
+    And the last command output contains
+      """
+      'client.id' = 'second-reader',
+      """
+    And the last command output contains
+      """
+      'linger.ms' = '5'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW LABELS ON CLIENT kafka_main FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /labels/owner = "Operations"
+      """
+    When these Plexus commands fail with "model 'unknown_client' does not exist"
+      """
+      ALTER CLIENT unknown_client SET CONFIG { 'client.id' = 'third-reader' };
+      """
+    When these Plexus commands fail with "duplicate client config key 'client.id'"
+      """
+      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'third-reader', 'client.id' = 'fourth-reader' };
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'client.id' = 'second-reader',
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka topic declarations preserve topic literals and offset ownership in both directions on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -12,7 +91,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands are executed on the leader node
@@ -23,7 +102,7 @@ Feature: Kafka topic declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -38,7 +117,7 @@ Feature: Kafka topic declarations
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', input.tenant)
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -71,7 +150,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -80,7 +159,7 @@ Feature: Kafka topic declarations
         FROM kafka_main TOPIC 'orders' <offsets>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -107,14 +186,14 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
       """
       CREATE KAFKA TOPIC EMITTER refused FROM events TO kafka_main TOPIC 'orders'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -136,7 +215,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -144,7 +223,7 @@ Feature: Kafka topic declarations
       CREATE KAFKA TOPIC INGESTOR refused_intake
         FROM kafka_main TOPIC '<topic>' OFFSET BY CONSUMER GROUP 'readers' START AT LATEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -157,7 +236,7 @@ Feature: Kafka topic declarations
         TO kafka_main TOPIC '<topic>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

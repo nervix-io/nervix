@@ -25,7 +25,7 @@ use super::*;
 /// Each hold is one more share of an input's acknowledgement: the input resolves once every
 /// delivery the callback made for it resolves and its hold is released. A negative decision
 /// resolves the input at once, whatever holds it. Holds live in memory only, for one callback and
-/// the checkpoint after it, which the checkpoint deadline bounds.
+/// the checkpoint after it, until that checkpoint commits or fails or its branch task ends.
 #[derive(Debug, Default)]
 pub(super) struct WasmCheckpointHolds {
     held: Vec<AckSet>,
@@ -67,7 +67,7 @@ pub(super) struct WasmCallbackReporting<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
 }
 
 impl WasmCallbackReporting<'_> {
@@ -88,7 +88,7 @@ impl WasmCallbackReporting<'_> {
         self.runtime.handle_general_error_for_acks(
             self.domain,
             &NodeRef::new(self.node_kind, self.processor),
-            self.error_policies,
+            self.general_error_policy,
             held.values().map(|context| &context.acks),
             class,
             error,
@@ -169,7 +169,7 @@ impl WasmCallbackReporting<'_> {
                     self.domain,
                     self.node_kind,
                     self.processor,
-                    self.error_policies,
+                    self.general_error_policy,
                     withheld,
                     &failure,
                 );
@@ -193,9 +193,6 @@ pub(super) async fn checkpoint_wasm_instance(
     let _publication = runtime.backup_publication(&state.placement.domain);
     #[cfg(feature = "testing")]
     hold_checkpoint_at(runtime, state, crate::WasmCheckpointWindow::BeforeCapture).await;
-    let deadline = Instant::now()
-        .checked_add(runtime.inner.data_plane.wasm_checkpoint_timeout())
-        .assured("a deadline seconds away stays within Instant");
     let boundary = match runtime.wasm_checkpoint_boundary(state) {
         Ok(boundary) => boundary,
         Err(error) => {
@@ -218,10 +215,7 @@ pub(super) async fn checkpoint_wasm_instance(
     let revision = captured.revision();
     #[cfg(feature = "testing")]
     hold_checkpoint_at(runtime, state, crate::WasmCheckpointWindow::AfterCapture).await;
-    let durable = match runtime
-        .persist_wasm_checkpoint(state, captured, deadline)
-        .await
-    {
+    let durable = match runtime.persist_wasm_checkpoint(state, captured).await {
         Ok(durable) => durable,
         Err(error) => {
             state.record_failed();
@@ -235,10 +229,7 @@ pub(super) async fn checkpoint_wasm_instance(
         crate::WasmCheckpointWindow::AfterLocalDurability,
     )
     .await;
-    let completed = match runtime
-        .confirm_wasm_checkpoint(state, durable, deadline)
-        .await
-    {
+    let completed = match runtime.confirm_wasm_checkpoint(state, durable).await {
         Ok(completed) => completed,
         Err(error) => {
             state.record_failed();

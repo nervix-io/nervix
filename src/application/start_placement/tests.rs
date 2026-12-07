@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
-use nervix_models::{DomainName, DomainSchedule, ModelKind, NodeRef, NodeUnitRef, Unit};
+use nervix_models::{DomainName, ModelKind, NodeRef, NodeUnitRef, ScheduledDomain, Unit};
 use nervix_recovery::Discarded as _;
 
 use super::{
@@ -33,13 +33,13 @@ use super::{
 
 /// The node that owns `member`'s single unit in `schedule`.
 fn owner<'schedule>(
-    schedule: &'schedule DomainSchedule,
+    schedule: &'schedule ScheduledDomain,
     member: &NodeRef,
 ) -> Option<&'schedule str> {
     schedule
-        .nodes
-        .get(member)
-        .and_then(|node| node.unit(Unit::SINGLE))
+        .placement
+        .of(member)
+        .unit(Unit::SINGLE)
         .and_then(|unit| unit.execution_node())
         .map(|node| node.as_str())
 }
@@ -51,23 +51,23 @@ fn a_start_move_carries_the_hard_colocation_group_of_a_misplaced_unit_and_nothin
     let archiver = placement_member("archiver", ModelKind::Junction);
     let auditor = placement_member("auditor", ModelKind::Junction);
     let group = vec![scorer.clone(), archiver.clone()];
-    let current = DomainSchedule::new(
+    let current = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("scorer", ModelKind::Junction, "node-1"),
             scheduled_node_on("archiver", ModelKind::Junction, "node-1"),
             scheduled_node_on("auditor", ModelKind::Junction, "node-1"),
         ],
-        vec![placement_group(group.clone(), &node_named("node-1"))],
+        vec![placement_group(group.clone())],
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("scorer", ModelKind::Junction, "node-2"),
             scheduled_node_on("archiver", ModelKind::Junction, "node-2"),
             scheduled_node_on("auditor", ModelKind::Junction, "node-3"),
         ],
-        vec![placement_group(group, &node_named("node-2"))],
+        vec![placement_group(group)],
     );
 
     let planned = start_placement_schedule(
@@ -92,8 +92,10 @@ fn a_start_move_carries_the_hard_colocation_group_of_a_misplaced_unit_and_nothin
         "a unit outside the move keeps its committed assignment"
     );
     assert_eq!(
-        planned.placement_groups[0].primary_node,
-        Some(node_named("node-2")),
+        planned
+            .placement
+            .group_primary(&planned.schedule.placement_groups[0]),
+        Some(&node_named("node-2")),
         "the group's host follows its first member"
     );
 }
@@ -103,7 +105,7 @@ fn a_start_move_keeps_the_committed_assignment_of_a_unit_the_planner_does_not_pl
     let domain = DomainName::parse("payments").expect("valid domain");
     let scorer = placement_member("scorer", ModelKind::Junction);
     let archiver = placement_member("archiver", ModelKind::Junction);
-    let current = DomainSchedule::new(
+    let current = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("scorer", ModelKind::Junction, "node-1"),
@@ -111,7 +113,7 @@ fn a_start_move_keeps_the_committed_assignment_of_a_unit_the_planner_does_not_pl
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![scheduled_node("scorer", ModelKind::Junction).placed_on(None, Vec::new())],
         Vec::new(),
@@ -143,10 +145,10 @@ fn a_start_move_keeps_the_committed_assignment_of_a_unit_the_planner_does_not_pl
 /// waits for an admitted node.
 const UNADMITTED_DEDUPLICATOR: [&str; 5] = [
     "CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING );",
-    "CREATE RELAY inbound SCHEMA transaction UNBRANCHED;",
-    "CREATE RELAY deduped SCHEMA transaction UNBRANCHED;",
+    "CREATE RELAY inbound SCHEMA transaction UNPARAMETRIZED;",
+    "CREATE RELAY deduped SCHEMA transaction UNPARAMETRIZED;",
     "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-     UNBRANCHED TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+     UNPARAMETRIZED TO deduped INHERIT ALL FLUSH IMMEDIATE;",
     "CREATE PLACEMENT mars_dedup FOR dedup_txns REQUIRE NODES WHERE tag('zone') = 'mars';",
 ];
 

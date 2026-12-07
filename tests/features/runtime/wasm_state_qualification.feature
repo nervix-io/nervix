@@ -41,8 +41,8 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -56,10 +56,9 @@ Feature: WASM guest-state qualification across crash windows
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_qualification_filter VERSION 1
@@ -67,10 +66,9 @@ Feature: WASM guest-state qualification across crash windows
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -159,8 +157,8 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -174,10 +172,9 @@ Feature: WASM guest-state qualification across crash windows
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_qualification_failover_filter VERSION 1
@@ -185,10 +182,9 @@ Feature: WASM guest-state qualification across crash windows
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       START;
       """
@@ -258,14 +254,17 @@ Feature: WASM guest-state qualification across crash windows
       | before_capture         |
       | before_acknowledgement |
 
-  # Stopping a node ends each processor task within its shutdown grace. A branch task still waiting
-  # for its checkpoint when its processor task is ended is ended with it, so it cannot outlive its
-  # node, keep the node's state store open, or settle acknowledgements after the node stopped.
+  # A node's terminal teardown waits for each processor task no save stopped only until the node's
+  # termination limit, its shutdown timeout, passes, and ends what still runs then. A branch task
+  # still waiting for its checkpoint when its processor task is ended is ended with it, so it cannot
+  # outlive its node, keep the node's state store open, or settle acknowledgements after the node
+  # stopped.
   @long_running
   Scenario: A cluster stopped while its owner holds a checkpoint ends the held branch with its node
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
+    And shutdown timeout is configured as "20s"
     And a 3 node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And the leader node is configured with these Plexus commands
@@ -285,8 +284,8 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -300,10 +299,9 @@ Feature: WASM guest-state qualification across crash windows
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_qualification_filter VERSION 1
@@ -311,10 +309,9 @@ Feature: WASM guest-state qualification across crash windows
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -374,7 +371,7 @@ Feature: WASM guest-state qualification across crash windows
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a node-1-owned branched state-counting WASM reset graph is running
+    And a node-1-owned parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}

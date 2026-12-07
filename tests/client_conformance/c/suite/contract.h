@@ -34,6 +34,8 @@ SUITE_RELEASE(nx_suggestions, nx_suggestions_free)
 SUITE_RELEASE(nx_inspection, nx_inspection_free)
 SUITE_RELEASE(nx_entity_labels, nx_entity_labels_free)
 SUITE_RELEASE(nx_node_inspection, nx_node_inspection_free)
+SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
+SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
 SUITE_RELEASE(nx_event, nx_event_release)
 SUITE_RELEASE(nx_clock_event, nx_clock_event_release)
 SUITE_RELEASE(nx_domain_clock, nx_domain_clock_release)
@@ -714,6 +716,16 @@ static void test_boundary_fields_and_arguments(void) {
                                   NULL, &session), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(session == NULL);
     suite_kind(nx_cancel_with_deadline(UINT64_MAX, NULL), NX_ERROR_INVALID_ARGUMENT);
+    /* A token accepts the deadlines the Rust client accepts: one millisecond through one day. */
+    nx_cancel *outside = NULL;
+    suite_kind(nx_cancel_with_deadline(0, &outside), NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_cancel_with_deadline(86400001, &outside), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(outside == NULL);
+    suite_check(nx_cancel_with_deadline(1, &outside));
+    HOLD(nx_cancel, outside);
+    nx_cancel *longest = NULL;
+    suite_check(nx_cancel_with_deadline(86400000, &longest));
+    HOLD(nx_cancel, longest);
 }
 
 /* ABI enums are signed discriminants: every named state is positive and distinguishable from
@@ -788,6 +800,21 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
+    DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
+        NX_DISCARDED_WINDOW_ROWS, NX_DISCARDED_WAITING_RECORDS, NX_DISCARDED_WAITING_MESSAGES,
+        NX_DISCARDED_RETAINED_PAYLOADS, NX_DISCARDED_RELAY_MESSAGES,
+        NX_DISCARDED_UNPROCESSED_MESSAGES);
+    DOMAIN(nx_stop_ending, NX_STOP_COMPLETED, NX_STOP_ENFORCED_BY_OPERATOR,
+        NX_STOP_ENFORCED_BY_LICENSING);
+    DOMAIN(nx_stop_cut_kind, NX_STOP_CUT_NODE_WORK_IN_MOTION, NX_STOP_CUT_RELAY_BATCHES_IN_MOTION,
+        NX_STOP_CUT_RELAY_ADMITTING, NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION,
+        NX_STOP_CUT_PUBLISH_ON_THE_WIRE, NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS,
+        NX_STOP_CUT_REORDERER_ROWS, NX_STOP_CUT_CORRELATOR_RECORDS,
+        NX_STOP_CUT_REQUIRED_WAIT_MESSAGES, NX_STOP_CUT_EMITTER_UNDELIVERED,
+        NX_STOP_CUT_BRANCH_LIMIT_ENTRY, NX_STOP_CUT_RELAY_BATCHES, NX_STOP_CUT_NODE_BATCHES,
+        NX_STOP_CUT_INGESTOR_PAUSE_BUFFER);
+    DOMAIN(nx_stop_cut_reason, NX_STOP_CUT_REASON_ENFORCEMENT, NX_STOP_CUT_REASON_NOT_SAVED_YET,
+        NX_STOP_CUT_REASON_SESSION_ENDED);
 }
 #undef DOMAIN
 
@@ -1292,6 +1319,7 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(!nx_node_inspection_name(nodes, 1, &name, &name_len));
     nx_node_inspection_json(nodes, &json, &json_len);
     REQUIRE(json_len > 0 && suite_contains(json, json_len, "\"architecture\":"));
+    REQUIRE(suite_contains(json, json_len, "\"lost\":null"));
     suite_drop(nodes);
     // ANCHOR_END: node_inspection
     nodes = NULL;
@@ -1300,20 +1328,185 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
+/* A window that is not ready yet refuses the read, which then has no counts. */
+static void suite_await_resting_rows(nx_session *session) {
+    for (int attempt = 0; attempt < 480; ++attempt) {
+        size_t mark = suite_mark();
+        nx_outcome *outcome = suite_execute(session,
+            "SHOW WINDOW PROCESSOR c_resting STATE FOR UNPARAMETRIZED FORMAT JSON;");
+        nx_inspection *inspection = NULL;
+        suite_check(nx_outcome_inspection(outcome, &inspection));
+        HOLD(nx_inspection, inspection);
+        uint64_t branches = 0, rows = 0, bytes = 0;
+        bool page = nx_inspection_counts(inspection, &branches, &rows, &bytes);
+        suite_cleanup_to(mark);
+        if (page && rows == 2) return;
+        struct timespec pause = {0, 250000000};
+        nanosleep(&pause, NULL);
+    }
+    suite_require(false, "the window retained both rows within 120 seconds");
+}
+
+/* Two rows resting in window c_resting, which needs a hundred, published through a client ingestor
+ * whose producer stays open with their submission pending. */
+static nx_producer *suite_rows_resting_in_a_window(nx_session *session, const char *domain) {
+    suite_completed(session, "CREATE SCHEMA c_reading ( id U32 );");
+    suite_completed(session, "CREATE SCHEMA c_summary ( samples I64 );");
+    suite_completed(session, "CREATE RELAY c_readings SCHEMA c_reading UNPARAMETRIZED;");
+    suite_completed(session, "CREATE RELAY c_summaries SCHEMA c_summary UNPARAMETRIZED;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+    suite_completed(session,
+        "CREATE WINDOW PROCESSOR c_resting FROM c_readings "
+        "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
+        "TO c_summaries SET samples = COUNT(input.id);");
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    suite_check(nx_fields_add(fields, suite_bytes("id"), 2, NX_TYPE_U32, 0, false, false));
+    nx_producer *producer = NULL;
+    const char *name = "c_readings_in";
+    suite_check(nx_session_open_ingestor(session, suite_bytes(domain), strlen(domain),
+                  suite_bytes(name), strlen(name), fields, 1, 1u << 20,
+                  suite_deadline(120000), &producer));
+    HOLD(nx_producer, producer);
+    nx_schema *schema = NULL;
+    suite_check(nx_producer_schema(producer, &schema));
+    HOLD(nx_schema, schema);
+    nx_batch_builder *builder = NULL;
+    suite_check(nx_batch_builder_new(schema, 2, &builder));
+    HOLD(nx_batch_builder, builder);
+    uint32_t ids[] = {1, 2};
+    suite_check(nx_batch_builder_fixed(builder, 0, 0, ids, sizeof ids));
+    nx_batch *batch = NULL;
+    suite_check(nx_batch_builder_finish(builder, &batch));
+    HOLD(nx_batch, batch);
+    suite_submit(producer, batch);
+    suite_await_resting_rows(session);
+    return producer;
+}
+
+static void test_drop_report_says_what_the_dropped_entity_discarded(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    nx_producer *producer =
+        suite_rows_resting_in_a_window(session, suite_env("NERVIX_PROBE_DOMAIN"));
+    // ANCHOR: drop_report
+    nx_outcome *outcome = suite_completed(session, "DROP WINDOW PROCESSOR c_resting;");
+    nx_drop_report *report = NULL;
+    suite_check(nx_outcome_drop_report(outcome, &report));
+    HOLD(nx_drop_report, report);
+    suite_drop(outcome); /* The report is independent of its outcome. */
+    REQUIRE(nx_drop_report_entity_count(report) == 1);
+    const uint8_t *kind = NULL, *name = NULL;
+    size_t kind_len = 0, name_len = 0, discarded = 0;
+    REQUIRE(nx_drop_report_entity(report, 0, &kind, &kind_len, &name, &name_len, &discarded));
+    REQUIRE(suite_equal(kind, kind_len, "WINDOW PROCESSOR"));
+    REQUIRE(suite_equal(name, name_len, "c_resting"));
+    REQUIRE(discarded == 1);
+    nx_discarded_work_kind work = NX_DISCARDED_HELD_ROWS;
+    uint64_t items = 0;
+    REQUIRE(nx_drop_report_discarded(report, 0, 0, &work, &items));
+    REQUIRE(work == NX_DISCARDED_WINDOW_ROWS && items == 2);
+    REQUIRE(nx_drop_report_unreported_count(report) == 0);
+    REQUIRE(!nx_drop_report_unreported_node(report, 0, &name, &name_len));
+    suite_drop(report);
+    // ANCHOR_END: drop_report
+    suite_drop(producer);
+    nx_outcome *empty = suite_completed(session, "DROP RELAY c_summaries;");
+    report = NULL;
+    suite_check(nx_outcome_drop_report(empty, &report));
+    HOLD(nx_drop_report, report);
+    REQUIRE(nx_drop_report_entity(report, 0, &kind, &kind_len, &name, &name_len, &discarded));
+    REQUIRE(suite_equal(kind, kind_len, "RELAY") && discarded == 0);
+    REQUIRE(!nx_drop_report_discarded(report, 0, 0, &work, &items));
+    REQUIRE(!nx_drop_report_entity(report, 1, &kind, &kind_len, &name, &name_len, &discarded));
+    nx_outcome *other = suite_completed(session, "SHOW NODES;");
+    nx_drop_report *no_drop = NULL;
+    suite_kind(nx_outcome_drop_report(other, &no_drop), NX_ERROR_INVALID_ARGUMENT);
+    nx_stop_report *no_stop = NULL;
+    suite_kind(nx_outcome_stop_report(other, &no_stop), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(no_drop == NULL && no_stop == NULL);
+}
+
+static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
+    char domain[256];
+    int length = snprintf(domain, sizeof domain, "%s_c_stop", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof domain);
+    char create[320];
+    length = snprintf(create, sizeof create, "CREATE UNPACED DOMAIN %s;", domain);
+    REQUIRE(length > 0 && (size_t)length < sizeof create);
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, create);
+    nx_session *owner = suite_connect(NULL, domain);
+    suite_completed(owner, "START;");
+    nx_producer *producer = suite_rows_resting_in_a_window(owner, domain);
+    // ANCHOR: stop_report
+    nx_outcome *outcome = suite_completed(owner, "STOP;");
+    nx_stop_report *report = NULL;
+    suite_check(nx_outcome_stop_report(outcome, &report));
+    HOLD(nx_stop_report, report);
+    suite_drop(outcome); /* The report is independent of its outcome. */
+    const uint8_t *text = NULL, *kind = NULL;
+    size_t text_len = 0, kind_len = 0;
+    nx_stop_report_domain(report, &text, &text_len);
+    REQUIRE(suite_equal(text, text_len, domain));
+    REQUIRE(nx_stop_report_ending(report) == NX_STOP_COMPLETED);
+    REQUIRE(!nx_stop_report_enforcing_request(report, &text, &text_len));
+    uint64_t cut_rows = 0;
+    REQUIRE(nx_stop_report_node_count(report) > 0);
+    for (size_t node = 0; node < nx_stop_report_node_count(report); ++node) {
+        bool reported = false;
+        size_t cuts = 0;
+        REQUIRE(nx_stop_report_node(report, node, &text, &text_len, &reported, &cuts));
+        REQUIRE(reported); /* A node that left or restarted before it reported has no cuts. */
+        for (size_t index = 0; index < cuts; ++index) {
+            nx_stop_cut_kind cut = NX_STOP_CUT_PUBLISH_ON_THE_WIRE;
+            nx_stop_cut_reason reason = NX_STOP_CUT_REASON_ENFORCEMENT;
+            uint64_t items = 0;
+            REQUIRE(nx_stop_report_cut(report, node, index, &kind, &kind_len, &text, &text_len,
+                                       &cut, &reason, &items));
+            REQUIRE(suite_equal(kind, kind_len, "WINDOW PROCESSOR"));
+            REQUIRE(suite_equal(text, text_len, "c_resting"));
+            REQUIRE(cut == NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS);
+            REQUIRE(reason == NX_STOP_CUT_REASON_NOT_SAVED_YET);
+            cut_rows += items;
+        }
+        REQUIRE(!nx_stop_report_cut(report, node, cuts, &kind, &kind_len, &text, &text_len, NULL,
+                                    NULL, NULL));
+    }
+    REQUIRE(cut_rows == 2);
+    suite_drop(report);
+    // ANCHOR_END: stop_report
+    suite_drop(producer);
+    suite_completed(owner, "START;");
+    nx_outcome *enforced = suite_completed(owner, "STOP ENFORCE AFTER 0s;");
+    report = NULL;
+    suite_check(nx_outcome_stop_report(enforced, &report));
+    HOLD(nx_stop_report, report);
+    REQUIRE(nx_stop_report_ending(report) == NX_STOP_ENFORCED_BY_OPERATOR);
+    const uint8_t *reference = NULL;
+    size_t reference_len = 0;
+    REQUIRE(nx_outcome_execution_reference(enforced, &reference, &reference_len));
+    REQUIRE(nx_stop_report_enforcing_request(report, &text, &text_len));
+    REQUIRE(text_len == reference_len && memcmp(text, reference, text_len) == 0);
+}
+
 static void test_inspection_retains_typed_state_after_its_outcome_is_released(void) {
     nx_session *session = suite_connect(NULL, NULL);
     nx_outcome *created = suite_completed(session,
-        "CREATE RELAY c_state SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+        "CREATE RELAY c_state SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_state_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO c_state INHERIT ALL UNBRANCHED "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "TIMESTAMP NOW TO c_state INHERIT ALL UNPARAMETRIZED "
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_state_in");
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
-    const char *show = "SHOW RELAY c_state MATERIALIZED STATE FOR UNBRANCHED LIMIT 10 FORMAT JSON;";
+    const char *show = "SHOW RELAY c_state MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 10 FORMAT JSON;";
     suite_await_state_rows(session, show, 1);
     // ANCHOR: inspection
     {
@@ -1324,7 +1517,26 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         suite_drop(license_outcome);
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
-        REQUIRE(license_branches == 0 && license_rows == 2 && license_bytes > 0);
+        REQUIRE(license_branches == 0 && license_rows == 3 && license_bytes > 0);
+        nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */
+        suite_check(nx_inspection_schema(license_inspection, 0, 0, &license_facts));
+        HOLD(nx_schema, license_facts);
+        const uint8_t *fact = NULL;
+        size_t fact_len = 0;
+        nx_type fact_type = NX_TYPE_STRING;
+        bool fact_nullable = true, fact_sensitive = true;
+        suite_check(nx_schema_field(license_facts, NX_PART_ROWS, 6, &fact, &fact_len, &fact_type,
+                                    &fact_nullable, &fact_sensitive));
+        REQUIRE(suite_equal(fact, fact_len, "licensing_time") && fact_type == NX_TYPE_DATETIME);
+        REQUIRE(!fact_nullable && !fact_sensitive);
+        suite_drop(license_facts);
+        nx_schema *transition_facts = NULL; /* an empty section keeps its columns */
+        suite_check(nx_inspection_schema(license_inspection, 0, 2, &transition_facts));
+        HOLD(nx_schema, transition_facts);
+        suite_check(nx_schema_field(transition_facts, NX_PART_ROWS, 10, &fact, &fact_len, &fact_type,
+                                    &fact_nullable, &fact_sensitive));
+        REQUIRE(suite_equal(fact, fact_len, "acknowledged") && fact_type == NX_TYPE_BOOL);
+        suite_drop(transition_facts);
         const uint8_t *license_json = NULL;
         size_t license_json_len = 0;
         nx_inspection_json(license_inspection, &license_json, &license_json_len);
@@ -1338,7 +1550,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_drop(outcome); /* The inspection keeps what it read after its outcome is released. */
     uint64_t branches = 0, rows = 0, bytes = 0;
     REQUIRE(nx_inspection_counts(inspection, &branches, &rows, &bytes)); /* false when refused */
-    REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unbranched relay */
+    REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unparametrized relay */
     const uint8_t *json = NULL;
     size_t json_len = 0;
     nx_inspection_json(inspection, &json, &json_len);
@@ -1423,7 +1635,7 @@ static void test_b7_subscription_gap_end_and_variant_accessors(void) {
     REQUIRE(restored);
     suite_completed(watching, "DELETE SUBSCRIPTION c_gap;");
     suite_completed(watching, "CREATE SCHEMA c_ending_schema ( value I64 );");
-    suite_completed(watching, "CREATE RELAY c_ending SCHEMA c_ending_schema UNBRANCHED;");
+    suite_completed(watching, "CREATE RELAY c_ending SCHEMA c_ending_schema UNPARAMETRIZED;");
     suite_completed(watching, "CREATE SUBSCRIPTION c_ended TO c_ending;");
     suite_completed(watching, "DROP RELAY c_ending;");
     nx_event *last = NULL;
@@ -1784,28 +1996,28 @@ static void test_b11_read_the_attached_clock_before_ticks_and_project_it(void) {
 
 /* Creates `<prefix>_in`, whose rows reach junction `<prefix>_scorer`, which fails every row it
  * reads: its division always divides by zero, an error of class evaluation that its route's
- * ON MESSAGE ERROR LOG reports as a runtime notice to every session of every node. */
+ * reports as a runtime notice to every session of every node. */
 static void suite_failing_junction(nx_session *session, const char *prefix) {
     char query[640];
     int length = snprintf(query, sizeof query,
-        "CREATE RELAY %s_readings SCHEMA suite_row UNBRANCHED;", prefix);
+        "CREATE RELAY %s_readings SCHEMA suite_row UNPARAMETRIZED;", prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
-        "CREATE RELAY %s_ratios SCHEMA suite_row UNBRANCHED;", prefix);
+        "CREATE RELAY %s_ratios SCHEMA suite_row UNPARAMETRIZED;", prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
         "CREATE CLIENT PRODUCER INGESTOR %s_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO %s_readings INHERIT ALL UNBRANCHED "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;", prefix, prefix);
+        "TIMESTAMP NOW TO %s_readings INHERIT ALL UNPARAMETRIZED "
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;", prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
-        "CREATE JUNCTION %s_scorer FROM %s_readings UNBRANCHED TO %s_ratios "
+        "CREATE JUNCTION %s_scorer FROM %s_readings UNPARAMETRIZED TO %s_ratios "
         "INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;", prefix, prefix, prefix);
+        "FLUSH IMMEDIATE;", prefix, prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
 }
@@ -2151,8 +2363,8 @@ static void test_b16_consumer_gaps_and_contract_changes_require_checked_reopens(
     suite_completed(publishing,
         "CREATE CLIENT PRODUCER INGESTOR c_changing FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO watched_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "TIMESTAMP NOW TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *changing = suite_producer(publishing, "c_changing");
     suite_completed(publishing,
         "ALTER CLIENT PRODUCER INGESTOR c_changing SET FROM SCHEMA suite_row "
@@ -2229,8 +2441,8 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
     suite_completed(administration,
         "CREATE CLIENT PRODUCER INGESTOR c_commit_input FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO typed_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_commit_input");
     nx_consumer *consumer = suite_consumer(session);
     uint64_t submission = suite_submit(producer, suite_build(producer, 1801));
@@ -2238,8 +2450,8 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
     suite_completed(administration, "BEGIN;");
     suite_completed(administration,
         "ALTER CLIENT PRODUCER INGESTOR c_commit_input REPLACE ROUTE TO typed_rows "
-        "INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
-        "FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;");
+        "INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+        "FLUSH EACH 10ms MAX BATCH SIZE 1MiB;");
     nx_execution *execution = suite_prepare(administration, "COMMIT;");
     nx_cancel *cancel = suite_deadline(120000);
     struct suite_execution_job *job = (struct suite_execution_job *)calloc(1, sizeof *job);
@@ -2358,6 +2570,8 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
+    {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \
     {"cluster", "test_b7_refused_subscription_restoration_reports_its_cause_and_recovers", test_b7_refused_subscription_restoration_reports_its_cause_and_recovers}, \

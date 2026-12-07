@@ -24,18 +24,19 @@ use serde::{Deserialize, Serialize};
 use super::{
     ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity,
     ClientEmitter, ClientEmitterChange, ClientEmitterEntity, DeclaredBounds, EnvelopeClauseKind,
-    HeaderModel, HttpEmitter, HttpEmitterChange, HttpEmitterEntity, IcebergEmitter,
-    IcebergEmitterChange, IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange,
-    KafkaEmitterEntity, LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange,
-    MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange, MqttEmitterEntity, MySqlEmitter,
-    MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter, NatsEmitterChange, NatsEmitterEntity,
-    OptionDeclaration, OtelEmitter, OtelEmitterChange, OtelEmitterEntity, PostgresEmitter,
-    PostgresEmitterChange, PostgresEmitterEntity, PropertyDeclaration, PulsarEmitter,
-    PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter, RabbitMqEmitterChange,
-    RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RuntimeCapability,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SqsEmitter, SqsEmitterChange,
-    SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, WrittenChoice,
-    ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity, entity_union::emitter_destinations,
+    ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, HttpEmitter,
+    HttpEmitterChange, HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange,
+    IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration,
+    MongoDbEmitter, MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange,
+    MqttEmitterEntity, MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter,
+    NatsEmitterChange, NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange,
+    OtelEmitterEntity, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
+    PropertyDeclaration, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
+    RabbitMqEmitterChange, RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange,
+    RedisEmitterEntity, RuntimeCapability, SentryEmitter, SentryEmitterChange, SentryEmitterEntity,
+    SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange,
+    SyslogEmitterEntity, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
+    entity_union::emitter_destinations,
 };
 use crate::{
     AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
@@ -294,6 +295,10 @@ pub struct EmitterEntityCapabilities {
     /// The publishing modes its emitters may name, each kind at most once, with the option
     /// choices each needs written beside it.
     pub publishing_modes: &'static [DeclaredPublishing],
+    /// Whether a transfer of several messages its emitters send can break after part of it was
+    /// written, in which of its publishing modes and over which client transports, so that a
+    /// statement there says with `ON LOST IN FLIGHT` what happens to the messages it wrote.
+    pub lost_in_flight: crate::LostInFlightDeclaration,
     /// The name that locates what it writes, for an entity whose destination names one.
     pub locator: Option<LocatorDeclaration>,
     /// The options its destination writes after the locator, in the order a statement writes
@@ -303,6 +308,10 @@ pub struct EmitterEntityCapabilities {
     pub envelope: &'static [EnvelopeClauseKind],
     /// The closed set of keys its emitters' `PROPERTIES { … }` may set.
     pub properties: &'static [PropertyDeclaration],
+    /// The codes its outside system answers a refused record or a failed write with, which an
+    /// emitter's error route reads as `error.external_code`, or `None` where that system answers
+    /// with no code of its own.
+    pub external_code: Option<ExternalCodeDeclaration>,
     /// What its connector holds and how long it waits.
     pub bounds: DeclaredBounds,
 }
@@ -384,8 +393,9 @@ impl EmitterEntityCapabilities {
     }
 
     /// What a statement can make every emitter of the entity do at run time: publish in each
-    /// declared mode, write each option or choice, batch where batching is available, and set
-    /// each envelope clause and property.
+    /// declared mode, write each option or choice, batch where batching is available, set each
+    /// envelope clause and property, and give its error route the outside system's code where that
+    /// system answers with one.
     pub fn runtime_capabilities(&self) -> Vec<RuntimeCapability> {
         let mut capabilities = Vec::new();
         for mode in self.publishing_modes {
@@ -393,6 +403,12 @@ impl EmitterEntityCapabilities {
         }
         // Every publishing mode's retry policy takes GIVE UP AFTER, and the host applies it.
         capabilities.push(RuntimeCapability::GiveUp);
+        // Where a transfer can break partway, the host applies each ON LOST IN FLIGHT action.
+        if self.lost_in_flight.offered() {
+            for action in crate::LostInFlightAction::ALL {
+                capabilities.push(RuntimeCapability::LostInFlight(action));
+            }
+        }
         capabilities.extend(RuntimeCapability::of_options(self.options));
         if self.batch.is_available() {
             capabilities.push(RuntimeCapability::Batch);
@@ -404,6 +420,9 @@ impl EmitterEntityCapabilities {
             capabilities.push(RuntimeCapability::Property {
                 name: property.name,
             });
+        }
+        if self.external_code.is_some() {
+            capabilities.push(RuntimeCapability::ExternalCode);
         }
         capabilities.extend(RuntimeCapability::of_bounds(self.bounds));
         capabilities.extend(
@@ -448,6 +467,19 @@ pub struct UnmetPublishingRequirement {
 /// The declaration one emitter entity's Model makes for every statement of that entity.
 pub trait EmitterDeclaration {
     const CAPABILITIES: EmitterEntityCapabilities;
+
+    /// Whether this entity's outside system answers its connector at all, and what an answer can
+    /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
+    /// having nothing to classify, no external code; one whose every answer judges a whole
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
+    /// The outcomes this entity declares for specific answers of an outside system that answers
+    /// with no code an error route could read, such as a refused login or a notice naming the
+    /// subject it refused. An entity whose outside system answers with a code declares its
+    /// outcomes beside that code, in its [`external_code`](EmitterEntityCapabilities::external_code),
+    /// and leaves this empty, so its outcomes are declared in one place.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
 
     /// The requirement of this destination's publishing mode its statement leaves unmet, as its
     /// entity declares the mode.
@@ -515,7 +547,12 @@ pub trait EmitterEntityMetadata {
     /// The name of the pair: the connector's keyword, then the entity's.
     fn phrase(&self) -> &'static str;
 
-    fn capabilities(&self) -> EmitterEntityCapabilities;
+    /// Whether the entity's outside system answers its connector at all.
+    fn external_answers(&self) -> ExternalAnswers;
+
+    /// The outcomes the entity declares for specific answers of its outside system, wherever its
+    /// declaration states them.
+    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
 }
 
 emitter_destinations! {
@@ -574,9 +611,15 @@ impl EmitterEntityKind {
         self.entity().phrase()
     }
 
-    /// What every emitter of this pair declares.
-    pub fn capabilities(self) -> EmitterEntityCapabilities {
-        self.entity().capabilities()
+    /// Whether this pair's outside system answers its connector at all.
+    pub fn external_answers(self) -> ExternalAnswers {
+        self.entity().external_answers()
+    }
+
+    /// The outcomes this pair declares for specific answers of its outside system: those beside
+    /// the code its outside system answers with, or, where that system answers with none, its own.
+    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
+        self.entity().external_outcomes()
     }
 }
 
@@ -615,6 +658,11 @@ impl EmitterEntity {
         mode: &EmitterModeChange,
     ) -> error_stack::Result<(), AlterEmitterError> {
         self.body_mut().replace_mode(mode)
+    }
+
+    /// Writes `action` as the `ON LOST IN FLIGHT` of this emitter's current publishing mode.
+    pub(crate) fn set_lost_in_flight(&mut self, action: crate::LostInFlightAction) {
+        self.body_mut().set_lost_in_flight(action);
     }
 
     /// Writes `change` into this emitter's body, which must be of the entity the change is of.
@@ -760,4 +808,9 @@ pub trait EmitterPublication {
         &mut self,
         change: &EmitterChange,
     ) -> error_stack::Result<(), AlterEmitterError>;
+
+    /// Writes `action` as the `ON LOST IN FLIGHT` of this body's current publishing mode, which
+    /// keeps the rest of the mode. Whether the mode and the client take the clause is checked on
+    /// the complete result.
+    fn set_lost_in_flight(&mut self, action: crate::LostInFlightAction);
 }

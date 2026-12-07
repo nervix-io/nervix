@@ -61,13 +61,15 @@ contract and a violated contract require different corrections.
 
 | Family | Purpose and owning fact | Allowed example | Rejected example | Enforcement and qualification |
 | --- | --- | --- | --- | --- |
-| `hidden_tunables` | Numeric policy belongs to a class-typed setting, a derivation from typed input or an explicitly fixed constant. [Node Settings](node-settings.md) owns the classification. | One definition default; a constant with its fixed-format reason; a capacity derived from typed input. | A numeric constant or literal policy call outside that boundary, however its type or callee is spelled. | Compiler `hidden_tunable`; governed and ungoverned types, aliases, glob imports, reexported renames and associated types, policy calls and same-named lookalikes, setting, group and fixed-contract exclusions, exact sorted spans, and fulfilled, unfulfilled, widened and invalid expectation fixtures. |
+| `hidden_tunables` | Numeric policy belongs to a class-typed setting, a derivation from typed input or an explicitly fixed constant, and no time limit is a ratio of another setting or duration. [Node Settings](node-settings.md) owns the classification. | One definition default; a constant with its fixed-format reason; a capacity or duration derived from typed input. | A numeric constant, literal policy call or literal ratio of a duration outside that boundary, however its type or callee is spelled. | Compiler `hidden_tunable`; governed and ungoverned types, aliases, glob imports, reexported renames and associated types, policy calls and same-named lookalikes, setting, group and fixed-contract exclusions, exact sorted spans, and fulfilled, unfulfilled, widened and invalid expectation fixtures. |
 | `data_plane_lock_acquisitions` | Resolve synchronization APIs and the execution contract of their callers. [Concurrency](data-plane-concurrency.md#source-contracts) owns contexts, effects and bounds. | A task-local `HashMap::entry`; a registry acquisition with a lifecycle contract. | A recurring callback reaching a DashMap shard or a lifecycle-only helper. | Compiler `sync_acquisition`, `lifecycle_call`, `unknown_effect`; resolved receiver, helper, callback, trait, foreign item, macro and expectation fixtures. |
 | `bare_error_signatures` | A Nervix failure contract carries its complete contextual report. [Errors](errors-and-diagnostics.md) owns outcome, library and foreign-interface classifications. | `Result<T, Report<DomainError>>`; an exact reason-bearing outcome contract. | An owned failure in an alias, inferred future or stream without its report. | Compiler `bare_error_signature`; associated-output, alias, inference, metadata and report-carrier fixtures. |
 | `discarded_results` | Preserve a failure or classify recovery at its consuming operation; a replacement retains an informative cause. | A propagated failure, contextualized cause or the recovery owner's explicit `Discarded` operation. | A failed outcome discarded through a binding, projection or `drop`, or replaced with a fresh error that loses its cause. | Compiler `discarded_outcome` and `replaced_error`; complete and partial-discard, replacement, outcome, alias, macro and metadata fixtures. |
 | `partial_report_fields` | A report recorded as a tracing field renders its whole context chain. [Errors](errors-and-diagnostics.md#rendering) owns the rendering contract. | `error = %format_args!("{error:#}")`; a debug field; `%error` over an error that is not a report. | `%error`, `%self.error` or a written-out `display` field over a report, directly or through a borrow, box or shared owner. | Compiler `partial_report_field`; assigned, shorthand, owner-field, explicit and renamed `display`, alias, authored-macro, unrelated same-named type and function, and exact-expectation fixtures. |
 | `bare_unwrap_and_expect` | A canonical Option/Result panic needs a construction or checked guarantee, expressed through meticulous. | `verified` after checking the condition; an unrelated object's method named `expect`. | Canonical `unwrap` or `expect`, including aliases and UFCS. | Compiler `bare_panic`; canonical/custom methods, dereference and call-form fixtures. |
 | `model_matches_in_data_plane` | Configuration Models stay inside their owning boundary; data plane and connector engines consume plans. | A vocabulary Model or a typed connector plan. | A forbidden Model in a body, normalized interface or nested aggregate. | Compiler `model_in_data_plane`; source `layer`, `value` and `input` contracts, cross-crate and projection fixtures. |
+| `connector_dependencies_in_decisions` | Planning reads vocabulary and the shared connector contract. The server's composition code converts the decided plan for the implementation. | A decision returning a vocabulary policy, or composition naming a concrete connector plan. | A decision importing a connector implementation or carrying one of its types. | Compiler `connector_dependency`; cross-crate implementation metadata, renamed imports, qualified references, resolved types, and composition and harness controls. |
+| `undeclared_host_services` | An ingestor or an emitter reaches the node only through the services of its host handle, and code reaches only the host services its owner declares. [Connector Crates And The Connector Contract](connector-contract.md#host-handles-and-declared-services) owns the handles and their services. | A module that declares `dns` and `executor` and calls both accessors; a nested module that inherits the declaration; an unrelated type's method of the same name; a harness that asserts what a handle hands over. | A call, a qualified call or a function reference to an accessor whose service the narrowest `host_services` contract of its owner does not list, or that no contract covers, a product layer included. | Compiler `undeclared_host_service`; method, qualified, alias and function-reference forms, an authored macro, narrower and inherited declarations, a same-named unrelated method, a harness and a product layer without a contract, metadata across crates, exact spans, and fulfilled, unfulfilled, widened and invalid contract fixtures. |
 | `parser_imports_outside_edges` | Language dependencies belong to the language and its declared edges. | The session adapter consuming public parsing; a runtime consuming Models. | A language reference outside its authorized layer, including aliases. | Compiler `parser_dependency` plus disjoint inactive import/manifest provenance; qualified names, reexports, foreign items and dependency fixtures. |
 | `data_plane_cluster_awaits` | Recurring processing retains observations instead of awaiting cluster control access. | A lifecycle observation; reading an installed immutable publication. | Recurring work awaiting a declared cluster-access capability. | Compiler `cluster_await`; direct, bound-future, helper and trait fixtures. |
 | `string_node_ids` | Declared node identities use the shared typed vocabulary. [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) owns the identity contract. | `ClusterNodeId`; an ordinary string unrelated to node identity. | A declared identity interface or field represented by a string. | Compiler `node_identity`; alias, interface, aggregate, field and metadata fixtures. |
@@ -98,7 +100,7 @@ integer/Duration overflow choice this family enforces.
 
 ## Source Contracts
 
-What the compiler cannot infer is stated once, at its owner, in one of nine annotations. Each is
+What the compiler cannot infer is stated once, at its owner, in one of twelve annotations. Each is
 gated as `#[cfg_attr(nervix_lint, nervix::...)]`: only the analysis driver registers the `nervix`
 tool and sets that cfg, so stable product and browser builds never see an annotation. Every
 annotation carries a reason. An unknown `nervix::` annotation, a duplicated or misplaced one, or a
@@ -110,11 +112,28 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `dispatch` | callable | The external driver or callback boundary that recurring execution enters through generic, dynamic-trait or function-pointer dispatch | [Source contracts](data-plane-concurrency.md#source-contracts) |
 | `layer(primitives\|vocabulary\|language\|engine\|decisions\|data_plane\|control_plane\|edge\|harness)` | crate, module, type, trait, impl or callable | The layer that owns the code | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
 | `input(plans)` | crate, module, type, trait or callable | An engine that receives validated plans, which its layer alone does not grant | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
-| `value(model\|name\|cluster_access)` | type or trait | The configuration Model union, the shared name vocabulary and the cluster observation capability | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
+| `connector(implementation)` | connector crate | A concrete implementation that receives validated plans and is named by the composition root | [Implementation declarations and composition](connector-contract.md#implementation-declarations-and-composition) |
+| `value(model\|name\|cluster_access\|host_handle)` | type or trait | The configuration Model union, the shared name vocabulary, the cluster observation capability and a connector's host handle | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries); a host handle: [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
+| `host_service(<service>)` | callable | The one host service this method of a host handle hands to its caller | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
+| `host_services(<service>, ...)` | crate, module, type, trait, impl or callable | The host services the owner's code reaches through a host handle | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `identity(node)` | vocabulary type, field, parameter, type alias or callable return | A node identity | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `state(installed\|mutable)` | field | An installation-only field, or a genuinely replaceable one with its lifetime | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `error_boundary(outcome\|library)` | exact error type or function return contract | An ordinary outcome or a modeled library error contract | [Errors And Diagnostics](errors-and-diagnostics.md) |
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
+
+The host-service contracts name services from the finite list in the rule catalog
+(`report/src/rules.rs`): `cancellation`, `dns`, `domain_offsets`, `executor`, `general_errors`,
+`metrics`, `pool`, `readiness`, `session_retirement`, `signaling`, `staging`, `status` and
+`tls_policy`. A new service
+joins that list in the change that adds the accessor handing it over. `host_services` lists at
+least one service, each once. The narrowest contracted owner of a call decides: a function's
+contract replaces its module's, a module's replaces its parent's, and a type's contract covers
+every implementation written for that type. A narrower contract never extends a wider one, so each
+owner's list reads as everything its code reaches. Every public method with a receiver on a type
+marked `value(host_handle)` carries `host_service`, so a handle offers nothing a declaration cannot
+name; a constructor, which has no receiver, hands nothing over. A harness is outside the rule: an
+owner whose nearest `layer` contract is `harness` declares no services, because a test asserts what
+a handle hands over and a scripted connector stands in for any real one.
 
 A contract is a reviewed assertion, not a proof. The compiler checks its placement, its kind and the
 effects it supports, and a contract moves with its source owner and crosses crate metadata. It does
@@ -211,8 +230,12 @@ after the caller's own flags:
   carry into every recipe that compiles on the nightly: Miri, and the tooling workspace's builds,
   tests, documentation tests and Clippy lane.
 - The analysis runner adds its `configuration::TOOLCHAIN_RUSTFLAGS` to the `RUSTFLAGS`, or the
-  `CARGO_ENCODED_RUSTFLAGS` a caller set, of every Cargo command it starts. The dependencies compile
-  with these, because the workspace wrapper hands only workspace crates to the driver.
+  `CARGO_ENCODED_RUSTFLAGS` a caller set, of every Cargo command it starts on the nightly. The
+  dependencies compile with these, because the workspace wrapper hands only workspace crates to the
+  driver. A command that selects its own compiler receives the caller's flags without them: a `just`
+  recipe the cache qualification runs adds them to its nightly compilations itself and leaves its
+  stable ones the caller's flags, and a nested runner selects them once, so it keeps the identity of
+  the runner that started it.
 - The driver passes it for every crate it analyzes, the contract fixtures the runner compiles
   without Cargo included, so the analysis checks the code with the product compiler's solver.
 - `scripts/native_coverage.py` declares it as `NIGHTLY_RUSTFLAGS` and starts the instrumented build
@@ -261,7 +284,7 @@ dependencies, including browser and ordinary release graphs.
 
 ## Hidden Tunables
 
-`nervix::hidden_tunable` refuses numeric policy outside its declared owners. It diagnoses two
+`nervix::hidden_tunable` refuses numeric policy outside its declared owners. It diagnoses three
 kinds of site in every declared configuration the gate compiles.
 
 A constant is a site when its normalized type is `u8`, `u16`, `u32`, `u64`, `usize`, `i32`, `i64`,
@@ -279,10 +302,23 @@ channel module's function, constructs a `Semaphore` or an `ArrayQueue`, or calls
 value or computed from typed input, such as `header.len() + size_of::<u32>()`, is not a site. A
 call is diagnosed at its callee's token. The same names on an unrelated owner choose nothing.
 
+A ratio is a site when a numeric literal divides or multiplies a `core::time::Duration` and the
+result is a duration: the `/` and `*` operators with the factor on either side, `/=` and `*=`, and
+the duration's `checked_div`, `checked_mul`, `saturating_mul`, `div_f32`, `div_f64`, `mul_f32` and
+`mul_f64`, whose numeric arguments hold the literal anywhere, arithmetic included. A time limit is
+a setting of the operation that owns it or a derivation its contract fixes, never a ratio of
+another setting or duration, so the literal that picks the ratio is the policy the rule refuses.
+A chain such as `heartbeat * 4 / 5` is one ratio, diagnosed once at its outermost operator, and a
+ratio inside a larger expression, such as `timeout - timeout / 6`, is diagnosed at its own operator.
+A factor supplied entirely by a named value or computed from typed input without a literal, such as
+`timeout / workers`, is not a site, and neither is arithmetic whose result is not a duration, such
+as `timeout.as_secs() / 2` or a duration divided by a duration. The same method names on another
+owner choose nothing.
+
 These are outside the rule:
 
 - An exact `SettingDefinition::default_value` implementation, which owns its setting's one
-  default, and an associated constant of the definition's own type that this implementation
+  default, a derivation it states included, and an associated constant of the definition's own type that this implementation
   reads, which writes that one default beside the definition so a constant context can name it.
   The definition's other constants, such as its bounds, and another type's constants stay sites.
 - `Default` for a nonempty struct whose every field is a `Setting<D>`, which owns its group's
@@ -308,7 +344,8 @@ operation, naming its repair task. An expectation without a meaningful reason, c
 operations, or unfulfilled fails like any other Nervix expectation.
 
 The `tunables_*` compiler fixtures qualify the rule: governed and ungoverned types, the policy
-calls and their same-named lookalikes, the exact sorted span of every site, the resolution-only
+calls and their same-named lookalikes, the ratios of a duration with every operator and method, the
+outermost operator of a chain, factors from typed input and arithmetic that produces no duration, the exact sorted span of every site, the resolution-only
 cases a spelling cannot follow, the setting, group and fixed-contract exclusions, a derive's
 discriminant constants beside a `macro_rules!` constant its caller names, and the fulfilled,
 unfulfilled, widened and invalid expectations. [Node Settings](node-settings.md) owns the
@@ -413,6 +450,11 @@ nothing, so these are outside the count:
 
 Fixtures pin each limit, so a new analyzer version that changes one fails a test. Inactive
 configuration branches stay visible.
+
+The fake analyzer used to check refusal messages executes a checked-in script. Each test supplies
+its version, report and diagnostics as separate data files. A different test's subprocess can
+briefly inherit a writable handle to one of those files. The version probe and analysis command
+still run because the script itself is never written during the tests.
 
 Missing analysis never reads as zero debt. The count fails, naming the cause, when the pinned
 binary is missing or reports another version; when the analyzer exits with an error or writes a

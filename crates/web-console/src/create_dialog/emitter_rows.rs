@@ -13,12 +13,9 @@
 use leptos::prelude::*;
 
 use super::{
-    CreateSignals,
-    emitter_draft::EmitterDraft,
-    emitter_envelope_draft::ValueDraft,
+    CreateSignals, emitter_draft::EmitterDraft, emitter_envelope_draft::ValueDraft,
     event_target_checked, event_target_textarea_value, event_target_value,
-    ingestor_route_draft::{AssignmentDraft, MessageErrorDraft},
-    processor_draft::StatePolicyDraft,
+    ingestor_route_draft::AssignmentDraft, processor_draft::StatePolicyDraft,
 };
 
 #[component]
@@ -200,7 +197,6 @@ fn ValueName(signals: CreateSignals, area: ValueArea, index: usize) -> impl Into
 pub(super) enum AssignmentArea {
     Output,
     State,
-    Error,
 }
 
 impl AssignmentArea {
@@ -214,10 +210,6 @@ impl AssignmentArea {
                 },
                 None => &[],
             },
-            Self::Error => match &draft.message_error {
-                MessageErrorDraft::SendTo { assignments, .. } => assignments,
-                _ => &[],
-            },
         }
     }
     fn with_rows(self, draft: &mut EmitterDraft, action: impl FnOnce(&mut Vec<AssignmentDraft>)) {
@@ -227,11 +219,6 @@ impl AssignmentArea {
                 if let Some(state) = draft.state.get_mut(draft.active_state)
                     && let StatePolicyDraft::Default(assignments) = &mut state.policy
                 {
-                    action(assignments);
-                }
-            }
-            Self::Error => {
-                if let MessageErrorDraft::SendTo { assignments, .. } = &mut draft.message_error {
                     action(assignments);
                 }
             }

@@ -56,7 +56,7 @@ use nervix_primitives::{
         mpsc, watch,
     },
     task::TaskTracker,
-    time::{Instant, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
 use tracing::{debug, warn};
@@ -82,7 +82,7 @@ use crate::{
     peer_resolver::PeerResolver,
     request::RequestAdmission,
     wire::{
-        AnswerDeadline, AnswerEncoding, ConnectionAccepted, ConnectionAnswer, ConnectionHello,
+        AnswerEncoding, ConnectionAccepted, ConnectionAnswer, ConnectionHello,
         RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
         RelayGrantResponse,
     },
@@ -119,7 +119,9 @@ pub use duplex::{
     DuplexSender, EncodedMessage,
 };
 pub use relay::RelaySendProgress;
-use relay_owner::{RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner};
+use relay_owner::{
+    PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
+};
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
 pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
@@ -274,9 +276,18 @@ struct SlotControl {
     /// The slot worker publishes each authenticated connection here. A stream lease retains that
     /// exact connection, including its cancellation and peer incarnation, after the load ends.
     connection: ArcSwapOption<ClientConnection>,
+    /// Ends the slot worker's present wait for its next dial, or its next one.
+    redial: Notify,
 }
 
 impl SlotControl {
+    /// Dials at once instead of waiting out the reconnect delay, unless the slot is connected.
+    fn redial(&self) {
+        if self.connection.load().is_none() {
+            self.redial.notify_one();
+        }
+    }
+
     fn claim_worker(&self) -> bool {
         if self.cancel.is_cancelled() || self.started.load(Ordering::Relaxed) {
             return false;
@@ -379,6 +390,7 @@ impl OutboundTarget {
                 cancel: CancellationToken::new(),
                 started: AtomicBool::new(false),
                 connection: ArcSwapOption::empty(),
+                redial: Notify::new(),
             }));
         }
         keys.into_boxed_slice()
@@ -387,6 +399,15 @@ impl OutboundTarget {
     /// The retained connection slots in `class`, in slot order.
     fn slots(&self, class: PoolClass) -> &[Arc<SlotControl>] {
         &self.pool.slots[class.index()]
+    }
+
+    /// Dials every slot that is not connected at once instead of waiting out its reconnect delay.
+    fn redial(&self) {
+        for slots in &self.pool.slots {
+            for slot in slots {
+                slot.redial();
+            }
+        }
     }
 }
 
@@ -475,7 +496,9 @@ struct RawRequest<'a> {
     body: Option<ChargedBytes>,
     response_class: PoolClass,
     response_limit: u64,
-    timeout: Duration,
+    /// What may end the exchange besides its connection's liveness: only a deadline its caller
+    /// named.
+    deadline: Option<crate::ExchangeDeadline>,
     headers: &'a [(&'a str, &'a str)],
 }
 
@@ -483,7 +506,10 @@ pub(crate) struct RawDuplexRequest {
     pub(crate) class: PoolClass,
     pub(crate) subquota: RequestSubquota,
     pub(crate) body: ChargedBytes,
-    pub(crate) timeout: Duration,
+    pub(crate) end_with_opening: bool,
+    /// The connection-setup budget that bounds opening the stream, when its link is bound to
+    /// dialing; none when only the liveness of its peer bounds it.
+    pub(crate) setup: Option<Duration>,
     pub(crate) admission: RequestAdmission,
 }
 
@@ -822,12 +848,12 @@ impl RelayAdmissionRecord {
         self.choice.current() == ChosenAdmission::Pending
     }
 
-    /// Reserve one progress report under this delivery's captured policy. An in-flight send
-    /// retains its own timeout and never delays another delivery's report.
+    /// Reserve one progress report under this delivery's captured policy. A report in flight never
+    /// delays another delivery's report.
     fn take_progress_report(
         &self,
         now: Instant,
-    ) -> (Option<(RemoteAckRegistration, Duration)>, Option<Instant>) {
+    ) -> (Option<RemoteAckRegistration>, Option<Instant>) {
         if !self.is_unadmitted() {
             return (None, None);
         }
@@ -842,13 +868,7 @@ impl RelayAdmissionRecord {
             return (None, Some(state.next_progress_at));
         }
         state.progress_reporting = true;
-        (
-            Some((
-                registration.clone(),
-                self.metadata.ack_timing.remote_ack_dispatch_timeout,
-            )),
-            None,
-        )
+        (Some(registration.clone()), None)
     }
 
     fn finish_progress_report(&self, now: Instant) -> Option<Instant> {
@@ -972,6 +992,9 @@ pub(crate) struct TransportStateInner {
     tls: PublishedTls,
     tls_changed: Notify,
     targets: ArcSwap<OutboundTargets>,
+    /// The nodes whose target stays although membership does not hold them live. A replaced live
+    /// set and a replaced set of targets read it, so neither is a recurring path.
+    kept_targets: ArcSwap<BTreeSet<ClusterNodeName>>,
     connections: DashMap<ConnectionSlotKey, StdArc<ClientConnection>, RandomState>,
     peer_connections: DashMap<ClusterNodeName, PeerConnections, RandomState>,
     inbound_pool_connections: DashMap<InboundPoolKey, usize, RandomState>,
@@ -983,6 +1006,9 @@ pub(crate) struct TransportStateInner {
     /// Immutable routing only. Connections and attempts retain their peer owner before recurring
     /// protocol work, and only peer installation and withdrawal replace this publication.
     relay_owners: ArcSwap<RelayOwnersPublication>,
+    /// The run each peer's relay protocol is bound to, which a reader takes without an owner's
+    /// lock, and the wait for one to end.
+    peer_runs: PeerRuns,
     relay_progress_changed: Notify,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
@@ -1069,6 +1095,7 @@ impl TransportState {
                 tls: PublishedTls::new(tls),
                 tls_changed: Notify::new(),
                 targets: ArcSwap::from_pointee(OutboundTargets::default()),
+                kept_targets: ArcSwap::from_pointee(BTreeSet::new()),
                 connections: DashMap::default(),
                 peer_connections: DashMap::default(),
                 inbound_pool_connections: DashMap::default(),
@@ -1077,6 +1104,7 @@ impl TransportState {
                 handshake_permits: StdArc::new(Semaphore::new(options.max_concurrent_handshakes)),
                 requests: super::RequestState::new(&options, Arc::clone(&observations)),
                 relay_owners: ArcSwap::from_pointee(RelayOwnersPublication::default()),
+                peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
@@ -1112,10 +1140,6 @@ impl TransportState {
 
     pub(crate) fn resolver(&self) -> &PeerResolver {
         &self.resolver
-    }
-
-    pub(crate) fn request_timeout(&self) -> Duration {
-        self.options.request_timeout
     }
 
     pub(crate) fn connection_setup_timeout(&self) -> Duration {
@@ -1282,20 +1306,6 @@ impl TransportState {
         bootstrapped
     }
 
-    pub(crate) fn retire_departed_connections(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.retire_departed_relay_owners(live_nodes);
-        let departed = self
-            .targets
-            .load()
-            .iter()
-            .filter(|target| !live_nodes.contains(target.0))
-            .map(|target| target.0.clone())
-            .collect::<BTreeSet<_>>();
-        for node in departed {
-            self.remove_target(&node);
-        }
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1442,9 +1452,15 @@ impl TransportState {
                 _ = slot_cancel.cancelled() => break,
                 _ = self.admission_closed.cancelled() => break,
                 _ = sleep(self.options.retry_delay(backoff)) => {}
+                _ = slot.redial.notified() => {}
             }
-            backoff = backoff
-                .checked_mul(2)
+            let doubled = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "the redial backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                backoff.checked_mul(2)
+            );
+            backoff = doubled
                 .unwrap_or(self.options.max_reconnect_backoff)
                 .min(self.options.max_reconnect_backoff);
         }
@@ -1542,6 +1558,9 @@ impl TransportState {
         self.connection_changed.notify_waiters();
     }
 
+    /// Wait until every stream a retired connection still carries has ended: its retirement, a
+    /// rotation or a departure, costs those streams nothing. Only a forced close, at the end of
+    /// the shutdown budget, cuts them.
     async fn drain_outbound_connection(&self, connection: &ClientConnection) {
         if connection.closed.is_cancelled() {
             return;
@@ -1549,7 +1568,6 @@ impl TransportState {
         let drained = connection.stream_slots.drain();
         nervix_primitives::select! {
             _ = self.force_close.cancelled() => {}
-            _ = sleep(self.options.shutdown_drain_timeout) => {}
             _ = drained => {}
         }
     }
@@ -1666,7 +1684,13 @@ impl TransportState {
                         body: Some(body),
                         response_class: PoolClass::Management,
                         response_limit: self.executor.limits().management_event_bytes.as_u64(),
-                        timeout: self.options.connection_setup_timeout,
+                        // Binding a new connection is part of dialing it: the connection-setup
+                        // budget, the liveness of dialing, bounds it.
+                        deadline: Some(crate::ExchangeDeadline::Protocol(
+                            Instant::now()
+                                .checked_add(self.options.connection_setup_timeout)
+                                .assured("a validated connection-setup budget fits the clock"),
+                        )),
                         headers: &[],
                     },
                 )
@@ -1734,12 +1758,14 @@ impl TransportState {
                       request"
         )
     )]
+    /// Lease a stream of `class` to `node_id`, waiting for one while the peer lives: only the
+    /// shutdown of this transport or `deadline`, when its caller named one, ends the wait.
     pub(crate) async fn lease(
         &self,
         node_id: &ClusterNodeName,
         class: PoolClass,
         subquota: RequestSubquota,
-        deadline: Instant,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<StreamLease, Report<TransportError>> {
         let mut lease = self.lease_slot(node_id, class, subquota, deadline).await?;
         if class.grants_bulk_receive_window() {
@@ -1762,7 +1788,7 @@ impl TransportState {
         node_id: &ClusterNodeName,
         class: PoolClass,
         subquota: RequestSubquota,
-        deadline: Instant,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<StreamLease, Report<TransportError>> {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -1800,10 +1826,10 @@ impl TransportState {
                 _ = self.admission_closed.cancelled() => {
                     return Err(Report::new(TransportError::ShuttingDown));
                 }
-                _ = sleep_until(deadline) => {
-                    return Err(Report::new(TransportError::RequestTimeout {
+                deadline = crate::settings::passed(deadline) => {
+                    return Err(Report::new(TransportError::DeadlinePassed {
                         peer: node_id.clone(),
-                        timeout: self.options.request_timeout,
+                        deadline,
                     }));
                 }
                 _ = &mut changed => {}
@@ -1892,13 +1918,9 @@ impl TransportState {
                 Envelope::Control(_) => RequestSubquota::Shared,
                 Envelope::RelayPayload(_) => RequestSubquota::Admission,
             };
-            let timeout_duration = self.options.request_timeout;
-            let deadline = Instant::now()
-                .checked_add(timeout_duration)
-                .ok_or_else(|| TransportError::InvalidOptions {
-                    reason: "request deadline exceeds the monotonic clock range".to_string(),
-                })?;
-            let lease = self.lease(node_id, class, subquota, deadline).await?;
+            // An envelope waits for its stream, its encoding and its answer for as long as its peer
+            // and connection live: their liveness, or this transport's shutdown, ends it.
+            let lease = self.lease(node_id, class, subquota, None).await?;
             match envelope {
                 Envelope::Ack(ack) => {
                     {
@@ -1917,23 +1939,15 @@ impl TransportState {
                     }
                     // An ack carries the outcome of a delivery this node already resolved, which
                     // nothing presents again if it is lost. A full class therefore holds the
-                    // encoding back, within the send's own deadline.
-                    let encoding = wire::encode_rkyv(
+                    // encoding back.
+                    let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
                         CpuClass::Data,
                         class.control_body_limit(&self.executor),
                         ack,
-                    );
-                    let bytes = match timeout_at(deadline, encoding).await {
-                        Ok(bytes) => bytes?,
-                        Err(_) => {
-                            return Err(Report::new(TransportError::RequestTimeout {
-                                peer: node_id.clone(),
-                                timeout: timeout_duration,
-                            }));
-                        }
-                    };
+                    )
+                    .await?;
                     lease
                         .request_raw(
                             self,
@@ -1942,7 +1956,7 @@ impl TransportState {
                                 body: Some(bytes),
                                 response_class: class,
                                 response_limit: RESPONSE_LIMIT,
-                                timeout: deadline.saturating_duration_since(Instant::now()),
+                                deadline: None,
                                 headers: &[],
                             },
                         )
@@ -1971,7 +1985,7 @@ impl TransportState {
                                 body: Some(bytes),
                                 response_class: class,
                                 response_limit: class.control_body_limit(&self.executor),
-                                timeout: deadline.saturating_duration_since(Instant::now()),
+                                deadline: None,
                                 headers: &[],
                             },
                         )
@@ -2195,7 +2209,6 @@ impl TransportState {
                 &self.executor,
                 MemoryClass::Management,
                 declared,
-                self.options.progress_timeout,
                 request.into_body(),
             )
             .await?;
@@ -2251,13 +2264,7 @@ impl TransportState {
             };
             let relay_owner =
                 self.bind_relay_owner(&hello.node_id, hello.process_epoch, binding_sequence)?;
-            send_response(
-                respond,
-                StatusCode::OK,
-                Some(accepted),
-                self.options.progress_timeout,
-            )
-            .await?;
+            send_response(respond, StatusCode::OK, Some(accepted)).await?;
             Ok(InboundBindingAnswer::Bound(BoundInboundConnection {
                 peer: InboundPeer {
                     addr: peer_addr,
@@ -2314,18 +2321,17 @@ impl TransportState {
         tokio::pin!(health_probe);
         let connection_force_close = CancellationToken::new();
         let _connection_force_close_guard = CancelOnDrop::new(connection_force_close.clone());
+        // A draining connection takes no new stream and keeps the ones it carries until they end:
+        // a rotation, an expired certificate or this node's shutdown costs them nothing. Only the
+        // peer's liveness or a forced close at the end of the shutdown ceiling cuts them.
         let mut draining = false;
-        let mut drain_deadline = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             let accepted = if draining {
-                let deadline = drain_deadline
-                    .verified("entering drain always records its force-close deadline");
                 nervix_primitives::select! {
                     _ = peer.relay_owner.closed.cancelled() => break,
                     _ = self.force_close.cancelled() => break,
                     () = &mut health_probe => break,
-                    _ = sleep_until(deadline) => break,
                     accepted = connection.accept() => accepted,
                 }
             } else {
@@ -2335,24 +2341,12 @@ impl TransportState {
                 if self.tls.generation() != generation {
                     connection.graceful_shutdown();
                     draining = true;
-                    drain_deadline = Some(
-                        Instant::now()
-                            .checked_add(self.options.shutdown_drain_timeout)
-                            .assured(
-                                "a configured transport drain timeout fits the monotonic clock",
-                            ),
-                    );
                     continue;
                 }
                 nervix_primitives::select! {
                     _ = self.admission_closed.cancelled() => {
                         connection.graceful_shutdown();
                         draining = true;
-                        drain_deadline = Some(
-                            Instant::now()
-                                .checked_add(self.options.shutdown_drain_timeout)
-                                .assured("a configured transport drain timeout fits the monotonic clock"),
-                        );
                         continue;
                     }
                     _ = peer.relay_owner.closed.cancelled() => break,
@@ -2361,22 +2355,12 @@ impl TransportState {
                     _ = sleep_until(certificate_expires_at) => {
                         connection.graceful_shutdown();
                         draining = true;
-                        drain_deadline = Some(
-                            Instant::now()
-                                .checked_add(self.options.shutdown_drain_timeout)
-                                .assured("a configured transport drain timeout fits the monotonic clock"),
-                        );
                         continue;
                     }
                     _ = &mut changed => {
                         if self.tls.generation() != generation {
                             connection.graceful_shutdown();
                             draining = true;
-                            drain_deadline = Some(
-                                Instant::now()
-                                    .checked_add(self.options.shutdown_drain_timeout)
-                                    .assured("a configured transport drain timeout fits the monotonic clock"),
-                            );
                         }
                         continue;
                     }
@@ -2426,7 +2410,6 @@ impl TransportState {
                 &mut respond,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "POST required",
-                self.options.progress_timeout,
             )
             .await?;
             return Ok(());
@@ -2462,13 +2445,7 @@ impl TransportState {
         }
         if path == ACK_PATH {
             if peer.class != PoolClass::Management {
-                send_static_error(
-                    &mut respond,
-                    StatusCode::FORBIDDEN,
-                    "wrong pool class",
-                    self.options.progress_timeout,
-                )
-                .await?;
+                send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }
             let declared = declared_length(
@@ -2481,7 +2458,6 @@ impl TransportState {
                 &self.executor,
                 MemoryClass::Management,
                 declared,
-                self.options.progress_timeout,
                 request.into_body(),
             );
             let Some(received) = until_reset(&mut respond, reading).await? else {
@@ -2528,24 +2504,12 @@ impl TransportState {
             if let Some(admission_key) = terminal_admission {
                 peer.relay_owner.retire_outbound_admission(&admission_key);
             }
-            send_response(
-                respond,
-                StatusCode::NO_CONTENT,
-                None,
-                self.options.progress_timeout,
-            )
-            .await?;
+            send_response(respond, StatusCode::NO_CONTENT, None).await?;
             return Ok(());
         }
         if path == RELAY_CANCEL_PATH || path == RELAY_STATUS_PATH {
             if peer.class != PoolClass::Management {
-                send_static_error(
-                    &mut respond,
-                    StatusCode::FORBIDDEN,
-                    "wrong pool class",
-                    self.options.progress_timeout,
-                )
-                .await?;
+                send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }
             return self
@@ -2561,13 +2525,7 @@ impl TransportState {
         }
         if path == RELAY_GRANT_PATH {
             if peer.class != PoolClass::Management {
-                send_static_error(
-                    &mut respond,
-                    StatusCode::FORBIDDEN,
-                    "wrong pool class",
-                    self.options.progress_timeout,
-                )
-                .await?;
+                send_static_error(&mut respond, StatusCode::FORBIDDEN, "wrong pool class").await?;
                 return Ok(());
             }
             return self
@@ -2597,7 +2555,6 @@ impl TransportState {
             &mut respond,
             StatusCode::NOT_FOUND,
             "unknown interconnect operation",
-            self.options.progress_timeout,
         )
         .await?;
         Ok(())
@@ -2726,7 +2683,10 @@ impl TransportState {
         }
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Stop admitting, retire every connection and wait for every task this transport runs to
+    /// end. The streams in flight finish first. Only `ceiling`, the shutdown budget its caller
+    /// passes, if any, forces the rest closed.
+    pub(crate) async fn shutdown(&self, ceiling: Option<crate::ExchangeDeadline>) {
         self.admission_closed.cancel();
         self.requests.shutdown();
         self.cancel_all_slots();
@@ -2743,7 +2703,7 @@ impl TransportState {
             }
         }
         self.tasks.close();
-        if timeout(self.options.shutdown_drain_timeout, self.tasks.wait())
+        if crate::settings::within(ceiling, self.tasks.wait())
             .await
             .is_err()
         {

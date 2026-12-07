@@ -34,17 +34,19 @@ use super::{
 };
 use crate::{
     AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientName, ConnectorKind,
-    DeclaredDelivery, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EndpointIngestMode, EndpointName, EndpointType,
-    Expression, HeaderLayout, HeaderModel, HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PayloadSizeLimit, PositionClass,
+    DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EndpointIngestMode,
+    EndpointName, EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel,
+    HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit,
+    PollIntakeBatch, PositionClass,
 };
 
-configured_client!(Http: unpooled, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
+configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
 
 /// The HTTP client's declared transport rules. The CONFIG schema below names the settings that
 /// opt into redirects or a proxy.
@@ -374,16 +376,22 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What the connector of a HTTP REQUEST emitter holds and how long it waits.
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[],
-    waits: &[DeclaredWait {
-        wait: "a request and the redirects it follows: for each, name resolution within half of \
-               what is left, each address's connection within an equal share of what is left \
-               after it, the proxy's TLS and tunnel, TLS, writing it and its final response \
-               headers",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+    waits: &[
+        DeclaredWait {
+            wait: "room to run a request when the client sets MAX REQUESTS",
+            bound: WaitBound::Unbounded,
         },
-    }],
+        DeclaredWait {
+            wait: "a request and the redirects it follows: for each, name resolution within half \
+                   of what is left, each address's connection within an equal share of what is \
+                   left after it, the proxy's TLS and tunnel, TLS, writing it and its final \
+                   response headers",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[
         "HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of \
          16,384 bytes or more as HTTP/2 counts them, are refused.",
@@ -407,7 +415,15 @@ impl IngestorDeclaration for HttpRequestIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_REQUEST_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Polls(DeclaredPolls {
+                first: FirstPoll::Immediate,
+                // A poll answers at most one message, its response body.
+                batch: PollIntakeBatch::OneMessage,
+            }),
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Http),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -519,7 +535,11 @@ impl IngestorDeclaration for HttpEndpointIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_ENDPOINT_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Requests,
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Endpoint(EndpointType::Http),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -708,6 +728,7 @@ impl EmitterDeclaration for HttpRequestEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: HttpRequestPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[
             OptionDeclaration {
@@ -729,6 +750,15 @@ impl EmitterDeclaration for HttpRequestEmitter {
         ],
         envelope: &[],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "HTTP status code",
+            form: "three decimal digits",
+            example: "422",
+            outcomes: &[crate::ExternalOutcomeDeclaration {
+                answer: crate::ExternalResponseCode::Number(403),
+                outcome: crate::ConnectorOutcome::Misconfiguration,
+            }],
+        }),
         bounds: HTTP_REQUEST_EMITTER_BOUNDS,
     };
 }
@@ -830,6 +860,7 @@ mod tests {
         }
         CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("source").assured("a valid client name"),
             mount: None,
             config,

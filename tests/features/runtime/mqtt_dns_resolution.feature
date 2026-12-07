@@ -29,7 +29,7 @@ Feature: MQTT name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{<address>}}',
         'client_id' = 'nervix-dns-in-{{test_id}}'<trust>
@@ -43,9 +43,8 @@ Feature: MQTT name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -53,7 +52,6 @@ Feature: MQTT name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -101,7 +99,7 @@ Feature: MQTT name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{mqtt_tls_dns_addr}}',
         'client_id' = 'nervix-dns-in-{{test_id}}',
@@ -117,16 +115,14 @@ Feature: MQTT name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       TO mqtt_out TOPIC 'dns_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -161,7 +157,7 @@ Feature: MQTT name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
         'addr' = '{{mqtt_forwarded_addr}}',
         'client_id' = 'nervix-dns-in-{{test_id}}'
@@ -175,9 +171,8 @@ Feature: MQTT name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -185,7 +180,6 @@ Feature: MQTT name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -202,7 +196,7 @@ Feature: MQTT name resolution
       """
     And within "30s" DESCRIBE EMITTER "mqtt_out" on the leader node contains
       """
-      resolving MQTT host 'mqtt.nervix.test' failed
+      MQTT broker name lookup failed: resolving 'mqtt.nervix.test' failed
       """
     When the DNS fixture answers "mqtt.nervix.test" with addresses "127.0.5.2"
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -246,7 +240,7 @@ Feature: MQTT name resolution
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -258,9 +252,8 @@ Feature: MQTT name resolution
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_forwarded_addr}}',
@@ -274,7 +267,6 @@ Feature: MQTT name resolution
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -288,7 +280,7 @@ Feature: MQTT name resolution
       """
     Then within "30s" DESCRIBE EMITTER "mqtt_boundary" on the leader node contains
       """
-      resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist
+      MQTT broker name lookup failed: resolving 'mqtt.nervix.test' failed: the name does not exist
       """
     And within "2s" Kafka consumer group "mqtt_dns_boundary_group_{{test_id}}" next offset for topic "mqtt_dns_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the DNS fixture answers "mqtt.nervix.test" with addresses "127.0.5.2"
@@ -319,7 +311,7 @@ Feature: MQTT name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
         'addr' = '{{mqtt_forwarded_addr}}',
         'client_id' = 'nervix-dns-in-{{test_id}}'
@@ -333,9 +325,8 @@ Feature: MQTT name resolution
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -343,7 +334,6 @@ Feature: MQTT name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

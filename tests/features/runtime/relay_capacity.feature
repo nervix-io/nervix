@@ -9,7 +9,7 @@ Feature: Relay capacity
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (seq I64);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY <capacity>;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY <capacity>;
       """
     And these Plexus commands are executed on node "<reader>"
       """
@@ -17,7 +17,7 @@ Feature: Relay capacity
       """
     Then the last command output contains
       """
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY <capacity>;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY <capacity>;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -30,7 +30,7 @@ Feature: Relay capacity
       """
     Then the last command output contains
       """
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY <altered_capacity>;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY <altered_capacity>;
       """
 
     Examples:
@@ -63,12 +63,12 @@ Feature: Relay capacity
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
       SHOW CREATE RELAY notifications;
       """
     Then the last command output contains
       """
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
       """
 
     Examples:
@@ -77,7 +77,7 @@ Feature: Relay capacity
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: ALTER RELAY SET CAPACITY updates a branched relay and its active branches
+  Scenario Outline: ALTER RELAY SET CAPACITY updates a parametrized relay and its active branches
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -106,7 +106,7 @@ Feature: Relay capacity
 
       CREATE IF NOT EXISTS PARAMETRIZER by_relay_capacity_source SCHEMA tenant_branch TTL 5m;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_capacity_source CAPACITY 2;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_capacity_source CAPACITY 2;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT relay_capacity_ingress ON edge PATH '/relay-capacity'; CREATE HTTP ENDPOINT INGESTOR relay_capacity_ingestor
@@ -115,10 +115,9 @@ Feature: Relay capacity
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_relay_capacity_source
+        PARAMETRIZED BY by_relay_capacity_source
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -151,7 +150,7 @@ Feature: Relay capacity
       """
     Then the last command output contains
       """
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_capacity_source CAPACITY 5;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_capacity_source CAPACITY 5;
       """
     And within "5s" node "node-1" eventually reports describe relay as "capacity: 5"
       """
@@ -199,7 +198,7 @@ Feature: Relay capacity
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
 
       CREATE ZEROMQ CLIENT zeromq_capacity_shrink
         CONFIG {
@@ -215,15 +214,13 @@ Feature: Relay capacity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER zeromq_capacity_shrink_out FROM notifications TO zeromq_capacity_shrink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE PLACEMENT relay_capacity_shrink_local

@@ -24,8 +24,8 @@ Feature: Deduplicator metrics
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_dedup_metrics_source SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY raw_txns SCHEMA transaction BRANCHED BY by_dedup_metrics_source;
-        CREATE RELAY deduped_txns SCHEMA transaction BRANCHED BY by_dedup_metrics_source;
+        CREATE RELAY raw_txns SCHEMA transaction PARAMETRIZED BY by_dedup_metrics_source;
+        CREATE RELAY deduped_txns SCHEMA transaction PARAMETRIZED BY by_dedup_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT dedup_metrics_ingress ON edge PATH '/dedup-metrics';
         CREATE HTTP ENDPOINT INGESTOR dedup_metrics_ingestor
@@ -33,19 +33,17 @@ Feature: Deduplicator metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO raw_txns
         INHERIT ALL
-        BRANCHED BY by_dedup_metrics_source
+        PARAMETRIZED BY by_dedup_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_metrics_node FROM raw_txns
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_dedup_metrics_source
+        PARAMETRIZED BY by_dedup_metrics_source
         TO deduped_txns
         INHERIT ALL
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION deduped_txns_subscription TO deduped_txns;
         START;
       """

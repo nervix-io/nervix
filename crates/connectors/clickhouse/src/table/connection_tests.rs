@@ -1,6 +1,20 @@
 //! How a ClickHouse client reaches its server, observed against a local DNS authority and loopback
 //! listeners that stand in for the server's addresses.
 //!
+//! Layer: test harness.
+//! - **Owns.** The resolver that asks one local DNS authority, which the crate's other checks
+//!   share, the listeners that stand in for the server's addresses, and what a client must show:
+//!   the answer it dials, the authority it keeps, a literal address dialled without a lookup, the
+//!   quoted table of its insert, an idle connection reused or retired by `pool_idle_timeout_ms`,
+//!   the typed refusal of a connection interval, the typed failure of a lookup and the description
+//!   of a refused connection, no answer's text in any report, the client an emitter keeps after an
+//!   insert loses its connection, and a client without TLS entries refusing an `https` address.
+//! - **Depends on.** The table module, the node's resolver with the DNS test authority, the fake
+//!   emitter host, the connector contract's mapped rows, Arrow arrays, `tempfile`, Tokio's I/O
+//!   traits, and the primitives boundary's sockets, tasks, `select!` and paused clock.
+//! - **Must not know.** A real ClickHouse server, TLS certificate checks or the host's retry
+//!   policy.
+//!
 //! A stand-in reads one insert request whole and answers it with an empty success, which is all the
 //! driver needs to finish an insert. The real server, and the HTTPS client's certificate checks, are
 //! the Cucumber suite's.
@@ -10,9 +24,13 @@ use std::{
     time::Duration,
 };
 
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use nervix_connector::MappedEmitterCarrier;
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, NameServers};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
+    sync::StdArc,
     task::JoinHandle,
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
@@ -127,9 +145,11 @@ fn stand_in(listener: TcpListener) -> JoinHandle<String> {
 }
 
 async fn insert(client: &ClickHouseClient) -> error_stack::Result<(), ClickHouseWriteError> {
+    let table = ClickHouseTableName::parse("events").expect("valid table name");
+    let statement = ClickHouseTableEmitter::insert_statement(client, &table, &["id".to_string()]);
     ClickHouseTableEmitter::insert(
         client,
-        &ClickHouseTableName::parse("events").expect("valid table name"),
+        &statement,
         Bytes::from_static(b"{\"id\":1}\n"),
         GENEROUS_TIMEOUT,
     )
@@ -337,9 +357,11 @@ async fn insert_request_quotes_each_case_preserving_table_part() {
     let table =
         ClickHouseTableName::parse("Sales.Order-Items").expect("qualified table name is valid");
 
+    let client = fixture.client(&format!("http://127.0.0.1:{port}"));
+    let statement = ClickHouseTableEmitter::insert_statement(&client, &table, &["id".to_string()]);
     ClickHouseTableEmitter::insert(
-        &fixture.client(&format!("http://127.0.0.1:{port}")),
-        &table,
+        &client,
+        &statement,
         Bytes::from_static(b"{\"id\":1}\n"),
         GENEROUS_TIMEOUT,
     )
@@ -406,7 +428,7 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_insert_failure()
     assert_eq!(lookup.name(), SERVER);
     assert_eq!(lookup.failure(), DnsLookupFailure::NameNotFound);
     assert!(!error.current_context().is_record_error());
-    let report = ClickHouseWriteError::into_report(error);
+    let report = ClickHouseWriteError::into_report(error, &events());
     assert_eq!(
         report.current_context(),
         &EmitterWriteError::Publish {
@@ -448,7 +470,7 @@ async fn a_refused_connection_is_described_by_its_causes() {
         .expect_err("a closed port refuses the connection");
 
     assert!(error.current_context().lookup_failure().is_none());
-    let report = ClickHouseWriteError::into_report(error);
+    let report = ClickHouseWriteError::into_report(error, &events());
     assert!(report.contains::<ClickHouseWriteError>());
     assert!(report.downcast_ref::<DnsLookupError>().is_none());
     let message = report
@@ -460,6 +482,117 @@ async fn a_refused_connection_is_described_by_its_causes() {
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
+}
+
+/// An insert whose connection ends before ClickHouse answers fails its publish and leaves the
+/// emitter its client: nothing has to be acquired again, and the next publish through the same
+/// emitter dials the server anew and lands.
+#[nervix_primitives::test]
+async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port is available");
+    let port = listener
+        .local_addr()
+        .expect("a bound listener has an address")
+        .port();
+    let server = nervix_primitives::task::spawn(async move {
+        let (mut lost, _) = listener
+            .accept()
+            .await
+            .expect("the first insert dials this listener");
+        let mut head = [0_u8; 1];
+        let read = lost
+            .read(&mut head)
+            .await
+            .expect("reading a loopback request cannot fail");
+        assert_ne!(
+            read, 0,
+            "the first insert sends its request before it is lost"
+        );
+        drop(lost);
+        let (mut answered, _) = listener
+            .accept()
+            .await
+            .expect("the next insert dials this listener again");
+        answer_insert(&mut answered, &[]).await;
+    });
+    let mut emitter = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+        ClickHouseTableEmitterConfig {
+            config: vec![
+                ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: format!("http://127.0.0.1:{port}"),
+                },
+                ClientConfigEntry {
+                    key: "timeout_ms".to_string(),
+                    value: "30000".to_string(),
+                },
+            ],
+            table: ClickHouseTableName::parse("events").expect("valid table name"),
+            batch: EmitterBatchPolicy {
+                max_messages: nervix_models::BatchMessageLimit::try_from(1_u32)
+                    .expect("one is a valid message limit"),
+                max_size: "1KiB".parse().expect("1KiB is a valid size"),
+            },
+        },
+        nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.dns())
+            .host(),
+    )
+    .await
+    .expect("opening prepares the client without reaching the server");
+    // The host verified the table before this write; the stand-in answers inserts only.
+    emitter.verified = true;
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![StdArc::new(Int64Array::from(vec![1]))],
+    )
+    .expect("the test batch matches its schema");
+    let target_columns = ["id".to_string()];
+    let selected_rows = [0];
+    let rows = || MappedEmitterRows {
+        target_columns: &target_columns,
+        carriers: vec![MappedEmitterCarrier {
+            batch_index: 0,
+            batch: &batch,
+            selected_rows: &selected_rows,
+            occurred_at: Timestamp::from_unix_nanos(1),
+            acknowledgements: None,
+        }],
+    };
+
+    let lost = emitter.publish(rows()).await.into_parts();
+    assert!(
+        lost.delivered.is_empty(),
+        "the lost insert delivered no row"
+    );
+    assert!(
+        lost.rejected.is_empty(),
+        "a lost connection is no rejection of the row"
+    );
+    assert!(
+        lost.infrastructure_error.is_some(),
+        "the lost connection fails the publish"
+    );
+    assert!(
+        !emitter.needs_resume(),
+        "the emitter keeps its client and its verified table, so nothing has to be acquired again"
+    );
+
+    let landed = emitter.publish(rows()).await.into_parts();
+    assert_eq!(
+        landed.delivered,
+        vec![EmitterRecordPosition {
+            batch_index: 0,
+            row_index: 0,
+        }],
+        "the next publish dials the server anew through the same client and lands"
+    );
+    assert!(landed.rejected.is_empty());
+    assert!(landed.infrastructure_error.is_none());
+    server.await.expect("the server stand-in does not panic");
 }
 
 #[nervix_primitives::test]
@@ -481,6 +614,11 @@ async fn a_client_without_tls_entries_speaks_plain_http_only() {
     assert_eq!(fixture.authority.total_questions(), 0);
 }
 
+/// The table the unit tests' inserts name.
+fn events() -> ClickHouseTableName {
+    ClickHouseTableName::parse("events").expect("valid table name")
+}
+
 fn message_of(report: &Report<EmitterWriteError>) -> Option<&str> {
     report
         .frames()
@@ -497,14 +635,14 @@ fn only_a_request_that_never_reached_clickhouse_is_described_by_its_causes() {
     assert!(rejected.current_context().transport_failure().is_none());
     assert!(!format!("{rejected:?}").contains("secret-row-value"));
     assert_eq!(
-        message_of(&ClickHouseWriteError::into_report(rejected)),
+        message_of(&ClickHouseWriteError::into_report(rejected, &events())),
         Some("ClickHouse insert request failed with CANNOT_PARSE_TEXT")
     );
 
     let timed_out = ClickHouseWriteError::report(ClickHouseError::TimedOut);
     assert!(timed_out.current_context().transport_failure().is_none());
     assert_eq!(
-        message_of(&ClickHouseWriteError::into_report(timed_out)),
+        message_of(&ClickHouseWriteError::into_report(timed_out, &events())),
         Some("ClickHouse insert request failed")
     );
 }

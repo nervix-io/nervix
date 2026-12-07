@@ -26,16 +26,18 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass, StorageClass};
+use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
 use nervix_interconnect::{
     FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope, StreamHandlerError,
     StreamingResponse,
 };
 use nervix_models::ClusterNodeName;
+use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
 use super::{
-    PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement, StdArc,
+    PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement,
+    RuntimeStateStore, StdArc,
     state_replication::{
         StateReplicationError,
         routing::{ReplicatedState, StateReplicationRequest},
@@ -113,8 +115,56 @@ impl CheckpointSource {
         }
     }
 
-    /// Read the `size` bytes at `offset` into one chunk that `charge` covers. A stored source is
-    /// read on a storage worker, in order, so `offset` is where the previous chunk ended.
+    /// Append the `size` bytes at `offset` to `buffer`, which the caller's charge covers. A stored
+    /// source is read as an ordinary blocking call, in order, so `offset` is where the previous
+    /// read ended.
+    async fn read_appending(
+        self,
+        executor: &Executor,
+        offset: u64,
+        size: usize,
+        mut buffer: Vec<u8>,
+    ) -> error_stack::Result<(Vec<u8>, Self), RuntimePersistenceError> {
+        match self.0 {
+            Held::Stored(mut copy) => {
+                let (buffer, copy) = executor
+                    .run_blocking(
+                        executor.charge_nothing(MemoryClass::Bulk),
+                        move |_charge, _cancellation| {
+                            let start = buffer.len();
+                            let end = start
+                                .checked_add(size)
+                                .verified("a read ends within the copy it reads");
+                            buffer.resize(end, 0);
+                            let tail = buffer
+                                .get_mut(start..end)
+                                .verified("the buffer was just extended to the read's end");
+                            copy.reader
+                                .read_exact(tail)
+                                .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
+                            Ok::<_, Report<RuntimePersistenceError>>((buffer, copy))
+                        },
+                    )
+                    .await
+                    .change_context(RuntimePersistenceError::StorageExecution)??;
+                Ok((buffer, Self::stored(copy)))
+            }
+            Held::Saved(save) => {
+                let start = usize::try_from(offset).verified("a guest save offset fits usize");
+                let end = start
+                    .checked_add(size)
+                    .verified("a read ends within the save it reads");
+                let bytes = save
+                    .bytes()
+                    .get(start..end)
+                    .verified("a read lies within the save it reads");
+                buffer.extend_from_slice(bytes);
+                Ok((buffer, Self::saved(save)))
+            }
+        }
+    }
+
+    /// Read the `size` bytes at `offset` into one chunk that `charge` covers.
     async fn read_chunk(
         self,
         executor: &Executor,
@@ -122,30 +172,10 @@ impl CheckpointSource {
         size: usize,
         charge: nervix_execution::Reservation,
     ) -> error_stack::Result<(ChargedBytes, Self), RuntimePersistenceError> {
-        match self.0 {
-            Held::Stored(mut copy) => {
-                let (chunk, copy, charge) = executor
-                    .run_storage(
-                        StorageClass::Filesystem,
-                        charge,
-                        move |charge, _cancellation| {
-                            let mut chunk = vec![0; size];
-                            copy.reader
-                                .read_exact(&mut chunk)
-                                .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
-                            Ok::<_, Report<RuntimePersistenceError>>((chunk, copy, charge))
-                        },
-                    )
-                    .await
-                    .change_context(RuntimePersistenceError::StorageExecution)??;
-                Ok((ChargedBytes::from_owned(chunk, charge), Self::stored(copy)))
-            }
-            Held::Saved(save) => {
-                let start = usize::try_from(offset).verified("a guest save offset fits usize");
-                let chunk = save.bytes()[start..start + size].to_vec();
-                Ok((ChargedBytes::from_owned(chunk, charge), Self::saved(save)))
-            }
-        }
+        let (chunk, source) = self
+            .read_appending(executor, offset, size, Vec::with_capacity(size))
+            .await?;
+        Ok((ChargedBytes::from_owned(chunk, charge), source))
     }
 }
 
@@ -256,7 +286,7 @@ impl Runtime {
                 )))
             })?;
         let source = self
-            .owned_checkpoint_source(admitted, request.read, request.lsm)
+            .owned_checkpoint_source(&self.inner.executor, admitted, request.read, request.lsm)
             .await
             .map_err(StreamHandlerError::with_cause)?;
         let Some(source) = source else {
@@ -270,9 +300,11 @@ impl Runtime {
     }
 
     /// What `request` reads of the placement it admitted at revision `lsm`, or `None` when this
-    /// node no longer holds that revision.
+    /// node no longer holds that revision. A Kafka start seed captured for the read is charged
+    /// through `executor`, which may draw from its caller's allowance.
     async fn owned_checkpoint_source(
         &self,
+        executor: &Executor,
         admitted: StateReplicationRequest,
         read: StateCheckpointRead,
         lsm: u64,
@@ -288,7 +320,7 @@ impl Runtime {
                 selection,
             } => {
                 let seed = self
-                    .kafka_start_seed_copy(&placement, generation, selection)
+                    .kafka_start_seed_copy(executor, &placement, generation, selection)
                     .await?;
                 return if seed.lsm() >= lsm {
                     self.held_copy_source(&placement, &seed).map(Some)
@@ -346,7 +378,10 @@ impl Runtime {
                 if offset >= length {
                     return None;
                 }
-                let size = (length - offset).min(chunk_bytes);
+                let size = length
+                    .checked_sub(offset)
+                    .verified("the stream reads only while its offset is below its length")
+                    .min(chunk_bytes);
                 let charge = match executor.reserve(MemoryClass::Bulk, size).await {
                     Ok(charge) => charge,
                     Err(error) => return Some((Err(StreamHandlerError::with_cause(error)), None)),
@@ -372,9 +407,11 @@ impl Runtime {
     }
 
     /// The source of the revision `descriptor` names when this node reads it from itself, checked
-    /// against the description.
+    /// against the description. What the read captures is charged through `executor`, which may
+    /// draw from its caller's allowance.
     async fn local_checkpoint_source(
         &self,
+        executor: &Executor,
         placement: &RuntimeStatePlacement,
         descriptor: &StateSnapshotEnvelope,
         read: StateCheckpointRead,
@@ -389,7 +426,7 @@ impl Runtime {
                 state: None,
             });
         let source = self
-            .owned_checkpoint_source(admitted, read, descriptor.lsm)
+            .owned_checkpoint_source(executor, admitted, read, descriptor.lsm)
             .await?
             .ok_or_else(|| {
                 Report::new(CheckpointTransferError::Truncated {
@@ -445,7 +482,7 @@ impl Runtime {
             && !matches!(read, StateCheckpointRead::Published)
         {
             Some(
-                self.local_checkpoint_source(placement, descriptor, read)
+                self.local_checkpoint_source(&self.inner.executor, placement, descriptor, read)
                     .await?,
             )
         } else {
@@ -472,7 +509,12 @@ impl Runtime {
         let mut source = None;
         if local && let Some(admitted) = self.resolve_state_replication_request(placement) {
             source = self
-                .owned_checkpoint_source(admitted, StateCheckpointRead::Published, descriptor.lsm)
+                .owned_checkpoint_source(
+                    &self.inner.executor,
+                    admitted,
+                    StateCheckpointRead::Published,
+                    descriptor.lsm,
+                )
                 .await?;
         }
         self.receive_checkpoint_from(
@@ -507,15 +549,15 @@ impl Runtime {
             })
             .change_context(failure())
         })?;
-        let mut receiver =
-            super::RuntimeStateStore::receive_copy(store, into, metadata_of(descriptor))
+        let receiver = if let Some(source) = local {
+            self.copy_held_source(store, source, into, metadata_of(descriptor))
                 .await
-                .change_context_lazy(failure)?;
-        if let Some(source) = local {
-            self.copy_source_into(source, &mut receiver)
-                .await
-                .change_context_lazy(failure)?;
+                .change_context_lazy(failure)?
         } else {
+            let mut receiver =
+                super::RuntimeStateStore::receive_copy(store, into, metadata_of(descriptor))
+                    .await
+                    .change_context_lazy(failure)?;
             let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
                 Report::new(StateReplicationError::DispatcherUnavailable {
                     target: target.clone(),
@@ -557,7 +599,8 @@ impl Runtime {
                     .await
                     .change_context_lazy(failure)?;
             }
-        }
+            receiver
+        };
         let received = receiver.finish().await.map_err(|error| {
             let transfer = match error.current_context() {
                 CopyReceiveError::Truncated { received } => CheckpointTransferError::Truncated {
@@ -578,37 +621,62 @@ impl Runtime {
         Ok(received)
     }
 
-    /// Feed every byte of `source` into `receiver`, one charged chunk at a time.
-    pub(super) async fn copy_source_into(
+    /// Copy `source`, a copy this node holds, into `store` as a copy of `into` that `metadata`
+    /// describes, returning the receiver to finish. The receiver's chunk and the chunk it reads at a
+    /// time come from one charge taken while the copy holds nothing, so it never waits for memory
+    /// while it holds some.
+    pub(super) async fn copy_held_source(
         &self,
+        store: &Arc<RuntimeStateStore>,
         mut source: CheckpointSource,
-        receiver: &mut CopyReceiver,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        into: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
         let length = source.length();
         let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
+        let read_bytes = length.min(chunk_bytes).max(1);
+        let receiver_bytes = CopyReceiver::chunk_charge(&metadata);
+        let charge = self
+            .inner
+            .executor
+            .reserve(
+                MemoryClass::Bulk,
+                receiver_bytes
+                    .checked_add(read_bytes)
+                    .assured("two chunks of bounded size fit u64"),
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let (receiver_charge, _read_charge) = charge
+            .split(receiver_bytes)
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let mut receiver =
+            RuntimeStateStore::receive_copy_within(store, into, metadata, receiver_charge).await?;
+        let mut buffer = Vec::with_capacity(
+            usize::try_from(read_bytes).verified("one chunk fits the address space"),
+        );
         let mut offset = 0_u64;
         while offset < length {
             nervix_primitives::task::consume_budget().await;
-            let size = (length - offset).min(chunk_bytes);
-            let charge = self
-                .inner
-                .executor
-                .reserve(MemoryClass::Bulk, size)
-                .await
-                .change_context(RuntimePersistenceError::StorageAdmission)?;
-            let (chunk, next) = source
-                .read_chunk(
+            let size = length
+                .checked_sub(offset)
+                .verified("the copy reads only while its offset is below its length")
+                .min(chunk_bytes);
+            buffer.clear();
+            let (read, next) = source
+                .read_appending(
                     &self.inner.executor,
                     offset,
                     usize::try_from(size).verified("one chunk fits the address space"),
-                    charge,
+                    buffer,
                 )
                 .await?;
-            receiver.write(chunk.as_ref()).await?;
+            receiver.write(&read).await?;
+            buffer = read;
             source = next;
             offset = offset.checked_add(size).assured("chunks end within u64");
         }
-        Ok(())
+        Ok(receiver)
     }
 
     /// Receive `source`, what the runtime `owner` in this process holds of `placement`, into this
@@ -629,12 +697,8 @@ impl Runtime {
             .state_store
             .as_ref()
             .ok_or_else(|| Report::new(failure()))?;
-        let mut receiver =
-            super::RuntimeStateStore::receive_copy(store, placement, metadata_of(&descriptor))
-                .await
-                .change_context_lazy(failure)?;
-        owner
-            .copy_source_into(source, &mut receiver)
+        let receiver = self
+            .copy_held_source(store, source, placement, metadata_of(&descriptor))
             .await
             .change_context_lazy(failure)?;
         receiver.finish().await.change_context_lazy(failure)
@@ -657,16 +721,19 @@ impl Runtime {
         let mut offset = 0_u64;
         let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
         while offset < length {
-            let size = (length - offset).min(chunk_bytes);
-            let (chunk, next) = source
-                .read_chunk(
+            let size = length
+                .checked_sub(offset)
+                .verified("the read runs only while its offset is below its length")
+                .min(chunk_bytes);
+            let (read, next) = source
+                .read_appending(
                     &self.inner.executor,
                     offset,
                     usize::try_from(size).verified("one chunk fits the address space"),
-                    self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                    payload,
                 )
                 .await?;
-            payload.extend_from_slice(chunk.as_ref());
+            payload = read;
             source = next;
             offset = offset.checked_add(size).assured("chunks end within u64");
         }
@@ -709,6 +776,9 @@ impl Runtime {
                 placement: placement.clone(),
             })
         })?;
+        // The payload is admitted before its stream opens. An open stream holds its slot and its
+        // receive window until it ends, and other fetches open theirs while they hold restore
+        // metadata, so a stream waiting for that class could wait for work that waits for a stream.
         let admission = executor
             .reserve(MemoryClass::RestoreMetadata, descriptor.length.max(1))
             .await
@@ -718,24 +788,35 @@ impl Runtime {
         if target == dispatcher.local_node_id() && !matches!(read, StateCheckpointRead::Published)
         {
             let mut source = self
-                .local_checkpoint_source(placement, descriptor, read)
+                .local_checkpoint_source(executor, placement, descriptor, read)
                 .await?;
+            // The admission above covers the whole payload, so each chunk is read straight into
+            // it.
             let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
             let mut offset = 0_u64;
             while offset < descriptor.length {
                 nervix_primitives::task::consume_budget().await;
-                let size = (descriptor.length - offset).min(chunk_bytes);
-                let (chunk, next) = source
-                    .read_chunk(
+                let size = descriptor
+                    .length
+                    .checked_sub(offset)
+                    .verified("the read runs only while its offset is below its length")
+                    .min(chunk_bytes);
+                let start = payload.len();
+                let (read, next) = source
+                    .read_appending(
                         &self.inner.executor,
                         offset,
                         usize::try_from(size).verified("one chunk fits the address space"),
-                        self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                        payload,
                     )
                     .await
                     .change_context_lazy(failure)?;
-                hasher.update(chunk.as_ref());
-                payload.extend_from_slice(chunk.as_ref());
+                payload = read;
+                hasher.update(
+                    payload
+                        .get(start..)
+                        .verified("the chunk was appended after the bytes read before it"),
+                );
                 source = next;
                 offset = offset.checked_add(size).assured("chunks end within u64");
             }
@@ -761,7 +842,10 @@ impl Runtime {
             }
             while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {
                 nervix_primitives::task::consume_budget().await;
-                if chunk.len() > capacity - payload.len() {
+                let room = capacity
+                    .checked_sub(payload.len())
+                    .verified("the payload never grows past the length it was admitted for");
+                if chunk.len() > room {
                     return Err(Report::new(CheckpointTransferError::ExcessBytes {
                         lsm: descriptor.lsm,
                         described: descriptor.length,

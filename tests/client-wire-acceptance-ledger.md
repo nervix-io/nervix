@@ -58,7 +58,7 @@ Scenario teardown releases every armed command pause. Fault controls are compile
 | --- | --- |
 | Transaction identity and false success | Native gRPC, one and three nodes; fixed execution references; separate owner/finisher sessions where relevant |
 | Relocation publication | Native gRPC, three nodes; two replicas; a Kafka domain-owned partition schedule changes from `0` to `0,1` between plan and publication |
-| Subscription restoration | Native Rust client over gRPC, three nodes; leader transfer; interleaved `acme` and `beta` concrete branch records |
+| Subscription restoration | Native Rust client over gRPC, three nodes; leader transfer; interleaved `acme` and `beta` branch records |
 | Console dispatch | Console WebSocket dispatcher, direct desired-behavior probe |
 | Crash/restart | One real `nervix-server` process; `SIGKILL`; same durable store and listening addresses |
 

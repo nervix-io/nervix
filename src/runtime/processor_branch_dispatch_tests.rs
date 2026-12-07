@@ -87,7 +87,7 @@ async fn processor_input_accepted_after_its_clock_stopped_fails_as_an_internal_e
         report_of_dispatched_input(&runtime, &domain, &domain_clock, &mut instances).await;
 
     let expected = "junction 'route_orders' internal error in domain 'default': could not read \
-                    the domain time of accepted input (unbranched): domain 'default' clock \
+                    the domain time of accepted input (unparametrized): domain 'default' clock \
                     generation 0 is stopped";
     assert_eq!(message, expected);
     assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
@@ -104,7 +104,9 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
     let (input_tx, input_rx) = mpsc::channel(1);
     drop(input_rx);
     let (commands, _command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(std::future::pending::<()>());
+    // A branch task holds its input until it ends, so a branch whose input closed has ended, and
+    // the dispatch that finds it waits for nothing more of it.
+    let task = nervix_primitives::task::spawn(async {});
     let mut instances = ProcessorBranches::new();
     instances.insert_restored(
         None,
@@ -122,7 +124,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
         report_of_dispatched_input(&runtime, &domain, &domain_clock, &mut instances).await;
 
     let expected = "junction 'route_orders' internal error in domain 'default': the processor \
-                    task is unavailable (unbranched)";
+                    task is unavailable (unparametrized)";
     assert_eq!(message, expected);
     assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
 }

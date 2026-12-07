@@ -50,6 +50,7 @@ use crate::{
 )]
 pub enum ReplyBody {
     Command(Box<CommandOutcome>),
+    WasmStateRecord(Box<crate::WasmStateRecord>),
     Attach(AttachOutcome),
     Suggest(SuggestOutcome),
     Choice(ChoiceOutcome),
@@ -95,6 +96,7 @@ impl Reply {
         let mut encoder = Encoder::new(limits.transfer_bytes(), limits);
         let body = match &self.body {
             ReplyBody::Command(outcome) => outcome.encode_body(&mut encoder)?,
+            ReplyBody::WasmStateRecord(record) => record.encode_body(&mut encoder)?,
             ReplyBody::Attach(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Suggest(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Choice(outcome) => outcome.encode_body(&mut encoder)?,
@@ -149,6 +151,13 @@ impl Reply {
                     reply_member(reply.body_as_command_outcome()),
                     frame.bytes(),
                     frame.limits(),
+                )?))
+            }
+            wire::ReplyBody::WasmStateRecord => {
+                ReplyBody::WasmStateRecord(Box::new(crate::WasmStateRecord::decode(
+                    frame,
+                    decoder,
+                    reply_member(reply.body_as_wasm_state_record()),
                 )?))
             }
             wire::ReplyBody::AttachOutcome => ReplyBody::Attach(AttachOutcome::decode(
@@ -315,8 +324,10 @@ impl ServerMessage {
                     let part = TransferPart::decode(frame, decoder, request_id, part)?;
                     return Ok(Self::TransferPart(part));
                 }
-                if reply.body_as_request_progress().is_some() {
-                    return Ok(Self::Progress(crate::RequestProgress { request_id }));
+                if let Some(progress) = reply.body_as_request_progress() {
+                    return Ok(Self::Progress(crate::RequestProgress::decode(
+                        decoder, request_id, progress,
+                    )?));
                 }
                 return Ok(Self::Reply(Reply::decode(
                     frame, decoder, request_id, reply,

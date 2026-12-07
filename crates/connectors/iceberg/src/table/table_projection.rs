@@ -6,15 +6,18 @@
 //!   refusing a table they cannot be written into, and projecting each staged batch onto that
 //!   schema at every depth: each mapped column into the table column of its name, and a null into
 //!   each optional column `VALUES` leaves out.
-//! - **Depends on.** Arrow arrays and schemas, the `iceberg` crate's schema and its Arrow form, the
-//!   emitter's start and commit errors, and `error-stack`.
+//! - **Depends on.** Arrow arrays, buffers and schemas, the `iceberg` crate's schema and its Arrow
+//!   form, the connector contract's write failures, the emitter beside it, whose schema
+//!   check this module implements, the primitives boundary's shared pointer, `ahash`,
+//!   `error-stack`, `meticulous` and `thiserror`.
 //! - **Must not know.** Staging, catalogs, commits, acknowledgements, or the host.
 //!
 //! The Parquet writer pairs a batch's columns with a data file's columns by position, in the
 //! table's column order, while a staged batch carries the mapped columns in `VALUES` order. A
 //! staged batch therefore reaches the writer only as a projection planned against the table lays
-//! it out. The emitter plans one when it opens, which refuses a table the mapped columns cannot be
-//! written into, and again before every commit writes, against the schema the commit finds.
+//! it out. The emitter plans one when it verifies the table, which refuses a table the mapped
+//! columns cannot be written into, when a write with `BATCH` measures the files its rows would
+//! make, and again before every commit writes, against the schema the commit finds.
 
 #![cfg_attr(
     nervix_lint,
@@ -47,10 +50,11 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector::{EmitterOpenError, EmitterStartResult, EmitterWriteError};
+use nervix_connector::EmitterWriteError;
+use nervix_models::ConnectorOutcome;
 use nervix_primitives::sync::StdArc;
 
-use super::{ICEBERG, IcebergTableEmitter};
+use super::{IcebergTableEmitter, outcomes};
 
 /// Why the mapped columns cannot be written into a table's current schema, or a staged batch into
 /// the table's columns. A variant that concerns one column names it.
@@ -105,46 +109,27 @@ pub(crate) enum IcebergColumnError {
 }
 
 impl IcebergColumnError {
-    /// The open failure `refusal` is, with its description attached for the emitter to show as
-    /// its transient error while it retries the open.
-    pub(crate) fn start_failure(refusal: Report<Self>) -> Report<EmitterOpenError> {
-        let description = refusal.current_context().to_string();
+    /// A table schema that cannot accept the mapped rows when measuring or writing their files.
+    /// The table must change before a commit can succeed, so it is a misconfiguration; it is the
+    /// emitter's own finding, not an answer of the catalog, and carries no external code. The
+    /// host keeps staged rows and acknowledgements while it retries the setup failure.
+    pub(crate) fn write_failure(refusal: Report<Self>) -> Report<EmitterWriteError> {
+        let description = format!("{refusal:#}");
         refusal
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ICEBERG })
-            .attach_printable(description)
-    }
-
-    /// The commit failure `refusal` is, with its description attached for the emitter to show as
-    /// its transient error while it retries the commit, which keeps its staged rows and their
-    /// acknowledgements.
-    pub(crate) fn commit_failure(refusal: Report<Self>) -> Report<EmitterWriteError> {
-        let description = refusal.current_context().to_string();
-        refusal
-            .change_context(EmitterWriteError::Commit { connector: ICEBERG })
-            .attach_printable(description)
-    }
-
-    /// A current table schema that cannot lay out a batch when publication measures its file.
-    pub(crate) fn publish_failure(refusal: Report<Self>) -> Report<EmitterWriteError> {
-        let description = refusal.current_context().to_string();
-        refusal
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })
+            .change_context(outcomes::commit_error(ConnectorOutcome::Misconfiguration))
             .attach_printable(description)
     }
 }
 
 impl IcebergTableEmitter {
-    /// Refuses, when the emitter opens, a table the mapped columns `staged` cannot be written into,
+    /// Refuses, during verification, a table the mapped columns `staged` cannot be written into,
     /// by planning the projection every commit writes them with.
     pub(super) fn validate_table_schema(
         staged: &arrow_schema::Schema,
         table: &IcebergSchema,
-    ) -> EmitterStartResult<()> {
+    ) -> error_stack::Result<(), IcebergColumnError> {
         let staged = StdArc::new(staged.clone());
-        match IcebergTableProjection::plan(&staged, table) {
-            Ok(_) => Ok(()),
-            Err(refusal) => Err(IcebergColumnError::start_failure(refusal)),
-        }
+        IcebergTableProjection::plan(&staged, table).map(|_| ())
     }
 }
 

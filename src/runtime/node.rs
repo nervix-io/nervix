@@ -28,7 +28,6 @@ pub struct Runtime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
-    pub(in crate::runtime) interconnect_request_timeout: Duration,
     /// Process-local lifetimes of materialized state, allocated once at construction.
     pub(in crate::runtime) inspection_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
@@ -42,12 +41,11 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) ingestor_quiescence:
         Arc<DashMap<DomainNodeUnitRef, Arc<IngestorQuiesceControl>, RandomState>>,
     pub(in crate::runtime) memory_pressure: MemoryPressurePause,
-    /// The retirements the MQTT ingestor instances this node runs owe their broker sessions, by
-    /// domain and ingestor. They outlive any one domain execution, so a stop, a start or a rebuild
-    /// hands each to the instance that starts next here; schedule application records, settles
-    /// and forgets them, and an instance reads its own once as it starts.
-    pub(in crate::runtime) mqtt_session_retirements:
-        DashMap<DomainNodeRef, super::ingestors::mqtt::OwedMqttSessionRetirements, RandomState>,
+    /// The retirements the cluster committed the MQTT ingestor instances of each domain owe their
+    /// broker sessions, what this node retired or paid of them, and where an instance records its
+    /// payment. Schedule application replaces the committed part with each runtime state it
+    /// applies, and an instance reads its own once as it starts.
+    pub(in crate::runtime) mqtt_session_retirements: super::ingestors::mqtt::MqttSessionRetirements,
     pub(in crate::runtime) ingestor_statuses:
         DashMap<DomainNodeUnitRef, Arc<IngestorStatus>, RandomState>,
     pub(in crate::runtime) ingestor_readiness:
@@ -124,7 +122,7 @@ pub(in crate::runtime) struct RuntimeInner {
         RandomState,
     >,
     pub(in crate::runtime) emitter_buffers:
-        DashMap<DomainNodeUnitRef, Arc<AtomicUsize>, RandomState>,
+        DashMap<DomainNodeUnitRef, Arc<EmitterHeldMessages>, RandomState>,
     pub(in crate::runtime) force_flush_by_domain:
         DashMap<DomainName, Arc<DomainForceFlush>, RandomState>,
     pub(in crate::runtime) node_quiesce_counters:
@@ -176,6 +174,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Also held by the attached `RemoteDispatcher`, which must allocate correlation ids from the
     /// same registry the runtime resolves incoming acknowledgements against.
     pub(in crate::runtime) remote_dispatch: Arc<RemoteDispatchRegistry>,
+    /// Where the stop of what this runtime runs stands, published as each step begins. Only a
+    /// terminal teardown that outlives its node's shutdown timeout reads it.
+    pub(in crate::runtime) stop_step: watch::Sender<RuntimeStopStep>,
     /// Cancels remote acknowledgement watchers once this runtime has drained its domain tasks.
     pub(in crate::runtime) remote_ack_watcher_shutdown: CancellationToken,
     /// Owns acknowledgement progress tasks so none can retain an interconnect after shutdown.
@@ -201,18 +202,8 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<RuntimeStatePlacement, CheckpointMetadata, RandomState>,
     /// The slices an ingestor layout handoff projected from this node's units, held in its store
     /// until a newer projection of the same selection replaces them or the unit's state goes.
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-        )
-    )]
-    pub(in crate::runtime) projected_ingestor_unit_copies: DashMap<
-        (RuntimeStatePlacement, nervix_interconnect::IngestorUnitSelection),
-        HeldCopy,
-        RandomState,
-    >,
+    pub(in crate::runtime) projected_ingestor_unit_copies:
+        DashMap<state_replication::ProjectedIngestorUnitSlice, HeldCopy, RandomState>,
     /// Immutable registry of per-domain publication handles shared by branch tasks and backup.
     pub(in crate::runtime) backup_capture_fences:
         ArcSwap<HashMap<DomainName, Arc<backup_capture_fence::BackupCaptureFence>>>,
@@ -288,9 +279,10 @@ pub(in crate::runtime) struct RuntimeInner {
     )]
     pub(in crate::runtime) replicated_materialized_stream_states:
         DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
-    /// Sealed materialized snapshots that have been opened and are waiting for the state they
-    /// belong to to be built. Opening one is bulk work, so it happens on a path that can wait and
-    /// the synchronous construction consumes the result.
+    /// The states built from the sealed materialized snapshots of placements that are about to be
+    /// built, each published by the placement that takes it. Opening a snapshot is bulk work, so it
+    /// happens on a path that can wait, and the synchronous construction of the placement consumes
+    /// the result. A state kept here holds its rows and none of the memory they were opened in.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -299,7 +291,7 @@ pub(in crate::runtime) struct RuntimeInner {
         )
     )]
     pub(in crate::runtime) restored_materialized_stream_states:
-        DashMap<RuntimeStatePlacement, RestoredMaterializedSnapshot, RandomState>,
+        DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
     pub(in crate::runtime) relay_state_epochs: DashMap<DomainName, Arc<AtomicU64>, RandomState>,
     pub(in crate::runtime) materialized_state_changed: Notify,
     #[cfg_attr(
@@ -343,7 +335,7 @@ pub(in crate::runtime) struct RuntimeInner {
     /// The guest-requested branch state resets this node's branch tasks are waiting for. A branch
     /// fences itself and leaves its request here; the control-plane coordinator drains them.
     pub(in crate::runtime) guest_wasm_state_resets: PendingGuestWasmStateResets,
-    pub(in crate::runtime) branch_instance_expiration_scan_interval: Duration,
+    pub(in crate::runtime) branch_expiration_scan_interval: Duration,
     pub(in crate::runtime) state_store: Option<Arc<RuntimeStateStore>>,
     /// The bounded disk incoming sealed snapshots land on before they are verified and opened.
     pub(in crate::runtime) snapshot_staging: SnapshotStaging,
@@ -352,6 +344,14 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) outward_tls: nervix_tls::OutwardTlsPolicy,
     pub(in crate::runtime) cluster_parameters: ArcSwap<nervix_models::ClusterParameterValues>,
     pub(in crate::runtime) state_replication_poll_interval: Duration,
+    pub(in crate::runtime) checkpoint_announcement_retry:
+        nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
+    pub(in crate::runtime) replica_confirmation_recheck:
+        nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
+    /// How long a graceful stop waits for a task before it reports, once, that the task is still
+    /// finishing the work in its hands. It never ends the stop.
+    pub(in crate::runtime) stop_report_after:
+        nervix_models::Setting<nervix_models::RuntimeStopReportAfter>,
     pub(in crate::runtime) temp_dir: PathBuf,
     /// The node's bounded execution and transient-memory admission. Every variable-size encode,
     /// decode, validation and hash the runtime performs is submitted through it, so none of them

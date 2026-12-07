@@ -48,7 +48,7 @@ Feature: HTTP codec ingestion
         FROM WIRE SCHEMA json_value_wire
         TO SCHEMA json_value
         ENCODE occurred_at AS RFC3339, body AS BASE64;
-      CREATE RELAY json_values SCHEMA json_value UNBRANCHED;
+      CREATE RELAY json_values SCHEMA json_value UNPARAMETRIZED;
       CREATE VHOST edge json-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT json_values_endpoint ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR json_values_ingestor
@@ -56,9 +56,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING json_value_codec
         TO json_values
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION json_values_subscription TO json_values;
       START;
@@ -196,7 +195,7 @@ Feature: HTTP codec ingestion
       CREATE WIRE CBOR CODEC exact_value_codec
         FROM WIRE SCHEMA exact_value_wire
         TO SCHEMA exact_value ENCODE occurred_at AS RFC3339;
-      CREATE RELAY exact_values SCHEMA exact_value UNBRANCHED;
+      CREATE RELAY exact_values SCHEMA exact_value UNPARAMETRIZED;
       CREATE VHOST edge exact-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT exact_values_endpoint ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR exact_values_ingestor
@@ -204,9 +203,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING exact_value_codec
         TO exact_values
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION exact_values_subscription TO exact_values;
       START;
@@ -247,7 +245,7 @@ Feature: HTTP codec ingestion
       CREATE WIRE <wire_format> CODEC single_value_codec
         FROM WIRE SCHEMA single_value_wire
         TO SCHEMA single_value;
-      CREATE RELAY single_values SCHEMA single_value UNBRANCHED;
+      CREATE RELAY single_values SCHEMA single_value UNPARAMETRIZED;
       CREATE VHOST edge single-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT single_values_endpoint ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR single_values_ingestor
@@ -255,9 +253,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING single_value_codec
         TO single_values
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION single_values_subscription TO single_values;
       START;
@@ -298,7 +295,7 @@ Feature: HTTP codec ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -308,10 +305,9 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -362,7 +358,7 @@ Feature: HTTP codec ingestion
         TO SCHEMA metrics;
         CREATE IF NOT EXISTS SCHEMA device_branch ( device STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metrics_ingestor SCHEMA device_branch TTL 5m;
-        CREATE RELAY metrics_stream SCHEMA metrics BRANCHED BY by_metrics_ingestor;
+        CREATE RELAY metrics_stream SCHEMA metrics PARAMETRIZED BY by_metrics_ingestor;
         CREATE VHOST edge http-arrays-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT metrics_endpoint
         ON edge
@@ -372,10 +368,9 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metrics_codec
         TO metrics_stream
         INHERIT ALL
-        BRANCHED BY by_metrics_ingestor
+        PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
@@ -419,7 +414,7 @@ Feature: HTTP codec ingestion
       CREATE WIRE JSON CODEC shaped_metrics_codec
         FROM WIRE SCHEMA shaped_metrics_wire
         TO SCHEMA shaped_metrics;
-      CREATE RELAY shaped_metrics_stream SCHEMA shaped_metrics UNBRANCHED;
+      CREATE RELAY shaped_metrics_stream SCHEMA shaped_metrics UNPARAMETRIZED;
       CREATE VHOST edge shaped-arrays-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT shaped_metrics_endpoint
         ON edge
@@ -429,9 +424,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING shaped_metrics_codec
         TO shaped_metrics_stream
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION shaped_metrics_stream_subscription TO shaped_metrics_stream;
       START;
@@ -482,8 +476,8 @@ Feature: HTTP codec ingestion
         FROM WIRE SCHEMA loose_notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY strict_notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY loose_notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY strict_notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY loose_notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE VHOST edge strict-loose-{{test_id}}.example.com;
 
@@ -500,9 +494,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING strict_notification_codec
         TO strict_notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR loose_notifications_ingestor
@@ -510,9 +503,8 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING loose_notification_codec
         TO loose_notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION strict_notifications_subscription TO strict_notifications;
@@ -560,7 +552,7 @@ Feature: HTTP codec ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
         CREATE IF NOT EXISTS SCHEMA device_branch ( device STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metrics_ingestor SCHEMA device_branch TTL 5m;
-        CREATE RELAY metrics_stream SCHEMA metrics BRANCHED BY by_metrics_ingestor;
+        CREATE RELAY metrics_stream SCHEMA metrics PARAMETRIZED BY by_metrics_ingestor;
         CREATE VHOST edge http-binary-arrays-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT metrics_endpoint
         ON edge
@@ -570,10 +562,9 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metrics_codec
         TO metrics_stream
         INHERIT ALL
-        BRANCHED BY by_metrics_ingestor
+        PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
@@ -611,7 +602,7 @@ Feature: HTTP codec ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -621,10 +612,9 @@ Feature: HTTP codec ingestion
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

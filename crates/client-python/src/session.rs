@@ -73,7 +73,8 @@ pub(crate) fn seconds(py: Python<'_>, argument: &'static str, seconds: f64) -> P
 
 #[pymethods]
 impl Cancel {
-    /// A token, which also expires `deadline` seconds from now when it is given.
+    /// A token, which also expires `deadline` seconds from now when it is given: from one
+    /// millisecond through one day, the deadlines the Rust client accepts.
     #[new]
     #[pyo3(signature = (*, deadline = None))]
     fn new(py: Python<'_>, deadline: Option<f64>) -> PyResult<Self> {
@@ -662,6 +663,20 @@ impl Outcome {
         self.outcome
             .node_inspection()
             .map(crate::node_inspection::NodeInspection::new)
+    }
+
+    #[getter]
+    fn drop_report(&self) -> Option<crate::command_reports::DropReport> {
+        self.outcome
+            .drop_report()
+            .map(crate::command_reports::DropReport::new)
+    }
+
+    #[getter]
+    fn stop_report(&self) -> Option<crate::command_reports::StopReport> {
+        self.outcome
+            .stop_report()
+            .map(crate::command_reports::StopReport::new)
     }
 
     #[getter]

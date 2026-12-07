@@ -234,13 +234,14 @@ impl Registry {
         schedule: &ClusterSchedule,
     ) -> Result<(), Report<RegistryError>> {
         let desired_domains = schedule.domains.keys().cloned().collect::<HashSet<_>>();
-        for domain_schedule in schedule.domains.values() {
-            let models = domain_schedule
+        for scheduled in schedule.domains.values() {
+            let models = scheduled
+                .schedule
                 .nodes
                 .values()
                 .map(|node| node.config.as_ref().clone())
                 .collect::<ModelIndex>();
-            self.synchronize_domain_models(&domain_schedule.domain, models)?;
+            self.synchronize_domain_models(scheduled.domain(), models)?;
         }
         let stale_domains = self
             .state
@@ -483,6 +484,19 @@ impl Registry {
                     };
                     model.labels_mut().apply(mutation);
                     candidate.insert(model);
+                }
+                RegistryMutation::AlterClient(alter) => {
+                    let key = mutation.target_key();
+                    let Some(mut client) = candidate.remove(&key) else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_owned(),
+                            identifier: alter.client.as_str().to_owned(),
+                        }));
+                    };
+                    client.apply_client_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(domain, alter.client.as_str(), rejection)
+                    })?;
+                    candidate.insert(client);
                 }
                 RegistryMutation::AlterSchema(alter) => {
                     info!(
@@ -1619,7 +1633,10 @@ fn serialize_value(
         .change_context(RegistryError::SerializeValue)?;
     let capacity = MODEL_ARCHIVE_PREFIX_BYTES
         .checked_add(archive.len())
-        .assured("a Vec archive is bounded by isize::MAX, and its 16-byte header fits in usize");
+        .assured(
+            "a Vec archive is bounded by isize::MAX, and its 48-byte prefix, the header and the \
+             four label limits, fits in usize",
+        );
     let mut payload = Vec::with_capacity(capacity);
     payload.extend_from_slice(MODEL_ARCHIVE_HEADER);
     for value in [
@@ -1669,7 +1686,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX GIVE UP A";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX INFLT REQ";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

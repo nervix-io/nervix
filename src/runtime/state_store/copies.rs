@@ -308,21 +308,25 @@ impl RuntimeStateStore {
         // One chunk is all a receive holds of a copy in memory.
         let charge = store
             .executor
-            .reserve(
-                MemoryClass::Bulk,
-                u64::try_from(RESTORE_STATE_CHUNK_BYTES)
-                    .verified("the chunk policy fits u64")
-                    .min(metadata.length)
-                    .max(1),
-            )
+            .reserve(MemoryClass::Bulk, CopyReceiver::chunk_charge(&metadata))
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
+        Self::receive_copy_within(store, placement, metadata, charge).await
+    }
+
+    /// [`Self::receive_copy`] under `charge`, which its caller took for the receiver's chunk,
+    /// [`CopyReceiver::chunk_charge`] bytes, together with whatever else its operation holds.
+    pub(in crate::runtime) async fn receive_copy_within(
+        store: &Arc<Self>,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+        charge: Reservation,
+    ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
         let writer = store.latest_snapshot_writer();
         let owned = placement.clone();
         let (held, prefix) = store
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 store.executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| writer.hold_copy(&owned, metadata),
             )
@@ -360,8 +364,7 @@ impl RuntimeStateStore {
         let owned = placement.clone();
         let held = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 charge,
                 move |_charge, _cancellation| {
                     let (held, prefix) = writer.hold_copy(&owned, metadata)?;
@@ -424,8 +427,7 @@ impl RuntimeStateStore {
             .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
         let lsm = copy.lsm();
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 charge,
                 move |charge, _cancellation| {
                     let mut payload = Vec::new();
@@ -457,8 +459,7 @@ impl RuntimeStateStore {
         let copy_owned = copy.clone();
         let selected = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 self.executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
                     writer.select_held_copy_now(&owned, &copy_owned, when)
@@ -488,6 +489,15 @@ pub(in crate::runtime) struct CopyReceiver {
 }
 
 impl CopyReceiver {
+    /// What a receive of the copy `metadata` describes holds in memory: one chunk, or the whole
+    /// copy when it is smaller.
+    pub(in crate::runtime) fn chunk_charge(metadata: &CheckpointMetadata) -> u64 {
+        u64::try_from(RESTORE_STATE_CHUNK_BYTES)
+            .verified("the chunk policy fits u64")
+            .min(metadata.length)
+            .max(1)
+    }
+
     /// The bytes the copy's description still expects.
     pub(in crate::runtime) fn remaining(&self) -> u64 {
         self.held
@@ -515,7 +525,9 @@ impl CopyReceiver {
         }
         self.hasher.update(bytes);
         while !bytes.is_empty() {
-            let room = RESTORE_STATE_CHUNK_BYTES - self.pending.len();
+            let room = RESTORE_STATE_CHUNK_BYTES
+                .checked_sub(self.pending.len())
+                .verified("a pending chunk is written as soon as it is full");
             let (taken, rest) = bytes.split_at(room.min(bytes.len()));
             self.pending.extend_from_slice(taken);
             bytes = rest;
@@ -534,8 +546,7 @@ impl CopyReceiver {
         let offset = self.written;
         let executor = self.store.executor.clone();
         let mut chunk = executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
                     write_chunk(&chunks, &prefix, offset, &chunk).map(|()| chunk)
@@ -685,8 +696,7 @@ impl ReceivedCopy {
             let prefix = self.prefix.clone();
             self.store
                 .executor
-                .run_storage(
-                    StorageClass::Filesystem,
+                .run_blocking(
                     self.store.executor.charge_nothing(MemoryClass::Bulk),
                     move |_charge, _cancellation| write_chunks(&chunks, &prefix, &payload),
                 )

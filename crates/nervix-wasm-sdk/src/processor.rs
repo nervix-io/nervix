@@ -9,11 +9,11 @@ use crate::{
 
 /// Branch-local guest processor logic.
 ///
-/// The host creates one instance per concrete branch, so implementations own
+/// The host creates one instance per branch, so implementations own
 /// only branch-local state and must never aggregate across branch keys.
 /// Register the implementation with [`crate::export_processor!`].
 pub trait Processor: Sized {
-    /// Creates the branch instance from the host `BranchInit` configuration.
+    /// Creates the branch from the host `BranchInit` configuration.
     fn create(branch: &BranchContext) -> Result<Self, GuestError>;
 
     /// Handles one host input envelope. Queue output envelopes with
@@ -67,7 +67,7 @@ pub trait Processor: Sized {
         Ok(Vec::new())
     }
 
-    /// Restores the branch instance from the application state [`Processor::save_state`] returned
+    /// Restores the branch from the application state [`Processor::save_state`] returned
     /// when the branch was saved last. Whenever the branch has saved state, including empty state,
     /// the instance this returns replaces the one [`Processor::create`] built for the branch. The
     /// default restores only stateless processors and rejects non-empty state instead of silently

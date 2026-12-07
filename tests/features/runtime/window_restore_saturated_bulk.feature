@@ -18,19 +18,18 @@ Feature: A window processor reopens its windows while the bulk workers are full
       CREATE SCHEMA reading_summary ( samples I64, total I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_summaries SCHEMA reading_summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_summaries SCHEMA reading_summary UNPARAMETRIZED;
       CREATE VHOST edge saturated-restore-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
-        WIDTH 2 MESSAGES STEP 1 MESSAGES UNBRANCHED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       """

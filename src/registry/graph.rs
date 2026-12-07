@@ -23,11 +23,12 @@ use nervix_dataflow_graph::{
     DataflowSchemaField,
 };
 #[cfg(test)]
-use nervix_models::ScheduledNode;
+use nervix_models::NodeSchedule;
 use nervix_models::{
-    ConcreteBranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
-    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedBranching, SchemaField, SchemaFingerprint,
+    ConcreteBranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule,
+    ImpactEdgeKind, ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName,
+    NodeRef, ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::{
@@ -39,7 +40,7 @@ use crate::registry::{
     error::RegistryError,
     graph_loop::DataHop,
     placement::{PlacementAnalysis, PlacementPlan},
-    validation::branching::model_branch_selection,
+    validation::parametrization::model_parametrization,
 };
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveGraph {
@@ -70,8 +71,9 @@ pub(crate) struct UnattributedImpactTopology {
 
 impl ActiveGraph {
     pub(crate) fn from_scheduled_models(
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
+        let schedule = &scheduled.schedule;
         let models = schedule
             .nodes
             .values()
@@ -83,7 +85,7 @@ impl ActiveGraph {
             .resolve_partition_topology(
                 &schedule.domain,
                 &schedule.partition_topology,
-                Some(schedule),
+                Some(scheduled),
                 None,
             )
             .map(std::borrow::Cow::into_owned)
@@ -118,7 +120,7 @@ impl ActiveGraph {
         &'a self,
         domain: &DomainName,
         topology: &nervix_models::PartitionTopology,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         restored: Option<&nervix_models::PartitionTopologySnapshot>,
     ) -> Result<std::borrow::Cow<'a, Self>, Report<RegistryError>> {
         if !self.has_inherited_partitions {
@@ -127,27 +129,28 @@ impl ActiveGraph {
         let mut resolved = self.clone();
         for node in resolved.graph.node_weights_mut() {
             let identity = node.node_ref();
-            if let Some(branching) = &node.resolved_branching
-                && let Some(branch) = branching.parametrizer()
+            if let Some(parametrization) = &node.resolved_parametrization
+                && let Some(branch) = parametrization.parametrizer()
             {
                 if let Some(layout) = topology.parametrizers.get(branch) {
-                    node.resolved_branching =
-                        Some(branching.clone().with_partitions(layout.partitions()));
-                } else if branching.is_awaiting_topology()
+                    node.resolved_parametrization =
+                        Some(parametrization.clone().with_partitions(layout.partitions()));
+                } else if parametrization.is_awaiting_topology()
                     && let Some(epoch) = restored.and_then(|snapshot| snapshot.epochs.get(branch))
                 {
-                    node.resolved_branching =
-                        Some(branching.clone().with_partitions(epoch.partitions));
-                } else if branching.is_awaiting_topology()
-                    && let Some(previous) =
-                        existing.and_then(|schedule| schedule.nodes.get(&identity))
-                    && let Some(previous) = &previous.resolved_branching
-                    && previous.same_key_as(branching)
+                    node.resolved_parametrization =
+                        Some(parametrization.clone().with_partitions(epoch.partitions));
+                } else if parametrization.is_awaiting_topology()
+                    && let Some(existing) = existing
+                    && let Some(previous) = existing.schedule.nodes.get(&identity)
+                    && let Some(previous) = &previous.resolved_parametrization
+                    && previous.same_key_as(parametrization)
                     && let Some(partitions) = previous.partitions()
                 {
                     // Discovery suspends new intake while the installed key state keeps its exact
                     // previous execution layout. No inherited count is invented for it.
-                    node.resolved_branching = Some(branching.clone().with_partitions(partitions));
+                    node.resolved_parametrization =
+                        Some(parametrization.clone().with_partitions(partitions));
                 }
             }
             if let (Some(units), Model::Ingestor(ingestor)) =
@@ -157,7 +160,7 @@ impl ActiveGraph {
                     domain,
                     &ingestor.name,
                     topology,
-                    existing.and_then(|schedule| schedule.nodes.get(&identity)),
+                    existing.and_then(|existing| existing.node(&identity)),
                     restored
                         .and_then(|snapshot| snapshot.intake_units.get(&ingestor.name))
                         .copied(),
@@ -202,9 +205,9 @@ impl ActiveGraph {
             }
         }
         for node in self.graph.node_weights() {
-            if let Some(branching) = &node.resolved_branching
+            if let Some(parametrization) = &node.resolved_parametrization
                 && let (Some(parametrizer), Some(layout)) =
-                    (branching.parametrizer(), branching.partitions())
+                    (parametrization.parametrizer(), parametrization.partitions())
             {
                 partitions.entry(parametrizer.clone()).or_insert(layout);
             }
@@ -470,21 +473,21 @@ impl ActiveGraph {
         SchemaFingerprint::from_digest(*hasher.finalize().as_bytes())
     }
 
-    /// Every node of this graph as an unplaced schedule entry, carrying the branching and the
+    /// Every node of this graph as an unplaced schedule entry, carrying the parametrization and the
     /// schema fingerprint the registry resolved for it, before a scheduler decides where it runs.
     #[cfg(test)]
-    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<ScheduledNode> {
+    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<NodeSchedule> {
         let mut nodes = Vec::with_capacity(self.graph.node_count());
         for index in self.graph.node_indices() {
             let node = self
                 .graph
                 .node_weight(index)
                 .verified("this index came from the same graph, which is not modified here");
-            let mut scheduled = ScheduledNode::new(
+            let mut scheduled = NodeSchedule::new(
                 (*node.config).clone(),
                 self.schema_fingerprint_for_index(index),
             )
-            .with_resolved_branching(node.resolved_branching.clone());
+            .with_resolved_parametrization(node.resolved_parametrization.clone());
             if let Some(instancing) = &node.ingestor_units {
                 scheduled =
                     scheduled.with_units(&instancing.unit_layout().units().collect::<Vec<_>>());
@@ -676,25 +679,29 @@ pub(crate) struct ActiveNode {
     pub(crate) identifier: ModelName,
     pub(crate) kind: ModelKind,
     pub(crate) config: Arc<Model>,
-    pub(crate) resolved_branching: Option<ResolvedBranching>,
+    pub(crate) resolved_parametrization: Option<ResolvedParametrization>,
     pub(in crate::registry) ingestor_units: Option<super::ingestor_units::IngestorUnits>,
     pub(in crate::registry) emitter_units: Option<super::emitter_units::EmitterUnits>,
 }
 
 impl ActiveNode {
+    /// The units this node is scheduled as, none for a node nothing schedules.
     pub(in crate::registry) fn placement_units(&self) -> Vec<nervix_models::Unit> {
+        if !self.kind.is_schedulable() {
+            return Vec::new();
+        }
         super::unit_placement::UnitLayout::of(self)
             .units()
             .collect()
     }
 
     /// The branch whose partition count divides this node into units: none for a node whose kind
-    /// a branch's partitions do not divide, or that is unbranched.
+    /// a branch's partitions do not divide, or that is unparametrized.
     pub(in crate::registry) fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
         if !super::unit_placement::UnitLayout::divides_by_partitions(self.kind) {
             return None;
         }
-        self.resolved_branching.as_ref()?.parametrizer()
+        self.resolved_parametrization.as_ref()?.parametrizer()
     }
 
     /// How this node is addressed: the kind it is and the name it carries, together.
@@ -709,27 +716,35 @@ impl ActiveNode {
         }
 
         let declared_parametrizer = match self.config.as_ref() {
-            Model::Relay(relay) => relay.branching.parametrizer(),
+            Model::Relay(relay) => relay.parametrization.parametrizer(),
             model => {
-                model_branch_selection(model).and_then(|selection| selection.parametrizer_ref())
+                model_parametrization(model).and_then(|selection| selection.parametrizer_ref())
             }
         };
         let branches = match declared_parametrizer {
             Some(parametrizer) => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: parametrizer.clone(),
             },
-            None if self.resolved_branching.is_some()
+            None if self.resolved_parametrization.is_some()
                 && matches!(self.kind, ModelKind::Emitter | ModelKind::Reingestor) =>
             {
                 ConcreteBranchCoverage::All
             }
-            None => ConcreteBranchCoverage::Unbranched,
+            None => ConcreteBranchCoverage::Unparametrized,
         };
         ImpactNodeCoverage::execution(node, branches)
     }
 
     fn dataflow_id(&self) -> String {
         format!("{}:{}", self.kind.as_str(), self.identifier.as_str())
+    }
+
+    /// The identity of an external node drawn beside an ingestor or an emitter: what names the
+    /// node, the `side` that reaches it, and its name. A client a domain configures is named by the
+    /// kind of its model, and the applications a client ingestor serves by their connector, both
+    /// as the vocabulary spells them.
+    fn dataflow_client_id(owner: impl std::fmt::Display, side: ModelKind, name: &str) -> String {
+        format!("{owner}_{side}:{name}", side = side.as_str())
     }
 
     /// The external system node an ingestor reads from. Graph counts use the node alone so they do
@@ -744,7 +759,7 @@ impl ActiveNode {
                 let source = input.source.source_ref();
                 let entity_kind = input.source.entity_kind().as_str();
                 Some(DataflowNode::new(
-                    format!("{}_ingestor:{}", entity_kind, source.as_str()),
+                    Self::dataflow_client_id(entity_kind, ModelKind::Ingestor, source.as_str()),
                     source.as_str(),
                     DataflowNodeRole::Client { transport },
                 ))
@@ -752,7 +767,11 @@ impl ActiveNode {
             // Application producers have no configured identity of their own; they submit
             // through the ingestor, so the node is named by it.
             IngestorInput::Client(_) => Some(DataflowNode::new(
-                format!("CLIENT_ingestor:{}", ingestor.name.as_str()),
+                Self::dataflow_client_id(
+                    ConnectorKind::Client,
+                    ModelKind::Ingestor,
+                    ingestor.name.as_str(),
+                ),
                 "applications",
                 DataflowNodeRole::Client { transport },
             )),
@@ -780,7 +799,11 @@ impl ActiveNode {
         };
         let client = emitter.connector.client()?;
         Some(DataflowNode::new(
-            format!("client_emitter:{}", client.as_str()),
+            Self::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                client.as_str(),
+            ),
             client.as_str(),
             DataflowNodeRole::Client {
                 transport: emitter.connector.kind().phrase().to_string(),
@@ -969,15 +992,15 @@ impl ActiveNode {
     /// The branch this node runs under, named as declared. Nodes that run once, outside any
     /// branch, resolve to no branch at all.
     fn dataflow_branch(&self) -> Option<DataflowBranch> {
-        let branching = self.resolved_branching.as_ref()?;
-        let name = branching.parametrizer()?;
-        let schema = branching
+        let parametrization = self.resolved_parametrization.as_ref()?;
+        let name = parametrization.parametrizer()?;
+        let schema = parametrization
             .schema()
             .verified("a resolved branch name always carries its resolved schema");
         Some(DataflowBranch {
             name: name.as_str().to_string(),
             key_schema: schema.name.as_str().to_string(),
-            key_fields: branching
+            key_fields: parametrization
                 .field_names()
                 .map(|field| field.as_str().to_string())
                 .collect(),
@@ -1275,127 +1298,56 @@ mod tests {
     use std::{collections::BTreeSet, fs};
 
     use nervix_models::{
-        Assignment, AssignmentTarget, BranchSelection, CorrelationTimeoutAction,
-        CorrelationTimeoutPolicy, MaterializedRelayState, MaterializedStateDependency,
-        MaterializedStatePolicy, MessageErrorPolicy, OutputBranch,
+        CorrelationTimeoutAction, CorrelationTimeoutPolicy, MaterializedRelayState,
+        MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization,
+        RouteParametrization,
     };
 
     use super::*;
     use crate::registry::{
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, client_model, codec, emitter,
-            explicitly_unbranched_relay, full_graph_batch, ingestor_with_params, junction,
-            materialized_relay, named, processor, relay_branched_by_relay_branch,
-            relay_branched_like, schema, temp_db_path, unbranched_correlator, unbranched_ingestor,
-            wasm_processor, window_processor, wire_schema,
+            branch_for_relay, branch_schema, client_model, codec, emitter, error_arms,
+            explicitly_unparametrized_relay, full_graph_batch, ingestor_with_params, junction,
+            materialized_relay, named, processor, relay_parametrized_by_relay_branch,
+            relay_parametrized_like, schema, temp_db_path, unparametrized_correlator,
+            unparametrized_ingestor, wasm_processor, window_processor, wire_schema,
         },
     };
 
-    /// A schema of an `I64` `value`, which the WASM fixture's route copies, and a `DURATION` `wait`.
-    fn timed_schema(name: &str) -> Model {
-        Model::Schema(nervix_models::CreateSchema {
-            labels: Default::default(),
-            name: named(name),
-            fields: vec![
-                nervix_models::SchemaField {
-                    name: named("value"),
-                    ty: ParseAsType::I64,
-                    optional: false,
-                    sensitive: false,
-                },
-                nervix_models::SchemaField {
-                    name: named("wait"),
-                    ty: ParseAsType::Duration,
-                    optional: false,
-                    sensitive: false,
-                },
-            ],
-        })
-    }
-
+    /// An external node's identity spells what names it and the side that reaches it as the
+    /// vocabulary does: a configured client by its model kind, in lower case, and the applications a
+    /// client ingestor serves by their connector's keyword.
     #[test]
-    fn a_wasm_processor_whose_guest_would_see_a_duration_is_refused_naming_the_field() {
-        let domain = DomainName::parse("default").expect("valid domain");
-        for (input_schema, output_schema) in [
-            ("timed_schema", "event_schema"),
-            ("event_schema", "timed_schema"),
-        ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
-            let error = registry
-                .apply_batch(
-                    &domain,
-                    vec![
-                        schema("event_schema"),
-                        timed_schema("timed_schema"),
-                        explicitly_unbranched_relay("raw_events", input_schema),
-                        explicitly_unbranched_relay("filtered_events", output_schema),
-                        wasm_processor("filter_events", "raw_events", "filtered_events"),
-                    ],
-                )
-                .expect_err("no guest reads or writes a DURATION");
-            let refusal = error.current_context();
-            assert_eq!(
-                refusal,
-                &RegistryError::WasmDurationField {
-                    domain: domain.clone(),
-                    processor: named("filter_events"),
-                    field: named("wait"),
-                },
-                "{input_schema} -> {output_schema}: {error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_udf_whose_signature_names_a_duration_is_refused_before_it_compiles() {
-        let domain = DomainName::parse("default").expect("valid domain");
-        let udf = |argument: ParseAsType, returns: ParseAsType| {
-            Model::Udf(nervix_models::CreateUdf::new(
-                named("wait_of"),
-                nervix_models::UdfLanguage::Roto0_13,
-                vec![nervix_models::UdfArgument {
-                    name: named("value"),
-                    ty: argument,
-                    optional: false,
-                }],
-                nervix_models::UdfReturn {
-                    ty: returns,
-                    optional: false,
-                },
-                false,
-                "fn wait_of(value: I64Column) -> I64Column { value }".to_string(),
-            ))
-        };
-        let listed = ParseAsType::Vec {
-            element: Box::new(ParseAsType::Duration),
-        };
-        for (model, expected) in [
-            (
-                udf(listed, ParseAsType::I64),
-                RegistryError::UdfDurationArgument {
-                    domain: domain.clone(),
-                    udf: named("wait_of"),
-                    argument: named("value"),
-                },
+    fn an_external_node_is_named_by_the_vocabulary_on_each_side() {
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Ingestor,
+                "broker"
             ),
-            (
-                udf(ParseAsType::I64, ParseAsType::Duration),
-                RegistryError::UdfDurationReturn {
-                    domain: domain.clone(),
-                    udf: named("wait_of"),
-                },
+            "client_ingestor:broker"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Endpoint.as_str(),
+                ModelKind::Ingestor,
+                "web"
             ),
-        ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
-            let error = registry
-                .apply_batch(&domain, vec![model])
-                .expect_err("no UDF bridge carries a DURATION");
-            let refusal = error.current_context();
-            assert_eq!(refusal, &expected, "{error:#}");
-        }
+            "endpoint_ingestor:web"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(ConnectorKind::Client, ModelKind::Ingestor, "orders_in"),
+            "CLIENT_ingestor:orders_in"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                "broker"
+            ),
+            "client_emitter:broker"
+        );
     }
 
     #[test]
@@ -1419,8 +1371,8 @@ mod tests {
                     &domain,
                     vec![
                         schema("event_schema"),
-                        relay_branched_by_relay_branch("notifications", "event_schema"),
-                        relay_branched_like("summaries", "event_schema", "notifications"),
+                        relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                        relay_parametrized_like("summaries", "event_schema", "notifications"),
                         branch_schema("value_branch", &["value"]),
                         branch_for_relay("notifications", "value_branch"),
                         window,
@@ -1462,7 +1414,7 @@ mod tests {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
-        let mut state_model = explicitly_unbranched_relay("state", "event_schema");
+        let mut state_model = explicitly_unparametrized_relay("state", "event_schema");
         let Model::Relay(state) = &mut state_model else {
             unreachable!("the relay fixture constructs a relay model");
         };
@@ -1471,9 +1423,9 @@ mod tests {
         let Model::Junction(consumer) = &mut consumer_model else {
             unreachable!("the junction fixture constructs a junction model");
         };
-        consumer.branched_by = BranchSelection::unbranched();
+        consumer.parametrized_by = NodeParametrization::unparametrized();
         for route in &mut consumer.output_routes.routes {
-            route.branch = Some(OutputBranch::Unbranched);
+            route.parametrization = Some(RouteParametrization::Unparametrized);
         }
         consumer
             .materialized_state
@@ -1487,9 +1439,9 @@ mod tests {
                 &domain,
                 vec![
                     schema("event_schema"),
-                    explicitly_unbranched_relay("input", "event_schema"),
+                    explicitly_unparametrized_relay("input", "event_schema"),
                     state_model,
-                    explicitly_unbranched_relay("output", "event_schema"),
+                    explicitly_unparametrized_relay("output", "event_schema"),
                     consumer_model,
                 ],
             )
@@ -1562,8 +1514,8 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by_relay_branch("raw_events", "event_schema"),
-                    relay_branched_like("deduped_events", "event_schema", "raw_events"),
+                    relay_parametrized_by_relay_branch("raw_events", "event_schema"),
+                    relay_parametrized_like("deduped_events", "event_schema", "raw_events"),
                     branch_schema("value_branch", &["value"]),
                     branch_for_relay("raw_events", "value_branch"),
                     ingestor_with_params(
@@ -1660,9 +1612,14 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    explicitly_unbranched_relay("raw_events", "event_schema"),
-                    explicitly_unbranched_relay("filtered_events", "event_schema"),
-                    unbranched_ingestor("ingest_events", "raw_events", "event_codec", "broker_in"),
+                    explicitly_unparametrized_relay("raw_events", "event_schema"),
+                    explicitly_unparametrized_relay("filtered_events", "event_schema"),
+                    unparametrized_ingestor(
+                        "ingest_events",
+                        "raw_events",
+                        "event_codec",
+                        "broker_in",
+                    ),
                     wasm_processor("filter_events", "raw_events", "filtered_events"),
                 ],
             )
@@ -1721,8 +1678,8 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker"),
-                    explicitly_unbranched_relay("raw_events", "event_schema"),
-                    unbranched_ingestor("ingest_events", "raw_events", "event_codec", "broker"),
+                    explicitly_unparametrized_relay("raw_events", "event_schema"),
+                    unparametrized_ingestor("ingest_events", "raw_events", "event_codec", "broker"),
                     emitter("emit_events", "raw_events", "event_codec", "broker"),
                 ],
             )
@@ -1782,14 +1739,14 @@ mod tests {
                 &domain,
                 vec![
                     schema("event_schema"),
-                    explicitly_unbranched_relay("left_events", "event_schema"),
-                    explicitly_unbranched_relay("right_events", "event_schema"),
-                    explicitly_unbranched_relay("matched_events", "event_schema"),
-                    explicitly_unbranched_relay("uncorrelated_left_events", "event_schema"),
-                    explicitly_unbranched_relay("uncorrelated_right_events", "event_schema"),
-                    explicitly_unbranched_relay("correlator_errors", "event_schema"),
+                    explicitly_unparametrized_relay("left_events", "event_schema"),
+                    explicitly_unparametrized_relay("right_events", "event_schema"),
+                    explicitly_unparametrized_relay("matched_events", "event_schema"),
+                    explicitly_unparametrized_relay("uncorrelated_left_events", "event_schema"),
+                    explicitly_unparametrized_relay("uncorrelated_right_events", "event_schema"),
+                    explicitly_unparametrized_relay("correlator_errors", "event_schema"),
                     {
-                        let Model::Correlator(mut correlator) = unbranched_correlator(
+                        let Model::Correlator(mut correlator) = unparametrized_correlator(
                             "match_events",
                             "left_events",
                             "right_events",
@@ -1805,15 +1762,9 @@ mod tests {
                                 relay: named("uncorrelated_right_events"),
                             },
                         };
-                        correlator.output_routes.routes[0].message_error_policy =
-                            MessageErrorPolicy::Dlq {
-                                relay: named("correlator_errors"),
-                                assignments: vec![Assignment {
-                                    target: AssignmentTarget::bare(named("value")),
-                                    value: nervix_plexus::parse_expression("left.value")
-                                        .expect("error assignment must parse"),
-                                }],
-                            };
+                        correlator.output_routes.routes[0].error_arms = error_arms(
+                            "ON ANY ERROR SEND TO correlator_errors SET value = left.value",
+                        );
                         Model::Correlator(correlator)
                     },
                 ],
@@ -1963,7 +1914,7 @@ mod tests {
                 &domain,
                 vec![
                     schema("event_schema"),
-                    explicitly_unbranched_relay("raw_events", "event_schema"),
+                    explicitly_unparametrized_relay("raw_events", "event_schema"),
                 ],
             )
             .expect("isolated relay graph should succeed");

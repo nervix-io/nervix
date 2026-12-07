@@ -20,11 +20,11 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, RelayRole, ack_mode, branch_selection,
-        collect_for, correlator_name, duration_lit, embedded_expression,
-        flushed_explicit_processor_outputs, from_relay_clause, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies,
-        relay_in_role, suggest_from, tok,
+        LexedInput, ParseError, ParseFromSourceError, RelayRole, ack_mode, collect_for,
+        correlator_name, duration_lit, embedded_expression, flushed_explicit_processor_outputs,
+        from_relay_clause, if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3,
+        lex_input, materialized_state_dependencies, node_parametrization, relay_in_role,
+        suggest_from, tok,
     },
 };
 
@@ -111,7 +111,7 @@ pub fn create_correlator_parser<'src>()
             .then(duration_lit())
             .then(timeout_policy())
             .boxed()
-            .then(branch_selection())
+            .then(node_parametrization())
             .then(materialized_state_dependencies())
             .then(flushed_explicit_processor_outputs())
             .try_map(|value, _span| {
@@ -119,7 +119,7 @@ pub fn create_correlator_parser<'src>()
                     (
                         (
                             ((((base, correlate_where), match_policy), max_time), timeout_policy),
-                            branched_by,
+                            parametrized_by,
                         ),
                         materialized_state,
                     ),
@@ -133,7 +133,7 @@ pub fn create_correlator_parser<'src>()
                         left,
                         right,
                         output_routes,
-                        branched_by,
+                        parametrized_by,
                         correlate_where,
                         match_policy,
                         max_time,
@@ -191,8 +191,7 @@ mod tests {
             "CREATE CORRELATOR tested LEFT FROM incoming WHERE left.value > 0 COLLECT FOR 5ms \
              RIGHT FROM other WHERE right.value < 100",
             "CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1m ON CORRELATION \
-             TIMEOUT DROP, DROP UNBRANCHED TO outgoing SET value = left.value FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG",
+             TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE",
         );
     }
 
@@ -201,8 +200,7 @@ mod tests {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE CORRELATOR tested LEFT FROM incoming COLLECT FOR 5ms RIGHT FROM other",
             "CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1m ON CORRELATION \
-             TIMEOUT DROP, DROP UNBRANCHED TO outgoing SET value = left.value FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG",
+             TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE CORRELATOR tested LEFT FROM incoming COLLECT FOR 5ms RIGHT FROM other \
@@ -225,10 +223,10 @@ mod tests {
             "CREATE CORRELATOR correlate LEFT FROM relay1 WHERE left.name != '', relay1_extra \
              RIGHT FROM relay2 WHERE right.first_name != '', relay2_extra CORRELATE WHERE \
              lower(left.name) = lower(right.first_name) MATCH EARLIEST MAX TIME 1s ON CORRELATION \
-             TIMEOUT DROP, SEND TO relay4 BRANCHED BY tenant_branch TO relay3 SET name = \
+             TIMEOUT DROP, SEND TO relay4 PARAMETRIZED BY tenant_branch TO relay3 SET name = \
              lower(left.name), surname = upper(right.surname) FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB ON MESSAGE ERROR LOG TO relay5 SET display_name = right.first_name WHERE \
-             output.display_name != '' FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             1MiB TO relay5 SET display_name = right.first_name WHERE output.display_name != '' \
+             FLUSH IMMEDIATE;",
         );
         let parsed = parse_create_correlator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.name.as_str(), "correlate");
@@ -296,7 +294,7 @@ mod tests {
             "CREATE CORRELATOR correlate LEFT FROM relay1, relay1_extra COLLECT FOR 1s RIGHT FROM \
              relay2 COLLECT FOR 2s MAX BATCH SIZE 10MiB CORRELATE WHERE left.name = \
              right.first_name MATCH LATEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-             UNBRANCHED TO relay3 SET name = left.name FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
         )
         .expect("correlator side collection policies must parse");
         assert_eq!(
@@ -331,7 +329,7 @@ mod tests {
             "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE right(left.name, 2) = \
              right.suffix RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
              left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-             UNBRANCHED TO matched SET id = left.id FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         )
         .expect("calls and scopes named like side keywords must stay in the input filters");
 
@@ -351,8 +349,8 @@ mod tests {
         let parsed = parse_create_correlator(
             "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE left.name = right RIGHT \
              FROM labels CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-             CORRELATION TIMEOUT DROP, DROP UNBRANCHED TO matched SET id = left.id FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+             CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH \
+             IMMEDIATE;",
         )
         .expect("a bare right completes the left filter, which the RIGHT after it follows");
 
@@ -368,8 +366,7 @@ mod tests {
         let parsed = parse_create_correlator(
             "CREATE CORRELATOR suffix_matches LEFT FROM sensors RIGHT FROM labels CORRELATE WHERE \
              left.match = right.match AND match > 0 MATCH EARLIEST MAX TIME 5s ON CORRELATION \
-             TIMEOUT DROP, DROP UNBRANCHED TO matched SET id = left.id FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG;",
+             TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         )
         .expect("fields named match stay in the correlation, and MATCH follows it");
 
@@ -386,9 +383,8 @@ mod tests {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 DETACHED CORRELATE \
              WHERE lower(left.name) = lower(right.first_name) AND left.tenant = right.tenant \
-             MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNBRANCHED TO relay3 SET \
-             name = lower(left.name), surname = upper(right.surname) FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG;",
+             MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 \
+             SET name = lower(left.name), surname = upper(right.surname) FLUSH IMMEDIATE;",
         );
         let parsed = parse_create_correlator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -414,7 +410,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate FROM relay1, relay2 CORRELATE WHERE relay1.name = \
              relay2.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP \
-             UNBRANCHED TO relay3 SET name = left.name FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
         );
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
@@ -424,7 +420,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate LEFT FROM relay1 CORRELATE WHERE left.name = \
              right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP \
-             UNBRANCHED TO relay3 SET name = left.name FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
         );
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
@@ -434,7 +430,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE WHERE \
              left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, \
-             DROP UNBRANCHED TO relay3 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             DROP UNPARAMETRIZED TO relay3 FLUSH IMMEDIATE;",
         );
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
@@ -444,8 +440,8 @@ mod tests {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE WHERE \
              left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, \
-             DROP UNBRANCHED OUTPUT name = left.name TO relay3 SET name = left.name FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+             DROP UNPARAMETRIZED OUTPUT name = left.name TO relay3 SET name = left.name FLUSH \
+             IMMEDIATE;",
         );
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
@@ -513,7 +509,7 @@ mod tests {
     fn suggests_set_at_the_start_of_each_output_route() {
         let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
                      WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION \
-                     TIMEOUT DROP, DROP UNBRANCHED TO relay3 ";
+                     TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 ";
         let suggestions = suggest_create_correlator(input, input.len());
         assert!(suggestions.contains(&"SET".to_string()));
         assert!(!suggestions.contains(&"WHERE".to_string()));
@@ -527,7 +523,8 @@ mod tests {
                      WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ";
         let suggestions = suggest_create_correlator(input, input.len());
         assert!(suggestions.contains(&"ON CORRELATION TIMEOUT".to_string()));
-        assert!(!suggestions.contains(&"ON MESSAGE ERROR".to_string()));
+        assert!(!suggestions.contains(&"ANY".to_string()));
+        assert!(!suggestions.contains(&"ERROR".to_string()));
     }
 
     #[test]
@@ -536,8 +533,8 @@ mod tests {
                      WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION \
                      TIMEOUT DROP, DROP ";
         let suggestions = suggest_create_correlator(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"OUTPUT".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
     }

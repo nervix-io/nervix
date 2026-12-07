@@ -16,7 +16,7 @@ pub(super) struct ExecutionBuildDeps<'a> {
     pub(super) vm_settings: nervix_vm::VmSettings,
     pub(super) domain: &'a DomainName,
     pub(super) relay_schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
-    pub(super) relay_branchings: &'a HashMap<RelayName, ResolvedBranching>,
+    pub(super) relay_parametrizations: &'a HashMap<RelayName, ResolvedParametrization>,
     pub(super) materialized_relay_specs: &'a HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) lookups: &'a HashMap<LookupName, Arc<LookupRuntime>>,
     pub(super) udfs: Option<&'a UdfExecutor>,
@@ -33,7 +33,7 @@ impl<'a> ExecutionBuildDeps<'a> {
             vm_settings,
             domain,
             relay_schemas: &routing.relay_schemas,
-            relay_branchings: &routing.relay_branchings,
+            relay_parametrizations: &routing.relay_parametrizations,
             materialized_relay_specs: &routing.materialized_stream_specs,
             lookups: &routing.lookups,
             udfs: Some(&routing.udfs),
@@ -44,7 +44,7 @@ impl<'a> ExecutionBuildDeps<'a> {
 #[derive(Debug, Clone)]
 pub(super) struct EmitterTaskDeps {
     pub(super) input_schema: Arc<CompiledSchema>,
-    pub(super) input_branching: ResolvedBranching,
+    pub(super) input_parametrization: ResolvedParametrization,
     pub(super) materialized_relay_specs: HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) lookups: HashMap<LookupName, Arc<LookupRuntime>>,
 }
@@ -104,7 +104,6 @@ impl PlacedNodeState {
 #[derive(Default)]
 pub(super) struct ScheduledNodePlacement {
     pub(super) tasks: BTreeMap<Unit, PlacementTasks>,
-    pub(super) kafka_offset_states: BTreeMap<Unit, KafkaOffsetStateOriginator>,
     /// The originator of the materialized state of each unit of a materialized relay this node
     /// owns, handed to that unit's state task.
     pub(super) materialized_states: BTreeMap<Unit, MaterializedRelayStateOriginator>,
@@ -113,12 +112,12 @@ pub(super) struct ScheduledNodePlacement {
 /// The background tasks a scheduled node's assignment runs on one cluster node.
 #[derive(Default)]
 pub(super) struct PlacementTasks {
-    /// The tasks that replicate the node's state or poll its owner for it. A domain's stop ends
-    /// each of them within its stop grace.
+    /// The tasks that replicate the node's state or poll its owner for it. A domain's stop waits
+    /// for each of them to end, or ends them at once when it is enforced.
     pub(super) replication: Vec<JoinHandle<()>>,
     /// The writers of the checkpoints of the node's state. The runtime owns them, so a domain's
     /// stop tells each to make its last write once every task that changes that state has ended,
-    /// and waits for it with no grace.
+    /// and waits for it with no limit of its own.
     pub(super) checkpoints: Vec<CheckpointWriter>,
 }
 
@@ -140,6 +139,8 @@ impl PlacementTasks {
 
 pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
+    /// The unit's reads, answered beside its lifecycle commands and its data work.
+    pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -179,7 +180,7 @@ impl ScheduledNodeTask {
     }
 
     /// Asks the task to hand its branches over and waits until it has: the task stops every branch
-    /// it holds, each under that branch's own stop grace, answers with what they hand over, and
+    /// it holds, waiting for each until it has handed over, answers with what they hand over, and
     /// ends. A handover is waited for however many branches it takes, because a limit belongs to
     /// one operation, never to a batch of them. Only a task that can no longer answer fails it,
     /// and it is aborted then.
@@ -236,7 +237,7 @@ mod tests {
     use nervix_models::{
         CreateClientKafka, CreateIngestor, FlushPolicy, GeneralErrorPolicy, IngestQuiesceMode,
         IngestorEntity, KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
-        KafkaTopicIngestor, Model, OutputBranch, ParseAsType, ProcessorOutputs,
+        KafkaTopicIngestor, Model, ParseAsType, ProcessorOutputs, RouteParametrization,
     };
     use nonzero_ext::nonzero;
 
@@ -248,7 +249,7 @@ mod tests {
             name: named(name),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source: IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
                     client: named("kafka"),
@@ -298,6 +299,8 @@ mod tests {
             ],
         );
         let state_relay = plans
+            .scheduled
+            .schedule
             .nodes
             .get_mut(&NodeRef::new(ModelKind::Relay, named::<ModelName>("state")))
             .assured("the fixture schedules its state relay");
@@ -306,12 +309,8 @@ mod tests {
         };
         state_relay.materialized_state =
             Some(nervix_models::MaterializedRelayState::LastByTimestamp);
-        let revision = ExecutionRevision::from_schedule(&DomainSchedule::new(
-            domain,
-            plans.nodes.into_values().collect::<Vec<_>>(),
-            Vec::new(),
-        ))
-        .assured("the fixture schedule produces a complete typed revision");
+        let revision = ExecutionRevision::from_scheduled(&plans.scheduled)
+            .assured("the fixture schedule produces a complete typed revision");
         let placed = |kind, name: &str| {
             revision
                 .nodes

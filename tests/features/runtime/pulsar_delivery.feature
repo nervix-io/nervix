@@ -18,7 +18,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
       CREATE SCHEMA delivery_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA delivery_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC delivery_codec FROM WIRE SCHEMA delivery_wire TO SCHEMA delivery_event;
-      CREATE RELAY delivery_events SCHEMA delivery_event UNBRANCHED;
+      CREATE RELAY delivery_events SCHEMA delivery_event UNPARAMETRIZED;
       CREATE VHOST edge pulsar-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT delivery_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR delivery_ingestor
@@ -27,9 +27,8 @@ Feature: Pulsar receipt bounds and finishing accepted records
         TIMESTAMP NOW
         TO delivery_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
@@ -40,7 +39,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
         ENCODE USING delivery_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -84,7 +82,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
       CREATE SCHEMA delivery_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA delivery_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC delivery_codec FROM WIRE SCHEMA delivery_wire TO SCHEMA delivery_event;
-      CREATE RELAY delivery_events SCHEMA delivery_event UNBRANCHED;
+      CREATE RELAY delivery_events SCHEMA delivery_event UNPARAMETRIZED;
       CREATE VHOST edge pulsar-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT delivery_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR delivery_ingestor
@@ -93,9 +91,8 @@ Feature: Pulsar receipt bounds and finishing accepted records
         TIMESTAMP NOW
         TO delivery_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
@@ -106,7 +103,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
         ENCODE USING delivery_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

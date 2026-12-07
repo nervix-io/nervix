@@ -34,18 +34,20 @@ use std::io::{Read, Write};
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Cancellation, Executor, MemoryClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainStatus, ModelName, NodeRef, NodeUnitRef, Timestamp,
+    BranchKeyFingerprint, ConnectorKind, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, Timestamp,
 };
+use nervix_recovery::Reported as _;
 use thiserror::Error;
 
 pub(in crate::runtime) mod stored_branch;
 use stored_branch::StoredBranchCheckpoint;
 
 use super::{
-    BranchInstanceSnapshotEntry, BranchKey, CapturedDeduplicatorKeyspace, CapturedWindow,
+    BranchKey, BranchSnapshotEntry, CapturedDeduplicatorKeyspace, CapturedWindow,
     MaterializedGeneration, OwnershipHandoffError, OwnershipHandoffResult,
     ProcessorCheckpointPurpose, ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState,
     Runtime, RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask,
@@ -163,6 +165,27 @@ impl CapturedNativeMetadata {
                 entity: self.checkpoint.placement.identifier.clone(),
             })
         })
+    }
+
+    /// After conversion, the read buffers are gone. The aligned payload stays live, and Kafka's
+    /// partition ordering can take up to another payload's worth of memory.
+    pub(crate) fn retain_conversion(
+        &self,
+        conversion: Reservation,
+    ) -> error_stack::Result<Reservation, BackupStateCaptureError> {
+        let admission = || BackupStateCaptureError::Admission {
+            entity: self.checkpoint.placement.identifier.clone(),
+        };
+        let retained = if self.checkpoint.placement.state.kind() == RuntimeStateKind::KafkaOffset {
+            self.stored_bytes
+                .checked_mul(2)
+                .ok_or_else(|| Report::new(admission()))?
+        } else {
+            self.stored_bytes
+        };
+        let (retained, read_buffers) = conversion.split(retained).change_context_lazy(admission)?;
+        drop(read_buffers);
+        Ok(retained)
     }
 
     /// Reads and validates a branch lifecycle checkpoint. The caller holds its conversion charge.
@@ -364,8 +387,8 @@ pub struct BackupBranchLifecycleEntry {
     pub incarnation: u64,
 }
 
-impl From<BranchInstanceSnapshotEntry<Option<BranchKey>>> for BackupBranchLifecycleEntry {
-    fn from(branch: BranchInstanceSnapshotEntry<Option<BranchKey>>) -> Self {
+impl From<BranchSnapshotEntry<Option<BranchKey>>> for BackupBranchLifecycleEntry {
+    fn from(branch: BranchSnapshotEntry<Option<BranchKey>>) -> Self {
         Self {
             key: BranchKey::to_remote_key(&branch.key),
             last_ingestion: branch.last_ingestion,
@@ -398,7 +421,10 @@ pub enum BackupStateCaptureError {
     Keyspace { entity: ModelName },
     #[error("the window checkpoint of '{entity}' could not be read")]
     Window { entity: ModelName },
-    #[error("the Kafka domain offsets of ingestor '{entity}' could not be read")]
+    #[error(
+        "the {connector} domain offsets of ingestor '{entity}' could not be read",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaOffsets { entity: ModelName },
     #[error("reading the state of '{entity}' could not be admitted")]
     Admission { entity: ModelName },
@@ -953,6 +979,91 @@ impl Runtime {
         })
     }
 
+    /// The restore-metadata share a backup starts from. Native checkpoints convert one at a time,
+    /// so only the largest known conversion is needed initially. The actual cut checks its own
+    /// descriptors and retries with the measured shortfall if a publication changed or another
+    /// reader needs more.
+    pub(crate) async fn backup_capture_metadata_bytes(
+        &self,
+        domain: &DomainName,
+        primaries: &ahash::HashSet<NodeUnitRef>,
+    ) -> error_stack::Result<u64, BackupStateCaptureError> {
+        let metadata_units = primaries
+            .iter()
+            .filter(|primary| Self::node_has_branch_lifecycle(primary.node.kind))
+            .cloned()
+            .collect::<Vec<_>>();
+        if metadata_units.is_empty() {
+            return Ok(0);
+        }
+        let store = self
+            .inner
+            .state_store
+            .clone()
+            .ok_or_else(|| Report::new(BackupStateCaptureError::Unavailable))?;
+        let runtime = self.clone();
+        let domain = domain.clone();
+        let executor = self.executor();
+        let charge = executor.charge_nothing(MemoryClass::RestoreMetadata);
+        let estimate = executor
+            .run_blocking(charge, move |_, cancellation| {
+                let placements =
+                    runtime.backup_native_metadata_placements(&domain, &metadata_units);
+                store.largest_backup_checkpoint_bytes(&domain, placements, cancellation)
+            })
+            .await
+            .change_context(BackupStateCaptureError::Storage)?;
+        let largest = match estimate {
+            Ok(largest) => largest,
+            Err(error) => {
+                // The actual cut checks its own view and reports any read failure there.
+                Err::<(), _>(error).reported("size the first backup metadata share");
+                None
+            }
+        };
+        let Some(stored_bytes) = largest else {
+            return Ok(0);
+        };
+        let capacity = executor.memory(MemoryClass::RestoreMetadata).capacity_bytes;
+        let bytes = match native_conversion_bytes(stored_bytes) {
+            Some(bytes) if bytes <= capacity => bytes,
+            _ => 0,
+        };
+        Ok(bytes)
+    }
+
+    fn backup_native_metadata_placements<'a>(
+        &'a self,
+        domain: &'a DomainName,
+        metadata_units: &'a [NodeUnitRef],
+    ) -> impl Iterator<Item = RuntimeStatePlacement> + 'a {
+        metadata_units.iter().flat_map(move |primary| {
+            let kind = primary.node.kind;
+            let metadata_kinds: &[RuntimeStateKind] = if kind == ModelKind::Ingestor {
+                &[RuntimeStateKind::BranchLru, RuntimeStateKind::KafkaOffset]
+            } else {
+                &[RuntimeStateKind::BranchLru]
+            };
+            metadata_kinds.iter().filter_map(move |state| {
+                let Ok(placement) = self.state_placement_for_unit(
+                    domain,
+                    *state,
+                    kind,
+                    primary.node.identifier.clone(),
+                    primary.unit,
+                    None,
+                ) else {
+                    return None;
+                };
+                if self.runtime_state_placement_is_current(&placement) {
+                    Some(placement)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
     /// The bulk share a backup capture of `domain` starts from: the live materialized generations
     /// the cut of `primaries` would hold, and the staging working set beside them, up to the whole
     /// class. A capture that needs more is cut again within a larger share.
@@ -1047,7 +1158,7 @@ impl Runtime {
             let Some(conversion) = native_conversion_bytes(stored_bytes) else {
                 return Err(Report::new(entity()));
             };
-            // The cut runs on a storage worker, which cannot wait: the charge is drawn from the
+            // The cut runs in a blocking call, which cannot wait: the charge is drawn from the
             // capture's share, and a share without room for it fails with the share it needs.
             let _charge = executor
                 .try_reserve(MemoryClass::RestoreMetadata, conversion)
@@ -1366,12 +1477,22 @@ mod branch_state_shuttle_tests;
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::StorageClass;
     use nervix_interconnect::RuntimeState;
     use nervix_models::{ModelKind, SchemaFingerprint, WasmStateGeneration};
 
     use super::*;
     use crate::runtime::encode_branch_lru_snapshot;
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_backup_offsets() {
+        let error = BackupStateCaptureError::KafkaOffsets {
+            entity: crate::runtime::test_fixtures::named("source"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the KAFKA domain offsets of ingestor 'source' could not be read"
+        );
+    }
 
     /// Runs `work` as one admitted storage job, as the owner's capture runs it.
     async fn in_storage_job<T: Send + 'static>(
@@ -1380,15 +1501,11 @@ mod tests {
     ) -> T {
         let executor = runtime.executor().clone();
         let reservation = executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .assured("the storage job is admitted");
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| work(cancellation),
-            )
+            .run_blocking(reservation, move |_charge, cancellation| work(cancellation))
             .await
             .assured("the storage job runs to completion")
     }
@@ -1474,8 +1591,8 @@ mod tests {
         }
     }
 
-    fn branch(tenant: &str, incarnation: u64) -> BranchInstanceSnapshotEntry<Option<BranchKey>> {
-        BranchInstanceSnapshotEntry {
+    fn branch(tenant: &str, incarnation: u64) -> BranchSnapshotEntry<Option<BranchKey>> {
+        BranchSnapshotEntry {
             key: super::super::string_branch_key("tenant", tenant),
             last_ingestion: Timestamp::from_unix_nanos(
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),
@@ -1631,11 +1748,16 @@ mod tests {
         for entity in [&owned, &replicated] {
             schedule(&runtime, &domain, ModelKind::Deduplicator, entity);
             let lifecycle = lifecycle_of(&domain, ModelKind::Deduplicator, entity);
+            let branches = if entity == &owned {
+                vec![branch("alpha", 3)]
+            } else {
+                vec![branch("alpha", 3), branch("beta", 4)]
+            };
             store
                 .publish_sealed_snapshot(
                     &lifecycle,
                     9,
-                    &encode_branch_lru_snapshot(&[branch("alpha", 3)]).assured("lifecycle encodes"),
+                    &encode_branch_lru_snapshot(&branches).assured("lifecycle encodes"),
                 )
                 .assured("lifecycle persists");
             let placement = RuntimeStatePlacement {
@@ -1661,7 +1783,19 @@ mod tests {
             .executor()
             .try_reserve(MemoryClass::RestoreMetadata, budget)
             .assured("the test occupies conversion admission");
-        let replica_only = capture(&runtime, &domain, primaries([]))
+        let no_primaries = primaries([]);
+        assert_eq!(
+            runtime
+                .backup_capture_metadata_bytes(&domain, &no_primaries)
+                .await
+                .assured("a node with no primaries starts with no metadata charge"),
+            0
+        );
+        let first_share = runtime
+            .backup_capture_metadata_bytes(&domain, &owned_only)
+            .await
+            .assured("reading the size descriptor does not need conversion memory");
+        let replica_only = capture(&runtime, &domain, no_primaries)
             .await
             .assured("a node that is no placement's primary reads no lifecycle");
         assert!(replica_only.native_metadata.is_empty());
@@ -1679,6 +1813,13 @@ mod tests {
         let captured = capture(&runtime, &domain, owned_only)
             .await
             .assured("the primary's placements are captured");
+        assert_eq!(
+            first_share,
+            captured.native_metadata[0]
+                .conversion_bytes()
+                .assured("the primary's checkpoint conversion has a bounded size"),
+            "the larger replica's checkpoint contributes nothing to the first share"
+        );
         let metadata = captured
             .native_metadata
             .iter()

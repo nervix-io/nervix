@@ -469,8 +469,8 @@ pub(super) struct ParametrizerDraft {
     /// The partition count as typed; a new draft starts at the single partition every branch
     /// has when its declaration writes no count.
     pub(super) partitions: String,
-    pub(super) limit_instances: bool,
-    pub(super) max_instances: String,
+    pub(super) limit_branches: bool,
+    pub(super) max_branches: String,
 }
 
 impl Default for ParametrizerDraft {
@@ -481,8 +481,8 @@ impl Default for ParametrizerDraft {
             schema: None,
             ttl: String::new(),
             partitions: nervix_models::ParametrizerPartitions::ONE.to_string(),
-            limit_instances: false,
-            max_instances: String::new(),
+            limit_branches: false,
+            max_branches: String::new(),
         }
     }
 }
@@ -529,15 +529,15 @@ impl ParametrizerDraft {
             .trim()
             .parse::<NonZeroU16>()
             .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))?;
-        let eviction = if self.limit_instances {
-            let max_instances =
-                self.max_instances
-                    .trim()
-                    .parse::<NonZeroU64>()
-                    .map_err(|cause| {
-                        Report::new(cause).change_context(SchemaDraftError::MaxInstances)
-                    })?;
-            Some(ParametrizerEviction::Lru { max_instances })
+        let eviction = if self.limit_branches {
+            let max_branches = self
+                .max_branches
+                .trim()
+                .parse::<NonZeroU64>()
+                .map_err(|cause| {
+                    Report::new(cause).change_context(SchemaDraftError::MaxBranches)
+                })?;
+            Some(ParametrizerEviction::Lru { max_branches })
         } else {
             None
         };
@@ -580,8 +580,8 @@ pub(super) enum SchemaDraftError {
     TtlRequired,
     #[error("Partitions must be a whole number from 1 through 65535")]
     Partitions,
-    #[error("Maximum instances must be a positive integer")]
-    MaxInstances,
+    #[error("Maximum branches must be a positive integer")]
+    MaxBranches,
 }
 
 #[cfg(test)]
@@ -812,8 +812,8 @@ mod tests {
             name: "by_key".to_string(),
             schema: Some(selected),
             ttl: "5m".to_string(),
-            limit_instances: true,
-            max_instances: "3".to_string(),
+            limit_branches: true,
+            max_branches: "3".to_string(),
             ..ParametrizerDraft::default()
         };
         assert_eq!(
@@ -829,15 +829,15 @@ mod tests {
             model
                 .eviction
                 .as_ref()
-                .map(ParametrizerEviction::max_instances)
+                .map(ParametrizerEviction::max_branches)
                 .map(NonZeroU64::get),
             Some(3)
         );
         assert_canonical_round_trip(Model::Parametrizer(model), false);
-        parametrizer.max_instances = "0".to_string();
+        parametrizer.max_branches = "0".to_string();
         assert_eq!(
             draft_error(parametrizer.build()),
-            SchemaDraftError::MaxInstances
+            SchemaDraftError::MaxBranches
         );
     }
 

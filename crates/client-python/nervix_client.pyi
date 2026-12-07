@@ -367,7 +367,11 @@ class Tls:
 
 @final
 class Cancel:
-    """A cancellation token, which also expires `deadline` seconds from now when given one."""
+    """A cancellation token, which also expires `deadline` seconds from now when given one.
+
+    A deadline is at least one millisecond and at most one day; any other raises
+    `InvalidArgumentError`.
+    """
 
     def __init__(self, *, deadline: float | None = None) -> None: ...
     def trigger(self) -> None: ...
@@ -455,6 +459,10 @@ class Execution:
 class Outcome:
     @property
     def node_inspection(self) -> NodeInspection | None: ...
+    @property
+    def drop_report(self) -> DropReport | None: ...
+    @property
+    def stop_report(self) -> StopReport | None: ...
     @property
     def entity_labels(self) -> EntityLabelsInspection | None: ...
     @property
@@ -1034,6 +1042,105 @@ class EntityLabelViewKind:
     def __int__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
+
+@final
+class DiscardedWorkKind:
+    UNDELIVERED_RECORDS: ClassVar[DiscardedWorkKind]
+    HELD_ROWS: ClassVar[DiscardedWorkKind]
+    WINDOW_ROWS: ClassVar[DiscardedWorkKind]
+    WAITING_RECORDS: ClassVar[DiscardedWorkKind]
+    WAITING_MESSAGES: ClassVar[DiscardedWorkKind]
+    RETAINED_PAYLOADS: ClassVar[DiscardedWorkKind]
+    RELAY_MESSAGES: ClassVar[DiscardedWorkKind]
+    UNPROCESSED_MESSAGES: ClassVar[DiscardedWorkKind]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class StopEnding:
+    COMPLETED: ClassVar[StopEnding]
+    ENFORCED_BY_OPERATOR: ClassVar[StopEnding]
+    ENFORCED_BY_LICENSING: ClassVar[StopEnding]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class StopCutKind:
+    NODE_WORK_IN_MOTION: ClassVar[StopCutKind]
+    RELAY_BATCHES_IN_MOTION: ClassVar[StopCutKind]
+    RELAY_ADMITTING: ClassVar[StopCutKind]
+    EMITTER_RECORDS_IN_MOTION: ClassVar[StopCutKind]
+    PUBLISH_ON_THE_WIRE: ClassVar[StopCutKind]
+    WINDOW_ACKNOWLEDGEMENTS: ClassVar[StopCutKind]
+    REORDERER_ROWS: ClassVar[StopCutKind]
+    CORRELATOR_RECORDS: ClassVar[StopCutKind]
+    REQUIRED_WAIT_MESSAGES: ClassVar[StopCutKind]
+    EMITTER_UNDELIVERED: ClassVar[StopCutKind]
+    BRANCH_LIMIT_ENTRY: ClassVar[StopCutKind]
+    RELAY_BATCHES: ClassVar[StopCutKind]
+    NODE_BATCHES: ClassVar[StopCutKind]
+    INGESTOR_PAUSE_BUFFER: ClassVar[StopCutKind]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class StopCutReason:
+    ENFORCEMENT: ClassVar[StopCutReason]
+    NOT_SAVED_YET: ClassVar[StopCutReason]
+    SESSION_ENDED: ClassVar[StopCutReason]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DropReport:
+    @property
+    def entities(self) -> list[DroppedEntity]: ...
+    @property
+    def unreported(self) -> list[str]: ...
+
+@final
+class DroppedEntity:
+    @property
+    def kind(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def discarded(self) -> dict[DiscardedWorkKind, int]: ...
+
+@final
+class StopReport:
+    @property
+    def domain(self) -> str: ...
+    @property
+    def ending(self) -> StopEnding: ...
+    @property
+    def enforcing_request(self) -> str | None: ...
+    @property
+    def nodes(self) -> list[StopNode]: ...
+
+@final
+class StopNode:
+    @property
+    def node(self) -> str: ...
+    @property
+    def cuts(self) -> list[StopCut] | None: ...
+
+@final
+class StopCut:
+    @property
+    def entity_kind(self) -> str: ...
+    @property
+    def entity(self) -> str: ...
+    @property
+    def kind(self) -> StopCutKind: ...
+    @property
+    def reason(self) -> StopCutReason: ...
+    @property
+    def items(self) -> int: ...
 
 @final
 class NodeInspection:

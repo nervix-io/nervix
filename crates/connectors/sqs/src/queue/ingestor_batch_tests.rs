@@ -8,10 +8,16 @@
 
 use std::{collections::VecDeque, net::Ipv4Addr, num::NonZeroUsize, time::Duration};
 
-use aws_sdk_sqs::types::Message as SqsMessage;
+use aws_sdk_sqs::{
+    error::SdkError,
+    operation::{
+        delete_message::DeleteMessageError, delete_message_batch::DeleteMessageBatchError,
+    },
+    types::Message as SqsMessage,
+};
 use error_stack::Report;
 use nervix_connector::{
-    BrokerIngestorConnector as _, IngestorBatch, IngestorBatchRequest, IngestorError,
+    BrokerIngestorConnector as _, IngestorBatch, IngestorBatchRequest, IngestorError, IngestorHost,
     IngestorMessage as _, IngestorReadCancellation,
 };
 use nervix_primitives::{net::TcpListener, sync::Mutex, task::JoinHandle, time::advance};
@@ -22,8 +28,11 @@ use super::{
     SqsQueueIngestorError, SqsQueueIngestorMessage, SqsQueueIngestorPosition,
     SqsQueueIngestorResult,
 };
-use crate::queue::connection_tests::{
-    Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+use crate::queue::{
+    address::QueueAddress,
+    connection_tests::{
+        Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+    },
 };
 
 /// A message whose body is its id and whose receipt handle names it.
@@ -266,7 +275,9 @@ async fn a_message_without_a_receipt_handle_is_a_typed_read_failure() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),
@@ -304,18 +315,17 @@ async fn a_failure_left_by_the_last_read_fails_the_next_one_before_it_receives()
     let fixture = Fixture::start().await;
     let endpoint = RefusedEndpoint::reserve();
     let port = endpoint.port();
-    let mut ingestor = open_ingestor(
-        &client_config(&format!("http://127.0.0.1:{port}")),
-        fixture.dns(),
-    )
-    .await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    let host = fixture.ingestor_host();
+    let mut ingestor =
+        open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor.failure = Some(Report::new(SqsQueueIngestorError::MissingReceiptHandle {
         message_id: None,
     }));
 
     let Err(report) = ingestor
-        .next_batch(request(1, None), &IngestorReadCancellation::new())
+        .next_batch(&host, request(1, None), &IngestorReadCancellation::new())
         .await
     else {
         panic!("the left failure fails the read");
@@ -357,18 +367,17 @@ fn scripted_service(listener: TcpListener, answers: Vec<String>) -> JoinHandle<V
     })
 }
 
-/// An ingestor instance whose queue URL names the stand-in on `listener`.
-async fn ingestor_of(fixture: &Fixture, listener: &TcpListener) -> SqsQueueIngestor {
+/// An ingestor instance, composed and opened with `host`, whose queue URL names the stand-in on
+/// `listener`.
+async fn ingestor_of(host: &IngestorHost, listener: &TcpListener) -> SqsQueueIngestor {
     let port = listener
         .local_addr()
         .expect("a bound listener has an address")
         .port();
-    let mut ingestor = open_ingestor(
-        &client_config(&format!("http://127.0.0.1:{port}")),
-        fixture.dns(),
-    )
-    .await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    let mut ingestor =
+        open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), host).await;
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor
 }
 
@@ -423,13 +432,14 @@ fn names_every_receipt_handle(request: &str, ids: std::ops::RangeInclusive<u64>)
 async fn a_read_asks_the_service_for_the_messages_its_batch_needs() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let host = fixture.ingestor_host();
+    let mut ingestor = ingestor_of(&host, &listener).await;
     let answer =
         r#"{"Messages":[{"MessageId":"message-1","ReceiptHandle":"receipt-1","Body":"1"}]}"#;
     let service = scripted_service(listener, vec![answer.to_string()]);
 
     let batch = ingestor
-        .next_batch(request(7, None), &IngestorReadCancellation::new())
+        .next_batch(&host, request(7, None), &IngestorReadCancellation::new())
         .await
         .expect("a receive the service answers fails no read");
 
@@ -455,7 +465,7 @@ async fn a_read_asks_the_service_for_the_messages_its_batch_needs() {
 async fn acknowledging_deletes_a_batch_with_one_request() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![all_succeeded(3)]);
 
     ingestor
@@ -480,7 +490,7 @@ async fn acknowledging_deletes_a_batch_with_one_request() {
 async fn acknowledging_more_than_ten_messages_sends_one_request_per_ten() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![all_succeeded(10), all_succeeded(2)]);
 
     ingestor
@@ -510,7 +520,7 @@ fn targets(request: &str, action: &str) -> bool {
 async fn acknowledging_one_message_deletes_it_with_one_delete_message_request() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec!["{}".to_string()]);
 
     ingestor
@@ -534,7 +544,7 @@ async fn acknowledging_one_message_deletes_it_with_one_delete_message_request() 
 async fn a_message_left_alone_after_ten_takes_its_own_delete_message_request() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![all_succeeded(10), "{}".to_string()]);
 
     ingestor
@@ -556,7 +566,7 @@ async fn a_message_left_alone_after_ten_takes_its_own_delete_message_request() {
 async fn a_deletion_the_service_refuses_fails_the_acknowledgement() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(
         listener,
         vec![first_failed(3, "ReceiptHandleIsInvalid", true)],
@@ -568,7 +578,9 @@ async fn a_deletion_the_service_refuses_fails_the_acknowledgement() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Acknowledge { connector: SQS }
+        &IngestorError::Acknowledge {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),
@@ -588,15 +600,17 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
     let port = endpoint.port();
     let mut ingestor = open_ingestor(
         &client_config(&format!("http://127.0.0.1:{port}")),
-        fixture.dns(),
+        &fixture.ingestor_host(),
     )
     .await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
 
     for (acknowledged, request) in [
         (1..=1, "SQS DeleteMessage failed:"),
         (1..=2, "SQS DeleteMessageBatch failed:"),
     ] {
+        let single = acknowledged.end() == acknowledged.start();
         nervix_primitives::task::consume_budget().await;
         let Err(report) = ingestor.acknowledge(&positions(acknowledged)).await else {
             panic!("a refused connection deletes nothing");
@@ -604,7 +618,9 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
 
         assert_eq!(
             report.current_context(),
-            &IngestorError::Acknowledge { connector: SQS }
+            &IngestorError::Acknowledge {
+                connector: SQS.keyword()
+            }
         );
         assert!(
             matches!(
@@ -613,6 +629,17 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
             ),
             "{report:?}"
         );
+        if single {
+            assert!(matches!(
+                report.downcast_ref::<SdkError<DeleteMessageError>>(),
+                Some(SdkError::DispatchFailure(_))
+            ));
+        } else {
+            assert!(matches!(
+                report.downcast_ref::<SdkError<DeleteMessageBatchError>>(),
+                Some(SdkError::DispatchFailure(_))
+            ));
+        }
         assert!(format!("{report:?}").contains(request), "{report:?}");
     }
 }
@@ -621,7 +648,7 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
 async fn rejecting_makes_every_message_visible_again_at_once() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![all_succeeded(3)]);
 
     ingestor
@@ -651,7 +678,7 @@ async fn rejecting_makes_every_message_visible_again_at_once() {
 async fn a_rejected_message_no_longer_invisible_needs_nothing_more() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![first_failed(2, "MessageNotInflight", true)]);
 
     ingestor
@@ -666,7 +693,7 @@ async fn a_rejected_message_no_longer_invisible_needs_nothing_more() {
 async fn a_visibility_change_the_service_fails_fails_the_rejection() {
     let fixture = Fixture::start().await;
     let listener = loopback().await;
-    let mut ingestor = ingestor_of(&fixture, &listener).await;
+    let mut ingestor = ingestor_of(&fixture.ingestor_host(), &listener).await;
     let service = scripted_service(listener, vec![first_failed(2, "InternalError", false)]);
 
     let Err(report) = ingestor.reject(&positions(1..=2)).await else {
@@ -675,7 +702,9 @@ async fn a_visibility_change_the_service_fails_fails_the_rejection() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Reject { connector: SQS }
+        &IngestorError::Reject {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),
@@ -696,7 +725,7 @@ async fn settling_no_messages_sends_no_request() {
     // fails any request it would send.
     let mut ingestor = open_ingestor(
         &client_config(&format!("http://127.0.0.1:{}", endpoint.port())),
-        fixture.dns(),
+        &fixture.ingestor_host(),
     )
     .await;
 

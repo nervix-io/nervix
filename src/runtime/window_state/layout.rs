@@ -50,7 +50,7 @@ impl WindowCheckpointLayout {
         })?;
         let native_bytes = u64::try_from(payload.len())
             .map_err(|_| Report::new(WindowSnapshotError::Admission))?;
-        let working = Self::admit_metadata(executor, native_bytes)?;
+        let working = Self::admit_metadata(executor, native_bytes).await?;
         let inspecting = executor.clone();
         executor
             .run_cpu(CpuClass::Bulk, working, move |memory, cancellation| {
@@ -77,7 +77,7 @@ impl WindowCheckpointLayout {
     /// holds: a backup's conversion of a stored window, or an inspection's capture of a published
     /// one. A share without room reports the shortfall that operation gives everything back for
     /// and waits on while it holds nothing.
-    fn admit_metadata(
+    async fn admit_metadata(
         executor: &Executor,
         native_bytes: u64,
     ) -> error_stack::Result<nervix_execution::Reservation, WindowSnapshotError> {
@@ -88,7 +88,8 @@ impl WindowCheckpointLayout {
             .checked_add(4 * 64 * 1024)
             .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
         executor
-            .try_reserve(MemoryClass::RestoreMetadata, working_bytes)
+            .reserve(MemoryClass::RestoreMetadata, working_bytes)
+            .await
             .change_context(WindowSnapshotError::Admission)
     }
 
@@ -101,7 +102,7 @@ impl WindowCheckpointLayout {
         // existing lifecycle and materialization owner.
         let native_bytes = u64::try_from(view.length())
             .map_err(|_| Report::new(WindowSnapshotError::Admission))?;
-        let working = Self::admit_metadata(executor, native_bytes)?;
+        let working = Self::admit_metadata(executor, native_bytes).await?;
         let inspecting = executor.clone();
         view.inspect(working, move |payload, memory, cancellation| {
             let layout = Self::parse(

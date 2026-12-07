@@ -22,7 +22,14 @@ use std::num::NonZeroU64;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
+mod outcomes;
 mod subject;
+
+pub use outcomes::{
+    NATS_AUTHORIZATION_VIOLATION, NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS,
+    NATS_PUBLISH_PERMISSION_VIOLATION, NATS_STREAM_EMITTER_CODES,
+    NATS_SUBSCRIPTION_PERMISSION_VIOLATION,
+};
 
 use super::{
     bounds::{
@@ -37,11 +44,12 @@ use crate::{
     AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
+    EnvelopeClauseKind, ExternalOutcomeDeclaration, HeaderLayout, HeaderModel,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PositionClass, RetryPolicy,
+    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
 configured_client!(Nats: unpooled, config CLIENT_CONFIG, CreateClientNats => NatsConfigEntry);
@@ -276,7 +284,14 @@ impl IngestorDeclaration for NatsSubjectIngestor {
             IngestorMetadataField::new("subject", IngestorMetadataType::String),
             IngestorMetadataField::new("reply", IngestorMetadataType::String),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the servers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         // Core NATS hands each message to one member of the queue group and retains nothing for it,
         // so a subscriber has no position to resume from and nothing to acknowledge.
@@ -306,6 +321,9 @@ impl IngestorDeclaration for NatsSubjectIngestor {
         ],
         bounds: NATS_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::SUBJECT_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for NatsSubjectIngestor {
@@ -407,6 +425,12 @@ pub struct NatsStreamIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
+/// The one release budget shared by the inbox drain, negative acknowledgements and final flush.
+const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
+    key: DeadlineKey::Timeout,
+    omitted: OmittedDeadline::Unbounded,
+};
+
 /// What the connector of a NATS STREAM ingestor holds and how long it waits.
 const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
@@ -439,10 +463,28 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                 "a ping every 60 s; the connection ends after 2 go unanswered",
             ),
         },
+        DeclaredWait {
+            wait: "queueing the inbox drain on a live connection during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "taking deliveries until the driver closes the inbox during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "queueing negative acknowledgements on a live connection during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "flushing the negative acknowledgements to the socket during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
     ],
     driver_limits: &[
         "A pull request asks for at most the consumer's MaxRequestBatch and waits at most its \
          MaxRequestExpires, where its operator set them.",
+        "The release waits share one timeout_ms if set. Loss of the original connection also ends \
+         the release.",
     ],
 };
 
@@ -462,7 +504,14 @@ impl IngestorDeclaration for NatsStreamIngestor {
             IngestorMetadataField::new("timestamp", IngestorMetadataType::Datetime),
             IngestorMetadataField::new("delivered", IngestorMetadataType::U64),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the servers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         // A delivery is acknowledged on a subject of its own, and the consumer delivers again what a
         // lost connection held unacknowledged once the consumer's AckWait passes.
@@ -473,15 +522,16 @@ impl IngestorDeclaration for NatsStreamIngestor {
             DeclaredDelivery::ACK_SEQUENTIAL,
             DeclaredDelivery::ACK_PARALLEL,
         ],
-        // The stream keeps every message the consumer has not delivered, so a suspended ingestor
-        // loses nothing. An ingestor that buffers or drops while quiesced keeps pulling and
-        // acknowledges each delivery once the host buffered or dropped it.
+        // A suspended ingestor releases its pull. The stream holds undelivered messages within
+        // the operator's retention limits. An ingestor that buffers or drops while quiesced keeps
+        // pulling and acknowledges each delivery once the host buffered or dropped it.
         quiesce: &[
             DeclaredQuiesce::SUSPEND,
             DeclaredQuiesce::BUFFER,
             DeclaredQuiesce::DROP,
         ],
-        // The stream keeps every message until the pull consumer asks for it.
+        // The stream keeps what the pull consumer has not asked for yet, within the operator's
+        // retention limits, so the ingestor can hold its reads back.
         rate_limit: crate::RateLimitDeclaration::Held,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
@@ -497,6 +547,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
         }],
         bounds: NATS_STREAM_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::STREAM_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for NatsStreamIngestor {
@@ -638,6 +691,16 @@ pub struct NatsSubjectEmitter {
     pub subject: NatsPublishSubjectName,
 }
 
+/// A Core NATS write hands records to its client before one connection flushes them. A replaced
+/// connection or an expired write deadline leaves the outcome of those records unknown, since the
+/// server sends no acknowledgement for any of them.
+const NATS_SUBJECT_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::CoreNatsWriteRecords,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Any,
+    });
+
 impl EmitterDeclaration for NatsSubjectEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -651,6 +714,7 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsSubjectPublishingMode::KINDS,
+        lost_in_flight: NATS_SUBJECT_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsPublishSubjectName::DECLARATION),
@@ -659,8 +723,13 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         options: &[],
         envelope: &[EnvelopeClauseKind::ReplyTo],
         properties: &[],
+        // A Core NATS server answers no publish with a code of its own.
+        external_code: None,
         bounds: NATS_SUBJECT_EMITTER_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::SUBJECT_EMITTER_OUTCOMES;
 }
 
 /// A publication to one operator-provisioned JetStream stream and one literal subject it captures.
@@ -685,6 +754,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsStreamPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),
@@ -699,6 +769,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         }],
         envelope: &[EnvelopeClauseKind::MessageId],
         properties: &[],
+        external_code: Some(NATS_STREAM_EMITTER_CODES),
         bounds: NATS_STREAM_EMITTER_BOUNDS,
     };
 }

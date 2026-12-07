@@ -4,15 +4,16 @@
 //!
 //! - **Owns.** The ordered transition from a stop request through admission shutdown and the cut
 //!   of the client connections it leaves open, the save of what the node holds, the moves of its
-//!   saved work to other nodes under the shutdown timeout, terminal teardown, and the outcome
-//!   reported to the process boundary.
+//!   saved work to other nodes under the shutdown timeout, terminal teardown and the step it is on,
+//!   and the outcome reported to the process boundary.
 //! - **Depends on.** Tokio signaling primitives and monotonic time.
 //! - **Must not know.** Which listeners, control-plane services, or runtime tasks observe each
 //!   lifecycle signal.
 //!
 //! Only the moves have a deadline. The save waits only for work already in motion, which ends on
 //! its own, and every task terminal teardown stops is given its own grace. A save or a teardown
-//! that hangs is ended by the platform's supervisor, not by the node.
+//! that hangs is ended by the platform's supervisor, not by the node. The coordinator records the
+//! step terminal teardown is on, so a teardown that lasts longer than it should names that step.
 
 #![cfg_attr(
     nervix_lint,
@@ -74,6 +75,12 @@ impl ShutdownDeadline {
     pub fn timeout(self) -> Duration {
         self.timeout
     }
+
+    /// The instant the deadline passes, or `None` when a timeout that long reaches past the
+    /// monotonic clock, so the deadline never comes.
+    pub fn passes_at(self) -> Option<Instant> {
+        self.started_at.checked_add(self.timeout)
+    }
 }
 
 /// The immutable request that starts one application shutdown lifecycle.
@@ -110,6 +117,52 @@ pub enum ShutdownPhase {
     Moving,
     TerminalTeardown,
     Finished,
+}
+
+/// The steps of terminal teardown, in the order the node takes them.
+///
+/// Steps are declared in that order, so a later step compares greater than every step before it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, strum::Display, strum::EnumString)]
+pub enum TerminalTeardownStep {
+    /// The background tasks stop, each within the task grace period, except what the runtime's stop
+    /// relies on.
+    #[strum(to_string = "stopping the background tasks")]
+    BackgroundTasks,
+    /// The service tasks the node still tracks end.
+    #[strum(to_string = "ending the service tasks")]
+    ServiceTasks,
+    /// The installation of the committed state under way ends, and the node keeps the installation
+    /// turn from then on.
+    #[strum(to_string = "finishing the installation of the committed state")]
+    Installations,
+    /// The runtime stops the domain executions it still runs and the services behind them.
+    #[strum(to_string = "stopping the runtime")]
+    Runtime,
+    /// Failure detection, which the runtime's stop relies on, stops.
+    #[strum(to_string = "stopping failure detection")]
+    FailureDetection,
+    /// Consensus stops.
+    #[strum(to_string = "stopping consensus")]
+    Consensus,
+    /// The node's advertisement that it is terminating propagates, and its cluster membership ends.
+    #[strum(to_string = "leaving cluster membership")]
+    Membership,
+    /// The interconnect stops.
+    #[strum(to_string = "stopping the interconnect")]
+    Interconnect,
+    /// The node's stores close.
+    #[strum(to_string = "closing the stores")]
+    Storage,
+}
+
+/// Where a shutdown stands, read at one moment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShutdownProgress {
+    pub phase: ShutdownPhase,
+    /// The step terminal teardown is on, while the node is in terminal teardown.
+    pub teardown_step: Option<TerminalTeardownStep>,
+    /// The deadline of the node's moves, once they have begun.
+    pub moves_deadline: Option<ShutdownDeadline>,
 }
 
 /// How a shutdown phase without a deadline ended.
@@ -184,6 +237,7 @@ enum CoordinatorState {
         save: ShutdownPhaseOutcome,
         moves: ShutdownMoveOutcome,
         deadline: ShutdownDeadline,
+        step: TerminalTeardownStep,
     },
     Finished {
         request: ShutdownRequest,
@@ -234,6 +288,25 @@ impl CoordinatorState {
             | Self::Finished { deadline, .. } => Some(deadline),
         }
     }
+
+    fn teardown_step(self) -> Option<TerminalTeardownStep> {
+        match self {
+            Self::TerminalTeardown { step, .. } => Some(step),
+            Self::Serving
+            | Self::StopRequested { .. }
+            | Self::Saving { .. }
+            | Self::Moving { .. }
+            | Self::Finished { .. } => None,
+        }
+    }
+
+    fn progress(self) -> ShutdownProgress {
+        ShutdownProgress {
+            phase: self.phase(),
+            teardown_step: self.teardown_step(),
+            moves_deadline: self.moves_deadline(),
+        }
+    }
 }
 
 struct ShutdownCoordinatorInner {
@@ -249,6 +322,9 @@ struct ShutdownCoordinatorInner {
     /// Cancelled when terminal teardown begins. The services the save and the moves rely on stay
     /// alive until then.
     drain_support_shutdown: CancellationToken,
+    /// Cancelled once terminal teardown has stopped the runtime. The services the runtime's stop
+    /// relies on stay alive until then.
+    runtime_support_shutdown: CancellationToken,
 }
 
 /// A cloneable handle over the single owner of the application shutdown lifecycle.
@@ -289,6 +365,7 @@ impl ShutdownCoordinator {
                 admission_shutdown: CancellationToken::new(),
                 connections_cut: CancellationToken::new(),
                 drain_support_shutdown: CancellationToken::new(),
+                runtime_support_shutdown: CancellationToken::new(),
             }),
         }
     }
@@ -382,6 +459,28 @@ impl ShutdownCoordinator {
         self.inner.drain_support_shutdown.clone()
     }
 
+    /// The signal that ends the services the runtime's stop relies on, cancelled once terminal
+    /// teardown has left [`TerminalTeardownStep::Runtime`].
+    pub(in crate::application) fn runtime_support_token(&self) -> CancellationToken {
+        self.inner.runtime_support_shutdown.clone()
+    }
+
+    /// Where the shutdown stands, read at one moment.
+    pub fn progress(&self) -> ShutdownProgress {
+        self.inner.state.borrow().progress()
+    }
+
+    /// Waits until terminal teardown has left `step`, for a later step or for its end.
+    pub(in crate::application) async fn teardown_left(&self, step: TerminalTeardownStep) {
+        let mut state = self.inner.state.subscribe();
+        while state.borrow_and_update().teardown_step() == Some(step) {
+            nervix_primitives::task::consume_budget().await;
+            state.changed().await.assured(
+                "this coordinator handle retains the lifecycle state sender while it waits",
+            );
+        }
+    }
+
     pub(in crate::application) fn stop_admission(&self) {
         self.request()
             .assured("the composition root stops admission only after a stop request");
@@ -469,6 +568,7 @@ impl ShutdownCoordinator {
                 save,
                 moves,
                 deadline,
+                step: TerminalTeardownStep::BackgroundTasks,
             };
             true
         });
@@ -480,6 +580,29 @@ impl ShutdownCoordinator {
         info!(outcome = ?moves, "shutdown move phase finished");
     }
 
+    /// Moves terminal teardown on to `step`, which comes after the step it is on. Once it has left
+    /// [`TerminalTeardownStep::Runtime`], the services the runtime's stop relies on end.
+    pub(in crate::application) fn enter_teardown_step(&self, step: TerminalTeardownStep) {
+        let entered = self.inner.state.send_if_modified(|state| {
+            let CoordinatorState::TerminalTeardown { step: current, .. } = state else {
+                return false;
+            };
+            if step <= *current {
+                return false;
+            }
+            *current = step;
+            true
+        });
+        if !entered {
+            None::<()>.assured(
+                "the composition root takes each terminal-teardown step once, in their order",
+            );
+        }
+        if step > TerminalTeardownStep::Runtime {
+            self.inner.runtime_support_shutdown.cancel();
+        }
+    }
+
     pub(in crate::application) fn finish(&self, terminal_teardown: ShutdownPhaseOutcome) {
         let transitioned = self.inner.state.send_if_modified(|state| {
             let CoordinatorState::TerminalTeardown {
@@ -488,6 +611,7 @@ impl ShutdownCoordinator {
                 save,
                 moves,
                 deadline,
+                ..
             } = *state
             else {
                 return false;
@@ -590,6 +714,54 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn what_the_runtime_stop_relies_on_stays_live_until_terminal_teardown_has_left_its_step()
+    {
+        let coordinator = ShutdownCoordinator::default();
+        let runtime_support = coordinator.runtime_support_token();
+        coordinator.request_stop();
+        coordinator.stop_admission();
+        coordinator.begin_save(ShutdownPhaseOutcome::Completed);
+        coordinator.begin_moves(ShutdownPhaseOutcome::Completed);
+        assert_eq!(coordinator.progress().teardown_step, None);
+
+        coordinator.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+        assert_eq!(
+            coordinator.progress().teardown_step,
+            Some(TerminalTeardownStep::BackgroundTasks)
+        );
+        assert!(!runtime_support.is_cancelled());
+        for step in [
+            TerminalTeardownStep::ServiceTasks,
+            TerminalTeardownStep::Installations,
+            TerminalTeardownStep::Runtime,
+        ] {
+            coordinator.enter_teardown_step(step);
+            assert_eq!(coordinator.progress().teardown_step, Some(step));
+            assert!(
+                !runtime_support.is_cancelled(),
+                "what the runtime's stop relies on ended while teardown was {step}"
+            );
+        }
+        let left_the_runtime = coordinator.teardown_left(TerminalTeardownStep::Runtime);
+        coordinator.enter_teardown_step(TerminalTeardownStep::FailureDetection);
+        left_the_runtime.await;
+        assert!(runtime_support.is_cancelled());
+        for step in [
+            TerminalTeardownStep::Consensus,
+            TerminalTeardownStep::Membership,
+            TerminalTeardownStep::Interconnect,
+            TerminalTeardownStep::Storage,
+        ] {
+            coordinator.enter_teardown_step(step);
+            assert_eq!(coordinator.progress().teardown_step, Some(step));
+        }
+        let left_the_storage = coordinator.teardown_left(TerminalTeardownStep::Storage);
+        coordinator.finish(ShutdownPhaseOutcome::Completed);
+        left_the_storage.await;
+        assert_eq!(coordinator.progress().teardown_step, None);
+    }
+
+    #[nervix_primitives::test]
     async fn the_services_the_save_and_the_moves_rely_on_stay_live_until_terminal_teardown() {
         let coordinator = ShutdownCoordinator::default();
         let admission = coordinator.admission_token();
@@ -643,20 +815,38 @@ mod shuttle_tests {
     const PCT_ITERATIONS: usize = 1_000;
     const RANDOM_ITERATIONS: usize = 1_000;
 
-    /// Samples the phase of `shutdown` until it has finished, and fails when a sample precedes the
-    /// one taken before it.
+    /// What an observer of a stopping node reads of its shutdown: its phase and, in terminal
+    /// teardown, the step it is on.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct ObservedShutdown {
+        phase: ShutdownPhase,
+        teardown_step: Option<TerminalTeardownStep>,
+    }
+
+    impl ObservedShutdown {
+        fn of(shutdown: &ShutdownCoordinator) -> Self {
+            let progress = shutdown.progress();
+            Self {
+                phase: progress.phase,
+                teardown_step: progress.teardown_step,
+            }
+        }
+    }
+
+    /// Samples the phase of `shutdown` and its teardown step until it has finished, and fails when a
+    /// sample precedes the one taken before it.
     fn observe_phases_until_finished(shutdown: &ShutdownCoordinator) {
-        let mut previous = shutdown.phase();
-        while previous != ShutdownPhase::Finished {
+        let mut previous = ObservedShutdown::of(shutdown);
+        while previous.phase != ShutdownPhase::Finished {
             // The observer waits on nothing, so it yields between samples; otherwise a PCT schedule
             // that ranks it first would spin until the step bound instead of moving shutdown on.
             thread::yield_now();
-            let phase = shutdown.phase();
+            let observed = ObservedShutdown::of(shutdown);
             assert!(
-                phase >= previous,
-                "shutdown moved back from {previous:?} to {phase:?}"
+                observed >= previous,
+                "shutdown moved back from {previous:?} to {observed:?}"
             );
-            previous = phase;
+            previous = observed;
         }
     }
 
@@ -750,6 +940,69 @@ mod shuttle_tests {
             block_on(shutdown.completion()),
             outcome,
             "a completion waiter that subscribes after shutdown finished must observe that outcome"
+        );
+    }
+
+    /// Follows `shutdown` from step to step of its terminal teardown until that has ended, waiting
+    /// for the end of each step it finds the teardown on.
+    async fn follow_teardown_steps(shutdown: ShutdownCoordinator) {
+        let mut previous = None;
+        loop {
+            let progress = shutdown.progress();
+            match progress.teardown_step {
+                Some(step) => {
+                    assert!(
+                        Some(step) > previous,
+                        "teardown was on {step} again after it had left {previous:?}"
+                    );
+                    previous = Some(step);
+                    shutdown.teardown_left(step).await;
+                }
+                None if progress.phase == ShutdownPhase::Finished => return,
+                // Teardown has not begun, and the follower waits on nothing that says when it does.
+                None => thread::yield_now(),
+            }
+        }
+    }
+
+    /// The composition root moves terminal teardown through its steps while one task waits for the
+    /// end of the services the runtime's stop relies on, and another follows the steps.
+    fn teardown_steps_racing_their_waiters() {
+        let shutdown = ShutdownCoordinator::new(
+            FAR_FUTURE_SHUTDOWN_TIMEOUT,
+            ShutdownSettings::default().task_grace_period(),
+        );
+        let supporting = shutdown.clone();
+        let runtime_support = thread::spawn(move || {
+            block_on(supporting.runtime_support_token().cancelled());
+            supporting.progress()
+        });
+        let following = shutdown.clone();
+        let follower = thread::spawn(move || block_on(follow_teardown_steps(following)));
+        let composing = shutdown.clone();
+        let composition_root = thread::spawn(move || block_on(shut_down_in_phase_order(composing)));
+        shutdown.request_stop();
+
+        composition_root.join().assured(MODEL_THREAD_JOINS);
+        let ended_at = runtime_support.join().assured(MODEL_THREAD_JOINS);
+        let runtime_had_stopped = match ended_at.teardown_step {
+            Some(step) => step > TerminalTeardownStep::Runtime,
+            None => ended_at.phase == ShutdownPhase::Finished,
+        };
+        assert!(
+            runtime_had_stopped,
+            "the services the runtime's stop relies on ended while shutdown stood at {ended_at:?}"
+        );
+        follower.join().assured(MODEL_THREAD_JOINS);
+    }
+
+    #[test]
+    fn shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends() {
+        check_random(teardown_steps_racing_their_waiters, RANDOM_ITERATIONS);
+        check_pct(
+            teardown_steps_racing_their_waiters,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
         );
     }
 

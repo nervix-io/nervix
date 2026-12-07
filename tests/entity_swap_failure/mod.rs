@@ -1,9 +1,10 @@
-//! Public proofs that a failed entity swap keeps the running domain, outside the product layer
-//! order.
+//! Public proofs that a failed or held entity swap keeps the running domain, outside the product
+//! layer order.
 //!
 //! Layer: test harness.
 //! - **Owns.** The swap faults a scenario arms on one node, at the point where its swap replaces a
-//!   named processor: a pause there, and a failure there that lasts until the scenario clears it.
+//!   named entity: a pause there, and a failure there that lasts until the scenario clears it. And a
+//!   pause where its swap has rebound a reassigned entity.
 //! - **Depends on.** The scenario's fault injector, placeholders, background command and node names.
 //! - **Must not know.** The swap's ordering or the runtime's execution state.
 
@@ -45,15 +46,37 @@ impl SwapTarget {
     }
 }
 
-fn processor_ref(world: &ScenarioWorld, kind: &str, name: &str) -> NodeRef {
+fn entity_ref(world: &ScenarioWorld, kind: &str, name: &str) -> NodeRef {
     let Ok(kind) = ModelKind::from_str(kind) else {
         panic!("'{kind}' is not a model kind");
     };
     let name = expand_placeholders(world, name);
     NodeRef::new(
         kind,
-        ModelName::try_from(name.as_str()).assured("the scenario names its processor validly"),
+        ModelName::try_from(name.as_str()).assured("the scenario names its entity validly"),
     )
+}
+
+#[given(
+    expr = "the capacity change of relay {string} in domain {string} on node {string} replaces \
+            window processor {string}"
+)]
+fn given_relay_capacity_change_replaces_window(
+    world: &mut ScenarioWorld,
+    relay: String,
+    domain: String,
+    node: String,
+    window: String,
+) {
+    let target = SwapTarget::new(world, &domain, &node);
+    let relay = nervix_models::RelayName::try_from(expand_placeholders(world, &relay).as_str())
+        .assured("the scenario names its relay validly");
+    world.fault_injection.swap_window_on_relay_capacity_change(
+        &target.node,
+        &target.domain,
+        relay,
+        entity_ref(world, "window_processor", &window),
+    );
 }
 
 #[given(
@@ -68,11 +91,11 @@ async fn given_entity_swaps_fail_while_replacing(
     name: String,
 ) {
     let target = SwapTarget::new(world, &domain, &node);
-    let processor = processor_ref(world, &kind, &name);
+    let entity = entity_ref(world, &kind, &name);
     world.fault_injection.fail_entity_swaps_while_replacing_on(
         &target.node,
         &target.domain,
-        processor,
+        entity,
     );
 }
 
@@ -96,11 +119,11 @@ async fn given_entity_swap_pauses_while_replacing(
     name: String,
 ) {
     let target = SwapTarget::new(world, &domain, &node);
-    let processor = processor_ref(world, &kind, &name);
+    let entity = entity_ref(world, &kind, &name);
     world.fault_injection.pause_entity_swap_while_replacing_on(
         &target.node,
         &target.domain,
-        processor,
+        entity,
     );
 }
 
@@ -165,4 +188,49 @@ async fn when_entity_swap_is_released_from_replacement_pause(
     world
         .fault_injection
         .release_entity_swap_replacement_pause(&target.node, &target.domain);
+}
+
+#[given(
+    expr = "the rebind of {word} {string} in domain {string} on node {string} pauses once its \
+            placement is bound"
+)]
+async fn given_rebind_pauses_once_its_placement_is_bound(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    domain: String,
+    node: String,
+) {
+    let target = SwapTarget::new(world, &domain, &node);
+    let entity = entity_ref(world, &kind, &name);
+    world
+        .fault_injection
+        .pause_entity_rebind_on(&target.node, &target.domain, entity);
+}
+
+#[then(expr = "the rebind in domain {string} on node {string} reaches its pause")]
+async fn then_rebind_reaches_its_pause(world: &mut ScenarioWorld, domain: String, node: String) {
+    let target = SwapTarget::new(world, &domain, &node);
+    let reached = nervix_primitives::time::timeout(
+        ENTITY_SWAP_PAUSE_TIMEOUT,
+        world
+            .fault_injection
+            .wait_for_entity_rebind_pause(&target.node, &target.domain),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the rebind in domain '{}' on node '{}' did not reach its pause within \
+         {ENTITY_SWAP_PAUSE_TIMEOUT:?}",
+        target.domain.as_str(),
+        target.node.as_str()
+    );
+}
+
+#[when(expr = "the paused rebind in domain {string} on node {string} is released")]
+async fn when_paused_rebind_is_released(world: &mut ScenarioWorld, domain: String, node: String) {
+    let target = SwapTarget::new(world, &domain, &node);
+    world
+        .fault_injection
+        .release_entity_rebind_pause(&target.node, &target.domain);
 }
