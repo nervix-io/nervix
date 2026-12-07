@@ -2344,6 +2344,11 @@ test-otel-declarations:
     cargo test --package nervix-models --lib --features arrow connector::otel::
     cargo test --package nervix-plexus --lib emitter::
 
+# Run the storage key provider's owner tests: documents, replacement rules, derivation and the
+# metadata authority.
+test-storage-keys *args:
+    cargo test --package nervix-storage-keys --lib -- {{ args }}
+
 # Run the cryptography boundary's provider, signing, digest and randomness unit tests.
 test-crypto *args:
     cargo test --package nervix-crypto --lib -- {{ args }}
