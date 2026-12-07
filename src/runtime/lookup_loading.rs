@@ -520,22 +520,16 @@ impl LookupFileReading<'_> {
             // appended are forgotten again below.
             let held = positions.len();
             positions.extend(set.message_inputs());
-            let (messages, failed) = if set.is_whole() {
-                match set.append_whole_to(self.codec, &mut builder) {
-                    Ok(messages) => (messages, None),
-                    Err(report) => (0, Some(report)),
-                }
-            } else {
-                let appended = set.append_to(self.codec, &mut builder);
-                (appended.messages, appended.failed)
-            };
+            // A streaming format's set is never a whole payload's, so its messages are appended
+            // one by one, up to the first that does not fit the schema.
+            let appended = set.append_to(self.codec, &mut builder);
             // Every message of the job is appended, so the charge that held them goes back.
             drop(charge);
             let rows = held
-                .checked_add(messages)
+                .checked_add(appended.messages)
                 .assured("the batch holds fewer rows than memory has bytes");
             positions.truncate(rows);
-            if let Some(report) = failed {
+            if let Some(report) = appended.failed {
                 return Err(self.value_failed(&values, report, start.position).await);
             }
             match set.into_end() {
