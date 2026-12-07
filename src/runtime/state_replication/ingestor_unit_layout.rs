@@ -140,16 +140,30 @@ impl Runtime {
                         None,
                     )
                     .await?;
+                let store = self.inner.state_store.as_ref().ok_or_else(|| {
+                    OwnershipHandoffError::participant("this node has no state store to project into")
+                })?;
                 let mut projected = Vec::with_capacity(snapshots.len());
                 for (placement, snapshot) in snapshots {
                     nervix_primitives::task::consume_budget().await;
                     let snapshot = self
                         .project_ingestor_unit_checkpoint(&placement, snapshot, selection)
                         .await?;
-                    let snapshot = self
-                        .describe_state_checkpoint_with(&metadata, &placement, snapshot)
+                    // The slice goes to this node's store once, before it is described, and every
+                    // fetch of it reads it from there.
+                    let copy = store
+                        .write_held_copy(
+                            &placement,
+                            snapshot,
+                            self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                        )
                         .await
                         .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+                    let snapshot =
+                        crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata());
+                    self.inner
+                        .projected_ingestor_unit_copies
+                        .insert((placement.clone(), selection), copy);
                     projected.push(OwnershipHandoffCheckpoint {
                         placement: placement.to_remote(),
                         snapshot,
@@ -159,6 +173,26 @@ impl Runtime {
             })
             .await
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
+    }
+
+    /// The projected slice of `placement` for `selection` at revision `lsm` this node described,
+    /// held in its store.
+    pub(in crate::runtime) fn projected_ingestor_unit_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        selection: IngestorUnitSelection,
+        lsm: u64,
+    ) -> error_stack::Result<HeldCopy, StateReplicationError> {
+        self.inner
+            .projected_ingestor_unit_copies
+            .get(&(placement.clone(), selection))
+            .map(|copy| copy.clone())
+            .filter(|copy| copy.lsm() == lsm)
+            .ok_or_else(|| {
+                Report::new(StateReplicationError::Capture {
+                    placement: placement.clone(),
+                })
+            })
     }
 
     pub(in crate::runtime) async fn project_ingestor_unit_checkpoint(
@@ -252,19 +286,101 @@ impl Runtime {
                 )
                 .await
                 .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-            if selection.is_none() {
-                self.validate_ownership_handoff_snapshot(&placement, &snapshot)?;
-            }
             charges.push(charge);
             decoded.push((placement, snapshot));
         }
         let scheduled = self.ownership_handoff_scheduled_node(domain, entity)?;
+        let lifecycle = decoded
+            .iter()
+            .find(|(placement, _)| placement.state.kind() == RuntimeStateKind::BranchLru)
+            .map(|(_, snapshot)| snapshot);
         let expected =
-            self.expected_ownership_handoff_placements(domain, &scheduled, unit, &decoded)?;
+            self.expected_ownership_handoff_placements(domain, &scheduled, unit, lifecycle)?;
         if expected != placements {
             return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
         }
         Ok((decoded, charges))
+    }
+
+    /// Receive one unit's handoff checkpoints from its source into this node's store, one chunk at
+    /// a time, and check they are exactly the placements the unit's branch lifecycle names. Only
+    /// the lifecycle is read back whole, under one charge of its exact length, to name them.
+    async fn receive_handoff_unit(
+        &self,
+        target: HandoffUnitSource<'_>,
+        checkpoints: Vec<OwnershipHandoffCheckpoint>,
+    ) -> OwnershipHandoffResult<Vec<(RuntimeStatePlacement, HeldCopy)>> {
+        let HandoffUnitSource {
+            domain,
+            entity,
+            unit,
+            source,
+        } = target;
+        let mut received = Vec::with_capacity(checkpoints.len());
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
+            )
+        )]
+        let mut placements = HashSet::default();
+        for checkpoint in checkpoints {
+            nervix_primitives::task::consume_budget().await;
+            let placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
+                .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+            if placement.domain != *domain
+                || placement.kind != entity.kind
+                || placement.identifier != entity.identifier
+                || placement.unit != unit
+                || !self.runtime_state_placement_is_current(&placement)
+            {
+                return Err(refuse(IngestorUnitLayoutError::Scope));
+            }
+            if !placements.insert(placement.clone()) {
+                return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
+            }
+            self.refuse_unrestorable_copy(&placement, checkpoint.snapshot.length)?;
+            self.inner
+                .fault_injection
+                .delay_ownership_handoff_checkpoint_read_if_armed(domain)
+                .await;
+            let copy = self
+                .receive_state_checkpoint(
+                    source,
+                    &placement,
+                    &checkpoint.snapshot,
+                    StateCheckpointRead::HandoffCapture,
+                )
+                .await
+                .change_context(OwnershipHandoffError::IngestorUnitLayout)?
+                .into_held()
+                .await
+                .change_context(OwnershipHandoffError::Persistence)?;
+            received.push((placement, copy));
+        }
+        let scheduled = self.ownership_handoff_scheduled_node(domain, entity)?;
+        let lifecycle = match received
+            .iter()
+            .find(|(placement, _)| placement.state.kind() == RuntimeStateKind::BranchLru)
+        {
+            Some((placement, copy)) => Some(
+                self.read_prepared_copy(placement, copy)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence)?,
+            ),
+            None => None,
+        };
+        let expected = self.expected_ownership_handoff_placements(
+            domain,
+            &scheduled,
+            unit,
+            lifecycle.as_ref().map(|(snapshot, _)| snapshot),
+        )?;
+        if expected != placements {
+            return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
+        }
+        Ok(received)
     }
 
     pub(super) async fn decode_ownership_handoff_input(
@@ -274,34 +390,21 @@ impl Runtime {
         unit: Unit,
         source: &ClusterNodeName,
         input: OwnershipHandoffInput,
-    ) -> OwnershipHandoffResult<Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>> {
+    ) -> OwnershipHandoffResult<Vec<(RuntimeStatePlacement, HeldCopy)>> {
         match input {
             OwnershipHandoffInput::Unit(checkpoints) => {
-                // Every checkpoint's restore metadata comes from one share, which holds exactly what
-                // the fetches charge and which the read waits for while holding nothing.
-                let metadata = self
-                    .inner
-                    .executor
-                    .reserve_allowance(
-                        MemoryClass::RestoreMetadata,
-                        checkpoint_lengths(&checkpoints)?,
-                    )
-                    .await
-                    .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-                let (decoded, _charges) = self
-                    .read_handoff_unit(
-                        &metadata,
-                        HandoffUnitSource {
-                            domain,
-                            entity,
-                            unit,
-                            source,
-                        },
-                        checkpoints,
-                        None,
-                    )
-                    .await?;
-                Ok(decoded)
+                // Each checkpoint goes to this node's store as it arrives; nothing holds a whole
+                // copy in memory.
+                self.receive_handoff_unit(
+                    HandoffUnitSource {
+                        domain,
+                        entity,
+                        unit,
+                        source,
+                    },
+                    checkpoints,
+                )
+                .await
             }
             OwnershipHandoffInput::IngestorUnits {
                 selection,
@@ -385,14 +488,15 @@ impl Runtime {
                     )
                     .await
                     .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-                let domain = domain.clone();
+                let merge_domain = domain.clone();
                 let target = NodeUnitRef::new(entity.clone(), unit);
-                self.inner
+                let (merged, reservation) = self
+                    .inner
                     .executor
-                    .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+                    .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
                         let _inputs = charges;
                         merge_checkpoints(
-                            domain,
+                            merge_domain,
                             target,
                             schema_fingerprint,
                             kafka_offsets,
@@ -400,9 +504,35 @@ impl Runtime {
                             decoded,
                             cancellation,
                         )
+                        .map(|merged| (merged, charge))
                     })
                     .await
-                    .change_context(OwnershipHandoffError::IngestorUnitLayout)?
+                    .change_context(OwnershipHandoffError::IngestorUnitLayout)??;
+                // The merged checkpoints are this node's prepared copies: they go to its store
+                // before the move is confirmed, and the merge's memory is released after.
+                let store = self.inner.state_store.as_ref().ok_or_else(|| {
+                    OwnershipHandoffError::participant("this node has no state store to prepare into")
+                })?;
+                let mut held = Vec::with_capacity(merged.len());
+                for (placement, snapshot) in merged {
+                    nervix_primitives::task::consume_budget().await;
+                    self.refuse_unrestorable_copy(
+                        &placement,
+                        u64::try_from(snapshot.payload.len())
+                            .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?,
+                    )?;
+                    let copy = store
+                        .write_held_copy(
+                            &placement,
+                            snapshot,
+                            self.inner.executor.charge_nothing(MemoryClass::Bulk),
+                        )
+                        .await
+                        .change_context(OwnershipHandoffError::Persistence)?;
+                    held.push((placement, copy));
+                }
+                drop(reservation);
+                Ok(held)
             }
         }
     }

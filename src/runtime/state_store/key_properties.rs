@@ -17,8 +17,8 @@ use nervix_arbitrary::{Arbitrary, Domain};
 
 use super::{
     generation::{
-        CheckpointChunkSet, StateNamespace, chunk_prefix, domain_prefix, index_key,
-        indexed_revision, physical_namespace,
+        CheckpointChunkSet, CheckpointMetadata, StateNamespace, chunk_prefix, domain_prefix,
+        index_key, indexed_revision, physical_namespace,
     },
     *,
 };
@@ -159,9 +159,12 @@ fn bolero_runtime_state_keys_decode_their_placement_and_stay_apart() {
             if let Ok(decoded) = indexed_revision(&key, &damaged_index) {
                 assert_eq!(index_key(&key, decoded), damaged_index);
             }
+            let metadata = generated_metadata(&mut arbitrary, lsm);
             let mut expected_chunks = index.clone();
             expected_chunks.push(0);
-            assert_eq!(chunk_prefix(&key, lsm), expected_chunks);
+            expected_chunks.extend_from_slice(&metadata.digest);
+            expected_chunks.push(0);
+            assert_eq!(chunk_prefix(&key, &metadata), expected_chunks);
 
             let other = generated_placement(&mut arbitrary);
             let other_namespace = generated_namespace(&mut arbitrary);
@@ -175,7 +178,8 @@ fn bolero_runtime_state_keys_decode_their_placement_and_stay_apart() {
             scan.push(0);
             let other_lsm = arbitrary.entropy().any_u64();
             assert!(!index_key(&other_key, other_lsm).starts_with(&scan));
-            assert!(!chunk_prefix(&other_key, other_lsm).starts_with(&scan));
+            let other_metadata = generated_metadata(&mut arbitrary, other_lsm);
+            assert!(!chunk_prefix(&other_key, &other_metadata).starts_with(&scan));
             if other.domain != placement.domain || other_namespace != namespace {
                 assert!(!other_key.starts_with(&namespace.prefix(&placement.domain)));
             }
@@ -215,11 +219,26 @@ pub(super) fn generated_placement_key(arbitrary: &mut Arbitrary<'_>) -> Vec<u8> 
         .assured("a generated placement stays inside the key bound")
 }
 
-/// The key of a chunk at any offset of any revision of the placement `placement_key` names.
+/// The key of a chunk at any offset of any copy of any revision of the placement `placement_key`
+/// names.
 pub(super) fn generated_chunk_key(arbitrary: &mut Arbitrary<'_>, placement_key: &[u8]) -> Vec<u8> {
-    let mut key = chunk_prefix(placement_key, arbitrary.entropy().any_u64());
+    let lsm = arbitrary.entropy().any_u64();
+    let mut key = chunk_prefix(placement_key, &generated_metadata(arbitrary, lsm));
     key.extend_from_slice(&arbitrary.entropy().any_u64().to_be_bytes());
     key
+}
+
+/// The metadata of any copy of revision `lsm`: any length and digest.
+fn generated_metadata(arbitrary: &mut Arbitrary<'_>, lsm: u64) -> CheckpointMetadata {
+    let mut digest = [0_u8; 32];
+    for byte in &mut digest {
+        *byte = arbitrary.entropy().byte();
+    }
+    CheckpointMetadata {
+        lsm,
+        length: arbitrary.entropy().any_u64(),
+        digest,
+    }
 }
 
 /// Up to `bytes` arbitrary bytes.
@@ -350,7 +369,7 @@ fn bolero_malformed_chunk_keys_fail_typed_or_decode_canonically() {
                 .len()
                 .checked_sub(std::mem::size_of::<u64>())
                 .verified("an accepted chunk key ends with its coordinates");
-            let mut respelled = chunk_prefix(chunks.placement_key, chunks.lsm);
+            let mut respelled = chunks.metadata_prefix();
             respelled.extend_from_slice(&key[offset..]);
             assert_eq!(respelled, key);
             let (namespace, stored) = physical_placement(chunks.placement_key)

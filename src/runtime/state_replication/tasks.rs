@@ -867,7 +867,7 @@ impl Runtime {
                 initial_sync_pending = false;
                 let after_lsm = state.current_lsm.current();
                 match runtime
-                    .request_state_sync_with_deadline(
+                    .request_state_snapshot_with_deadline(
                         &primary_node,
                         &state.placement,
                         Some(after_lsm),
@@ -875,7 +875,20 @@ impl Runtime {
                     )
                     .await
                 {
-                    Ok(Some(snapshot)) => {
+                    Ok(Some((snapshot, _charge))) => {
+                        // The replica decodes the copy into its aggregate and keeps it in its
+                        // store too, so the state it holds never lives only in memory.
+                        if let Some(store) = runtime.inner.state_store.as_ref()
+                            && let Err(error) = store
+                                .persist_replica_snapshot_if_newer(&state.placement, snapshot.clone())
+                                .await
+                        {
+                            warn!(
+                                error = format!("{error:#}"),
+                                "failed to store a replicated branch-aggregated state snapshot"
+                            );
+                            continue;
+                        }
                         if let Err(error) = state.apply_snapshot(
                             &runtime.inner.metrics,
                             snapshot.lsm,

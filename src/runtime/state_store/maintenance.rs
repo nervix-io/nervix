@@ -308,13 +308,17 @@ impl RuntimeStateStore {
             }
             let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
             cursor = chunks.exclusive_end();
-            if chunks.is_selected(view, &self.latest)? {
+            // A receive, a preparation or an offered copy may hold chunks no header selects;
+            // every hold is registered under the installation barrier this sweep holds.
+            if chunks.is_selected(view, &self.latest)?
+                || self.copy_holds.holds(&chunks.metadata_prefix())
+            {
                 continue;
             }
             let bytes = remove_bounded(
                 &self.db,
                 &self.checkpoint_chunks,
-                &chunk_prefix(chunks.placement_key, chunks.lsm),
+                &chunks.metadata_prefix(),
                 |_| Ok(true),
                 check,
             )?;
@@ -706,7 +710,14 @@ pub(in crate::runtime::state_store) mod tests {
             .assured("placement fits");
         let mut batch = store.db.batch();
         for offset in 0_u64..2400 {
-            let mut chunk = chunk_prefix(&key, 3);
+            let mut chunk = chunk_prefix(
+                &key,
+                &CheckpointMetadata {
+                    lsm: 3,
+                    length: 0,
+                    digest: [0; 32],
+                },
+            );
             chunk.extend_from_slice(&offset.to_be_bytes());
             batch.insert(&store.checkpoint_chunks, chunk, b"payload");
         }

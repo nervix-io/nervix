@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 261] = [
+const SETTING_NAMES: [&str; 259] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -61,14 +61,12 @@ const SETTING_NAMES: [&str; 261] = [
     "runtime-catch-up-pages",
     "runtime-retained-removals",
     "runtime-snapshot-staging-bytes",
-    "runtime-snapshot-bytes",
     "runtime-snapshot-describe-timeout",
     "runtime-snapshot-fetch-timeout",
     "runtime-wasm-checkpoint-timeout",
     "runtime-event-capacity",
     "runtime-wasm-recovery-capacity",
     "runtime-immediate-flush-minimum",
-    "runtime-checkpoint-bytes",
     "runtime-wasm-epoch-tick-interval",
     "runtime-wasm-epoch-deadline-ticks",
     "runtime-wasm-guest-buffer-bytes",

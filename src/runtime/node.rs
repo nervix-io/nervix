@@ -198,7 +198,21 @@ pub(in crate::runtime) struct RuntimeInner {
         )
     )]
     pub(in crate::runtime) passive_runtime_state_snapshots:
-        DashMap<RuntimeStatePlacement, PersistedRuntimeStateEntry, RandomState>,
+        DashMap<RuntimeStatePlacement, CheckpointMetadata, RandomState>,
+    /// The slices an ingestor layout handoff projected from this node's units, held in its store
+    /// until a newer projection of the same selection replaces them or the unit's state goes.
+    #[cfg_attr(
+        nervix_lint,
+        expect(
+            nervix::branch_inversion,
+            reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
+        )
+    )]
+    pub(in crate::runtime) projected_ingestor_unit_copies: DashMap<
+        (RuntimeStatePlacement, nervix_interconnect::IngestorUnitSelection),
+        HeldCopy,
+        RandomState,
+    >,
     /// Immutable registry of per-domain publication handles shared by branch tasks and backup.
     pub(in crate::runtime) backup_capture_fences:
         ArcSwap<HashMap<DomainName, Arc<backup_capture_fence::BackupCaptureFence>>>,

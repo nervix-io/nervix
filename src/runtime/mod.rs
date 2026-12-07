@@ -688,6 +688,7 @@ use state_replication::{
     RestorableBranchLifecycle,
 };
 pub(in crate::runtime) use state_store::{
+    copies::HeldCopy, generation::CheckpointMetadata,
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,

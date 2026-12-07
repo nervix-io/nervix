@@ -42,8 +42,6 @@ pub struct DataPlaneArgs {
     pub retained_removals: Option<u64>,
     #[arg(id = nervix_models::RuntimeSnapshotStagingBytes::NAME, long = nervix_models::RuntimeSnapshotStagingBytes::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotStagingBytes>("Concurrent temporary snapshot staging quota", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeSnapshotStagingBytes as nervix_models::SettingDefinition>::default_value(&())))))]
     pub snapshot_staging_bytes: Option<HumanBytes>,
-    #[arg(id = nervix_models::RuntimeSnapshotBytes::NAME, long = nervix_models::RuntimeSnapshotBytes::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotBytes>("Largest snapshot staged by one transfer", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeSnapshotBytes as nervix_models::SettingDefinition>::default_value(&())))))]
-    pub snapshot_bytes: Option<HumanBytes>,
     #[arg(id = nervix_models::RuntimeSnapshotDescribeTimeout::NAME, long = nervix_models::RuntimeSnapshotDescribeTimeout::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_DESCRIBE_TIMEOUT", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotDescribeTimeout>("Deadline of describing a sealed state snapshot", HumanDuration(<nervix_models::RuntimeSnapshotDescribeTimeout as nervix_models::SettingDefinition>::default_value(&()))))]
     pub snapshot_describe_timeout: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeSnapshotFetchTimeout::NAME, long = nervix_models::RuntimeSnapshotFetchTimeout::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_FETCH_TIMEOUT", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotFetchTimeout>("Deadline of fetching a sealed state snapshot", HumanDuration(<nervix_models::RuntimeSnapshotFetchTimeout as nervix_models::SettingDefinition>::default_value(&()))))]
@@ -56,8 +54,6 @@ pub struct DataPlaneArgs {
     pub wasm_recovery_capacity: Option<u64>,
     #[arg(id = nervix_models::RuntimeImmediateFlushMinimum::NAME, long = nervix_models::RuntimeImmediateFlushMinimum::NAME, env = "NERVIX_RUNTIME_IMMEDIATE_FLUSH_MINIMUM", help = super::settings::capability_help::<nervix_models::RuntimeImmediateFlushMinimum>("Minimum timer interval for immediate branch flushes", HumanDuration(<nervix_models::RuntimeImmediateFlushMinimum as nervix_models::SettingDefinition>::default_value(&()))))]
     pub immediate_flush_minimum: Option<HumanDuration>,
-    #[arg(id = nervix_models::RuntimeCheckpointBytes::NAME, long = nervix_models::RuntimeCheckpointBytes::NAME, env = "NERVIX_RUNTIME_CHECKPOINT_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeCheckpointBytes>("Largest state checkpoint accepted by an in-memory transfer", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeCheckpointBytes as nervix_models::SettingDefinition>::default_value(&())))))]
-    pub checkpoint_bytes: Option<HumanBytes>,
     #[arg(id = nervix_models::RuntimeWasmEpochTickInterval::NAME, long = nervix_models::RuntimeWasmEpochTickInterval::NAME, env = "NERVIX_RUNTIME_WASM_EPOCH_TICK_INTERVAL", help = super::settings::capability_help::<nervix_models::RuntimeWasmEpochTickInterval>("WASM epoch preemption quantum", HumanDuration(<nervix_models::RuntimeWasmEpochTickInterval as nervix_models::SettingDefinition>::default_value(&()))))]
     pub wasm_epoch_tick_interval: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeWasmEpochDeadlineTicks::NAME, long = nervix_models::RuntimeWasmEpochDeadlineTicks::NAME, env = "NERVIX_RUNTIME_WASM_EPOCH_DEADLINE_TICKS", help = super::settings::capability_help::<nervix_models::RuntimeWasmEpochDeadlineTicks>("WASM epoch ticks before an asynchronous yield", <nervix_models::RuntimeWasmEpochDeadlineTicks as nervix_models::SettingDefinition>::default_value(&())))]
@@ -88,14 +84,12 @@ impl DataPlaneArgs {
             catch_up_pages: self.catch_up_pages,
             retained_removals: self.retained_removals,
             snapshot_staging_bytes: self.snapshot_staging_bytes.map(|value| value.0.as_u64()),
-            snapshot_bytes: self.snapshot_bytes.map(|value| value.0.as_u64()),
             snapshot_describe_timeout: self.snapshot_describe_timeout.map(|value| value.0),
             snapshot_fetch_timeout: self.snapshot_fetch_timeout.map(|value| value.0),
             wasm_checkpoint_timeout: self.wasm_checkpoint_timeout.map(|value| value.0),
             event_capacity: self.event_capacity,
             wasm_recovery_capacity: self.wasm_recovery_capacity,
             immediate_flush_minimum: self.immediate_flush_minimum.map(|value| value.0),
-            checkpoint_bytes: self.checkpoint_bytes.map(|value| value.0.as_u64()),
         })
     }
     pub(super) fn from_settings(settings: DataPlaneSettings) -> Self {
@@ -122,18 +116,12 @@ impl DataPlaneArgs {
             snapshot_staging_bytes: settings
                 .requested_snapshot_staging_bytes()
                 .map(|value| HumanBytes(ubyte::ByteUnit::Byte(value))),
-            snapshot_bytes: settings
-                .requested_snapshot_bytes()
-                .map(|value| HumanBytes(ubyte::ByteUnit::Byte(value))),
             snapshot_describe_timeout: Some(HumanDuration(settings.snapshot_describe_timeout())),
             snapshot_fetch_timeout: Some(HumanDuration(settings.snapshot_fetch_timeout())),
             wasm_checkpoint_timeout: Some(HumanDuration(settings.wasm_checkpoint_timeout())),
             event_capacity: Some(settings.event_capacity()),
             wasm_recovery_capacity: Some(settings.wasm_recovery_capacity()),
             immediate_flush_minimum: Some(HumanDuration(settings.immediate_flush_minimum())),
-            checkpoint_bytes: Some(HumanBytes(ubyte::ByteUnit::Byte(
-                settings.checkpoint_bytes(),
-            ))),
         }
     }
     pub(super) fn render(&self, command_line: &mut CommandLine) {
@@ -201,10 +189,6 @@ impl DataPlaneArgs {
             self.snapshot_staging_bytes,
         );
         command_line.optional(
-            nervix_models::RuntimeSnapshotBytes::NAME,
-            self.snapshot_bytes,
-        );
-        command_line.optional(
             nervix_models::RuntimeSnapshotDescribeTimeout::NAME,
             self.snapshot_describe_timeout,
         );
@@ -227,10 +211,6 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeImmediateFlushMinimum::NAME,
             self.immediate_flush_minimum,
-        );
-        command_line.optional(
-            nervix_models::RuntimeCheckpointBytes::NAME,
-            self.checkpoint_bytes,
         );
     }
 }

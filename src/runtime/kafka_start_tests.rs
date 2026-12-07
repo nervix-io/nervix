@@ -230,12 +230,18 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         base_schedule_fingerprint: base,
         target_schedule_fingerprint: revision.ownership_handoff_fingerprint,
     };
-    let checkpoints = vec![(placement.clone(), snapshot)];
-    runtime
+    let store = runtime
         .inner
         .state_store
         .as_ref()
-        .assured("the fixture uses native storage")
+        .assured("the fixture uses native storage");
+    let checkpoints = vec![(
+        placement.clone(),
+        store
+            .held_copy_of(&placement, &snapshot)
+            .assured("the regroup checkpoint is written"),
+    )];
+    store
         .persist_handoff_preparation(&transition, &checkpoints)
         .assured("the regroup checkpoint is durably prepared");
     runtime.inner.prepared_runtime_state_handoffs.insert(

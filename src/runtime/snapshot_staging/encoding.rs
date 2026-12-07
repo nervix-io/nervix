@@ -408,7 +408,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 1024 * 1024,
-                snapshot_bytes: 1024 * 1024,
             },
         );
         let writer = staging
@@ -474,7 +473,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 1024 * 1024,
-                snapshot_bytes: 1024 * 1024,
             },
         );
         let writer = staging

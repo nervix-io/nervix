@@ -947,8 +947,7 @@ that compare restored and re-exported state.
 | Limit | Value |
 | --- | --- |
 | One record section | 64 MiB |
-| One archive | 64 GiB, the largest artifact a node stages |
-| Archives and snapshot transfers a node stages at once | 128 GiB |
+| Archives and snapshot transfers a node stages at once, one archive included | 128 GiB |
 | Download chunk | 256 KiB |
 | Frames a download queues ahead of its client | 4 |
 | Retention | Until a download has queued all of it, or the retry validity of the execution reference ends, counted from when the reference was issued |
@@ -1014,8 +1013,9 @@ budget. An individual job that cannot be admitted fails with the start gate stil
 
 A restored deduplicator keyspace, window or guest save larger than one 2 MiB replication message is
 installed on every assigned owner and replica, and its replicas follow the revisions the owner
-publishes after `RESUME` through a bulk checkpoint transfer, up to the 256 MiB transfer bound. The
-owner persists them: a window whose retained rows exceed one 8 MiB snapshot section is sealed in
+publishes after `RESUME` through a bulk checkpoint transfer, which has no size bound: the owner
+reads each chunk from its store and the replica writes it to its own as it arrives. The owner
+persists them: a window whose retained rows exceed one 8 MiB snapshot section is sealed in
 pieces on quota-owned disk and published as a segmented checkpoint, so it survives a restart at
 any size the node's snapshot staging quota holds rather than only within the bulk budget.
 

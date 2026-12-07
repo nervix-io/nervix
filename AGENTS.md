@@ -182,6 +182,15 @@ violates instead of softening the contract to match today's imports.
   batches, payload attempts, handoff state, ACK guards, ACK tokens and ACK maps are in-memory
   hot-path state, never persisted. Selected execution state may use node-owned snapshot or
   replication mechanisms.
+- Execution state that a node snapshots, replicates or moves never lives only in memory: a node
+  stores a revision before it offers it to another node, and every copy it keeps for another node
+  (a replica's checkpoint, a prepared handoff or forced recovery, a Kafka start offer or seed, an
+  ingestor layout's projected checkpoint) lives in its state store. A copy crosses the interconnect
+  as a stream of bulk chunks, read from the store or from a save the sender already holds and
+  written to the receiver's store as each chunk arrives, so no side reserves memory for the whole
+  copy; only a node that decodes a copy, to run its unit or to project or apply it, reserves the
+  copy's exact size, once, before it reads the copy. [Cluster
+  Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
 - Entity labels are bounded control-plane metadata owned and committed with their domain Model.

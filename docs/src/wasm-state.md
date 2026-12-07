@@ -888,9 +888,9 @@ Nervix does not provide, and these limits apply:
 - **A configured checkpoint deadline, ninety seconds by default**, from the save to the last replica, and one callback per
   branch at a time, whose acknowledgements are held for at most that long.
 - **A save of at most 64 MiB**, the host's guest buffer limit.
-- **Prepared handoff memory grows with its branch inventory.** The destination retains every
-  verified branch checkpoint until activation; the configured checkpoint-byte limit, 256 MiB by default, applies to each transfer, not the
-  entity's aggregate state.
+- **A prepared handoff's disk use grows with its branch inventory.** The destination keeps every
+  verified branch checkpoint in its state store until activation, in pieces that no memory holds;
+  only the branch it restores holds its checkpoint's exact size in memory while it decodes it.
 - **Loss of state without replicas.** Recovering a processor without its owner resets every branch
   whose only checkpoints were on that owner.
 - **Forced recovery can reset state without a verdict.** A recovery preparation that fails or runs

@@ -1569,7 +1569,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 16 * MEBIBYTE,
-                snapshot_bytes: 16 * MEBIBYTE,
             },
         );
         let mut refused = WindowCheckpointBuilder::new(&staging, window.archived());

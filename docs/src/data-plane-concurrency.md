@@ -1389,13 +1389,15 @@ entity a node holds no state for wakes nothing and creates no state.
 A replica installs a branch checkpoint only while the branch lifecycle it holds names the branch.
 Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
 installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
-replica task retains, instead of copying and decoding the lifecycle each time. Holding a replica's
-copy of a branch checkpoint compares revisions and moves the newer payload into an immutable
-publication owned by the entity lifecycle. Lifecycle pruning visits only that entity's passive
-copies without acquiring a registry shard. Catch-up steps and installation read the assignment
-slot the lifecycle retains. Cold assignment cleanup also discards superseded passive generations,
-while an already borrowed checkpoint can finish. Cold promotion consumes the passive copy;
-non-branch handoff snapshots remain in a cold recovery registry.
+replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
+a branch checkpoint lives in its state store, written there chunk by chunk as it arrives; holding
+it records only the newer revision in an immutable publication owned by the entity lifecycle, and
+no payload stays in memory. Lifecycle pruning visits only that entity's passive revisions without
+acquiring a registry shard. Catch-up steps and installation read the assignment slot the lifecycle
+retains. Cold assignment cleanup also discards superseded passive revisions. Cold promotion
+consumes the passive revision and reads the copy from the store under one `restore_metadata`
+charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
+recovery registry the same way.
 
 ### Replica catch-up
 

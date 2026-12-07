@@ -37,8 +37,13 @@ enum CheckpointStreamCase {
 async fn remote_owner(
     answer_delay: Duration,
     stream_case: CheckpointStreamCase,
-) -> (RemoteStateOwner, RuntimeStatePlacement) {
-    let runtime = Runtime::default();
+) -> (RemoteStateOwner, RuntimeStatePlacement, tempfile::TempDir) {
+    let directory = tempfile::tempdir().expect("the replica state directory opens");
+    let db = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the replica state database opens");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("the replica runtime opens its state store");
     let node = named::<ClusterNodeName>("node-1");
     attach_loopback_cluster(&runtime, &node).await;
     let dispatcher = runtime
@@ -118,26 +123,43 @@ async fn remote_owner(
     let placement = runtime
         .state_placement(
             &domain,
-            RuntimeStateKind::BranchLru,
+            RuntimeStateKind::Deduplicator,
             ModelKind::Deduplicator,
             identifier,
             None,
         )
-        .expect("the published identity places the branch lifecycle");
+        .expect("the published identity places the deduplicator state");
     let owner = RemoteStateOwner::new(runtime, node);
-    (owner, placement)
+    (owner, placement, directory)
 }
 
 #[nervix_primitives::test]
 async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let checkpoint = owner
         .checkpoint_after(&placement, Some(6))
         .await
         .expect("a checkpoint answer inside its operation deadline is accepted")
         .expect("the owner holds a newer checkpoint");
-    assert_eq!(checkpoint.lsm, 7);
-    assert_eq!(checkpoint.payload, [1, 2, 3]);
+    assert_eq!(checkpoint.metadata().lsm, 7);
+    assert_eq!(checkpoint.metadata().length, 3);
+    assert_eq!(
+        checkpoint
+            .install_if_newer()
+            .await
+            .expect("the received copy installs"),
+        Some(7)
+    );
+    assert_eq!(
+        owner
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the installed copy reads"),
+        Some(PersistedRuntimeStateEntry {
+            lsm: 7,
+            payload: vec![1, 2, 3],
+        })
+    );
     owner
         .runtime
         .inner
@@ -151,7 +173,7 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
 
 #[nervix_primitives::test]
 async fn checkpoint_stream_with_a_different_digest_never_becomes_installable() {
-    let (owner, placement) = remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
+    let (owner, placement, _directory) = remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
     let failure = owner
         .checkpoint_after(&placement, Some(6))
         .await
@@ -183,10 +205,10 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
         (CheckpointStreamCase::ExcessBytes, None),
         (
             CheckpointStreamCase::UnboundedLength,
-            Some("above the 268435456-byte transfer bound"),
+            Some("described 18446744073709551615 bytes but opened a 3-byte stream"),
         ),
     ] {
-        let (owner, placement) = remote_owner(Duration::ZERO, stream_case).await;
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
         let failure = owner
             .checkpoint_after(&placement, Some(6))
             .await
@@ -219,7 +241,7 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
 
 #[nervix_primitives::test]
 async fn catalog_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let listing = owner
         .checkpoint_listing(&placement, None)
         .await
@@ -238,7 +260,7 @@ async fn catalog_answer_after_the_poll_interval_uses_its_operation_deadline() {
 
 #[nervix_primitives::test]
 async fn checkpoint_answer_beyond_its_operation_deadline_retains_the_typed_timeout() {
-    let (owner, placement) =
+    let (owner, placement, _directory) =
         remote_owner(Duration::from_secs(6), CheckpointStreamCase::Complete).await;
     let failure = owner
         .checkpoint_after(&placement, Some(6))
@@ -266,7 +288,7 @@ async fn checkpoint_answer_beyond_its_operation_deadline_retains_the_typed_timeo
 
 #[nervix_primitives::test]
 async fn catalog_answer_beyond_its_operation_deadline_retains_the_typed_timeout() {
-    let (owner, placement) =
+    let (owner, placement, _directory) =
         remote_owner(Duration::from_secs(6), CheckpointStreamCase::Complete).await;
     let failure = owner
         .checkpoint_listing(&placement, None)

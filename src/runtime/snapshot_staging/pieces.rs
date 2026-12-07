@@ -162,7 +162,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 8 * 1024 * 1024,
-                snapshot_bytes: 8 * 1024 * 1024,
             },
         );
         let large = vec![9_u8; 150 * 1024];
@@ -235,7 +234,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 3 * 1024 * 1024,
-                snapshot_bytes: 3 * 1024 * 1024,
             },
         );
         let mut pieces = StagedPieces::new(staging);

@@ -118,7 +118,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         scheduled: &ExecutionNode,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> OwnershipHandoffResult<()> {
         if scheduled.kind() != ModelKind::WasmProcessor {
             return Ok(());
@@ -223,11 +223,18 @@ impl Runtime {
             .bind_domain_clock(domain)
             .change_context_lazy(restore)?;
         let pinned = ResourceId::new(domain.clone(), resource.clone(), *resource_version);
-        for (placement, snapshot) in checkpoints {
+        for (placement, copy) in checkpoints {
             nervix_primitives::task::consume_budget().await;
             if placement.state.kind() != RuntimeStateKind::WasmProcessor {
                 continue;
             }
+            // Proving the save restores reads it back from the store under one charge of its
+            // exact length, released before the next branch.
+            let (snapshot, _charge) = self
+                .read_prepared_copy(placement, copy)
+                .await
+                .change_context_lazy(restore)?;
+            let snapshot = &snapshot;
             let init = WasmBranchInit {
                 domain_name: domain.as_str().to_string(),
                 domain_type: "runtime".to_string(),
@@ -402,7 +409,7 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
+        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
         if transferred.is_none()
             && let Some(existing) = self.inner.replicated_wasm_processor_states.get(&placement)
         {
