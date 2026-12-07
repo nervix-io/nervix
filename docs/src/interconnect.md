@@ -1119,6 +1119,12 @@ domain, destination relay, and branch. Different channels may run concurrently. 
 channel, the sender preserves FIFO order and permits at most one batch to wait for runtime admission.
 Each sender channel has a unique incarnation and a monotonically increasing sequence number.
 
+To see where a delivery waits, enable the `nervix_relay_admission=debug` logging directive on its
+sending and receiving nodes. Use the channel incarnation and sequence number to match each
+grant request and body transfer to the receiver's events. The receiver records its grant memory
+wait, body read, application handling, domain and relay lookup, memory wait for acknowledgement
+tracking, batch decoding and admission reply. Runtime events name a branch by its fingerprint.
+
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
 with one owner, or the partition of a partitioned relay that owns the batch's key, as
 [Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,

@@ -305,6 +305,19 @@ impl TransportState {
         Ok(response.status)
     }
 
+    #[tracing::instrument(
+        name = "relay_sender",
+        target = "nervix_relay_admission",
+        level = "debug",
+        skip_all,
+        fields(
+            source_node = %self.node_id(),
+            target_node = %node_id,
+            domain = %payload.domain,
+            relay = %payload.relay,
+            delivery = ?payload.delivery,
+        )
+    )]
     pub(crate) async fn send_relay(
         &self,
         node_id: &ClusterNodeName,
@@ -316,6 +329,7 @@ impl TransportState {
         // delivery latency. The delivery's owner bounds the whole of it by its operation ceiling.
         // The relay connection and local stream slot are leased before receiver memory is asked
         // for, so a saturated pool never holds a remote application grant.
+        debug!(target: "nervix_relay_admission", "relay send attempt started");
         let relay = self
             .lease(node_id, PoolClass::Relay, RequestSubquota::Shared, None)
             .await?;
@@ -389,6 +403,7 @@ impl TransportState {
         let grant_wait = u64::try_from(grant_wait.as_nanos())
             .assured("the retry ceiling is twenty-five alive intervals, far below u64 nanoseconds");
         let grant_wait = grant_wait.to_string();
+        debug!(target: "nervix_relay_admission", "relay grant request started");
         let grant_response = management
             .request_raw(
                 self,
@@ -402,6 +417,11 @@ impl TransportState {
                 },
             )
             .await;
+        debug!(
+            target: "nervix_relay_admission",
+            succeeded = grant_response.is_ok(),
+            "relay grant request finished"
+        );
         let grant_response = match grant_response {
             Ok(response) => response,
             Err(error) => {
@@ -468,6 +488,7 @@ impl TransportState {
             }
             RelayGrantDisposition::Refused(refusal) => {
                 // A refused grant created nothing on the receiver to reconcile.
+                debug!(target: "nervix_relay_admission", %refusal, "relay grant refused");
                 relay_owner.retire_outbound(&outbound_key);
                 self.observations
                     .relay_grant_refused(ConnectionDirection::Outbound, refusal);
@@ -480,7 +501,8 @@ impl TransportState {
         // From here the receiver can take the body and admit the batch whatever becomes of this
         // send, so only the receiver's answer tells whether it did.
         progress.record_body_start(grant.receiver_epoch);
-        relay
+        debug!(target: "nervix_relay_admission", grant_id, "relay body request started");
+        let body_response = relay
             .request_raw(
                 self,
                 RawRequest {
@@ -495,7 +517,13 @@ impl TransportState {
                     ],
                 },
             )
-            .await?;
+            .await;
+        debug!(
+            target: "nervix_relay_admission",
+            succeeded = body_response.is_ok(),
+            "relay body request finished"
+        );
+        body_response?;
         Ok(())
     }
 
@@ -1007,9 +1035,35 @@ impl TransportState {
         let whole = delivery_bytes.checked_add(metadata_bytes).ok_or_else(|| {
             TransportError::RelayGrant("relay operation limits overflow".to_string())
         })?;
+        let grant_trace = tracing::debug_span!(
+            target: "nervix_relay_admission",
+            "relay_grant",
+            source_node = %attempt.channel.peer_node_id,
+            target_node = %self.node_id(),
+            domain = %grant.metadata.domain,
+            relay = %grant.metadata.relay,
+            delivery = ?grant.delivery,
+            bytes = whole,
+        );
+        let started = (!grant_trace.is_disabled()).then(Instant::now);
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &grant_trace,
+            "relay grant memory wait started"
+        );
         let charging = timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole));
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
-        let charge = match until_reset(&mut respond, charging).await? {
+        let charged = until_reset(&mut respond, charging).await;
+        if let Some(started) = started {
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &grant_trace,
+                elapsed = ?started.elapsed(),
+                reserved = matches!(&charged, Ok(Some(Ok(Ok(_))))),
+                "relay grant memory wait finished"
+            );
+        }
+        let charge = match charged? {
             None => return Ok(()),
             Some(Ok(Ok(charge))) => charge,
             Some(Ok(Err(error))) => {
@@ -1137,6 +1191,12 @@ impl TransportState {
                 }
             }
         });
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &grant_trace,
+            grant_id,
+            "relay grant ready to receive the body"
+        );
         self.send_relay_grant_response(respond, RelayGrantDisposition::SendBody { grant_id })
             .await
     }
@@ -1196,17 +1256,48 @@ impl TransportState {
             .split(encoded_bytes)
             .map_err(|error| TransportError::with_cause(error, TransportError::RelayGrant))?;
         let mut buffer = BudgetedBuffer::with_limit(encoded_reservation, encoded_limit);
-        {
+        let body_trace = tracing::debug_span!(
+            target: "nervix_relay_admission",
+            "relay_body",
+            source_node = %peer.node_id,
+            target_node = %self.node_id(),
+            domain = %grant.admission.metadata.domain,
+            relay = %grant.admission.metadata.relay,
+            delivery = ?grant.admission.attempt.delivery(),
+            bytes = encoded_bytes,
+        );
+        let started = (!body_trace.is_disabled()).then(Instant::now);
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &body_trace,
+            "relay body read started"
+        );
+        let read = {
             let reading = read_body_into(&mut buffer, request.into_body());
             tokio::pin!(reading);
             nervix_primitives::select! {
                 _ = grant.admission.cancellation.cancelled() => {
+                    debug!(
+                        target: "nervix_relay_admission",
+                        parent: &body_trace,
+                        "relay body read cancelled"
+                    );
                     respond.send_reset(Reason::CANCEL);
                     return Ok(());
                 }
-                result = &mut reading => result?,
+                result = &mut reading => result,
             }
+        };
+        if let Some(started) = started {
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &body_trace,
+                elapsed = ?started.elapsed(),
+                received = read.is_ok(),
+                "relay body read finished"
+            );
         }
+        read?;
         let actual: u64 = buffer
             .len()
             .try_into()
@@ -1240,7 +1331,17 @@ impl TransportState {
                 record: StdArc::clone(&grant.admission),
             },
         );
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &body_trace,
+            "relay body entering the application queue"
+        );
         if self.incoming_tx.try_send(received).is_err() {
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &body_trace,
+                "relay body could not enter the application queue"
+            );
             grant
                 .admission
                 .reject("the application ingress queue is full".to_string());
