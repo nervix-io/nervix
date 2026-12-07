@@ -55,8 +55,10 @@ How the file is read depends on the codec:
 - A `JAQ JSON` or `JAQ CBOR` codec reads the file value by value, as it reads a message's payload
   ([unfolding payloads](schemas-and-codecs.md#unfolding-payloads)). A JSON value may span lines
   and needs no line end after it; a CBOR file is a sequence of data items. The file is read in
-  pieces through the decoder messages use, and its values are decoded in sets, so reading holds
-  one value and the entries it unfolds into at a time, counted in the node's memory.
+  parts through the decoder messages use, and its values are decoded in sets. Reading holds the
+  part of the file it is reading, the value it parsed and the entries it produced, counted in the
+  node's relay memory as a message's payload is. A part is at most one relay operation's encoded
+  bytes (`--execution-relay-encoded-bytes`) unless a single value is larger.
 - Every other codec reads the file line by line, and each non-blank line is one payload for the
   codec. A line ends at a line feed, a carriage return before the line feed is not part of the
   line, and the last line needs no line end. A line must be UTF-8 text.
