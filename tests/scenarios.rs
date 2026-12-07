@@ -31952,6 +31952,40 @@ async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: 
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
 }
 
+#[when(expr = "MongoDB collection {string} is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld, collection: String) {
+    let name = expand_placeholders(world, &collection);
+    let client = MongoDbServer::Standalone
+        .client(world.dependencies.endpoints())
+        .await
+        .assured("the scenario started MongoDB before dropping a collection");
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&name)
+        .drop()
+        .await
+        .assured("the fixture administrator can drop a collection");
+}
+
+#[then(expr = "MongoDB collection {string} does not exist")]
+async fn then_mongodb_collection_does_not_exist(world: &mut ScenarioWorld, collection: String) {
+    let name = expand_placeholders(world, &collection);
+    let client = MongoDbServer::Standalone
+        .client(world.dependencies.endpoints())
+        .await
+        .assured("the scenario started MongoDB before looking a collection up");
+    let names = client
+        .database("nervix")
+        .list_collection_names()
+        .filter(mongodb_doc! { "name": &name })
+        .await
+        .assured("the fixture administrator can list collections");
+    assert!(
+        names.is_empty(),
+        "MongoDB collection '{name}' exists, so a write created it again"
+    );
+}
+
 #[given(expr = "MongoDB collection {string} with unique user id exists")]
 async fn given_mongodb_collection_with_unique_user_id_exists(
     world: &mut ScenarioWorld,

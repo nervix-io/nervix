@@ -343,6 +343,59 @@ Feature: MongoDB emission
       | 3            |
 
   @mongodb_collection_verification
+  Scenario Outline: A MongoDB write never creates again a collection dropped after its check
+    Given MongoDB is running
+    And MongoDB collection "dropped_{{test_id}}" exists
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in
+        FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 120s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = '{{mongodb_addr}}',
+        'database' = 'nervix'
+      };
+      CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'dropped_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "mongodb_user_id" = input.seq, "mongodb_seq" = input.seq } <conflict>
+        BATCH MAX MESSAGES 4 MAX SIZE 1MiB
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "seq I64"
+    And producer "events" submits batch "before" with rows
+      | seq |
+      | 1   |
+    Then batch "before" completes
+    When MongoDB collection "dropped_{{test_id}}" is dropped
+    And producer "events" submits batch "held" with rows
+      | seq |
+      | 2   |
+      | 3   |
+    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      misconfigured: collection 'dropped_{{test_id}}' does not exist
+      """
+    And batch "held" remains pending for "2s"
+    And MongoDB collection "dropped_{{test_id}}" does not exist
+    Given MongoDB collection "dropped_{{test_id}}" exists
+    Then batch "held" completes
+    And the MongoDB collection eventually contains exactly 2 documents
+
+    Examples:
+      | cluster_size | conflict                                  |
+      | 1            |                                           |
+      | 3            |                                           |
+      | 1            | ON CONFLICT ("mongodb_user_id") DO UPDATE |
+      | 3            | ON CONFLICT ("mongodb_user_id") DO UPDATE |
+
+  @mongodb_collection_verification
   Scenario Outline: A read-only MongoDB user is reported as misconfigured when it tries to write
     Given MongoDB is running
     And MongoDB collection "read_only_{{test_id}}" exists

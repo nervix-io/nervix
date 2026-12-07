@@ -7,7 +7,8 @@
 //!   bounds of each server's pool and with the TLS options the `tls_identity` module prepared, the
 //!   `ping` that opens it, and the private identity file it keeps until its last handle ends. The
 //!   database its configuration names and the collection's complete namespace in it. The collection
-//!   lookup before readiness and after a missing namespace answer, the BSON document each mapped row becomes, the mapped
+//!   lookup with its UUID before readiness and after an answer that the collection is missing or
+//!   was replaced, the UUID every write names, the BSON document each mapped row becomes, the mapped
 //!   values it has no BSON representation for, the documents the server's document limit refuses,
 //!   the inserts or bulk writes a write becomes under the emitter's `BATCH` limits with the exact
 //!   BSON size of what each carries, the upsert model of a conflict action, the server codes that
@@ -71,22 +72,24 @@ use mongodb::{
         WriteConcernError, WriteFailure,
     },
     event::EventHandler,
-    options::{UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel},
+    options::{
+        CollectionUuids, UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel,
+    },
+    results::CollectionSpecification,
 };
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
     EmitterRecordPosition, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
-    EntityVerification, EntityVerificationError, EntityVerificationResult, MappedEmitterMember,
-    MappedEmitterRows, MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClient,
-    PooledClientHost, PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest,
-    RowRequestLimits,
+    EntityVerification, EntityVerificationError, MappedEmitterMember, MappedEmitterRows,
+    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
 };
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
     ExternalErrorCode, ExternalResponseCode, FieldPath, MONGODB_BSON_OBJECT_TOO_LARGE_CODE,
-    MONGODB_ERROR_CODES, MONGODB_MAX_DOCUMENT_BYTES, MONGODB_NAMESPACE_NOT_FOUND_CODE,
-    MongoDbCollectionName, Timestamp,
+    MONGODB_COLLECTION_UUID_MISMATCH_CODE, MONGODB_ERROR_CODES, MONGODB_MAX_DOCUMENT_BYTES,
+    MONGODB_NAMESPACE_NOT_FOUND_CODE, MongoDbCollectionName, Timestamp,
 };
 use nervix_primitives::{sync::Arc, time::Instant};
 use tracing::{debug, trace};
@@ -191,11 +194,39 @@ pub struct MongoDbCollectionEmitter {
     client: PooledClientLease<MongoDbClient>,
     database: String,
     collection: MongoDbCollectionName,
-    /// The host verifies the collection once before readiness. A missing namespace answer
-    /// invalidates that check for the next attempt.
-    collection_verified: bool,
+    /// What the host's verification found before readiness. A write that finds the collection
+    /// missing or replaced invalidates it, so the next attempt verifies again.
+    verified: Option<VerifiedCollection>,
     conflict_action: MongoDbConflictAction,
     limits: RowRequestLimits,
+}
+
+/// The collection a verification found, as every later write names it.
+#[derive(Debug, Clone, PartialEq)]
+enum VerifiedCollection {
+    /// The collection's UUID. Every write carries it, so MongoDB refuses a write into the
+    /// collection once it is dropped or replaced, with code 361, instead of creating it again.
+    Identified(Binary),
+    /// The lookup gave no UUID, as MongoDB answers for a time-series collection or a view, so
+    /// writes name the collection by its name alone.
+    Unidentified,
+}
+
+impl VerifiedCollection {
+    fn of(specification: CollectionSpecification) -> Self {
+        match specification.info.uuid {
+            Some(uuid) => Self::Identified(uuid),
+            None => Self::Unidentified,
+        }
+    }
+
+    /// The UUID a write names the collection by, if the lookup gave one.
+    fn uuid(&self) -> Option<&Binary> {
+        match self {
+            Self::Identified(uuid) => Some(uuid),
+            Self::Unidentified => None,
+        }
+    }
 }
 
 impl MongoDbClient {
@@ -269,6 +300,15 @@ impl MongoDbClient {
             .await
             .change_context(EmitterOpenError::Initialize { connector: MONGODB })?
     }
+}
+
+/// Whether a code says the verified collection is gone: the namespace was not found, or the
+/// collection a write named by UUID was dropped or replaced.
+fn names_missing_collection(code: i32) -> bool {
+    let Ok(code) = u32::try_from(code) else {
+        return false;
+    };
+    code == MONGODB_NAMESPACE_NOT_FOUND_CODE || code == MONGODB_COLLECTION_UUID_MISMATCH_CODE
 }
 
 /// A write code the server reports for a document it will never accept.
@@ -352,7 +392,7 @@ impl MongoRequestFailure {
         let Some(CommandFailure::Code(code)) = self.command else {
             return false;
         };
-        u32::try_from(code) == Ok(MONGODB_NAMESPACE_NOT_FOUND_CODE)
+        names_missing_collection(code)
     }
 
     fn external_code(&self) -> Option<ExternalErrorCode> {
@@ -420,6 +460,26 @@ impl MongoRequestFailure {
             cause.change_context(context)
         };
         if let Some(code) = code {
+            report = report.attach(code);
+        }
+        report.attach_printable(message)
+    }
+}
+
+impl MongoRequestFailure {
+    /// The failure of a write whose documents the server refused because the collection it named
+    /// is gone, with that refusal's `code`: the missing collection, a misconfiguration the operator
+    /// repairs by creating it.
+    fn missing_collection_report(
+        self,
+        collection: &MongoDbCollectionName,
+        code: i32,
+    ) -> Report<EmitterWriteError> {
+        let message = format!("MongoDB {} failed", self.operation);
+        let mut report = Report::new(self)
+            .change_context(missing_collection(collection))
+            .change_context(EmitterWriteError::Misconfigured { connector: MONGODB });
+        if let Some(code) = server_code(code) {
             report = report.attach(code);
         }
         report.attach_printable(message)
@@ -505,35 +565,42 @@ impl MongoDbCollectionEmitter {
             client,
             database: configuration.database().to_owned(),
             collection,
-            collection_verified: false,
+            verified: None,
             conflict_action,
             limits: RowRequestLimits::from(batch),
             host,
         })
     }
 
-    /// Read only the configured collection's name, allowing the client's collection-level
-    /// privileges to authorize the lookup.
-    async fn check_collection(&self) -> EntityVerificationResult {
+    /// Look the configured collection up with its UUID, which every later write names. Reading the
+    /// UUID takes the `listCollections` action on the database.
+    async fn check_collection(
+        &self,
+    ) -> error_stack::Result<VerifiedCollection, EntityVerificationError> {
         let client = self.client.client();
         let database = client.0.driver.database(&self.database);
         let lookup = database
-            .list_collection_names()
+            .list_collections()
             .filter(doc! { "name": self.collection.as_str() })
             .authorized_collections(true);
-        let collection_names =
-            checkout_wait::observe(&self.client, lookup)
-                .await
-                .map_err(|driver| {
-                    MongoRequestFailure::new("collection lookup request", driver)
-                        .verification_report(&self.collection)
-                })?;
-        if collection_names.is_empty() {
+        let lookup_failure = |driver| {
+            MongoRequestFailure::new("collection lookup request", driver)
+                .verification_report(&self.collection)
+        };
+        let mut specifications = checkout_wait::observe(&self.client, lookup)
+            .await
+            .map_err(lookup_failure)?;
+        // The name filter selects at most one collection, which the first batch carries.
+        let found = specifications.advance().await.map_err(lookup_failure)?;
+        if !found {
             return Err(Report::new(EntityVerificationError::Missing(
                 missing_collection(&self.collection),
             )));
         }
-        Ok(())
+        let specification = specifications
+            .deserialize_current()
+            .map_err(lookup_failure)?;
+        Ok(VerifiedCollection::of(specification))
     }
 
     /// Inserts `documents` in bulk inserts under this emitter's limits, each measured as the
@@ -541,6 +608,7 @@ impl MongoDbCollectionEmitter {
     async fn insert_documents(
         &mut self,
         collection: &Collection<RawDocumentBuf>,
+        verified: &VerifiedCollection,
         documents: Vec<StorableDocument>,
         outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
     ) {
@@ -594,9 +662,12 @@ impl MongoDbCollectionEmitter {
                 .iter()
                 .map(|document| document.row)
                 .collect::<Vec<_>>();
-            let insert = collection
+            let mut insert = collection
                 .insert_many(carried.iter().map(|document| &document.raw))
                 .ordered(false);
+            if let Some(uuid) = verified.uuid() {
+                insert = insert.collection_uuid(uuid.clone());
+            }
             let inserted = checkout_wait::observe(&self.client, insert).await;
             match inserted {
                 Ok(_) => {
@@ -618,6 +689,7 @@ impl MongoDbCollectionEmitter {
     /// and update documents it carries for every row.
     async fn upsert_documents(
         &mut self,
+        verified: &VerifiedCollection,
         documents: Vec<StorableDocument>,
         outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
     ) {
@@ -688,14 +760,20 @@ impl MongoDbCollectionEmitter {
                 rows.push(upsert.row);
                 models.push(upsert.into_model(&namespace));
             }
-            let write = self
+            let mut write = self
                 .client
                 .client()
                 .0
                 .driver
                 .bulk_write(models)
-                .ordered(false)
-                .verbose_results();
+                .ordered(false);
+            if let Some(uuid) = verified.uuid() {
+                write = write.collection_uuids(CollectionUuids::from_iter([(
+                    namespace.clone(),
+                    uuid.clone(),
+                )]));
+            }
+            let write = write.verbose_results();
             let written = checkout_wait::observe(&self.client, write).await;
             match written {
                 Ok(_) => {
@@ -771,7 +849,7 @@ impl MongoDbCollectionEmitter {
         outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
     ) {
         if Self::apply_failed_write(&self.collection, operation, rows, error, outcome) {
-            self.collection_verified = false;
+            self.verified = None;
         }
     }
 
@@ -794,6 +872,17 @@ impl MongoDbCollectionEmitter {
             let failure = MongoRequestFailure::new(operation, error);
             collection_missing = failure.collection_missing();
             Some(failure.write_report(collection))
+        } else if let Some(code) = answers
+            .as_ref()
+            .and_then(WriteAnswers::missing_collection_code)
+        {
+            // A document refused because the collection it named is gone fails the request: the
+            // rows it carried stay unresolved until verification finds the collection again.
+            collection_missing = true;
+            Some(
+                MongoRequestFailure::new(operation, error)
+                    .missing_collection_report(collection, code),
+            )
         } else {
             None
         };
@@ -819,6 +908,8 @@ struct WriteAnswers {
     refusals: BTreeMap<usize, Refusal>,
     /// The write concern the server could not satisfy for the documents it applied.
     unsatisfied_write_concern: Option<UnsatisfiedWriteConcern>,
+    /// The code of the first refusal that said the collection the write named is gone.
+    missing_collection_code: Option<i32>,
 }
 
 /// The request a failed write was sent as, which decides how the server reports the documents it
@@ -914,11 +1005,20 @@ impl WriteAnswers {
             request,
             refusals: BTreeMap::new(),
             unsatisfied_write_concern,
+            missing_collection_code: None,
         }
+    }
+
+    /// The code of a refusal that says the collection the write named is gone, if any.
+    fn missing_collection_code(&self) -> Option<i32> {
+        self.missing_collection_code
     }
 
     /// Records the server's refusal of the document at `index` with `code`.
     fn refuse(&mut self, index: usize, code: i32) {
+        if self.missing_collection_code.is_none() && names_missing_collection(code) {
+            self.missing_collection_code = Some(code);
+        }
         match self.refusals.entry(index) {
             btree_map::Entry::Vacant(entry) => {
                 entry.insert(Refusal::Code(code));
@@ -1282,12 +1382,12 @@ impl EmitterLifecycle for MongoDbCollectionEmitter {
     }
 
     fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
-        if self.collection_verified {
+        if self.verified.is_some() {
             return None;
         }
         Some(Box::pin(async move {
-            self.check_collection().await?;
-            self.collection_verified = true;
+            let verified = self.check_collection().await?;
+            self.verified = Some(verified);
             Ok(())
         }))
     }
@@ -1333,15 +1433,24 @@ impl RowEmitter for MongoDbCollectionEmitter {
         if outcome.has_infrastructure_error() {
             return outcome;
         }
+        // The host verifies before an attempt whenever a write invalidated the last verification.
+        // Without one, nothing names the collection a write may not create, so nothing is written.
+        let Some(verified) = self.verified.clone() else {
+            outcome.fail(safe_infrastructure_error(
+                "write before the collection was verified",
+            ));
+            return outcome;
+        };
         match &self.conflict_action {
             MongoDbConflictAction::None => {
                 let database = self.client.client().0.driver.database(&self.database);
                 let collection = database.collection::<RawDocumentBuf>(self.collection.as_str());
-                self.insert_documents(&collection, documents, &mut outcome)
+                self.insert_documents(&collection, &verified, documents, &mut outcome)
                     .await;
             }
             MongoDbConflictAction::DoNothing { .. } | MongoDbConflictAction::DoUpdate { .. } => {
-                self.upsert_documents(documents, &mut outcome).await;
+                self.upsert_documents(&verified, documents, &mut outcome)
+                    .await;
             }
         }
         trace!(
@@ -1727,6 +1836,7 @@ mod tests {
                     18,
                     26,
                     121,
+                    361,
                     10334,
                     11000,
                     i32::MIN,
@@ -1734,7 +1844,7 @@ mod tests {
                     *generated,
                 ] {
                     let expected = match code {
-                        13 | 18 | 26 => ConnectorOutcome::Misconfiguration,
+                        13 | 18 | 26 | 361 => ConnectorOutcome::Misconfiguration,
                         121 | 10334 | 11000 => ConnectorOutcome::RecordRejection,
                         _ => ConnectorOutcome::Transient,
                     };
@@ -1746,7 +1856,7 @@ mod tests {
                         command_error(code),
                         &mut outcome,
                     );
-                    assert_eq!(recheck, code == 26);
+                    assert_eq!(recheck, code == 26 || code == 361);
                     let outcome = outcome.into_parts();
                     assert!(outcome.delivered.is_empty());
                     assert!(outcome.rejected.is_empty());
@@ -1765,7 +1875,7 @@ mod tests {
                         code_attachment.as_ref()
                     );
                     let entity = report.downcast_ref::<MissingExternalEntity>();
-                    assert_eq!(entity.is_some(), code == 26);
+                    assert_eq!(entity.is_some(), code == 26 || code == 361);
                     if let Some(entity) = entity {
                         assert_eq!(entity.name, "events");
                     }
@@ -2264,7 +2374,7 @@ mod tests {
 
     /// The codes a generated refusal carries: each code a document is rejected for, then codes of
     /// failures the host retries.
-    const REFUSAL_CODES: [i32; 8] = [121, 10334, 11000, 2, 64, 91, 11600, 11602];
+    const REFUSAL_CODES: [i32; 9] = [121, 10334, 11000, 2, 64, 91, 11600, 11602, 361];
 
     /// The codes a generated write concern failure carries: a write concern that timed out, one
     /// the set can never satisfy, an unknown write concern mode, and a primary that shut down or
@@ -2483,7 +2593,16 @@ mod tests {
                 } else {
                     "insert_many"
                 };
+                let mut missing_collection = false;
+                for codes in refusals.values() {
+                    if codes.contains(&361) {
+                        missing_collection = true;
+                    }
+                }
                 let expected_failure = match case.write_concern_error() {
+                    // A refusal for the missing collection fails the request as a misconfiguration,
+                    // which a write concern failure beside it never replaces.
+                    _ if missing_collection => Some(format!("MongoDB {request} request failed")),
                     Some(write_concern) => Some(format!(
                         "MongoDB {request} write concern failed with code {} \
                          (GeneratedWriteConcernFailure)",
@@ -2497,6 +2616,10 @@ mod tests {
                 match (&outcome.infrastructure_error, &expected_failure) {
                     (Some(failure), Some(expected)) => {
                         assert_eq!(failure_message(failure), Some(expected.as_str()));
+                        assert_eq!(
+                            failure.downcast_ref::<MissingExternalEntity>().is_some(),
+                            missing_collection
+                        );
                     }
                     (None, None) => {}
                     (observed, expected) => {
@@ -2792,6 +2915,7 @@ mod tests {
         )
         .await
         .expect("the host leased this connector's client");
+        connector.verified = Some(VerifiedCollection::Identified(fixture_uuid()));
         let batch = RecordBatch::try_new(
             StdArc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)])),
             vec![StdArc::new(Int64Array::from(vec![1]))],
@@ -2836,6 +2960,136 @@ mod tests {
         assert_eq!(published.waiting_since, None);
     }
 
+    fn fixture_uuid() -> Binary {
+        Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: vec![7; 16],
+        }
+    }
+
+    /// MongoDB refuses every document of a write into a collection dropped or replaced since its
+    /// UUID was verified. The rows stay unresolved, the write fails naming the missing collection,
+    /// and the emitter verifies again before its next attempt.
+    #[test]
+    fn a_write_refused_for_a_replaced_collection_names_it_and_verifies_again() {
+        let rows = [written_row(0), written_row(1)];
+        let insert_error: InsertManyError = mongodb::bson::from_document(doc! {
+            "writeErrors": [
+                { "index": 0, "code": 361, "errmsg": "Collection UUID does not match that specified" },
+                { "index": 1, "code": 361, "errmsg": "Collection UUID does not match that specified" },
+            ],
+        })
+        .expect("a server's insert reply deserializes");
+        let mut outcome = PerRecordOutcome::empty();
+
+        let recheck = apply_failed_write(
+            "insert_many request",
+            &rows,
+            DriverError::from(ErrorKind::InsertMany(insert_error)),
+            &mut outcome,
+        );
+
+        assert!(recheck);
+        let outcome = outcome.into_parts();
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let report = outcome
+            .infrastructure_error
+            .assured("a refusal for the missing collection fails the write");
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Misconfiguration
+        );
+        let missing = report
+            .downcast_ref::<MissingExternalEntity>()
+            .assured("the failure names the missing collection");
+        assert_eq!(missing, &missing_collection(&events_collection()));
+        assert_eq!(
+            report.downcast_ref::<ExternalErrorCode>(),
+            server_code(361).as_ref()
+        );
+    }
+
+    /// A bulk write keeps the operations it applied before the collection went away, and fails the
+    /// rest as the missing collection.
+    #[test]
+    fn a_bulk_write_refused_for_a_dropped_collection_keeps_what_it_applied() {
+        let rows = [written_row(0), written_row(1)];
+        let mut bulk = BulkWriteError::default();
+        bulk.write_errors.insert(
+            1,
+            mongodb::bson::from_document(doc! {
+                "code": 361,
+                "errmsg": "Collection UUID does not match that specified",
+            })
+            .expect("a server's bulk write error deserializes"),
+        );
+        let mut outcome = PerRecordOutcome::empty();
+
+        let recheck = apply_failed_write(
+            "bulk_write request",
+            &rows,
+            DriverError::from(ErrorKind::BulkWrite(bulk)),
+            &mut outcome,
+        );
+
+        assert!(recheck);
+        let outcome = outcome.into_parts();
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let report = outcome
+            .infrastructure_error
+            .assured("a refusal for the missing collection fails the write");
+        assert!(report.downcast_ref::<MissingExternalEntity>().is_some());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_write_before_verification_writes_nothing() {
+        let config = collection_config();
+        let lease = PooledClientLease::new(
+            Arc::new(unconnected_client(&config.config).await),
+            FakePooledClientWaits::default(),
+            (),
+        );
+        let mut connector = <MongoDbCollectionEmitter as nervix_connector::EmitterConnector>::open(
+            config,
+            nervix_connector_fake::FakeEmitterHost::default().leasing(lease),
+        )
+        .await
+        .assured("the host leased the fixture's pooled client");
+        let batch = RecordBatch::try_new(
+            StdArc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)])),
+            vec![StdArc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("the test batch matches its schema");
+        let target_columns = ["seq".to_string()];
+        let selected_rows = [0];
+
+        let outcome = connector
+            .publish(MappedEmitterRows {
+                target_columns: &target_columns,
+                carriers: vec![nervix_connector::MappedEmitterCarrier {
+                    batch_index: 0,
+                    batch: &batch,
+                    selected_rows: &selected_rows,
+                    occurred_at: Timestamp::from_unix_nanos(5),
+                    acknowledgements: None,
+                }],
+            })
+            .await
+            .into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .assured("an unverified collection fails the write");
+        assert!(failure.downcast_ref::<MongoRequestFailure>().is_none());
+        assert_eq!(
+            failure.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+    }
+
     #[nervix_primitives::test]
     async fn a_missing_namespace_invalidates_the_collection_check() {
         let config = collection_config();
@@ -2850,7 +3104,7 @@ mod tests {
         )
         .await
         .assured("the host leased the fixture's pooled client");
-        connector.collection_verified = true;
+        connector.verified = Some(VerifiedCollection::Unidentified);
         let rows = [written_row(0)];
         let mut outcome = PerRecordOutcome::empty();
 
@@ -2878,7 +3132,7 @@ mod tests {
             ConnectorOutcome::Transient
         );
         assert!(error.downcast_ref::<MongoRequestFailure>().is_some());
-        assert!(!connector.collection_verified);
+        assert_eq!(connector.verified, None);
     }
 
     #[test]

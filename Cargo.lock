@@ -6542,8 +6542,7 @@ checksum = "851fac73f7fe22f6a3ab87f720ce509cae7c9fd08e7dd27866cc232dee07ccf4"
 [[package]]
 name = "mongodb"
 version = "3.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ea2d64bd31b98421057b171d28cf4b342d39a925fa49bc5d52dea74a1810965"
+source = "git+https://github.com/nervix-io/mongo-rust-driver.git?rev=ace33183bdb030d140cd3cc9544236fcec41149b#ace33183bdb030d140cd3cc9544236fcec41149b"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -6587,8 +6586,7 @@ dependencies = [
 [[package]]
 name = "mongodb-internal-macros"
 version = "3.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd97b470151aea4f92331b5d3d3803e734777cee86a171ebbd083d6956c4c3dd"
+source = "git+https://github.com/nervix-io/mongo-rust-driver.git?rev=ace33183bdb030d140cd3cc9544236fcec41149b#ace33183bdb030d140cd3cc9544236fcec41149b"
 dependencies = [
  "macro_magic",
  "proc-macro2",

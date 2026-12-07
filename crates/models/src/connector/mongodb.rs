@@ -152,8 +152,8 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("30 s"),
         },
         DeclaredWait {
-            wait: "the handshake, a pool wait, verification at open or after a missing namespace \
-                   answer, and a write",
+            wait: "the handshake, a pool wait, verification at open or after an answer that the \
+                   collection is missing or was replaced, and a write",
             bound: WaitBound::Unbounded,
         },
     ],
@@ -174,6 +174,14 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
     nervix::constant(fixed, reason = "MongoDB assigns NamespaceNotFound code 26")
 )]
 pub const MONGODB_NAMESPACE_NOT_FOUND_CODE: u32 = 26;
+
+/// MongoDB's CollectionUUIDMismatch code: a write that names the collection it expects by UUID
+/// finds that collection gone or replaced, and is refused instead of creating it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "MongoDB assigns CollectionUUIDMismatch code 361")
+)]
+pub const MONGODB_COLLECTION_UUID_MISMATCH_CODE: u32 = 361;
 
 /// MongoDB's BSONObjectTooLarge document code.
 #[cfg_attr(
@@ -196,6 +204,10 @@ pub const MONGODB_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration
             ConnectorOutcome::Misconfiguration,
         ),
         mongo_code(121, ConnectorOutcome::RecordRejection),
+        mongo_code(
+            MONGODB_COLLECTION_UUID_MISMATCH_CODE,
+            ConnectorOutcome::Misconfiguration,
+        ),
         mongo_code(
             MONGODB_BSON_OBJECT_TOO_LARGE_CODE,
             ConnectorOutcome::RecordRejection,

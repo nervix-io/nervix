@@ -4176,13 +4176,19 @@ bytes, as [Database writes](#database-writes) describes. A document larger than 
 document limit is rejected before the write that would carry it.
 
 Provision the collection, with any validator and indexes it needs, before starting the emitter.
-As it starts, each emitter instance checks for the named collection in the client's database.
-The names-only check can see collections for which the client has privileges. Until the check
-succeeds, the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
+As it starts, each emitter instance looks the named collection up in the client's database,
+with the collection's UUID. Reading the UUID needs the `listCollections` action on the database,
+which the built-in `read` and `readWrite` roles include; a user with privileges on the collection
+alone is refused, and the refusal is reported under `misconfigured`. Until the check succeeds,
+the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
 `misconfigured`, for example `collection 'orders' does not exist`. Once verified, writes go
-directly to MongoDB. A command answer of `NamespaceNotFound` (26) makes the instance check again
-before its next write. MongoDB can also create a missing collection on insert or upsert, so a
-collection dropped after verification can be recreated if MongoDB accepts the write.
+directly to MongoDB and name the collection by its UUID, so a write never creates the collection
+again after it was dropped: MongoDB refuses the write with `CollectionUUIDMismatch` (361), the
+rows stay unacknowledged, and the instance checks again before its next attempt. Once the
+collection exists again, the check learns its new UUID and the rows are delivered. A command
+answer of `NamespaceNotFound` (26) also makes the instance check again. MongoDB gives no UUID
+for a time-series collection or a view, so a write to one names it by its name alone, and MongoDB
+can still create such a collection again if it was dropped.
 
 A command refusal for authorization or authentication (13 or 18) is also reported under
 `misconfigured`. The emitter waits the `RETRY POLICY` maximum before retrying a
@@ -4298,9 +4304,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MongoDB error code: a decimal number; for example `11000` |
-| External outcomes | `13`: misconfigured<br>`18`: misconfigured<br>`26`: misconfigured<br>`121`: record rejection<br>`10334`: record rejection<br>`11000`: record rejection |
+| External outcomes | `13`: misconfigured<br>`18`: misconfigured<br>`26`: misconfigured<br>`121`: record rejection<br>`361`: misconfigured<br>`10334`: record rejection<br>`11000`: record rejection |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after a missing namespace answer, and a write: unbounded |
+| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after an answer that the collection is missing or was replaced, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 

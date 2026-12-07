@@ -4585,10 +4585,17 @@ scheduled, so a capped hint reads shorter there.
   keeps its lease for as long as it lives and holds no connection of its own: the driver checks one
   out of the shared client's pools for each command, and opens and replaces connections itself. It
   therefore keeps the contract's defaults for `resume`, `suspend`, `close` and `needs_resume`.
-  `verify_entity` checks the configured name among the collections visible to the client.
-  An empty answer or command code 26 reports the missing collection by name. A refused lookup
-  is a misconfiguration. An unanswered lookup remains transient. A successful lookup is retained
-  until a write answers with command code 26, which invalidates it before the next attempt.
+  `verify_entity` looks the configured name up among the collections visible to the client, with
+  the collection's UUID. An empty answer or command code 26 reports the missing collection by
+  name. A refused lookup is a misconfiguration; reading the UUID takes the `listCollections`
+  action on the database. An unanswered lookup remains transient. A successful lookup is retained
+  until a write finds the collection gone, with command code 26 or a document refused with code
+  361, which invalidates it before the next attempt. Every insert and bulk write carries the
+  verified UUID as the command's `collectionUUID`, so MongoDB refuses a write into the collection
+  once it was dropped or replaced instead of creating it again. The field is outside MongoDB's
+  Stable API, and the 3.10.1 driver cannot send it, so the workspace pins the nervix-io fork of
+  the driver that adds it. A time-series collection or a view, whose lookup gives no UUID, is
+  written by its name alone.
   `finish` answers that it holds nothing, because each publish awaits the driver's write result.
 
   A write maps each carrier's columns to BSON once and goes directly to MongoDB. It encodes each
@@ -4603,8 +4610,9 @@ scheduled, so a capped hint reads shorter there.
   emitter publishes its wait through the lease, as the pooled-client service describes. MongoDB
   answers for every document of an unordered write, even one that failed: a document it applied
   is delivered, one it refused with code 121, 10334 or 11000 is rejected, and every other one stays
-  unresolved, whether or not the write's write concern failed. Command codes 13, 18 and 26
-  fail the request as misconfigured. A write-concern, topology or network failure stays transient.
+  unresolved, whether or not the write's write concern failed. A document refused with code 361
+  fails the write as the missing collection. Command codes 13, 18, 26 and 361 fail the request as
+  misconfigured. A write-concern, topology or network failure stays transient.
   The report retains the typed transport cause and the external code where the server gave one.
   A failed request stops the rest of the publish. The driver may send a command again as the
   entity's driver limits declare, and the host's retry policy sends what a write left unresolved.
@@ -4616,8 +4624,8 @@ scheduled, so a capped hint reads shorter there.
   `POOL SIZE MAX`, and three waits: a connection's name resolution, TCP and TLS, which the driver's
   `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
   handshake, a pool wait, collection verification and a write, which have no overall command
-  deadline. MongoDB can recreate a collection dropped after verification when it accepts an insert
-  or upsert.
+  deadline. A write never creates a collection that was dropped after verification, except a
+  time-series collection or a view, which a write cannot name by UUID.
   [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no
@@ -5130,7 +5138,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
-| `MONGODB COLLECTION` | The emitter checks for the authorized collection at startup and checks again if a write answers with `NamespaceNotFound`. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
+| `MONGODB COLLECTION` | The emitter looks the collection and its UUID up at startup, writes naming that UUID, and looks it up again if a write answers with `NamespaceNotFound` or refuses a document with `CollectionUUIDMismatch`. | `listCollections` on the database, which the built-in `read` and `readWrite` roles include; a privilege on the collection alone does not reveal its UUID. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |

@@ -896,6 +896,10 @@ zeroize = "1.9"
 zeromq = "0.4"
 
 [patch.crates-io]
+# The MongoDB driver 3.10.1 cannot send a write's collectionUUID, so a write into a collection
+# dropped after the emitter verified it creates the collection again. Pin the 3.10.1 fork whose
+# inserts and bulk writes carry the verified UUID, which the server refuses with code 361.
+mongodb = { git = "https://github.com/nervix-io/mongo-rust-driver.git", rev = "ace33183bdb030d140cd3cc9544236fcec41149b" }
 # Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
