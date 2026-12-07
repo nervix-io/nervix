@@ -436,6 +436,23 @@ struct ClientConnection {
     closed: CancellationToken,
 }
 
+/// A kept dial target can outlive its relay owner. Retiring that owner ends the connection's
+/// binding, so the slot drains its old streams and authenticates again at the retained endpoint.
+async fn wait_for_outbound_connection_end(
+    relay_owner: &RelayPeerOwner,
+    slot_retired: &CancellationToken,
+    admission_closed: &CancellationToken,
+    connection_closed: &CancellationToken,
+) {
+    nervix_primitives::select! {
+        biased;
+        _ = relay_owner.closed.cancelled() => {}
+        _ = slot_retired.cancelled() => {}
+        _ = admission_closed.cancelled() => {}
+        _ = connection_closed.cancelled() => {}
+    }
+}
+
 /// Add one bounded count to a running total of connections, streams or slots. Every operand is
 /// bounded by a configured limit that is itself far inside `usize`.
 fn increment(total: usize, addition: usize) -> usize {
@@ -1407,11 +1424,16 @@ impl TransportState {
                         Ok(()) => {
                             self.observations.connection_established(key.class);
                             self.note_joined(&key.node_id);
-                            nervix_primitives::select! {
-                                _ = slot_cancel.cancelled() => {}
-                                _ = self.admission_closed.cancelled() => {}
-                                _ = connection.closed.cancelled() => {}
-                            }
+                            let relay_owner = connection.relay_owner.as_deref().assured(
+                                "a published connection completed its authenticated binding",
+                            );
+                            wait_for_outbound_connection_end(
+                                relay_owner,
+                                &slot_cancel,
+                                &self.admission_closed,
+                                &connection.closed,
+                            )
+                            .await;
                             self.observations
                                 .connection_failed(key.class, ConnectionFailureReason::Closed);
                             slot.connection.store(None);
@@ -1868,7 +1890,13 @@ impl TransportState {
             let Some(permit) = connection.stream_slots.try_lease(subquota) else {
                 continue;
             };
-            if connection.closed.is_cancelled() || connection.retiring.is_cancelled() {
+            if connection.closed.is_cancelled()
+                || connection.retiring.is_cancelled()
+                || connection
+                    .relay_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.closed.is_cancelled())
+            {
                 continue;
             }
             return StreamLeaseAttempt::Leased(StreamLease {

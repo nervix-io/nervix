@@ -558,8 +558,7 @@ const TEST_TRACE_FILTER: &str =
      nervix_server::application::session::producers=debug,\
      nervix_server::application::client_consumers=debug,\
      nervix_server::application::client_producers=debug,\
-     nervix_server::runtime::client_emitter=debug,nervix_server::runtime::client_ingestor=debug,\
-     nervix_relay_admission=debug";
+     nervix_server::runtime::client_emitter=debug,nervix_server::runtime::client_ingestor=debug";
 
 pub fn init_tracing_to_file(path: &Path) -> io::Result<()> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;

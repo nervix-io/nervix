@@ -1356,6 +1356,47 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
     });
 }
 
+/// A kept outbound binding must wake to drain its old connection when its relay owner ends,
+/// even when its slot and socket stay open and the transport keeps running.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_retiring_a_relay_owner_wakes_its_outbound_connection() {
+    use nervix_model_harness::shuttle::check_interleavings;
+
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            const MODEL_TASK_JOINS: &str =
+                "Shuttle fails the whole execution when a model task panics";
+            let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+            assert!(owner.bind_epoch(101, 1, true));
+
+            let connected_owner = StdArc::clone(&owner);
+            let connection = nervix_primitives::task::spawn(async move {
+                let slot_retired = CancellationToken::new();
+                let admission_closed = CancellationToken::new();
+                let connection_closed = CancellationToken::new();
+                wait_for_outbound_connection_end(
+                    &connected_owner,
+                    &slot_retired,
+                    &admission_closed,
+                    &connection_closed,
+                )
+                .await;
+                assert!(
+                    connected_owner.closed.is_cancelled(),
+                    "the outbound wait ended while its relay owner still bound the peer"
+                );
+            });
+            let membership = nervix_primitives::task::spawn(async move {
+                owner.end();
+            });
+
+            membership.await.assured(MODEL_TASK_JOINS);
+            connection.await.assured(MODEL_TASK_JOINS);
+        });
+    });
+}
+
 /// The return of an admitted attempt's terminal outcome delivery races the grant for its channel's
 /// next position, which asks for its place, reserves the peer's only capacity and registers as the
 /// receiver's grant path does. In every order the grant takes the next position with the capacity

@@ -34,9 +34,9 @@ use super::*;
 /// it, and whether a run may have taken the delivery's body without its sender learning what became
 /// of it.
 ///
-/// A send records the start immediately before it registers the delivery's outbound attempt and
-/// asks the receiver for a grant, which is the first step of a delivery that a receiver can act
-/// on. The sender reads it once a send has ended or been abandoned. A delivery whose sends never
+/// A send records the start after it registers the delivery's outbound attempt and immediately
+/// before it asks the receiver for a grant, the first step a receiver can act on. The sender reads
+/// it once a send has ended or been abandoned. A delivery whose sends never
 /// started an exchange left no attempt on its receiver, so the receiver cannot have admitted it
 /// and the sender may hand the delivery to another receiver.
 ///
@@ -384,15 +384,21 @@ impl TransportState {
             .relay_owner
             .as_ref()
             .assured("a leased connection completed its authenticated binding");
-        // Everything before this point stayed on this node. From here the delivery has an outbound
-        // attempt and its grant request may reach the receiver.
-        progress.record_exchange_start(management.connection.peer_epoch);
-        if relay_owner.register_outbound(
-            &outbound_key,
-            management.connection.peer_epoch,
-            &admission_key,
-            payload.ack_timing,
-        )? {
+        let shortens_sweep = relay_owner
+            .register_outbound(
+                &outbound_key,
+                management.connection.peer_epoch,
+                &admission_key,
+                payload.ack_timing,
+            )
+            .inspect_err(|error| {
+                debug!(
+                    target: "nervix_relay_admission",
+                    error = %error.current_context(),
+                    "relay attempt registration failed"
+                );
+            })?;
+        if shortens_sweep {
             self.relay_retention_changed.notify_one();
         }
         // The receiver may hold the grant back for its own room for as long as the delivery waits
@@ -403,6 +409,8 @@ impl TransportState {
         let grant_wait = u64::try_from(grant_wait.as_nanos())
             .assured("the retry ceiling is twenty-five alive intervals, far below u64 nanoseconds");
         let grant_wait = grant_wait.to_string();
+        // The local registration succeeded. From here the grant request may reach the receiver.
+        progress.record_exchange_start(management.connection.peer_epoch);
         debug!(target: "nervix_relay_admission", "relay grant request started");
         let grant_response = management
             .request_raw(

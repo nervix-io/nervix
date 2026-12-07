@@ -102,6 +102,73 @@ async fn a_relay_send_that_reached_its_receiver_records_the_exchange() {
         .await;
 }
 
+/// Membership can temporarily take a peer out of its live set while retaining its endpoint for
+/// health probes. The first relay delivery after it returns must reach that live peer.
+#[nervix_primitives::test]
+async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absence() {
+    let mut pair = connected_transports().await;
+    let endpoint = NodeEndpoint::new("localhost", pair.transport_b.local_addr().port());
+    let targets = BTreeMap::from([(pair.node_b.clone(), endpoint)]);
+
+    let control = Envelope::Control(ControlEnvelope::Terminate);
+    pair.transport_a
+        .send(&pair.node_b, control.clone())
+        .await
+        .expect("the first control message establishes a management connection");
+    assert_eq!(
+        pair.incoming_b
+            .recv()
+            .await
+            .expect("the control message reaches the peer")
+            .envelope,
+        control
+    );
+    assert_eq!(
+        pair.transport_a.peer_run(&pair.node_b),
+        Some(run_of(&pair.transport_b))
+    );
+
+    pair.transport_a.keep_outbound_targets(&targets);
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone()]));
+    pair.transport_a.replace_outbound_targets(&BTreeMap::new());
+    assert_eq!(pair.transport_a.peer_run(&pair.node_b), None);
+
+    pair.transport_a.keep_outbound_targets(&BTreeMap::new());
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone(), pair.node_b.clone()]));
+    pair.transport_a.replace_outbound_targets(&targets);
+
+    let progress = RelaySendProgress::default();
+    let payload = progress_payload(&pair.node_a, 0);
+    timeout(
+        Duration::from_secs(10),
+        pair.transport_a
+            .send_relay(&pair.node_b, payload, &progress),
+    )
+    .await
+    .expect("the returning peer accepts a relay send within the fixture deadline")
+    .expect("the relay reaches the live peer at its retained endpoint");
+    let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
+        .await
+        .expect("the first relay body reaches the peer within the fixture deadline")
+        .expect("the receiver remains connected");
+    assert_eq!(
+        received
+            .relay_admission
+            .expect("the relay body carries its admission")
+            .admit(),
+        RelayAdmissionDecision::Admitted
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
 /// A pair whose application queues hold one item each, connected both ways.
 async fn one_item_pair() -> ConnectedTransports {
     let pair = connected_transports_with_options(TransportOptions {
