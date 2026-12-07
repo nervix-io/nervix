@@ -875,23 +875,35 @@ impl Runtime {
                     )
                     .await
                 {
-                    Ok(Some((snapshot, _charge))) => {
-                        // The replica decodes the copy into its aggregate and keeps it in its
-                        // store too, so the state it holds never lives only in memory.
-                        if let Some(store) = runtime.inner.state_store.as_ref()
-                            && let Err(error) = store
-                                .persist_replica_snapshot_if_newer(
-                                    &state.placement,
-                                    snapshot.clone(),
-                                )
-                                .await
-                        {
-                            warn!(
-                                error = format!("{error:#}"),
-                                "failed to store a replicated branch-aggregated state snapshot"
-                            );
-                            continue;
-                        }
+                    Ok(Some((received, _charge))) => {
+                        // The replica stores the copy before it decodes it into its aggregate, so
+                        // the state it holds never lives only in memory. A store that already
+                        // holds this revision or a newer one hands that one to the aggregate.
+                        let snapshot = match runtime.inner.state_store.as_ref() {
+                            Some(store) => {
+                                let stored = match store
+                                    .persist_replica_snapshot_if_newer(&state.placement, received)
+                                    .await
+                                {
+                                    Ok(Some(installed)) => Ok(Some(installed)),
+                                    Ok(None) => store.latest_snapshot(&state.placement),
+                                    Err(error) => Err(error),
+                                };
+                                match stored {
+                                    Ok(Some(snapshot)) => snapshot,
+                                    Ok(None) => continue,
+                                    Err(error) => {
+                                        warn!(
+                                            error = format!("{error:#}"),
+                                            "failed to store a replicated branch-aggregated state \
+                                             snapshot"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => received,
+                        };
                         if let Err(error) = state.apply_snapshot(
                             &runtime.inner.metrics,
                             snapshot.lsm,
