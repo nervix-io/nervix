@@ -28,11 +28,11 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     self as wire, BufferedWasmStateRead, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
-    ClientRequestKind, DomainInfo, EncodedFrame, Leadership, OpenIngestorDisposition, ProducerId,
-    Reply, ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage,
-    SessionLimits, SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly,
-    TransferPart, UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
-    WasmStateRecord, grpc::EXCHANGE_PATH,
+    ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame, Leadership,
+    OpenIngestorDisposition, ProducerId, Reply, ReplyBody, ReplyBodyKind, RequestId, RowSchema,
+    ServerFrame, ServerMessage, SessionLimits, SubscribeDisposition, SubscriptionHandle,
+    SubscriptionOpened, TransferAssembly, TransferPart, UnsubscribeDisposition, VerifiedFrame,
+    WaitingOperation, WasmStateReadSequence, WasmStateRecord, grpc::EXCHANGE_PATH,
 };
 use nervix_models::{CommandExecutionReference, RelayName};
 use nervix_primitives::{
@@ -823,6 +823,8 @@ pub(crate) struct PendingReply {
 pub(crate) struct RequestObservers {
     /// Takes each record of a guest-state read.
     pub(crate) wasm_records: Option<Arc<WasmRecordObserver>>,
+    /// Takes each part of a streamed `DESCRIBE`.
+    pub(crate) describe_records: Option<Arc<DescribeRecordObserver>>,
     /// Hears the operation the request's command waits with.
     pub(crate) waits: Option<Arc<WaitObserver>>,
 }
@@ -869,6 +871,52 @@ impl WasmRecordObserver {
 
     pub(crate) fn delivered(&self) -> bool {
         self.delivered.load(Ordering::Acquire)
+    }
+}
+
+impl RequestObservers {
+    /// Whether the caller has already been given a record of the request, so a retry would show
+    /// it again.
+    pub(crate) fn delivered_records(&self) -> bool {
+        let wasm = match &self.wasm_records {
+            Some(observer) => observer.delivered(),
+            None => false,
+        };
+        let describe = match &self.describe_records {
+            Some(observer) => observer.delivered(),
+            None => false,
+        };
+        wasm || describe
+    }
+}
+
+/// Takes each part of a streamed `DESCRIBE` as it arrives.
+pub(crate) struct DescribeRecordObserver {
+    receive: Box<dyn Fn(DescribeRecord) + Send + Sync>,
+    delivered: AtomicBool,
+}
+
+impl DescribeRecordObserver {
+    pub(crate) fn new(receive: impl Fn(DescribeRecord) + Send + Sync + 'static) -> Self {
+        Self {
+            receive: Box::new(receive),
+            delivered: AtomicBool::new(false),
+        }
+    }
+
+    fn write(&self, record: DescribeRecord) {
+        (self.receive)(record);
+    }
+
+    pub(crate) fn delivered(&self) -> bool {
+        self.delivered.load(Ordering::Acquire)
+    }
+}
+
+impl std::fmt::Debug for DescribeRecordObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DescribeRecordObserver")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1212,6 +1260,9 @@ impl ExchangeReader {
         if let ReplyBody::WasmStateRecord(record) = reply.body {
             return self.wasm_record(reply.request_id, *record);
         }
+        if let ReplyBody::DescribeRecord(record) = reply.body {
+            return self.describe_record(reply.request_id, *record);
+        }
         // A read can expire during an individual record transfer. Its terminal reply frees the
         // incomplete record, and every complete record already delivered stays with the reader.
         self.transfers.remove(&reply.request_id);
@@ -1326,6 +1377,41 @@ impl ExchangeReader {
             .push(record, &self.limits)
         {
             return Self::violated(error, "capturing streamed WASM state for a command");
+        }
+        ReaderFlow::Continue
+    }
+
+    /// Passes a part of a streamed `DESCRIBE` to its caller, when the caller asked to see them. A
+    /// caller that did not still receives the complete description in the terminal reply.
+    fn describe_record(&mut self, request_id: RequestId, record: DescribeRecord) -> ReaderFlow {
+        let observer = {
+            let mut pending = self.pending.lock();
+            let PendingReplies::Open { waiters, .. } = &*pending else {
+                return ReaderFlow::Continue;
+            };
+            let Some(waiter) = waiters.get(&request_id) else {
+                return ReaderFlow::Continue;
+            };
+            if waiter.expected.request != ClientRequestKind::Command {
+                let end = ExchangeEnd::ReplyKindMismatch {
+                    request: waiter.expected.request,
+                    reply: ReplyBodyKind::DescribeRecord,
+                };
+                pending.end(end);
+                let violation = pending.failure();
+                drop(pending);
+                return Self::violated(violation, "routing a DESCRIBE record");
+            }
+            if let Some(observer) = &waiter.observers.describe_records {
+                // Claim the record before releasing the waiter lock, so a racing retry sees that
+                // the caller already holds part of this command's answer.
+                observer.delivered.store(true, Ordering::Release);
+            }
+            waiter.progress.send_replace(());
+            waiter.observers.describe_records.clone()
+        };
+        if let Some(observer) = observer {
+            observer.write(record);
         }
         ReaderFlow::Continue
     }

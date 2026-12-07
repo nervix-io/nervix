@@ -12,7 +12,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
-    RestoreStep,
+    RestoreStep, Unit,
 };
 
 use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementBoundary};
@@ -20,6 +20,8 @@ use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementB
 /// The command boundary a test controls without racing an election against a request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum CommandPausePoint {
+    /// The owner's answer to a count read of one unit of an inspected entity.
+    StateCountAnswer(DomainNodeRef, Unit),
     ExplicitCommitFailure {
         node: ClusterNodeName,
         transaction_id: String,

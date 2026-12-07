@@ -393,6 +393,7 @@ impl ClientError {
             },
             ReplyBody::Command(_)
             | ReplyBody::WasmStateRecord(_)
+            | ReplyBody::DescribeRecord(_)
             | ReplyBody::Attach(_)
             | ReplyBody::Suggest(_)
             | ReplyBody::Choice(_)

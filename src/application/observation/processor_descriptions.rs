@@ -17,6 +17,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeDeduplicator,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let DescribedModel {
             config: deduplicator,
@@ -42,40 +43,26 @@ impl SessionServiceImpl {
             }
         };
 
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Deduplicator,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Deduplicator, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
+        let processor = NodeRef::new(ModelKind::Deduplicator, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            processor,
             format_deduplicator_describe_output(
                 &describe.name,
                 &deduplicator,
                 scheduled_node.as_ref(),
             ),
-            lines,
+            scheduled_node.as_ref(),
+            output,
         )
+        .await
     }
 
     pub(in crate::application) async fn describe_window_processor(
         &self,
         domain: &DomainName,
         describe: DescribeWindowProcessor,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let processor = match self
             .inner
@@ -125,34 +112,19 @@ impl SessionServiceImpl {
             .scheduled_model_node(domain, ModelKind::WindowProcessor, &describe.name)
             .await;
 
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::WindowProcessor,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::WindowProcessor, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
+        let described = NodeRef::new(ModelKind::WindowProcessor, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            described,
             format_window_processor_describe_output(
                 &describe.name,
                 &processor,
                 &aggregate,
                 scheduled_node.as_ref(),
             ),
-            lines,
+            scheduled_node.as_ref(),
+            output,
         )
+        .await
     }
 }

@@ -346,6 +346,7 @@ async fn open_state_stream(
                     after: None,
                     max_rows: 3,
                     max_bytes: 4 * 1024 * 1024,
+                    remaining: None,
                     target: ClusterNodeIdentity::new(
                         peer.clone(),
                         ClusterNodeIncarnation::new(revision),

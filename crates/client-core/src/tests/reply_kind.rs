@@ -252,6 +252,30 @@ async fn a_wasm_state_record_addressed_to_a_non_command_ends_the_exchange() {
 }
 
 #[nervix_primitives::test]
+async fn a_describe_record_addressed_to_a_non_command_ends_the_exchange() {
+    let mut fixture = reader_fixture(4);
+    let request = register(&fixture.pending, &ClientRequest::ListDomains).await;
+    let record = nervix_client_wire::DescribeRecord::Metrics { lines: Vec::new() };
+    let flow = fixture
+        .reader
+        .route(reply_frame(
+            request.request_id,
+            ReplyBody::DescribeRecord(Box::new(record)),
+        ))
+        .await;
+
+    assert_eq!(flow, ReaderFlow::End);
+    assert!(matches!(
+        fixture.pending.lock().failure(),
+        ClientError::ReplyKindMismatch {
+            request: RequestKind::ListDomains,
+            reply: ReplyBodyKind::DescribeRecord,
+        }
+    ));
+    assert!(request.reply.await.is_err());
+}
+
+#[nervix_primitives::test]
 async fn a_reply_of_another_kind_ends_the_exchange_before_the_reader_follows_it() {
     let mut fixture = reader_fixture(4);
     let request = register(&fixture.pending, &ClientRequest::ListDomains).await;

@@ -166,19 +166,29 @@ pub(in crate::application) struct RenderedStateInspection {
     pub(in crate::application) format: nervix_models::InspectionFormat,
 }
 
-/// Writes one complete part of a state read while the command is still running.
-pub(in crate::application) type WasmStateOutput<'a> = dyn FnMut(
-        nervix_client_wire::WasmStateRecord,
-        nervix_primitives::time::Instant,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Result<(), nervix_models::StateInspectionRejection>,
-    > + Send
-    + 'a;
+/// One complete part of a command reply, written while the command is still running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) enum CommandRecord {
+    WasmState(nervix_client_wire::WasmStateRecord),
+    Describe(nervix_client_wire::DescribeRecord),
+}
 
-pub(in crate::application) fn discard_wasm_state_record(
-    _record: nervix_client_wire::WasmStateRecord,
-    _deadline: nervix_primitives::time::Instant,
+/// Writes one complete part of a command reply while the command is still running. A part written
+/// under a deadline is refused as `deadline` once it passes; a part without one waits for the
+/// session to take it for as long as the session lives.
+pub(in crate::application) type CommandRecordOutput<'a> =
+    dyn FnMut(
+            CommandRecord,
+            Option<nervix_primitives::time::Instant>,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<(), nervix_models::StateInspectionRejection>,
+        > + Send
+        + 'a;
+
+pub(in crate::application) fn discard_command_record(
+    _record: CommandRecord,
+    _deadline: Option<nervix_primitives::time::Instant>,
 ) -> futures_util::future::BoxFuture<'static, Result<(), nervix_models::StateInspectionRejection>> {
     Box::pin(std::future::ready(Ok(())))
 }

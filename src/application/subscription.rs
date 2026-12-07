@@ -1227,7 +1227,7 @@ impl SessionServiceImpl {
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
         explicit_batch: bool,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let is_batch = explicit_batch || commands.len() > 1;
         let mut results = Vec::new();
@@ -1769,7 +1769,7 @@ impl SessionServiceImpl {
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
         let mut results = Vec::new();
@@ -1832,10 +1832,14 @@ impl SessionServiceImpl {
                 SessionCommandOperation::Execute(command) => {
                     let slot = u64::try_from(results.len()).assured("a statement index fits u64");
                     let mut indexed = |mut record, deadline| {
-                        if let nervix_client_wire::WasmStateRecord::Started { statement, .. } =
-                            &mut record
-                        {
-                            *statement = slot;
+                        match &mut record {
+                            super::command_result::CommandRecord::WasmState(
+                                nervix_client_wire::WasmStateRecord::Started { statement, .. },
+                            )
+                            | super::command_result::CommandRecord::Describe(
+                                nervix_client_wire::DescribeRecord::Started { statement, .. },
+                            ) => *statement = slot,
+                            _ => {}
                         }
                         output(record, deadline)
                     };

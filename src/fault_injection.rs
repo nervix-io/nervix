@@ -121,6 +121,7 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod state_count_answer;
 mod subscription_opening;
 mod subscription_response;
 #[cfg(test)]

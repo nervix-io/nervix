@@ -22,7 +22,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     AttachDisposition, AttachDomainClockRequest, AttachTransactionRequest, ClientMessage,
-    ClientRequest, CommandDisposition, CommandRequest, DetachDomainClockRequest,
+    ClientRequest, CommandDisposition, CommandRequest, DescribeRecord, DetachDomainClockRequest,
     DomainClockAttachOutcome, DomainClockDetachOutcome, DomainInfo, InspectTransactionRequest,
     InspectionOutcome, Leadership, ProgressInterval, ReplyBody, SubscribeRequest, SubscriptionType,
     UnsubscribeRequest, WaitingOperation, WasmStateRecord,
@@ -54,8 +54,8 @@ use crate::{
     error::{ClientError, EventStreamKind, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRequest},
     exchange::{
-        EventQueueError, Exchange, ExchangeRequests, RequestObservers, RequestSilence,
-        SessionEvents, WaitObserver, WasmRecordObserver,
+        DescribeRecordObserver, EventQueueError, Exchange, ExchangeRequests, RequestObservers,
+        RequestSilence, SessionEvents, WaitObserver, WasmRecordObserver,
     },
     outcome::{CommandOutcome, Routing},
     restoration::Restoration,
@@ -154,6 +154,22 @@ impl ExecutionHandle {
         observe: impl Fn(WaitingOperation) + Send + Sync + 'static,
     ) -> Self {
         self.observers.waits = Some(Arc::new(WaitObserver::new(observe)));
+        self
+    }
+
+    /// The same execution, calling `receive` with each part of a streamed `DESCRIBE` as soon as
+    /// it arrives: first the description that needs no owner, then each unit's summary and the
+    /// metrics in the order they became ready. The terminal outcome still carries the complete
+    /// description, units in unit order.
+    ///
+    /// The callback runs on the session reader and must return promptly. Once it has received a
+    /// part, a lost session ends the call rather than running the command again, so no part is
+    /// shown twice.
+    pub fn with_describe_records(
+        mut self,
+        receive: impl Fn(DescribeRecord) + Send + Sync + 'static,
+    ) -> Self {
+        self.observers.describe_records = Some(Arc::new(DescribeRecordObserver::new(receive)));
         self
     }
 
@@ -978,12 +994,7 @@ impl Client {
             let recovery = execution.route.recovery_deadline(deadline);
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
-            if execution
-                .observers
-                .wasm_records
-                .as_ref()
-                .is_some_and(|observer| observer.delivered())
-            {
+            if execution.observers.delivered_records() {
                 return result;
             }
             let outcome = match result {

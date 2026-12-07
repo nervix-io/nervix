@@ -16,6 +16,8 @@
     )
 )]
 
+mod describe_stream;
+use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
 mod inspection_pages;
 mod materialized_state;
@@ -58,7 +60,7 @@ use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
 
 use super::{
-    command_result::CommandResult,
+    command_result::{CommandRecordOutput, CommandResult},
     describe_output::{
         append_entity_label_lines, append_metrics_lines, dataflow_node_status_from_envelope,
         dataflow_node_status_to_envelope, format_correlator_describe_output,
@@ -192,6 +194,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeRelay,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let target = match self
             .subscription_target_from_schedule(domain, &describe.relay)
@@ -214,7 +217,7 @@ impl SessionServiceImpl {
         };
 
         if describe.bindings.is_empty() {
-            return self.describe_unfiltered_relay(domain, target).await;
+            return self.describe_unfiltered_relay(domain, target, output).await;
         }
         let SubscriptionTarget {
             relay: ack_model,
@@ -337,6 +340,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         target: SubscriptionTarget,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let SubscriptionTarget {
             relay,
@@ -345,7 +349,7 @@ impl SessionServiceImpl {
         } = target;
         if relay.materialized_state.is_some() {
             return self
-                .describe_materialized_relay(domain, &relay, &parametrization)
+                .describe_materialized_relay(domain, &relay, &parametrization, output)
                 .await;
         }
         let scheduled = self
@@ -1019,6 +1023,59 @@ impl SessionServiceImpl {
         Ok(dataflow_node_status_to_envelope(health, transient))
     }
 
+    /// A deduplicator's, window processor's, reorderer's or correlator's description, streamed:
+    /// the description that needs no owner at once, then each unit's counts and the metrics as
+    /// soon as each is ready. The final reply holds the complete description, units in unit order.
+    async fn describe_stateful_processor(
+        &self,
+        domain: &DomainName,
+        processor: NodeRef,
+        description: error_stack::Result<String, nervix_models::CanonicalPlexusError>,
+        scheduled: Option<&NodeSchedule>,
+        output: &mut CommandRecordOutput<'_>,
+    ) -> CommandResult {
+        let head = match description {
+            Ok(head) => head,
+            Err(error) => return command_error(format!("{error:#}")),
+        };
+        let units = match scheduled {
+            Some(node) => {
+                self.processor_unit_summaries(domain, processor.clone(), node)
+                    .await
+            }
+            None => Vec::new(),
+        };
+        let entity = nervix_models::DomainNodeRef::node_in(
+            domain.clone(),
+            processor.kind,
+            processor.identifier.clone(),
+        );
+        let metrics: PendingPart<'_> = Box::pin(async move {
+            let metrics = self
+                .describe_metrics_for_scheduled_node(
+                    domain,
+                    processor.kind,
+                    processor.identifier,
+                    scheduled,
+                )
+                .await;
+            match metrics {
+                Ok(lines) => SummaryPart::Metrics(Ok(lines)),
+                Err(failure) => SummaryPart::Metrics(Err(failure)),
+            }
+        });
+        let streamed = StreamedDescribe {
+            entity,
+            head,
+            unit_count: units.len(),
+            parts: concurrent_parts(units, Some(metrics)),
+        };
+        match streamed.run(output).await {
+            Ok(text) => command_ok(text),
+            Err(failure) => command_error(format!("{failure:#}")),
+        }
+    }
+
     async fn describe_metrics_for_scheduled_node(
         &self,
         domain: &DomainName,
@@ -1396,6 +1453,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeCorrelator,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let DescribedModel {
             config: correlator,
@@ -1421,37 +1479,22 @@ impl SessionServiceImpl {
             }
         };
 
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Correlator,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running correlator reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Correlator, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
+        let processor = NodeRef::new(ModelKind::Correlator, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            processor,
             format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
-            lines,
+            scheduled_node.as_ref(),
+            output,
         )
+        .await
     }
 
     pub(in crate::application) async fn describe_reorderer(
         &self,
         domain: &DomainName,
         describe: DescribeReorderer,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let DescribedModel {
             config: reorderer,
@@ -1477,31 +1520,15 @@ impl SessionServiceImpl {
             }
         };
 
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Reorderer,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running reorderer reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Reorderer, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
+        let processor = NodeRef::new(ModelKind::Reorderer, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            processor,
             format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
-            lines,
+            scheduled_node.as_ref(),
+            output,
         )
+        .await
     }
 
     pub(in crate::application) async fn describe_emitter(

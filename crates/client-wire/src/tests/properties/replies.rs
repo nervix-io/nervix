@@ -322,7 +322,75 @@ impl WireValues<'_> {
             .into_iter()
             .map(|record| ReplyBody::WasmStateRecord(Box::new(record))),
         );
+        bodies.extend(
+            self.describe_records()
+                .into_iter()
+                .map(|record| ReplyBody::DescribeRecord(Box::new(record))),
+        );
         bodies
+    }
+
+    /// Every part a streamed `DESCRIBE` sends: its start, a unit with each kind of result, with
+    /// and without an owner, and its metrics.
+    fn describe_records(&mut self) -> Vec<crate::DescribeRecord> {
+        use crate::{DescribeRecord, DescribeUnitResult};
+        let mut lines = Vec::new();
+        for _ in 0..usize::from(self.arbitrary.entropy().byte() % 4) {
+            lines.push(self.arbitrary.string());
+        }
+        let started = DescribeRecord::Started {
+            entity: nervix_models::DomainNodeRef::new(
+                self.arbitrary.name(),
+                nervix_models::NodeRef::new(
+                    nervix_models::ModelKind::Reorderer,
+                    self.arbitrary.name::<nervix_models::ModelName>(),
+                ),
+            ),
+            statement: self.arbitrary.entropy().any_u64(),
+            unit_count: self.arbitrary.entropy().any_u64(),
+            lines: lines.clone(),
+        };
+        let replicas = vec![
+            nervix_models::InferencerReplicaProgress {
+                node: self.arbitrary.name(),
+                replicated_revision: Some(self.arbitrary.entropy().any_u64()),
+            },
+            nervix_models::InferencerReplicaProgress {
+                node: self.arbitrary.name(),
+                replicated_revision: None,
+            },
+        ];
+        let results = [
+            DescribeUnitResult::Counts(nervix_models::StateInspectionCounts {
+                branches: self.arbitrary.entropy().any_u64(),
+                rows: self.arbitrary.entropy().any_u64(),
+                bytes: self.arbitrary.entropy().any_u64(),
+            }),
+            DescribeUnitResult::Inferencer(nervix_models::InferencerStateSummary {
+                branches: self.arbitrary.entropy().any_u64(),
+                state_bytes: self.arbitrary.entropy().any_u64(),
+                published_revision: Some(self.arbitrary.entropy().any_u64()),
+                persisted_revision: None,
+                replicas,
+            }),
+            DescribeUnitResult::Refused(nervix_models::StateInspectionRejection::OwnerUnavailable),
+        ];
+        let mut records = vec![started];
+        for (index, result) in results.into_iter().enumerate() {
+            let owner = if index % 2 == 0 {
+                Some(self.arbitrary.name())
+            } else {
+                None
+            };
+            records.push(DescribeRecord::Unit {
+                unit: nervix_models::Unit::partition(u32::from(self.arbitrary.entropy().byte())),
+                owner,
+                result,
+                lines: lines.clone(),
+            });
+        }
+        records.push(DescribeRecord::Metrics { lines });
+        records
     }
 }
 

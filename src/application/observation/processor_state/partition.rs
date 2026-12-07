@@ -248,6 +248,7 @@ impl SessionServiceImpl {
                         max_rows: 0,
                         max_bytes: 0,
                         preferred_body_bytes: 0,
+                        remaining: None,
                         target: ClusterNodeIdentity::new(owner, incarnation),
                     },
                     plan,
