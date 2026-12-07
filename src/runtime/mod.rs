@@ -849,6 +849,9 @@ pub use window_accumulator::benchmark as window_sketch_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use window_accumulator::collection_benchmark as window_collection_benchmark;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub use window_accumulator::row_admission_benchmark as window_row_admission_benchmark;
 mod published_processor_state_inspection;
 mod window_archive;
 #[cfg(test)]

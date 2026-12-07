@@ -1,0 +1,31 @@
+//! Admitting acknowledged rows into a window and stepping past them.
+//!
+//! Layer: harness.
+//! - **Owns.** Criterion cases for one batch of rows, each with its own acknowledgement root,
+//!   admitted into an empty `SUM` window and stepped past, at two batch sizes.
+//! - **Depends on.** The production window admission fixture, Criterion and the primitive runtime.
+//! - **Must not know.** Model lowering, placement, transport or emission.
+
+use std::num::NonZeroUsize;
+
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_server::runtime::window_row_admission_benchmark::WindowRowAdmissionBenchmark;
+
+fn row_admission(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("window_row_admission");
+    for count in [64, 4_096] {
+        let rows = NonZeroUsize::new(count).verified("the batch holds rows");
+        let fixture = WindowRowAdmissionBenchmark::new(rows);
+        group.throughput(Throughput::Elements(
+            u64::try_from(count).assured("the row count fits u64"),
+        ));
+        group.bench_function(BenchmarkId::from_parameter(count), |bench| {
+            bench.iter(|| black_box(fixture.admit_and_step()))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, row_admission);
+criterion_main!(benches);

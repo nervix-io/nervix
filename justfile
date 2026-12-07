@@ -1318,6 +1318,11 @@ bench-window-sketches *args: build-web-console
 bench-window-collection *args: build-web-console
     cargo bench --package nervix-server --bench window_collection --features benchmarks -- {{ args }}
 
+# Measure admitting rows that each carry an acknowledgement root into a window and stepping past
+# them, at 64 and 4,096 rows per batch.
+bench-window-row-admission *args: build-web-console
+    cargo bench --package nervix-server --bench window_row_admission --features benchmarks -- {{ args }}
+
 # Measure the checked integer SIMD kernels beside the lane loop they replaced, over one 1,024-lane
 # run each. Extra arguments are forwarded to Criterion.
 bench-checked-lanes *args:
@@ -4046,6 +4051,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --profile dev --package nervix-server --bench inferencer --features benchmarks -- --test
     cargo bench --profile dev --package nervix-columnar-json --bench json_encode -- --test
     cargo bench --profile dev --package nervix-simd-kernels --bench constant_division -- --test
