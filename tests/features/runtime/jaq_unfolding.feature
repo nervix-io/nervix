@@ -25,8 +25,7 @@ Feature: JAQ codec unfolding
         TO order_lines
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION order_lines_subscription TO order_lines;
       START;
       """
@@ -72,8 +71,7 @@ Feature: JAQ codec unfolding
         TO order_lines
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION order_lines_subscription TO order_lines;
       START;
       """
@@ -119,8 +117,7 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -179,8 +176,7 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -237,8 +233,7 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -308,12 +303,10 @@ Feature: JAQ codec unfolding
           INHERIT ALL
           WHERE message.target = 'held'
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER held_events_forward FROM held_events TO kafka_main TOPIC 'held_events_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING split_event_wire_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION delivered_events_subscription TO delivered_events;
       START;
       """
@@ -390,12 +383,10 @@ Feature: JAQ codec unfolding
           INHERIT ALL
           WHERE message.target = 'held'
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER held_events_forward FROM held_events TO kafka_main TOPIC 'held_events_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING split_event_wire_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION delivered_events_subscription TO delivered_events;
       START;
       """
@@ -463,8 +454,7 @@ Feature: JAQ codec unfolding
             source_offset = metadata.offset,
             route = coalesce(read_header('route'), 'absent')
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -508,8 +498,7 @@ Feature: JAQ codec unfolding
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """

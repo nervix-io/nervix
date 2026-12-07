@@ -124,8 +124,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   TO orders
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Reading top to bottom:
@@ -142,9 +141,10 @@ Reading top to bottom:
 - Every route needs an explicit flush policy — `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`. There are no hidden defaults.
 - The route writes no error arm, so a record that fails on it is reported and not acknowledged; a
-  later step handles such records instead. `ON GENERAL ERROR LOG` is the node-wide policy for
-  failures that belong to no record
-  ([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
+  later step handles such records instead. A payload the codec refuses, which never becomes a
+  record, goes to the ingestor's own arms, written before its first `TO`; this ingestor writes
+  none, so such a payload is reported and consumed
+  ([Runtime Node Error Arms](plexus-overview.md#runtime-node-error-arms)).
 
 ## Emit To Redis
 
@@ -159,8 +159,7 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Redis Pub/Sub exposes no delivery confirmation, so `MODE NO ACK` names server acceptance as the
@@ -230,8 +229,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   TO orders
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 CREATE REDIS PUBSUB EMITTER redis_orders
   FROM orders
@@ -239,8 +237,7 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 COMMIT;
 

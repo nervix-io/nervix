@@ -39,8 +39,7 @@ Feature: Route-local value construction
         TO source_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION project_events
         FROM source_events
         UNPARAMETRIZED
@@ -120,8 +119,7 @@ Feature: Route-local value construction
           ON ANY ERROR SEND TO header_calculation_errors
           SET input_id = input.id,
               source_route = read_header('route'),
-              operation = error.operation
-        ON GENERAL ERROR LOG;
+              operation = error.operation;
       CREATE SUBSCRIPTION header_calculation_errors_subscription TO header_calculation_errors;
       START;
       """
@@ -193,8 +191,7 @@ Feature: Route-local value construction
         TO calculations
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION calculate
         FROM calculations
         UNPARAMETRIZED

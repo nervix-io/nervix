@@ -159,8 +159,10 @@ impl CreateIngestor {
                         relay: relay.clone(),
                     })?;
             }
-            AlterIngestorOperation::SetGeneralError { policy } => {
-                self.general_error_policy = policy.clone();
+            AlterIngestorOperation::AlterErrorArms { alteration } => {
+                self.error_arms
+                    .apply_alteration(alteration)
+                    .change_context(AlterIngestorError::ErrorArms)?;
             }
         }
         Ok(())

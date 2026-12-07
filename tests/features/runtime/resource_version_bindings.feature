@@ -52,8 +52,7 @@ Feature: Resource version bindings
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       """
     And these Plexus commands fail with "expected VERSION"
       """
@@ -167,8 +166,7 @@ Feature: Resource version bindings
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -412,8 +410,7 @@ Feature: Resource version bindings
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       START;
       """
     When these Plexus commands are executed through the client on the leader node
@@ -1011,8 +1008,7 @@ Feature: Resource version bindings
         TO features
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION LATEST
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED

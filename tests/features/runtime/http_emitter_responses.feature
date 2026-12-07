@@ -33,7 +33,7 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -49,8 +49,7 @@ Feature: HTTP REQUEST emitter response classification
               code = error.class,
               operation = error.operation,
               message = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -118,7 +117,7 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
@@ -129,8 +128,7 @@ Feature: HTTP REQUEST emitter response classification
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
         INVOKE write_header('X-Event', input.event_id)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -225,7 +223,7 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -235,7 +233,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -293,7 +291,7 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -303,7 +301,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -358,7 +356,7 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
@@ -368,7 +366,7 @@ Feature: HTTP REQUEST emitter response classification
           PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"

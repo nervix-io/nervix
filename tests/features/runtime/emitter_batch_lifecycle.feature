@@ -31,8 +31,7 @@ Feature: Emitter batch lifecycle
           OFFSET BY CONSUMER GROUP 'batch_shutdown_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -43,7 +42,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     Then Kafka consumer group "batch_shutdown_group_{{test_id}}" eventually has 1 consumers
@@ -85,8 +84,7 @@ Feature: Emitter batch lifecycle
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -97,7 +95,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -171,15 +169,13 @@ Feature: Emitter batch lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR configuration_ingestor
         FROM configuration_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING configuration_codec
         TIMESTAMP NOW
         TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -191,7 +187,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING output_codec
         INHERIT ALL SET label = relay_state.settings.label
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "batch-state-{{test_id}}.example.com" path "/events"
@@ -265,8 +261,7 @@ Feature: Emitter batch lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
           INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -277,7 +272,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         <batch_clause>
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       RELOCATE RELAY events ONTO NODE <relay_owner> IGNORE PREFERENCES;
       RELOCATE EMITTER batched ONTO NODE <emitter_owner> IGNORE PREFERENCES;
@@ -351,20 +346,17 @@ Feature: Emitter batch lifecycle
       CREATE HTTP ENDPOINT INGESTOR plain_ingestor
         FROM plain_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO plain_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO plain_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR first_ingestor
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO first_events INHERIT ALL PARAMETRIZED BY first_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR second_ingestor
         FROM second_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO second_events INHERIT ALL PARAMETRIZED BY second_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -376,7 +368,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "batch-source-retention-{{test_id}}.example.com" path "/first"
@@ -447,8 +439,7 @@ Feature: Emitter batch lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -459,7 +450,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 20.0;
       """
     When http payload is posted to host "batch-expiry-{{test_id}}.example.com" path "/events"
@@ -527,15 +518,13 @@ Feature: Emitter batch lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR configuration_ingestor
         FROM configuration_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING configuration_codec
         TIMESTAMP NOW
         TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -547,7 +536,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING output_codec
         INHERIT ALL SET label = relay_state.settings.label
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 20.0;
       """
     When http payload is posted to host "batch-wait-expiry-{{test_id}}.example.com" path "/events"
@@ -610,8 +599,7 @@ Feature: Emitter batch lifecycle
           OFFSET BY CONSUMER GROUP 'batch_policy_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -622,7 +610,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     Then Kafka consumer group "batch_policy_group_{{test_id}}" eventually has 1 consumers
@@ -734,8 +722,7 @@ Feature: Emitter batch lifecycle
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -746,7 +733,7 @@ Feature: Emitter batch lifecycle
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """
     Then Kafka consumer group "batch_stop_group_{{test_id}}" eventually has 1 consumers

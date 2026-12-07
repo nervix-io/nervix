@@ -797,17 +797,26 @@ fn compile_message_error_program(
                 .with_sensitivity(input.vm_sensitivity()),
         );
     }
-    if let Some(left) = schemas.left {
+    for (side, schema) in [("left", schemas.left), ("right", schemas.right)] {
+        let Some(schema) = schema else {
+            continue;
+        };
+        let arrow = if schemas.sides_optional {
+            all_optional_arrow_schema(schema.as_ref())
+        } else {
+            schema.arrow_schema()
+        };
         bindings.push(
-            VmCompileBinding::readonly("left", left.arrow_schema())
-                .with_sensitivity(left.vm_sensitivity()),
+            VmCompileBinding::readonly(side, arrow).with_sensitivity(schema.vm_sensitivity()),
         );
     }
-    if let Some(right) = schemas.right {
-        bindings.push(
-            VmCompileBinding::readonly("right", right.arrow_schema())
-                .with_sensitivity(right.vm_sensitivity()),
-        );
+    if let Some(metadata) = schemas.ingest_metadata
+        && let Some(schema) = metadata.arrow_schema()
+    {
+        bindings.push(VmCompileBinding::readonly(
+            INGEST_METADATA_NAMESPACE,
+            StdArc::new(schema),
+        ));
     }
     if let Some(partial_output) = schemas.partial_output {
         bindings.push(
@@ -818,10 +827,12 @@ fn compile_message_error_program(
             .with_sensitivity(partial_output.vm_sensitivity()),
         );
     }
-    bindings.push(VmCompileBinding::readonly(
-        "error",
-        StructuredMessageError::scope_arrow_schema(),
-    ));
+    bindings.push(
+        VmCompileBinding::readonly("error", StructuredMessageError::scope_arrow_schema())
+            .with_sensitivity(VmSchemaSensitivity::from_sensitive_fields(
+                StructuredMessageError::SCOPE_SENSITIVE_FIELDS,
+            )),
+    );
 
     let local_namespaces = HashSet::from_iter([
         "error_output".to_string(),
@@ -830,6 +841,7 @@ fn compile_message_error_program(
         "right".to_string(),
         "partial_output".to_string(),
         "error".to_string(),
+        INGEST_METADATA_NAMESPACE.to_string(),
     ]);
     let (materialized_bindings, materialized_interest) = referenced_materialized_stream_bindings(
         program,

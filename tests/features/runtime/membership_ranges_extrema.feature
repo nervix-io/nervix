@@ -53,8 +53,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO shipments
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION classify_shipments
         FROM shipments
         UNPARAMETRIZED
@@ -136,8 +135,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO parcels
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION route_parcels
         FROM parcels WHERE input.status NOT IN ('void', 'test')
         UNPARAMETRIZED
@@ -228,8 +226,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO meters
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION summarize_meters
         FROM meters
         UNPARAMETRIZED
@@ -343,8 +340,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO order_lines
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION price_order_lines
         FROM order_lines
         UNPARAMETRIZED
@@ -416,8 +412,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO banded_values
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE INFERENCER select_values FROM banded_values
         USING RESOURCE inference VERSION 1
         FILE 'models/scalar_identity.onnx' WORKING MEMORY RELEASED

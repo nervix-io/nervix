@@ -24,8 +24,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR intake
         FROM redis_main CHANNEL 'Orders:EU/*' MODE NO ACK
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -39,7 +38,7 @@ Feature: Redis Pub/Sub declarations
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -79,8 +78,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR intake
         FROM redis_main PATTERN 'Orders:[EU]?/*' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -140,8 +138,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main PATTERN '' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -173,8 +170,7 @@ Feature: Redis Pub/Sub declarations
       CREATE REDIS PUBSUB INGESTOR refused
         FROM redis_main CHANNEL 'Orders' MODE <mode>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -211,7 +207,7 @@ Feature: Redis Pub/Sub declarations
         FROM redis_main CHANNEL 'Orders' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
         TO events SET value = read_header('tenant') UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -224,7 +220,7 @@ Feature: Redis Pub/Sub declarations
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', 'north')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -255,7 +251,7 @@ Feature: Redis Pub/Sub declarations
       """
       CREATE REDIS PUBSUB EMITTER refused FROM events TO redis_main CHANNEL 'Orders'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

@@ -184,8 +184,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION moved_output TO output;
       """
     And http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"

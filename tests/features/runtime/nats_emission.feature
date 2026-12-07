@@ -25,14 +25,13 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'stream_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'orders_{{test_id}}' SUBJECT 'orders_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec MESSAGE ID input.id
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stream_group_{{test_id}}" eventually has 1 consumers
@@ -105,16 +104,14 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'outside_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'captured_{{test_id}}' SUBJECT 'outside_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejections SET error_code = error.class
-        ON GENERAL ERROR LOG;
+        ON ANY ERROR SEND TO rejections SET error_code = error.class;
       CREATE SUBSCRIPTION rejections_output TO rejections;
       START;
       """
@@ -182,7 +179,7 @@ Feature: NATS emission
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'named_{{test_id}}' SUBJECT 'other_in_{{test_id}}'
@@ -191,8 +188,7 @@ Feature: NATS emission
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejections
           SET id = input.id, error_code = error.class, operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejections_output TO rejections;
       START;
       """
@@ -250,7 +246,7 @@ Feature: NATS emission
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'bounded_{{test_id}}' SUBJECT 'bounded_in_{{test_id}}'
@@ -261,8 +257,7 @@ Feature: NATS emission
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejections
           SET id = input.id, error_code = error.class, operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejections_output TO rejections;
       START;
       """
@@ -313,14 +308,13 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'lost_ack_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'lost_ack_{{test_id}}' SUBJECT 'lost_ack_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec MESSAGE ID input.id
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "lost_ack_group_{{test_id}}" eventually has 1 consumers
@@ -374,8 +368,7 @@ Feature: NATS emission
         TO core_loss_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS CLIENT core_loss_out CONFIG {
         'addr' = '{{nats_controlled_addr}}',
         'timeout_ms' = '60000'
@@ -386,8 +379,7 @@ Feature: NATS emission
           ENCODE USING core_loss_codec
         INHERIT ALL
         SET padding = repeat('x', 1000)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "core_loss_ingestor" on the leader node contains
@@ -434,8 +426,7 @@ Feature: NATS emission
           INHERIT ALL
           SET padding = repeat('x', 1000)
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS CLIENT core_loss_out CONFIG {
         'addr' = '{{nats_controlled_addr}}',
         'timeout_ms' = '60000'
@@ -445,8 +436,7 @@ Feature: NATS emission
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING core_loss_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "core_loss_ingestor" on the leader node contains
@@ -535,8 +525,7 @@ Feature: NATS emission
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 2s MAX BATCH SIZE 16MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 16MiB;
 
       CREATE NATS SUBJECT EMITTER columnar_events_out
         FROM columnar_events
@@ -548,8 +537,7 @@ Feature: NATS emission
         SET secret = leak_sensitive(input.secret)
         INVOKE write_header("route", "primary"),
                write_header("route", "columnar")
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Exercise both remote hops in the three-node example, before any record is published.
@@ -635,16 +623,14 @@ Feature: NATS emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_addr}}'
         };
         CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "nats_notifications" enters stall mode
@@ -716,8 +702,7 @@ Feature: NATS emission
         TO narrow_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 1s MAX BATCH SIZE 64MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1s MAX BATCH SIZE 64MiB;
 
       CREATE NATS SUBJECT EMITTER narrow_events_out
         FROM narrow_events
@@ -728,8 +713,7 @@ Feature: NATS emission
           ENCODE USING narrow_event_codec
         INHERIT ALL
         INVOKE write_header("route", "narrow")
-        FLUSH EACH 100ms MAX BATCH SIZE 64MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 64MiB;
       START;
       """
     And these Plexus commands are executed
@@ -797,8 +781,7 @@ Feature: NATS emission
           INHERIT ALL
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER nats_jetstream FROM notifications
         TO nats_main STREAM 'notifications_{{test_id}}' SUBJECT 'jetstream_out_{{test_id}}'
@@ -807,8 +790,7 @@ Feature: NATS emission
           ENCODE USING notification_codec
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "jetstream_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -878,8 +860,7 @@ Feature: NATS emission
         TO window_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_out CONFIG { 'addr' = '{{nats_controlled_addr}}' };
       CREATE NATS STREAM EMITTER window_out FROM window_records
         TO nats_out STREAM 'window_{{test_id}}' SUBJECT 'window_out_{{test_id}}'
@@ -888,8 +869,7 @@ Feature: NATS emission
           ENCODE USING window_record_codec
         INHERIT ALL
         SET padding = repeat('x', 1000)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "window_in" on the leader node contains
@@ -949,8 +929,7 @@ Feature: NATS emission
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS CLIENT held_nats CONFIG {
         'addr' = '{{nats_controlled_addr}}',
         'timeout_ms' = '1000'
@@ -960,8 +939,7 @@ Feature: NATS emission
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "held-nats-{{test_id}}.example.com" path "/events"

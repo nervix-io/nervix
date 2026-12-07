@@ -231,8 +231,10 @@ nervix_clear_global_error() -> i32
 If the guest exposes any of these functions, it must expose all three. After a
 host call into the guest, a positive `nervix_global_error_len()` means
 `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads those
-bytes, calls `nervix_clear_global_error()`, and applies `ON GLOBAL ERROR`.
-Wasmtime traps and call failures are handled as global processor errors too.
+bytes, calls `nervix_clear_global_error()`, and offers the failure to the
+processor's own error arms, the `ON <class> ERROR` arms written before its first
+`TO`, once for each input the branch holds. Wasmtime traps and call failures
+are handled the same way.
 
 The guest owns the lineage decision, but it does not receive host-local
 `AckSet` handles. The host maps tokens back to real runtime ack handles and

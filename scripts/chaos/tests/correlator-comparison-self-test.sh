@@ -153,7 +153,7 @@ observer() {
 }
 observer events-expected "500 [events] runtime ${report}: CORRELATE WHERE side error division_by_zero"
 observer events-other "500 [events] runtime ${report}: CORRELATE WHERE side error division_by_zero" \
-    "600 [events] runtime emitter 'chaos_correlate_output' general error in domain 'chaos_correlate': refused"
+    "600 [events] runtime emitter 'chaos_correlate_output' batch failure in domain 'chaos_correlate': refused"
 strict() {
     "${chaos_dir}/verify-strict-delivery.sh" --output "$1" --result "$2" \
         --source "pairs=${tmp_dir}/pairs.ndjson" --events-window "${tmp_dir}/window.json" \

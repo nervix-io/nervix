@@ -122,7 +122,7 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
 
 The host-service contracts name services from the finite list in the rule catalog
-(`report/src/rules.rs`): `cancellation`, `dns`, `domain_offsets`, `executor`, `general_errors`,
+(`report/src/rules.rs`): `batch_failures`, `cancellation`, `dns`, `domain_offsets`, `executor`,
 `metrics`, `pool`, `readiness`, `session_retirement`, `signaling`, `staging`, `status` and
 `tls_policy`. A new service
 joins that list in the change that adds the accessor handing it over. `host_services` lists at

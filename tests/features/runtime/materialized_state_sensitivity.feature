@@ -29,7 +29,7 @@ Feature: Materialized state inspection respects schema sensitivity
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant, zone = message.zone
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """

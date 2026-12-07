@@ -33,8 +33,10 @@ pub(super) struct NodeErrors {
     counters: Option<NodeMessageErrors>,
     /// The arms of each route that writes one, by the route's index.
     routes: BTreeMap<usize, Vec<BoundErrorArm>>,
-    /// The arms an emitter writes.
-    emitter: Vec<BoundErrorArm>,
+    /// The arms the node writes for itself.
+    node: Vec<BoundErrorArm>,
+    /// Whether an arm of the node's own list reads `error.payload`.
+    node_reads_payload: bool,
 }
 
 impl NodeErrors {
@@ -53,8 +55,14 @@ impl NodeErrors {
                 Some(arms) => arms,
                 None => &[],
             },
-            ErrorArmsSite::Emitter => &self.emitter,
+            ErrorArmsSite::Node => &self.node,
         }
+    }
+
+    /// Whether the node's own arms read the bytes of a payload that failed before it became rows,
+    /// so whoever holds those bytes keeps them for the arms.
+    pub(super) fn node_reads_payload(&self) -> bool {
+        self.node_reads_payload
     }
 }
 
@@ -185,6 +193,7 @@ impl BoundErrorArms {
                 node,
                 site,
                 scopes,
+                reads_payload,
                 arms,
             } = list;
             let mut bound_arms = Vec::with_capacity(arms.len());
@@ -197,7 +206,10 @@ impl BoundErrorArms {
                 ErrorArmsSite::Route(route) => {
                     errors.routes.insert(route, bound_arms);
                 }
-                ErrorArmsSite::Emitter => errors.emitter = bound_arms,
+                ErrorArmsSite::Node => {
+                    errors.node = bound_arms;
+                    errors.node_reads_payload = reads_payload;
+                }
             }
         }
         Ok(bound)
@@ -216,7 +228,15 @@ impl BoundErrorArms {
             condition,
             actions,
             rethrows,
+            reads_input,
         } = arm;
+        // An arm that reads no `input` compiles without the scope: an error that arrives without a
+        // row has none to project, and the arm does not need it.
+        let mut arm_scopes = scopes.clone();
+        if !reads_input {
+            arm_scopes.input = None;
+        }
+        let scopes = &arm_scopes;
         let condition = match condition {
             Some(condition) => Some(
                 compile_message_error_condition(
@@ -351,6 +371,7 @@ mod tests {
             condition: None,
             actions,
             rethrows: false,
+            reads_input: false,
         }
     }
 
@@ -361,6 +382,7 @@ mod tests {
                 site,
                 scopes: MessageErrorCompileSchemas::default(),
                 arms,
+                reads_payload: false,
             }],
         }
     }
@@ -526,9 +548,10 @@ mod tests {
         let emitter = NodeRef::new(ModelKind::Emitter, named::<ModelName>("publish"));
         specs.lists.push(ErrorArmsSpec {
             node: emitter.clone(),
-            site: ErrorArmsSite::Emitter,
+            site: ErrorArmsSite::Node,
             scopes: MessageErrorCompileSchemas::default(),
             arms: vec![arm(vec![ErrorArmActionSpec::Drop])],
+            reads_payload: false,
         });
 
         let bound = bind(specs, &installed_relays()).expect("the lists are valid");
@@ -559,10 +582,10 @@ mod tests {
         };
         assert!(sent.delivery.is_some());
         let published = bound.node(&emitter).expect("the emitter writes an arm");
-        assert_eq!(published.list(ErrorArmsSite::Emitter).len(), 1);
+        assert_eq!(published.list(ErrorArmsSite::Node).len(), 1);
 
         assert!(errors.list(ErrorArmsSite::Route(0)).is_empty());
-        assert!(errors.list(ErrorArmsSite::Emitter).is_empty());
+        assert!(errors.list(ErrorArmsSite::Node).is_empty());
         let other = NodeRef::new(ModelKind::Junction, named::<ModelName>("other"));
         assert!(bound.node(&other).is_none());
 

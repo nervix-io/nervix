@@ -41,8 +41,7 @@ Feature: Websocket client ingestion
 
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed
       """
@@ -54,8 +53,7 @@ Feature: Websocket client ingestion
         INHERIT ALL
         PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     Then within "10s" the observed broker receives payloads
@@ -104,8 +102,7 @@ Feature: Websocket client ingestion
         INHERIT ALL
         PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -142,7 +139,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -175,7 +172,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -218,7 +215,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -262,7 +259,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -317,7 +314,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -373,7 +370,7 @@ Feature: Websocket client ingestion
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "ws_notifications" on every node contains
@@ -458,8 +455,7 @@ Feature: Websocket client ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -518,7 +514,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -568,7 +564,7 @@ Feature: Websocket client ingestion
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -621,7 +617,7 @@ Feature: Websocket client ingestion
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
         FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then the WebSocket ending peer ends 4 connections at least "250ms" apart

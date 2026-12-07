@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 use chumsky::prelude::*;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    CreateStatement, CreateWasmProcessor, GeneralErrorPolicy, ProcessorOutput, ProcessorOutputs,
+    CreateStatement, CreateWasmProcessor, ProcessorOutput, ProcessorOutputs,
     RequestedResourceVersion, RouteConstruction, WasmProcessorLimits, WasmRejectedStatePolicy,
 };
 
@@ -77,17 +77,6 @@ fn rejected_state_policy<'src>()
             kw(Identifier::Reset).to(WasmRejectedStatePolicy::Reset),
         )))
         .boxed()
-}
-
-fn global_error_policy<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::On)
-        .ignore_then(kw(Identifier::Global))
-        .then_ignore(kw(Identifier::Error))
-        .ignore_then(choice((
-            kw(Identifier::Ignore).to(GeneralErrorPolicy::Ignore),
-            kw(Identifier::Log).to(GeneralErrorPolicy::Log),
-        )))
 }
 
 fn wasm_route_construction<'src>()
@@ -159,11 +148,10 @@ pub fn create_wasm_processor_parser<'src>() -> impl Parser<
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
-            .then(wasm_processor_outputs())
+            .then(error_arms().then(wasm_processor_outputs()))
             .boxed()
             .then(rejected_state_policy().or_not())
-            .then(global_error_policy())
-            .map(|((base, rejected_state_policy), global_error_policy)| {
+            .map(|(base, rejected_state_policy)| {
                 let (
                     (
                         (
@@ -187,7 +175,7 @@ pub fn create_wasm_processor_parser<'src>() -> impl Parser<
                         ),
                         materialized_state,
                     ),
-                    outputs,
+                    (error_arms, outputs),
                 ) = base;
                 let rejected_state_policy = rejected_state_policy.unwrap_or_default();
                 CreateStatement::new(
@@ -201,11 +189,11 @@ pub fn create_wasm_processor_parser<'src>() -> impl Parser<
                         resource_version,
                         file,
                         limits,
-                        global_error_policy,
                         rejected_state_policy,
                         mode: mode.unwrap_or_default(),
                         filter_where,
                         materialized_state,
+                        error_arms,
                     },
                     if_not_exists,
                 )
@@ -248,6 +236,53 @@ pub fn suggest_create_wasm_processor(input: &str, cursor: usize) -> Vec<String> 
     suggest_from!(input, cursor, create_wasm_processor_parser())
 }
 
+/// `ALTER WASM PROCESSOR <name> <operation>, …`, which changes the processor's own error arms and the arms
+/// of its routes, and nothing else.
+pub fn alter_wasm_processor_parser<'src>()
+-> impl Parser<'src, &'src [Token], nervix_models::AlterWasmProcessor, extra::Err<ParseError<'src>>>
++ Clone {
+    kw(Identifier::Alter)
+        .ignore_then(kw_phrase2(Identifier::Wasm, Identifier::Processor))
+        .ignore_then(crate::parser_support::wasm_processor_ref())
+        .then(crate::parser_support::alter_error_arms_operations())
+        .then_ignore(crate::parser_support::tok(Token::Semicolon).or_not())
+        .map(
+            |(wasm_processor, operations)| nervix_models::AlterWasmProcessor {
+                wasm_processor,
+                operations,
+            },
+        )
+        .boxed()
+}
+
+pub fn parse_alter_wasm_processor(
+    input: &str,
+) -> error_stack::Result<nervix_models::AlterWasmProcessor, ParseFromSourceError> {
+    let LexedInput {
+        source,
+        spanned_tokens,
+        tokens,
+    } = lex_input(input)?;
+    let out = alter_wasm_processor_parser()
+        .then_ignore(end())
+        .parse(&tokens);
+    if out.has_errors() {
+        return Err(into_parse_error(
+            source,
+            &spanned_tokens,
+            input.len(),
+            out.into_errors(),
+        ));
+    }
+    Ok(out
+        .into_output()
+        .verified("has_errors returned false above, so this parse produced output"))
+}
+
+pub fn suggest_alter_wasm_processor(input: &str, cursor: usize) -> Vec<String> {
+    suggest_from!(input, cursor, alter_wasm_processor_parser())
+}
+
 #[cfg(test)]
 mod tests {
     use nervix_models::AckMode;
@@ -261,7 +296,7 @@ mod tests {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE WASM PROCESSOR tested FROM incoming",
             "USING RESOURCE guest VERSION 1 FILE 'guest.wasm' MAX FUEL 100000 MAX MEMORY 1MiB MAX \
-             TABLE ELEMENTS 4096 UNPARAMETRIZED TO outgoing SET value = value ON GLOBAL ERROR LOG",
+             TABLE ELEMENTS 4096 UNPARAMETRIZED TO outgoing SET value = value",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE WASM PROCESSOR tested FROM incoming DETACHED ",
@@ -288,8 +323,8 @@ mod tests {
             MAX MEMORY 64MiB
             MAX TABLE ELEMENTS 4096
             PARAMETRIZED BY tenant_branch
-            TO filtered_orders SET value = value
-            ON GLOBAL ERROR IGNORE;
+            ON LIMIT ERROR DROP
+            TO filtered_orders SET value = value;
         "#;
 
         let parsed = parse_create_wasm_processor_tokens(&to_tokens(input)).expect("parse works");
@@ -313,7 +348,7 @@ mod tests {
         );
         assert_eq!(parsed.mode, AckMode::Detached);
         assert!(parsed.output_routes.routes[0].error_arms.is_empty());
-        assert_eq!(parsed.global_error_policy, GeneralErrorPolicy::Ignore);
+        assert_eq!(parsed.error_arms.len(), 1);
         assert_eq!(
             parsed
                 .parametrized_by
@@ -326,8 +361,7 @@ mod tests {
     #[test]
     fn parses_wasm_processor_bound_to_the_latest_resource_version() {
         let input = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION LATEST FILE 'p.wasm' \
-                     MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b \
-                     ON GLOBAL ERROR LOG;";
+                     MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b;";
 
         let parsed = parse_create_wasm_processor(input).expect("parse should work");
 
@@ -337,8 +371,7 @@ mod tests {
     #[test]
     fn requires_a_resource_version() {
         let input = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r FILE 'p.wasm' MAX FUEL 1000 \
-                     MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ON GLOBAL ERROR \
-                     LOG;";
+                     MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b;";
 
         assert!(parse_create_wasm_processor(input).is_err());
     }
@@ -364,7 +397,7 @@ mod tests {
         let statement = |limits: &str| {
             format!(
                 "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' {limits} \
-                 UNPARAMETRIZED TO b ON GLOBAL ERROR LOG;"
+                 UNPARAMETRIZED TO b;"
             )
         };
         for refused in [
@@ -435,17 +468,18 @@ mod tests {
     }
 
     #[test]
-    fn keeps_global_error_policy_on_node_after_route_error_arms() {
+    fn keeps_node_error_arms_apart_from_route_error_arms() {
         let input = r#"
             CREATE WASM PROCESSOR route_wasm
                 FROM incoming
                 USING RESOURCE wasm_resource VERSION 1 FILE 'processor.wasm'
                 MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
                 UNPARAMETRIZED
+                ON INTERNAL ERROR LOG
+                ON ANY ERROR DROP
                 TO accepted ON ANY ERROR DROP
                 TO rejected ON REJECTED ERROR LOG RETHROW
-                ON REJECTED STATE RESET
-                ON GLOBAL ERROR IGNORE;
+                ON REJECTED STATE RESET;
         "#;
 
         let parsed = parse_create_wasm_processor(input).expect("route error arms should parse");
@@ -458,7 +492,11 @@ mod tests {
         };
         assert_eq!(classes(0), ["ANY"]);
         assert_eq!(classes(1), ["REJECTED"]);
-        assert_eq!(parsed.global_error_policy, GeneralErrorPolicy::Ignore);
+        let mut node_classes = Vec::new();
+        for arm in &parsed.error_arms {
+            node_classes.push(arm.class.keyword());
+        }
+        assert_eq!(node_classes, ["INTERNAL", "ANY"]);
         assert_eq!(parsed.rejected_state_policy, WasmRejectedStatePolicy::Reset);
     }
 
@@ -466,7 +504,7 @@ mod tests {
     fn parses_the_rejected_state_policy_and_defaults_it_to_preserving_state() {
         let without_clause = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE \
                               'p.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 \
-                              UNPARAMETRIZED TO b ON GLOBAL ERROR LOG;";
+                              UNPARAMETRIZED TO b;";
         let parsed = parse_create_wasm_processor(without_clause).expect("parse should work");
         assert_eq!(
             parsed.rejected_state_policy,
@@ -482,8 +520,7 @@ mod tests {
         ] {
             let input = format!(
                 "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX FUEL \
-                 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b {clause} ON \
-                 GLOBAL ERROR LOG;"
+                 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b {clause};"
             );
             let parsed = parse_create_wasm_processor(&input).expect("parse should work");
             assert_eq!(parsed.rejected_state_policy, expected);
@@ -495,30 +532,33 @@ mod tests {
         for input in [
             "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX FUEL \
              1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ON REJECTED STATE \
-             IGNORE ON GLOBAL ERROR LOG;",
+             IGNORE;",
             "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX FUEL \
-             1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ON REJECTED STATE \
-             ON GLOBAL ERROR LOG;",
-            "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX FUEL \
-             1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ON REJECTED STATE \
-             RESET;",
+             1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ON REJECTED STATE;",
         ] {
-            assert!(parse_create_wasm_processor_tokens(&to_tokens(input)).is_err());
+            assert!(
+                parse_create_wasm_processor_tokens(&to_tokens(input)).is_err(),
+                "{input}"
+            );
         }
     }
 
     #[test]
-    fn completes_the_rejected_state_policy_beside_the_global_error_policy() {
+    fn completes_the_rejected_state_policy_and_the_node_error_arms() {
         let prefix = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX \
                       FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b ";
-        let suggestions = suggest_create_wasm_processor(prefix, prefix.len());
-        assert!(suggestions.contains(&"ON REJECTED STATE".to_string()));
-        assert!(suggestions.contains(&"ON".to_string()));
+        let suggestions = crate::statement::suggest_statement(prefix, prefix.len());
+        assert!(
+            suggestions.contains(&"ON REJECTED STATE".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(suggestions.contains(&"ON".to_string()), "{suggestions:?}");
 
         let policy_prefix = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE \
                              'p.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 \
                              UNPARAMETRIZED TO b ON REJECTED STATE ";
-        let policy_suggestions = suggest_create_wasm_processor(policy_prefix, policy_prefix.len());
+        let policy_suggestions =
+            crate::statement::suggest_statement(policy_prefix, policy_prefix.len());
         assert!(policy_suggestions.contains(&"PRESERVE".to_string()));
         assert!(policy_suggestions.contains(&"RESET".to_string()));
         assert!(!policy_suggestions.contains(&"LOG".to_string()));
@@ -526,16 +566,29 @@ mod tests {
         let after_policy = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE \
                             'p.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 \
                             UNPARAMETRIZED TO b ON REJECTED STATE RESET ";
-        let after_suggestions = suggest_create_wasm_processor(after_policy, after_policy.len());
-        assert!(after_suggestions.contains(&"ON".to_string()));
+        let after_suggestions =
+            crate::statement::suggest_statement(after_policy, after_policy.len());
         assert!(!after_suggestions.contains(&"ON REJECTED STATE".to_string()));
+
+        let node_prefix = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE \
+                           'p.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 \
+                           UNPARAMETRIZED ";
+        let node_suggestions = crate::statement::suggest_statement(node_prefix, node_prefix.len());
+        assert!(
+            node_suggestions.contains(&"ON".to_string()),
+            "{node_suggestions:?}"
+        );
+        assert!(
+            node_suggestions.contains(&"TO".to_string()),
+            "{node_suggestions:?}"
+        );
     }
 
     #[test]
     fn rejects_values_block() {
         let input = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX \
                      FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY \
-                     tenant_branch VALUES { tenant = input.tenant } TO b ON GLOBAL ERROR LOG;";
+                     tenant_branch VALUES { tenant = input.tenant } TO b;";
         assert!(parse_create_wasm_processor_tokens(&to_tokens(input)).is_err());
     }
 
@@ -543,7 +596,7 @@ mod tests {
     fn rejects_flush_policy() {
         let input = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX \
                      FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b \
-                     FLUSH IMMEDIATE ON GLOBAL ERROR LOG;";
+                     FLUSH IMMEDIATE;";
         assert!(parse_create_wasm_processor_tokens(&to_tokens(input)).is_err());
     }
 
@@ -556,8 +609,7 @@ mod tests {
             MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
             UNPARAMETRIZED
             TO even_orders SET value = value WHERE output.value = output.value
-            TO other_orders SET bucket = "fallback"
-            ON GLOBAL ERROR LOG;
+            TO other_orders SET bucket = "fallback";
         "#;
 
         let parsed = parse_create_wasm_processor_tokens(&to_tokens(input)).expect("parse works");
@@ -577,8 +629,7 @@ mod tests {
     #[test]
     fn parses_unconditional_output_route() {
         let input = "CREATE WASM PROCESSOR p FROM a USING RESOURCE r VERSION 1 FILE 'p.wasm' MAX \
-                     FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b \
-                     ON GLOBAL ERROR LOG;";
+                     FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO b;";
         let tokens = to_tokens(input);
         let parsed =
             parse_create_wasm_processor_tokens(&tokens).expect("unconditional TO should parse");
@@ -594,7 +645,7 @@ mod tests {
     fn parses_output_route_with_set_but_no_where() {
         let input = "CREATE WASM PROCESSOR p FROM source USING RESOURCE r VERSION 1 FILE 'p.wasm' \
                      MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED \
-                     TO out1 SET name = lower(name), surname = surname ON GLOBAL ERROR LOG;";
+                     TO out1 SET name = lower(name), surname = surname;";
         let tokens = to_tokens(input);
         let parsed = parse_create_wasm_processor_tokens(&tokens)
             .expect("TO with SET and no WHERE should parse");
@@ -611,7 +662,7 @@ mod tests {
     fn rejects_output_route_with_unset() {
         let input = "CREATE WASM PROCESSOR p FROM input USING RESOURCE r VERSION 1 FILE 'p.wasm' \
                      MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED \
-                     TO out1 UNSET legacy ON GLOBAL ERROR LOG;";
+                     TO out1 UNSET legacy;";
         assert!(parse_create_wasm_processor_tokens(&to_tokens(input)).is_err());
     }
 }

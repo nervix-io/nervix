@@ -19,11 +19,11 @@ Feature: Verification of provisioned connector entities
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT destination CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       CREATE KAFKA TOPIC EMITTER checked FROM events ATTACHED
         TO destination TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "12s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -63,11 +63,11 @@ Feature: Verification of provisioned connector entities
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT destination CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       CREATE KAFKA TOPIC EMITTER checked FROM events ATTACHED
         TO destination TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node

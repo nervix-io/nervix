@@ -195,8 +195,10 @@ guest ABI, so its Rust callers can still inspect typed causes.
 - Message errors are lineage: route the affected tokens through the
   `message_errors` sidecar of an emitted envelope. The host offers each to the route's error arms.
 - `GuestContext::report_global_error(reason)` reports a global processor error
-  while the current callback still succeeds. The host applies
-  `ON GLOBAL ERROR` and the guest latches into error state.
+  while the current callback still succeeds. The host offers it to the
+  processor's own error arms as an `INTERNAL`
+  [guest failure](./wasm-processor-guests.md#guest-failures), and the guest
+  latches into error state.
 - Returning `Err(GuestError::failed(reason))` from a callback reports the
   reason through the global-error channel, fails the callback, and latches the
   guest into error state. `GuestError::failed` creates the report for that
@@ -217,7 +219,8 @@ numbers its other failure kinds, and the example guests return the same codes:
 | `-6` | `Failed` | The guest latched into error state; the reason is on the global-error channel. |
 
 Panics are converted into latched global errors; with `panic = "abort"` they
-surface as Wasmtime traps, which the host also treats as global errors.
+surface as Wasmtime traps, which the host also treats as
+[guest failures](./wasm-processor-guests.md#guest-failures).
 
 ## Guest State
 
@@ -379,8 +382,7 @@ CREATE WASM PROCESSOR normalize_events
   PARAMETRIZED BY by_tenant
   TO normalized_events
     SET tenant = tenant,
-        normalized = normalized
-  ON GLOBAL ERROR LOG;
+        normalized = normalized;
 ```
 
 `VERSION` is mandatory. `VERSION LATEST` binds the highest completed version when the statement is

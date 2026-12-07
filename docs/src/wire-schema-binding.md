@@ -351,7 +351,7 @@ datetime or duration cause where one applies. A duration's cause is the typed re
 64-bit nanosecond range, a float that is not finite or one that names no whole number of
 nanoseconds. The row a failed payload
 started is closed and dropped, so the batch is left exactly as it was. The host turns the refusal
-into a decode rejection under the ingestor's general error policy, and no diagnostic carries a
+into a decode rejection offered to the ingestor's own error arms, and no diagnostic carries a
 payload value ([Decode Rejections](./errors-and-diagnostics.md#decode-rejections)).
 
 **At encoding.** `CodecError::EncodeField` names the codec and the field, with a `FieldEncodeError`

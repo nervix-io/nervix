@@ -42,15 +42,13 @@ Feature: RabbitMQ name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
       TO rabbit_main QUEUE 'dns_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then RabbitMQ queue "dns_in_{{test_id}}" eventually has 1 consumers
@@ -108,8 +106,7 @@ Feature: RabbitMQ name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_in" on the leader node contains
@@ -150,15 +147,13 @@ Feature: RabbitMQ name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
       TO rabbit_main QUEUE 'dns_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then RabbitMQ queue "dns_in_{{test_id}}" eventually has 2 consumers
@@ -221,8 +216,7 @@ Feature: RabbitMQ name resolution
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_forwarded_addr}}'
       };
@@ -233,8 +227,7 @@ Feature: RabbitMQ name resolution
             RETRY POLICY BACKOFF 100ms MAX 200ms
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "rabbitmq_dns_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -289,15 +282,13 @@ Feature: RabbitMQ name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
       TO rabbit_main QUEUE 'dns_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then RabbitMQ queue "dns_in_{{test_id}}" eventually has 1 consumers

@@ -40,8 +40,7 @@ Feature: HTTP receiver fixture
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -113,8 +112,7 @@ Feature: HTTP receiver fixture
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -164,8 +162,7 @@ Feature: HTTP receiver fixture
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     Then HTTP receiver "untrusted" eventually records a failed TLS handshake

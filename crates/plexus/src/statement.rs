@@ -136,6 +136,11 @@ pub fn statement_parser<'src>()
         crate::ingestor::alter_ingestor_parser().map(Statement::AlterIngestor),
         crate::reingestor::alter_reingestor_parser().map(Statement::AlterReingestor),
         crate::generator::alter_generator_parser().map(Statement::AlterGenerator),
+        crate::window_processor::alter_window_processor_parser()
+            .map(Statement::AlterWindowProcessor),
+        crate::correlator::alter_correlator_parser().map(Statement::AlterCorrelator),
+        crate::inferencer::alter_inferencer_parser().map(Statement::AlterInferencer),
+        crate::wasm_processor::alter_wasm_processor_parser().map(Statement::AlterWasmProcessor),
         crate::node_control::cordon_node_parser().map(Statement::CordonNode),
         crate::node_control::uncordon_node_parser().map(Statement::UncordonNode),
         crate::node_control::drain_node_parser().map(Statement::DrainNode),

@@ -46,8 +46,7 @@ Feature: Endpoint request metadata
               query = coalesce(metadata.query, 'absent'), host = metadata.host,
               remote_addr = metadata.remote_addr
           WHERE is_null(metadata.query)
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_requests;
       CREATE SUBSCRIPTION other_subscription TO other_requests;
       START;
@@ -91,8 +90,7 @@ Feature: Endpoint request metadata
       CREATE HTTP ENDPOINT INGESTOR tenants_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO tenant_events INHERIT ALL SET tenant = read_header('x-tenant')
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_events;
       START;
       """
@@ -129,8 +127,7 @@ Feature: Endpoint request metadata
       CREATE HTTP ENDPOINT INGESTOR tenants_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO tenant_events INHERIT ALL SET tenant = coalesce(read_header('x-tenant'), 'dropped')
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_events;
       START;
       """
@@ -185,8 +182,7 @@ Feature: Endpoint request metadata
           INHERIT ALL
           SET method = metadata.method, path = metadata.path, query = metadata.query,
               host = metadata.host, remote_addr = metadata.remote_addr
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION request_subscription TO requests;
       START;
       """
@@ -243,8 +239,7 @@ Feature: Endpoint request metadata
           SET route = 'binary', frame_type = metadata.frame_type, path = metadata.path,
               remote_addr = metadata.remote_addr
           WHERE metadata.frame_type = 'binary'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION text_subscription TO text_frames;
       CREATE SUBSCRIPTION binary_subscription TO binary_frames;
       START;
@@ -304,8 +299,7 @@ Feature: Endpoint request metadata
           INHERIT ALL
           SET method = metadata.method, path = metadata.path, query = metadata.query,
               host = metadata.host, remote_addr = metadata.remote_addr
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION request_subscription TO requests;
       START;
       """

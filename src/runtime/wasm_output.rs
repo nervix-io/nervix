@@ -7,7 +7,6 @@ pub(super) struct WasmOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) input_schema: &'a Arc<CompiledSchema>,
     pub(super) output_schemas: &'a [(RelayName, Arc<CompiledSchema>)],
@@ -742,7 +741,7 @@ impl WasmOutputValidator<'_> {
 /// callback decided until the checkpoint that completes the callback reaches its boundary.
 ///
 /// Output that fails validation decides nothing the guest reported: every input the branch holds
-/// goes through the processor's general error policy instead, and nothing is dispatched.
+/// goes to the processor's own error arms instead, and nothing is dispatched.
 pub(super) async fn dispatch_wasm_output_envelopes(
     context: WasmOutputContext<'_>,
     outputs: Vec<WasmEnvelope>,
@@ -753,7 +752,6 @@ pub(super) async fn dispatch_wasm_output_envelopes(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         output_routes,
         input_schema,
         output_schemas,
@@ -778,10 +776,14 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 domain: &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
+                routing: branch.routing_snapshot.as_deref(),
+                key: &branch.key,
+                execution_now,
             };
             // Output the guest is not allowed to produce is the guest breaking its contract.
-            reporting.fail_held_inputs(ack_map, holds, MessageErrorClass::INTERNAL, &failure);
+            reporting
+                .fail_held_inputs(ack_map, holds, MessageErrorClass::INTERNAL, &failure)
+                .await;
             return Ok(());
         }
     };
@@ -800,7 +802,6 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 branch,
                 node_kind,
                 processor,
-                general_error_policy,
                 arms,
                 execution_now,
             },
@@ -830,7 +831,6 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 branch,
                 node_kind,
                 processor,
-                general_error_policy,
                 arms,
                 execution_now,
             },
@@ -847,7 +847,6 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 ack_map.values().map(|context| &context.acks),
                 &Report::new(WasmOutputError::Forward { output: callback }),
             );
@@ -860,7 +859,6 @@ pub(super) struct WasmRouteDispatchContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     /// The arms of the route the output takes.
     pub(super) arms: ErrorArmsSite,
     pub(super) execution_now: Timestamp,
@@ -884,7 +882,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error.change_context(WasmOutputError::MaterializeRouteOutput {
                         relay: output.relay.clone(),
@@ -913,7 +910,6 @@ pub(super) async fn dispatch_wasm_output_route(
                 &context.branch.domain,
                 context.node_kind,
                 context.processor,
-                context.general_error_policy,
                 decoded.batch.acks.iter(),
                 &Report::new(RouteOutputError::Forward {
                     relay: output.relay.clone(),
@@ -932,7 +928,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error,
                 );
@@ -959,7 +954,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error.change_context(WasmOutputError::RouteSideInputs {
                         relay: output.relay.clone(),
@@ -1007,7 +1001,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error.change_context(PlannedGeneralError::PrepareLookups {
                         operation: MessageErrorOperation::Set,
@@ -1039,7 +1032,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error.change_context(PlannedGeneralError::PrepareInput {
                         operation: MessageErrorOperation::Set,
@@ -1074,7 +1066,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     decoded.batch.acks.iter(),
                     &error.change_context(PlannedGeneralError::Execute {
                         operation: MessageErrorOperation::Set,
@@ -1099,7 +1090,6 @@ pub(super) async fn dispatch_wasm_output_route(
                             &context.branch.domain,
                             context.node_kind,
                             context.processor,
-                            context.general_error_policy,
                             decoded.batch.acks.iter(),
                             &error.change_context(PlannedGeneralError::MaterializeErrorInput {
                                 operation: MessageErrorOperation::Set,
@@ -1200,7 +1190,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     ack_queues.iter().flatten(),
                     &error.change_context(PlannedGeneralError::MaterializeOutput {
                         operation: MessageErrorOperation::Set,
@@ -1222,7 +1211,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     batch_acks.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
@@ -1245,7 +1233,6 @@ pub(super) async fn dispatch_wasm_output_route(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.general_error_policy,
                     ack_queues.iter().flatten(),
                     &error.change_context(PlannedGeneralError::BuildOutputBatch {
                         operation: MessageErrorOperation::Set,
@@ -1275,7 +1262,6 @@ pub(super) async fn dispatch_wasm_output_route(
                 &context.branch.domain,
                 context.node_kind,
                 context.processor,
-                context.general_error_policy,
                 forwarded.acks.iter(),
                 &Report::new(RouteOutputError::Forward {
                     relay: output.relay.clone(),
@@ -1312,7 +1298,6 @@ pub(super) struct WasmSidecarTerminalContext<'a> {
     pub(super) branch: &'a BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     /// The arms of the route the guest decided for.
     pub(super) arms: ErrorArmsSite,
     pub(super) execution_now: Timestamp,
@@ -1327,7 +1312,6 @@ pub(super) async fn apply_wasm_sidecar_terminal_decisions(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         arms,
         execution_now,
     } = context;
@@ -1347,7 +1331,6 @@ pub(super) async fn apply_wasm_sidecar_terminal_decisions(
                         &branch.domain,
                         node_kind,
                         processor,
-                        general_error_policy,
                         std::iter::once(&context.acks),
                         &error.change_context(WasmOutputError::MessageErrorInputRow),
                     );
@@ -1551,7 +1534,6 @@ mod tests {
         };
         let (acks, completed) = AckSet::root();
         let batch = accepted_large_value_batch(acks);
-        let policies = GeneralErrorPolicy::Log;
         let execution_now = branch
             .domain_clock
             .snapshot()
@@ -1566,7 +1548,6 @@ mod tests {
                     branch: &mut branch,
                     node_kind: ModelKind::WasmProcessor,
                     processor: &processor,
-                    general_error_policy: &policies,
                     arms: ErrorArmsSite::Route(0),
                     execution_now,
                 },

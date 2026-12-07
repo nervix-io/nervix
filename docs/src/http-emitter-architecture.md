@@ -72,8 +72,7 @@ CREATE HTTP REQUEST EMITTER deliver_event
          write_header('X-Tenant', input.tenant),
          write_header('X-Body-Event', output.event_id),
          write_header('Idempotency-Key', input.event_id)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The client endpoint is an origin only: `http://` or `https://`, a host, optional port, and no
@@ -98,8 +97,7 @@ CREATE HTTP REQUEST EMITTER delete_event
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 The receiver gets zero content octets. Whether the request declares that empty content depends on
@@ -358,8 +356,8 @@ invocations, body selection, and retry/flush policies. `DESCRIBE EMITTER` shows 
 configured method and path, `body: codec` or `body: without body`, `batch: none`, publishing mode,
 flush policy, and transient error. The failure stays visible while a request remains pending,
 including during its retry attempt, and clears when it is delivered. It carries a status or safe
-transport cause and the retry wait, never request values. Normal retryable failures remain pending
-regardless of `ON GENERAL ERROR`; that policy cannot turn them into delivery success.
+transport cause and the retry wait, never request values. Normal retryable failures remain pending;
+no error arm can turn them into delivery success.
 
 The emitter's `messages_total` sent count increases once per delivered source record, not per
 attempt or terminal rejection. Its `bytes_total` sent count uses the ordinary logical Arrow

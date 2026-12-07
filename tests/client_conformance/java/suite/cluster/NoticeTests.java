@@ -25,7 +25,7 @@ public final class NoticeTests {
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
                 + "TIMESTAMP NOW TO " + readings + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE "
-                + "ON GENERAL ERROR LOG;");
+                + ";");
             // ANCHOR: logged_error
             // The divisor is always zero, so the junction fails every row with an `evaluation` error. No error
             // arm of its route handles it, so the junction reports it as a notice to every session of every node.

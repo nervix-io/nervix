@@ -23,8 +23,7 @@ Feature: Runtime report chains
         TO cadence_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION cadence_subscription TO cadence_records;
       START AT '2262-04-11T23:00:00Z' TIME RATE 0.000001;
       """

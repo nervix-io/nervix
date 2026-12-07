@@ -44,8 +44,7 @@ Feature: MQTT TLS resource mounts
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """

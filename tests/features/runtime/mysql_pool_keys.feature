@@ -53,7 +53,7 @@ Feature: MySQL client pool keys
         TO db TABLE 'nervix.Pool_age_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_action' = input.action }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then the stallable endpoint "mysql_counted" eventually accepts 2 connections
@@ -99,7 +99,7 @@ Feature: MySQL client pool keys
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'pool_acquire_timeout_ms' = '1000'
       };
@@ -110,15 +110,15 @@ Feature: MySQL client pool keys
           'mysql_now' = NOW() AS STRING,
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       CREATE MYSQL TABLE EMITTER second FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       CREATE MYSQL TABLE EMITTER third FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       CREATE PLACEMENT first_local FROM notifications TO outgoing REQUIRE COLOCATION;
       CREATE PLACEMENT second_local FROM notifications TO second REQUIRE COLOCATION;
       CREATE PLACEMENT third_local FROM notifications TO third REQUIRE COLOCATION;

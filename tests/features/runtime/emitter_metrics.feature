@@ -31,8 +31,7 @@ Feature: Emitter metrics
         INHERIT ALL
         PARAMETRIZED BY by_emitter_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
@@ -40,8 +39,7 @@ Feature: Emitter metrics
         };
         CREATE ZEROMQ PUSH EMITTER emitter_metrics_node FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/emitter-metrics"
@@ -145,14 +143,13 @@ Feature: Emitter metrics
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 2
         CONFIG { 'addr' = '{{redis_addr}}' };
       CREATE REDIS PUBSUB EMITTER metrics_out FROM events
         TO redis_main CHANNEL 'metrics_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "metrics_out" on the leader node contains
@@ -325,8 +322,7 @@ Feature: Emitter metrics
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT collector CONFIG {
         'endpoint' = '{{http_receiver.collector}}', 'protocol' = 'http/protobuf',
         'timeout_ms' = 5000
@@ -334,7 +330,7 @@ Feature: Emitter metrics
       CREATE OTEL LOGS EMITTER refused_logs FROM events TO collector
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 0s
         VALUES { 'time' = now(), 'body' = 'event' } ATTRIBUTES { 'event.seq' = input.seq }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -392,12 +388,11 @@ Feature: Emitter metrics
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false };
       CREATE ZEROMQ PUSH EMITTER bad_answer FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -463,15 +458,14 @@ Feature: Emitter metrics
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.rejections}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER rejected_out FROM events
         TO api METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         WITHOUT BODY FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_events SET seq = input.seq, code = error.class
-        ON GENERAL ERROR LOG;
+        ON ANY ERROR SEND TO rejected_events SET seq = input.seq, code = error.class;
       CREATE SUBSCRIPTION rejections TO rejected_events;
       START;
       """
@@ -537,13 +531,13 @@ Feature: Emitter metrics
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events_in FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.retry_at_replace}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER retrying FROM events
         TO api METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 5m MAX 5m
-        WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        WITHOUT BODY FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "retry-replace-{{test_id}}.example.com" path "/events"
@@ -605,7 +599,7 @@ Feature: Emitter metrics
       };
       CREATE ZEROMQ PUSH EMITTER opening FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 1s MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "opening_peer" eventually accepts a connection

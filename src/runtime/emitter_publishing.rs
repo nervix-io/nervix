@@ -1659,7 +1659,7 @@ pub(super) async fn finish_rejected_records(
                         domain: &context.domain,
                         node_kind: ModelKind::Emitter,
                         node: &ModelName::from(&context.emitter),
-                        arms: Some(ErrorArmsSite::Emitter),
+                        arms: Some(ErrorArmsSite::Node),
                         message: RelayMessage { key, record, acks },
                         error,
                         partial_output,

@@ -141,7 +141,8 @@ or waiting for the reply to a command is outside this measurement. Completed wai
 `nervix_emitter_pool_waits_total` and `nervix_emitter_pool_wait_seconds_total` for that emitter.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
-failure instead, and follows the emitter's existing retry policy and general-error reporting.
+failure instead, and follows the emitter's retry policy; work it ends is reported as a batch
+failure.
 
 A Postgres client's `pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout: the wait
 for the pool, then opening or testing the connection it hands over, with name resolution, TLS and

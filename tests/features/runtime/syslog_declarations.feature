@@ -21,8 +21,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -51,7 +50,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG COLLECTOR EMITTER refused FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -85,11 +84,10 @@ Feature: Syslog listener and collector declarations
       };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM shared MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO shared
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -186,8 +184,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM trusting MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -197,7 +194,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG COLLECTOR EMITTER refused FROM events TO verifying
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -224,8 +221,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -235,7 +231,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG COLLECTOR EMITTER accepted FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER accepted;
       """
     Then the last command output contains
@@ -303,8 +299,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_main MODE NO ACK ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -317,7 +312,7 @@ Feature: Syslog listener and collector declarations
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -353,8 +348,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main <options>MODE <mode> ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -385,7 +379,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG COLLECTOR EMITTER refused FROM events TO syslog_main
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -415,7 +409,7 @@ Feature: Syslog listener and collector declarations
       CREATE SYSLOG LISTENER INGESTOR reading
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET host = coalesce(read_header('host'), 'absent')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -426,7 +420,7 @@ Feature: Syslog listener and collector declarations
       CREATE SYSLOG COLLECTOR EMITTER writing FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('host', input.host)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -461,14 +455,14 @@ Feature: Syslog listener and collector declarations
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL SET message = concat(repeat('x', 65483), input.message)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO outcomes SET size = octet_length(input.message) UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outcomes SET size = octet_length(input.message) UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
@@ -478,8 +472,7 @@ Feature: Syslog listener and collector declarations
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO outcomes
-          SET error_message = error.message
-        ON GENERAL ERROR LOG;
+          SET error_message = error.message;
       CREATE SUBSCRIPTION outcomes_subscription TO outcomes;
       START;
       """
@@ -522,14 +515,14 @@ Feature: Syslog listener and collector declarations
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO outcomes SET message = input.message UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outcomes SET message = input.message UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}', 'framing' = 'non-transparent'
       };
@@ -539,8 +532,7 @@ Feature: Syslog listener and collector declarations
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO outcomes
-          SET error_message = error.message
-        ON GENERAL ERROR LOG;
+          SET error_message = error.message;
       CREATE SUBSCRIPTION outcomes_subscription TO outcomes;
       START;
       """

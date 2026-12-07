@@ -16,10 +16,9 @@ Feature: Logical ingestion time and admission
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_batch_codec
         TIMESTAMP AT occurred_at
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-          ON ANY ERROR SEND TO admission_errors
-            SET sequence = input.sequence, error_code = error.class
-        ON GENERAL ERROR LOG;
+        ON VALIDATION ERROR SEND TO admission_errors
+          SET sequence = input.sequence, error_code = error.class
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       CREATE SUBSCRIPTION error_observations TO admission_errors;
       """
@@ -77,8 +76,7 @@ Feature: Logical ingestion time and admission
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP AT occurred_at
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And domain clock progress for domain "{{domain}}" is paused before delivery
@@ -143,7 +141,7 @@ Feature: Logical ingestion time and admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP <timestamp_source>
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR totals FROM events WIDTH <width> DURATION STEP <width> DURATION
         PARAMETRIZED BY tenants
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value),
@@ -204,7 +202,7 @@ Feature: Logical ingestion time and admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP AT occurred_at
         TO observations INHERIT ALL
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION clock_observations TO observations;
       """
     And domain clock for domain "{{domain}}" starts with its complete retained admission history for period "1h"
@@ -247,12 +245,12 @@ Feature: Logical ingestion time and admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP NOW
         TO buffered_events INHERIT ALL
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR clock_ingestor FROM clock_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP NOW
         TO observations INHERIT ALL SET observed_at = now(), samples = 1
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR delivered FROM buffered_events
         WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
         TO observations SET sequence = FIRST(input.sequence),

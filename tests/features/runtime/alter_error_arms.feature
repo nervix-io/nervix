@@ -29,7 +29,7 @@ Feature: Altering error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <create>
         ON VALIDATION ERROR DROP
         ON ANY ERROR RETHROW
@@ -84,15 +84,15 @@ Feature: Altering error arms
       """
       <alter> ADD ON LIMIT ERROR DROP AT 5;
       """
-    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'reason' of schema 'failure' unset"
+    And these Plexus statements fail with "<owner> in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'reason' of schema 'failure' unset"
       """
       <alter> ADD ON LIMIT ERROR SEND TO stored SET id = input.id AT 2;
       """
-    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 3: SET leaves required field 'id' of schema 'failure' unset"
+    And these Plexus statements fail with "<owner> in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 3: SET leaves required field 'id' of schema 'failure' unset"
       """
       <alter> REPLACE ON ERROR 3 ON ANY ERROR SEND TO stored SET reason = error.class;
       """
-    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
+    And these Plexus statements fail with "<owner> in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
       """
       <alter> SET ON ANY ERROR SEND TO stored SET id = input.id;
       """
@@ -188,17 +188,17 @@ Feature: Altering error arms
       """
 
     Examples:
-      | kind         | cluster_size | route    | create                                                                                                                                                                                                                                   | tail                 | alter                                             | describe                       |
-      | junction     | 1            | ratios   | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
-      | junction     | 3            | ratios   | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
-      | deduplicator | 1            | ratios   | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
-      | deduplicator | 3            | ratios   | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
-      | reorderer    | 1            | ratios   | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
-      | reorderer    | 3            | ratios   | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
-      | reingestor   | 1            | ratios   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
-      | reingestor   | 3            | ratios   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
-      | emitter      | 1            | readings | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
-      | emitter      | 3            | readings | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
+      | kind         | cluster_size | owner                                  | create                                                                                                                                                                                                                                   | tail | alter                                             | describe                       |
+      | junction     | 1            | junction 'handling' route 'ratios'     | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
+      | junction     | 3            | junction 'handling' route 'ratios'     | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
+      | deduplicator | 1            | deduplicator 'handling' route 'ratios' | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
+      | deduplicator | 3            | deduplicator 'handling' route 'ratios' | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
+      | reorderer    | 1            | reorderer 'handling' route 'ratios'    | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
+      | reorderer    | 3            | reorderer 'handling' route 'ratios'    | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
+      | reingestor   | 1            | reingestor 'handling' route 'ratios'   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
+      | reingestor   | 3            | reingestor 'handling' route 'ratios'   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
+      | emitter      | 1            | emitter 'handling'                     | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE |      | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
+      | emitter      | 3            | emitter 'handling'                     | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE |      | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
 
   @error_arms @alter_error_arms
   Scenario Outline: The arms of a running ingestor are altered by position
@@ -225,8 +225,7 @@ Feature: Altering error arms
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON ANY ERROR RETHROW
-        ON GENERAL ERROR LOG;
+        ON ANY ERROR RETHROW;
       START;
       """
     When endpoint request "rethrown" is posted on node "node-1" host "alter-arms-{{test_id}}.example.com" path "/readings"
@@ -343,7 +342,7 @@ Feature: Altering error arms
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TIMESTAMP NOW
         TO sources INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE GENERATOR handling USING MATERIALIZED STATE sources EACH 100ms
         UNPARAMETRIZED
         TO ratios
@@ -438,7 +437,7 @@ Feature: Altering error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION handling FROM readings UNPARAMETRIZED
         TO ratios INHERIT id SET ratio = 10 / input.divisor
         FLUSH EACH 1h MAX BATCH SIZE 1MiB

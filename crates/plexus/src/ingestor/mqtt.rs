@@ -386,7 +386,7 @@ mod tests {
         format!(
             "CREATE MQTT TOPIC INGESTOR intake FROM mqtt_main TOPIC '{filter}' INSTANCES 2 \
              {subscription} ON QUIESCE {quiesce} DECODE USING event_codec TO events INHERIT ALL \
-             UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -740,8 +740,7 @@ mod tests {
     fn clauses_statement(clauses: &str) -> String {
         format!(
             "CREATE MQTT TOPIC INGESTOR incoming FROM broker TOPIC 'events' {clauses} DECODE \
-             USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL \
-             ERROR LOG;"
+             USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 

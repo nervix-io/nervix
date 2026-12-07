@@ -162,8 +162,7 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
   TO application_events
     INHERIT ALL
     PARAMETRIZED BY by_tenant SET tenant = input.tenant
-    FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 
 CREATE CLIENT CONSUMER EMITTER receive_events
   FROM application_events
@@ -174,8 +173,7 @@ CREATE CLIENT CONSUMER EMITTER receive_events
   INHERIT event_id, tenant, value
   SET private_note = leak_sensitive(input.private_note)
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 COMMIT;
 ```
 
@@ -256,8 +254,7 @@ CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   SET private_note = leak_sensitive(input.private_note)
   WHERE input.value <= relay_state.tenant_limits.maximum
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 COMMIT;
 ```
 
@@ -275,7 +272,8 @@ value, offset and validity bytes, excluding spare buffer capacity. `FLUSH EACH` 
 domain time. `FLUSH IMMEDIATE` is the physical 100 microsecond minimum batching window, with the
 normal forced-flush exceptions; it is not a guarantee of one-row output. Optional input collection
 has its own per-source/per-branch logical cadence. Each ingestor route also requires `FLUSH` and
-handles the errors of its rows with its own arms; general errors remain node-wide.
+handles the errors of its rows with its own arms, while the ingestor's own arms, written before its
+first `TO`, handle the failures before any route.
 
 A malformed native input is refused as a whole before any row enters the graph. After admission,
 row errors follow their route policy and do not make the batch an atomic transaction. On an

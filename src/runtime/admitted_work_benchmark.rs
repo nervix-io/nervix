@@ -19,8 +19,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, DomainClockAuthority,
     DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, EmitterName, FieldName, GeneralErrorPolicy, ModelKind, ParseAsType,
-    ResolvedCodecWireFormat, SchemaDefinition, SchemaName, Timestamp,
+    DomainStatus, EmitterName, FieldName, ModelKind, ParseAsType, ResolvedCodecWireFormat,
+    SchemaDefinition, SchemaName, Timestamp,
 };
 
 use super::{
@@ -275,7 +275,6 @@ impl TransformedEncodingBenchmark {
                 domain,
                 emitter,
                 unit: nervix_models::Unit::SINGLE,
-                general_error_policy: GeneralErrorPolicy::Log,
                 udfs: None,
                 clock,
             },

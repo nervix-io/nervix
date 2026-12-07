@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     application::describe_output::{
-        format_route_error_arm_lines, placement_owner, placement_replicas,
+        format_error_arm_lines, format_route_error_arm_lines, placement_owner, placement_replicas,
     },
     registry::{InferencerStatePlan, inferencer_model_fingerprint},
 };
@@ -248,6 +248,7 @@ impl InferencerDescription {
                 .lines()
                 .map(|line| format!("  {line}")),
         );
+        lines.extend(format_error_arm_lines("", &self.definition.error_arms)?);
         lines.extend(format_route_error_arm_lines(
             &self.definition.output_routes,
         )?);

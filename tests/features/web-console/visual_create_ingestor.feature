@@ -37,7 +37,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_ingest_ingestor FROM visual_ingest_endpoint"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -180,7 +179,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='staged_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_tx_ingestor FROM visual_tx_endpoint"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
@@ -236,7 +234,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_reconnect_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -307,7 +304,6 @@ Feature: Web console visual ingestor creation
     Then selector ".create-error-fields [data-value='reason']" exists
     When selector ".create-error-fields [data-value='reason']" is clicked
     And selector ".create-error-assignment-expression" is filled with "error.message"
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "LEAK SENSITIVE"
     And selector ".create-preview" contains "ON ANY ERROR SEND TO visual_branch_error_relay"
     When selector ".create-submit" is clicked
@@ -376,7 +372,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_http_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST INGESTOR visual_http_ingestor FROM visual_http_client METHOD 'GET'"
     And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB"
     When selector ".create-submit" is clicked
@@ -439,7 +434,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_pulsar_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "RATE LIMIT 1: enter a positive BURST count or byte size"
     When selector ".create-ingestor-rate-limit-burst" is filled with "100"

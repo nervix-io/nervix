@@ -18,7 +18,7 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
-        alter_processor_operation, filter_where_clause, flushed_processor_outputs,
+        alter_processor_operation, error_arms, filter_where_clause, flushed_processor_outputs,
         from_relay_clauses, if_not_exists_clause, into_parse_error, junction_name, junction_ref,
         kw, lex_input, materialized_state_dependencies, node_parametrization, suggest_from, tok,
     },
@@ -39,7 +39,7 @@ pub fn create_junction_parser<'src>()
             .boxed()
             .then(node_parametrization())
             .then(materialized_state_dependencies())
-            .then(flushed_processor_outputs())
+            .then(error_arms().then(flushed_processor_outputs()))
             .map(
                 |(
                     (
@@ -49,7 +49,7 @@ pub fn create_junction_parser<'src>()
                         ),
                         materialized_state,
                     ),
-                    outputs,
+                    (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateJunction {
@@ -61,6 +61,7 @@ pub fn create_junction_parser<'src>()
                             mode: mode.unwrap_or_default(),
                             filter_where,
                             materialized_state,
+                            error_arms,
                         },
                         if_not_exists,
                     )

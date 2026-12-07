@@ -66,7 +66,6 @@ struct FailedKeyRow {
 struct KeyFailureContext<'a> {
     node_kind: ModelKind,
     processor: &'a ModelName,
-    general_error_policy: &'a GeneralErrorPolicy,
     projection: KeyProjectionKind,
     materialized_state: &'a HashMap<String, RuntimeValue>,
     execution_now: Timestamp,
@@ -74,11 +73,12 @@ struct KeyFailureContext<'a> {
 
 /// Refuses every row of `batch` whose key could not be computed, with the error it raised, before
 /// the rest of the batch goes on. Each such row leaves the batch with its acknowledgements and is
-/// offered to no arm, as a failing `FILTER WHERE` is: it is reported as `LOG` reports it, counted,
-/// and not acknowledged. Its message carries the row as `input` and the relay state the key read.
+/// offered to the node's own error arms, as a failing `FILTER WHERE` is; one no arm handles is
+/// reported, counted and not acknowledged. Its message carries the row as `input` and the relay
+/// state the key read.
 ///
 /// Returns whether the rest of the batch goes on. A row that cannot be addressed fails the whole
-/// batch through the node's general error policy, before any acknowledgement left it.
+/// batch as an internal error, before any acknowledgement left it.
 async fn refuse_failed_keys(
     branch: &BranchRuntime,
     context: KeyFailureContext<'_>,
@@ -99,7 +99,6 @@ async fn refuse_failed_keys(
                 &branch.domain,
                 context.node_kind,
                 context.processor,
-                context.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RelayProcessorError::KeyFailureRows {
                     projection: context.projection,
@@ -125,7 +124,7 @@ async fn refuse_failed_keys(
             branch.routing_snapshot.as_deref(),
             &branch.domain,
             NodeRef::new(context.node_kind, context.processor.clone()),
-            None,
+            Some(ErrorArmsSite::Node),
             errors,
         )
         .await;
@@ -239,7 +238,6 @@ impl RelayProcessorNode {
         self.compiled_from_where = template.compiled_from_where;
         self.filter_where = template.filter_where;
         self.compiled_filter_where = template.compiled_filter_where;
-        self.general_error_policy = template.general_error_policy;
         Ok(())
     }
 
@@ -293,7 +291,6 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.general_error_policy,
                     acks.iter(),
                     &error.change_context(RelayProcessorError::ConcatenateInput {
                         relay: incoming_relay.clone(),
@@ -346,7 +343,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             [&acks],
                             &error.change_context(RelayProcessorError::InspectCollectedInput {
                                 relay: relay.clone(),
@@ -540,7 +536,6 @@ impl RelayProcessorNode {
                 &branch.domain,
                 self.kind,
                 &self.processor,
-                &self.general_error_policy,
                 batch.acks.iter(),
                 &Report::new(RelayProcessorError::MissingInputFilter { filter: kind }),
             );
@@ -567,7 +562,6 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.general_error_policy,
                     failure.acks.iter(),
                     &failure.error,
                 );
@@ -580,7 +574,7 @@ impl RelayProcessorNode {
                 branch.routing_snapshot.as_deref(),
                 &branch.domain,
                 NodeRef::new(self.kind, self.processor.clone()),
-                None,
+                Some(ErrorArmsSite::Node),
                 plan.message_errors,
             )
             .await;
@@ -640,7 +634,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -656,7 +649,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error.change_context(RelayProcessorError::ExecutionTime),
                     );
@@ -709,7 +701,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -743,7 +734,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Deduplicator,
@@ -772,7 +762,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -803,7 +792,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -846,7 +834,6 @@ impl RelayProcessorNode {
                         KeyFailureContext {
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             projection: KeyProjectionKind::Deduplicator,
                             materialized_state: &materialized_values,
                             execution_now,
@@ -888,7 +875,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 failure.preserved.iter(),
                                 &failure
                                     .error
@@ -904,7 +890,6 @@ impl RelayProcessorNode {
                             node_kind: self.kind,
                             entity_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             materialized_state: ProcessorMaterializedState::Admitted(
                                 &materialized_values,
                             ),
@@ -944,7 +929,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -988,7 +972,7 @@ impl RelayProcessorNode {
                                         },
                                         message,
                                         MessageErrorFailure::new(
-                                            None,
+                                            Some(ErrorArmsSite::Node),
                                             MessageErrorClass::EVALUATION,
                                             format!(
                                                 "window processor '{}' aggregate input failed: \
@@ -1022,7 +1006,7 @@ impl RelayProcessorNode {
                                 },
                                 message,
                                 MessageErrorFailure::new(
-                                    None,
+                                    Some(ErrorArmsSite::Node),
                                     MessageErrorClass::EVALUATION,
                                     format!(
                                         "window processor '{}' aggregate input failed: {refusal:#}",
@@ -1072,7 +1056,7 @@ impl RelayProcessorNode {
                                         // The row is fine, but the window's retention bound
                                         // cannot hold it.
                                         MessageErrorFailure::new(
-                                            None,
+                                            Some(ErrorArmsSite::Node),
                                             MessageErrorClass::LIMIT,
                                             format!(
                                                 "window processor '{}' cannot admit row: {error:#}",
@@ -1097,7 +1081,6 @@ impl RelayProcessorNode {
                             WindowFlushContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 branch,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
@@ -1133,7 +1116,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Reorderer,
@@ -1162,7 +1144,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1196,7 +1177,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1210,7 +1190,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::OutputBufferCount {
                                 buffers: output_buffers.len(),
@@ -1256,7 +1235,6 @@ impl RelayProcessorNode {
                             KeyFailureContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 projection: KeyProjectionKind::Reorderer,
                                 materialized_state: &materialized_values,
                                 execution_now,
@@ -1277,7 +1255,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     failure.preserved.iter(),
                                     &failure.error.change_context(RelayProcessorError::HeldBatch),
                                 );
@@ -1294,7 +1271,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RouteOutputError::BufferClock),
                             );
@@ -1319,7 +1295,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &Report::new(RouteOutputError::MissingFlushPolicy {
                                         relay: output.relay.clone(),
@@ -1332,7 +1307,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::StartFlushDeadline {
                                         relay: output.relay.clone(),
@@ -1349,7 +1323,6 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now,
@@ -1381,7 +1354,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::UnexpectedRelay {
                                 relay: incoming_relay.clone(),
@@ -1394,7 +1366,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::MissingMatchProgram),
                         );
@@ -1409,7 +1380,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -1459,7 +1429,6 @@ impl RelayProcessorNode {
                                         branch: &*branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         execution_now,
                                     })
                                     .await;
@@ -1477,7 +1446,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1498,7 +1466,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1516,7 +1483,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 correlations.iter().flat_map(|(left, right)| {
                                     [&left.message.acks, &right.message.acks]
                                 }),
@@ -1564,7 +1530,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     failure.acks.iter(),
                                     &failure.error,
                                 );
@@ -1605,7 +1570,6 @@ impl RelayProcessorNode {
                                         branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         output_routes,
                                     },
                                     output_index,
@@ -1622,7 +1586,6 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             materialized_values: &materialized_values,
                             execution_now,
@@ -1643,7 +1606,6 @@ impl RelayProcessorNode {
                     inferencer_admission::InferencerAdmission {
                         branch,
                         processor: &self.processor,
-                        general_error_policy: &self.general_error_policy,
                         output_routes,
                         resource,
                         resource_version: *resource_version,
@@ -1678,7 +1640,6 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             input_relays: &self.input_relays,
                             output_routes,
                             resource,
@@ -1716,7 +1677,6 @@ impl RelayProcessorNode {
                     node_kind: self.kind,
                     entity_kind: self.kind,
                     processor: &self.processor,
-                    general_error_policy: &self.general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         &self.materialized_state,
                     ),
@@ -1745,7 +1705,6 @@ impl RelayProcessorNode {
                         WindowFlushContext {
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             branch,
                             output_routes,
                             materialized_state: &self.materialized_state,
@@ -1797,7 +1756,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::InspectFlushDeadline {
                                         relay: output_routes.routes[output_index].relay.clone(),
@@ -1817,7 +1775,6 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now: now,
@@ -1869,7 +1826,6 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 execution_now: now,
                             },
                             &action,
@@ -1954,7 +1910,6 @@ impl RelayProcessorNode {
                                         branch: &mut *branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         output_routes: &mut *output_routes,
                                         input_schema: &schemas.input,
                                         output_schemas: &schemas.outputs,
@@ -1979,7 +1934,6 @@ impl RelayProcessorNode {
                                         &branch.domain,
                                         self.kind,
                                         &self.processor,
-                                        &self.general_error_policy,
                                         holds.acks(),
                                         &error,
                                     );
@@ -1991,9 +1945,13 @@ impl RelayProcessorNode {
                                     domain: &branch.domain,
                                     node_kind: self.kind,
                                     processor: &self.processor,
-                                    general_error_policy: &self.general_error_policy,
+                                    routing: branch.routing_snapshot.as_deref(),
+                                    key: &branch.key,
+                                    execution_now: now,
                                 };
-                                reporting.fail_callback(error, instance, ack_map, &mut holds);
+                                reporting
+                                    .fail_callback(error, instance, ack_map, &mut holds)
+                                    .await;
                             }
                         }
                         let reporting = WasmCallbackReporting {
@@ -2001,7 +1959,9 @@ impl RelayProcessorNode {
                             domain: &branch.domain,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
+                            routing: branch.routing_snapshot.as_deref(),
+                            key: &branch.key,
+                            execution_now: now,
                         };
                         reporting
                             .complete_callback(
@@ -2027,7 +1987,6 @@ impl RelayProcessorNode {
         Box::pin(async move {
             let node_kind = self.kind;
             let processor = &self.processor;
-            let general_error_policy = &self.general_error_policy;
             let materialized_state = &self.materialized_state;
             flush_all_processor_outputs(
                 ProcessorOutputDispatchContext {
@@ -2035,7 +1994,6 @@ impl RelayProcessorNode {
                     node_kind,
                     entity_kind: node_kind,
                     processor,
-                    general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         materialized_state,
                     ),
@@ -2122,7 +2080,6 @@ impl RelayProcessorNode {
                             branch: &mut *branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             input_schema: &schemas.input,
                             output_schemas: &schemas.outputs,
@@ -2147,7 +2104,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             holds.acks(),
                             &error,
                         );
@@ -2159,9 +2115,13 @@ impl RelayProcessorNode {
                         domain: &branch.domain,
                         node_kind: self.kind,
                         processor: &self.processor,
-                        general_error_policy: &self.general_error_policy,
+                        routing: branch.routing_snapshot.as_deref(),
+                        key: &branch.key,
+                        execution_now,
                     };
-                    reporting.fail_callback(error, instance, ack_map, &mut holds);
+                    reporting
+                        .fail_callback(error, instance, ack_map, &mut holds)
+                        .await;
                 }
             }
             let reporting = WasmCallbackReporting {
@@ -2169,7 +2129,9 @@ impl RelayProcessorNode {
                 domain: &branch.domain,
                 node_kind: self.kind,
                 processor: &self.processor,
-                general_error_policy: &self.general_error_policy,
+                routing: branch.routing_snapshot.as_deref(),
+                key: &branch.key,
+                execution_now,
             };
             reporting
                 .complete_callback(
@@ -2210,7 +2172,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error,
                     );

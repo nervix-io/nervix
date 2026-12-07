@@ -26,8 +26,7 @@ Feature: Practical string search and normalization
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO source_texts INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO source_texts INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION search FROM source_texts UNPARAMETRIZED
         TO searched_texts INHERIT ALL
           SET bytes = octet_length(input.raw),

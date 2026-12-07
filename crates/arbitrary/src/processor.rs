@@ -33,6 +33,7 @@ impl Arbitrary<'_> {
     /// A junction merging its inputs into transforming routes.
     pub fn create_junction(&mut self) -> CreateJunction {
         CreateJunction {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -51,6 +52,7 @@ impl Arbitrary<'_> {
     /// A deduplicator keyed by one or more expressions.
     pub fn create_deduplicator(&mut self) -> CreateDeduplicator {
         CreateDeduplicator {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -71,6 +73,7 @@ impl Arbitrary<'_> {
     /// A reingestor, whose every route constructs its own outgoing branch.
     pub fn create_reingestor(&mut self) -> CreateReingestor {
         CreateReingestor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -88,6 +91,7 @@ impl Arbitrary<'_> {
     /// A correlator matching its left and right inputs by a condition.
     pub fn create_correlator(&mut self) -> CreateCorrelator {
         CreateCorrelator {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             left: self.processor_inputs(true),
@@ -134,6 +138,7 @@ impl Arbitrary<'_> {
     /// A reorderer ordering by one or more expressions.
     pub fn create_reorderer(&mut self) -> CreateReorderer {
         CreateReorderer {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -166,6 +171,7 @@ impl Arbitrary<'_> {
     pub fn create_window_processor(&mut self) -> CreateWindowProcessor {
         let bounds = self.window_bounds();
         CreateWindowProcessor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -275,6 +281,7 @@ impl Arbitrary<'_> {
             }
         }
         CreateInferencer {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -331,6 +338,7 @@ impl Arbitrary<'_> {
     /// A WASM processor, whose guest owns its emission cadence, so no route flushes.
     pub fn create_wasm_processor(&mut self) -> CreateWasmProcessor<RequestedResourceVersion> {
         CreateWasmProcessor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
@@ -348,7 +356,6 @@ impl Arbitrary<'_> {
                 max_memory_bytes: self.positive_u64(),
                 max_table_elements: self.entropy.any_u64(),
             },
-            global_error_policy: self.general_error_policy(),
             rejected_state_policy: self.entropy.pick([
                 WasmRejectedStatePolicy::Preserve,
                 WasmRejectedStatePolicy::Reset,

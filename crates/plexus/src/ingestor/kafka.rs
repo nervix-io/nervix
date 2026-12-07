@@ -149,8 +149,7 @@ mod tests {
     fn statement(topic: &str, offsets: &str, mode: &str) -> String {
         format!(
             "{HEAD} '{topic}' {offsets} INSTANCES 2 MODE {mode} ON QUIESCE SUSPEND DECODE USING \
-             event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR \
-             LOG;"
+             event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -492,7 +491,7 @@ mod tests {
         let client = "CREATE CLIENT PRODUCER INGESTOR submit FROM SCHEMA event MODE ACK \
                       SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s GIVE UP AFTER \
                       1m ON QUIESCE SUSPEND TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED \
-                      FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                      FLUSH IMMEDIATE;";
         assert!(
             refused(client),
             "a client producer's retry policy paces redelivery and has no limit"

@@ -487,7 +487,7 @@ pub struct IngestorPollMessage {
 /// into a payload, the typed cause it refused the message with, under an
 /// [`IngestorError::Decode`] context, while the other messages of the same response continue
 /// through intake. Polling again would read the same message the same way, so the host consumes
-/// each as a decode rejection under the ingestor's `ON GENERAL ERROR`, never as a failed poll.
+/// each as a decode rejection offered to the ingestor's own error arms, never as a failed poll.
 /// `dropped_header_values` counts header values the connector skipped because they were not
 /// valid UTF-8, without discarding their message or treating the header as a record failure.
 pub struct IngestorPoll {

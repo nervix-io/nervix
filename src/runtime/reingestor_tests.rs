@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use nervix_models::{
-    AckMode, CreateReingestor, GeneralErrorPolicy, ModelKind, NodeRef, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
+    AckMode, CreateReingestor, ModelKind, NodeRef, ParseAsType, ProcessorInputs, ProcessorOutputs,
+    ReingestorName, RelayName,
 };
 use nervix_primitives::{
     sync::{Arc, mpsc, watch},
@@ -77,7 +77,6 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             RelayProcessorRelayTemplate {
@@ -229,7 +228,6 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
     let batch = accepted_large_value_batch(acks);
     let routing = DomainRoutingSnapshot::default();
     let reingestor = named("node");
-    let policies = GeneralErrorPolicy::Log;
     let senders = HashMap::default();
     let mut events = runtime.subscribe_events();
     let mut reingestor_drop = ReingestorDrop::never_requested();
@@ -242,7 +240,6 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
                 domain: &domain,
                 reingestor: &reingestor,
                 mode: AckMode::Attached,
-                general_error_policy: &policies,
                 parametrized_senders: &senders,
                 domain_clock: &clock,
                 execution_now: clock.snapshot().assured("the clock is running").now(),
@@ -315,7 +312,6 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     let batch = accepted_large_value_batch(acks);
     let routing = DomainRoutingSnapshot::default();
     let reingestor = named("node");
-    let policies = GeneralErrorPolicy::Log;
     let senders = HashMap::default();
     let mut events = runtime.subscribe_events();
     let (signal, drops) = watch::channel(None);
@@ -331,7 +327,6 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
                 domain: &domain,
                 reingestor: &reingestor,
                 mode: AckMode::Attached,
-                general_error_policy: &policies,
                 parametrized_senders: &senders,
                 domain_clock: &clock,
                 execution_now: clock.snapshot().assured("the clock is running").now(),
@@ -432,7 +427,6 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             RelayProcessorRelayTemplate {
@@ -616,7 +610,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
                 parametrizer: None,
                 branch_ttl: Some(Duration::from_secs(30)),
                 branch_max_branches: None,
-                general_error_policy: GeneralErrorPolicy::Log,
                 relays: [(
                     relay.clone(),
                     RelayProcessorRelayTemplate {
@@ -665,6 +658,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         },
     );
     let routing = runtime
@@ -690,14 +684,12 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             named::<ReingestorName>("tenant_partition"),
         ),
     );
-    let general_error_policy = GeneralErrorPolicy::Log;
     let remote_ack_timing = SharedRemoteAckTiming::default();
     let mut context = ReingestorDispatchContext {
         routing: &routing,
         domain: &domain,
         reingestor: &input.reingestor,
         mode: AckMode::Attached,
-        general_error_policy: &general_error_policy,
         parametrized_senders: &parametrized_entrypoint_senders,
         domain_clock: &domain_clock,
         execution_now: domain_clock
@@ -1064,6 +1056,7 @@ impl BufferingReingestor {
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
+                error_arms: nervix_models::ErrorArms::NONE,
             },
         );
         let routing = runtime
@@ -1700,6 +1693,7 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         },
     );
     let routing = runtime

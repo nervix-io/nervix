@@ -14,14 +14,15 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    CodecName, CreateIngestor, FieldName, GeneralErrorPolicy, IngestTimestampSource, IngestorInput,
-    IngestorName, ModelKind, NodeRef, ProcessorOutputs, TransportIngestorInput,
+    CodecName, CreateIngestor, FieldName, IngestTimestampSource, IngestorInput, IngestorName,
+    ModelKind, NodeRef, ProcessorOutputs, TransportIngestorInput,
 };
 use nervix_plexus::parse_expression;
 use thiserror::Error;
 
 use super::{
     SelectedReference,
+    error_arms_draft::{ErrorArmsDraft, ErrorArmsList},
     ingestor_route_draft::{IngestRouteDraft, IngestRouteDraftError, RouteParametrizationDraft},
     ingestor_source_draft::{IngestorEntityDraft, IngestorEntityDraftError},
 };
@@ -74,7 +75,10 @@ pub(super) struct IngestorDraft {
     pub(super) filter: String,
     pub(super) routes: Vec<IngestRouteDraft>,
     pub(super) active_route: usize,
-    pub(super) general_error: Option<GeneralErrorPolicy>,
+    /// The arms of the ingestor itself, which handle the failures before its routes.
+    pub(super) node_error_arms: ErrorArmsDraft,
+    /// Which list of error arms the form edits.
+    pub(super) arms_list: ErrorArmsList,
 }
 
 impl Default for IngestorDraft {
@@ -88,7 +92,8 @@ impl Default for IngestorDraft {
             filter: String::new(),
             routes: vec![IngestRouteDraft::default()],
             active_route: 0,
-            general_error: None,
+            node_error_arms: ErrorArmsDraft::default(),
+            arms_list: ErrorArmsList::default(),
         }
     }
 }
@@ -120,6 +125,28 @@ impl IngestorDraft {
 
     pub(super) fn active_route_mut(&mut self) -> Option<&mut IngestRouteDraft> {
         self.routes.get_mut(self.active_route)
+    }
+
+    /// The list of error arms the form edits: the ingestor's own, or the active route's.
+    pub(super) fn edited_error_arms(&self) -> Option<&ErrorArmsDraft> {
+        match self.arms_list {
+            ErrorArmsList::Node => Some(&self.node_error_arms),
+            ErrorArmsList::Route => match self.active_route() {
+                Some(route) => Some(&route.error_arms),
+                None => None,
+            },
+        }
+    }
+
+    /// The list of error arms the form edits, to change it.
+    pub(super) fn edited_error_arms_mut(&mut self) -> Option<&mut ErrorArmsDraft> {
+        match self.arms_list {
+            ErrorArmsList::Node => Some(&mut self.node_error_arms),
+            ErrorArmsList::Route => match self.active_route_mut() {
+                Some(route) => Some(&mut route.error_arms),
+                None => None,
+            },
+        }
     }
 
     pub(super) fn select_route(&mut self, index: usize) {
@@ -248,10 +275,14 @@ impl IngestorDraft {
                 }
             }?);
         }
-        let general_error_policy = self
-            .general_error
-            .clone()
-            .ok_or_else(|| Report::new(IngestorDraftError::GeneralError))?;
+        let error_arms = match self.node_error_arms.build() {
+            Ok(error_arms) => error_arms,
+            Err(error) => {
+                // The console shows a draft's outermost context, so it names the arms' own cause.
+                let cause = error.current_context().clone();
+                return Err(error.change_context(IngestorDraftError::NodeErrorArms { cause }));
+            }
+        };
         Ok(CreateIngestor {
             labels: Default::default(),
             name,
@@ -261,8 +292,8 @@ impl IngestorDraft {
                 codec: decode_using_codec,
             }),
             timestamp_source,
-            general_error_policy,
             filter_where,
+            error_arms,
         })
     }
 }
@@ -292,8 +323,8 @@ pub(super) enum IngestorDraftError {
         index: usize,
         cause: IngestRouteDraftError,
     },
-    #[error("Choose ON GENERAL ERROR IGNORE or LOG")]
-    GeneralError,
+    #[error("Error arms of the ingestor itself: {cause}")]
+    NodeErrorArms { cause: IngestRouteDraftError },
 }
 
 #[cfg(test)]
@@ -305,8 +336,8 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         BinaryOperator, CodecName, Expression, FieldName, FieldReference, FieldScope,
-        GeneralErrorPolicy, HttpIngestorEntity, IngestQuiesceKind, IngestQuiesceOverflow,
-        IngestorEntityKind, Inheritance, Literal, ModelKind, ModelName, NodeRef,
+        HttpIngestorEntity, IngestQuiesceKind, IngestQuiesceOverflow, IngestorEntityKind,
+        Inheritance, Literal, ModelKind, ModelName, NodeRef,
     };
 
     use super::{IngestorDraft, TimestampDraft};
@@ -341,7 +372,6 @@ mod tests {
         draft.routes[0].inherit = InheritDraft::All;
         draft.routes[0].parametrization.choose_unparametrized();
         draft.routes[0].flush = FlushDraft::Immediate;
-        draft.general_error = Some(GeneralErrorPolicy::Log);
         draft
     }
 

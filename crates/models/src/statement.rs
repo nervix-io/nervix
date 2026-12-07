@@ -88,6 +88,10 @@ pub enum Statement {
     AlterIngestor(AlterIngestor),
     AlterReingestor(AlterReingestor),
     AlterGenerator(AlterGenerator),
+    AlterWindowProcessor(crate::AlterWindowProcessor),
+    AlterCorrelator(crate::AlterCorrelator),
+    AlterInferencer(crate::AlterInferencer),
+    AlterWasmProcessor(crate::AlterWasmProcessor),
     AlterPlacement(AlterPlacement),
     Drop(DropModel),
     DropNode(DropNode),
@@ -176,6 +180,10 @@ impl Statement {
             | Self::AlterIngestor(_)
             | Self::AlterReingestor(_)
             | Self::AlterGenerator(_)
+            | Self::AlterWindowProcessor(_)
+            | Self::AlterCorrelator(_)
+            | Self::AlterInferencer(_)
+            | Self::AlterWasmProcessor(_)
             | Self::AlterPlacement(_)
             | Self::AlterParametrizer(_)
             | Self::RebindResource(_)
@@ -1569,6 +1577,25 @@ impl<Version> Model<Version> {
     pub fn node_ref(&self) -> NodeRef {
         NodeRef::new(self.kind(), self.name())
     }
+
+    /// The arms the node writes for itself, which handle the errors that happen before a row
+    /// reaches a route, or none for a kind that writes no such list. An emitter's one list is its
+    /// own; a generator, whose failures all happen inside its routes, writes none.
+    pub fn node_error_arms(&self) -> Option<&crate::ErrorArms> {
+        match self {
+            Self::Ingestor(model) => Some(&model.error_arms),
+            Self::Reingestor(model) => Some(&model.error_arms),
+            Self::Junction(model) => Some(&model.error_arms),
+            Self::Deduplicator(model) => Some(&model.error_arms),
+            Self::Reorderer(model) => Some(&model.error_arms),
+            Self::WindowProcessor(model) => Some(&model.error_arms),
+            Self::Correlator(model) => Some(&model.error_arms),
+            Self::Inferencer(model) => Some(&model.error_arms),
+            Self::WasmProcessor(model) => Some(&model.error_arms),
+            Self::Emitter(model) => Some(&model.error_arms),
+            _ => None,
+        }
+    }
 }
 
 #[derive(
@@ -1991,14 +2018,6 @@ impl CreateGenerator {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum GeneralErrorPolicy {
-    Ignore,
-    Log,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
 pub struct CreateParametrizer {
     pub labels: crate::EntityLabels,
     pub name: ParametrizerName,
@@ -2194,9 +2213,11 @@ pub struct CreateIngestor {
     /// What the ingestor reads, and how what it reads becomes records of its input schema.
     pub input: crate::IngestorInput,
     pub timestamp_source: Option<IngestTimestampSource>,
-    pub general_error_policy: GeneralErrorPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
+    /// What the ingestor does with the errors that happen before a payload reaches a route, tried
+    /// in the order it writes them.
+    pub error_arms: crate::ErrorArms,
 }
 
 /// `ALTER <CONNECTOR> <ENTITY> INGESTOR <name> <operation>, …`: operations on the ingestor the
@@ -2273,8 +2294,10 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
         relay: RelayName,
         alteration: crate::ErrorArmsAlteration,
     },
-    SetGeneralError {
-        policy: GeneralErrorPolicy,
+    /// `ADD ON …`, `DROP ON ERROR …`, `REPLACE ON ERROR …`, `SET ON …` or `DROP ON ERROR`: one
+    /// change to the ingestor's own error arms where they stand.
+    AlterErrorArms {
+        alteration: crate::ErrorArmsAlteration,
     },
 }
 
@@ -2348,6 +2371,8 @@ pub enum AlterIngestorError {
     RouteConstruction { relay: RelayName },
     #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
     RouteErrorArms { relay: RelayName },
+    #[error("the ingestor's own error arms cannot take this alteration")]
+    ErrorArms,
 }
 
 #[derive(

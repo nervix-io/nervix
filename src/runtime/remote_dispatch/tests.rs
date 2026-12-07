@@ -86,6 +86,7 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
         mode: AckMode::Detached,
         materialized_state: Vec::new(),
         filter_where: None,
+        error_arms: nervix_models::ErrorArms::NONE,
     };
     let plans = fixture.plans(
         &domain,

@@ -69,18 +69,18 @@ use nervix_models::{
     CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
     CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
     DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy,
-    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestTimestampSource, IngestorName, Literal as ModelLiteral, LookupName,
-    MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
-    RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
-    RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
-    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
-    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneratorName,
+    InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow, IngestTimestampSource,
+    IngestorName, Literal as ModelLiteral, LookupName, MaterializedStatePolicy, MessageErrorClass,
+    MessageErrorOperation, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause, ParametrizerName,
+    ParseAsType, PartitionSeed, RaisedMessageError, RejectedErrorClass, RelayName,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeField,
+    ReportedError, ResolvedParametrization, ResolvedParametrizerPartitions, ResourceId,
+    ResourceName, RouteConstruction, SchemaFingerprint, SignalingProtocolName, SignalingWireFormat,
+    StructuredMessageError, SubscriptionName, Timestamp, Unit, WasmCheckpointInspection,
+    WasmRejectedStatePolicy, WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope,
+    message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -550,8 +550,9 @@ use inferencer_state::ReplicatedInferencerState;
 use ingest_group::{
     BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
     EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_parametrized_entrypoint_input,
+    IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry,
+    RefusedPayloadBytes, SplitPayloads, decode_ingested_payload,
+    prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -1087,8 +1088,8 @@ pub(crate) use ingestors::{
     IngestorStartError,
     mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
 };
-use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
+use message_error_decode::{DecodeRejections, RefusedPayload};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,

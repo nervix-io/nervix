@@ -442,13 +442,6 @@ pub(super) fn IngestorEditor(
         <IngestorDeliveryEditor signals=signals />
         <IngestorDecodingEditor signals=signals request_tx=request_tx session_generation=session_generation />
         <IngestorRouteEditor signals=signals request_tx=request_tx session_generation=session_generation />
-        <fieldset class="create-field create-ingestor-general-error">
-            <legend>"On general error"</legend>
-            <button type="button" data-error="ignore" class:active=move || signals.ingestor.get().general_error == Some(nervix_models::GeneralErrorPolicy::Ignore)
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.general_error = Some(nervix_models::GeneralErrorPolicy::Ignore)); signals.edit(); }>"IGNORE"</button>
-            <button type="button" data-error="log" class:active=move || signals.ingestor.get().general_error == Some(nervix_models::GeneralErrorPolicy::Log)
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.general_error = Some(nervix_models::GeneralErrorPolicy::Log)); signals.edit(); }>"LOG"</button>
-        </fieldset>
         <Show when=move || {
             let draft = signals.ingestor.get();
             draft.source.reference.as_ref().is_some_and(|selected| !selected.is_current())

@@ -1562,6 +1562,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }
     }
 

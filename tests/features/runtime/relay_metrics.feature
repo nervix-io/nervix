@@ -34,8 +34,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -164,8 +163,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_buffer_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
         DEDUPLICATE ON input.user_id
@@ -234,8 +232,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_drain_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-drain.example.com" path "/relay-metrics-drain"
@@ -307,8 +304,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_restart_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-restart.example.com" path "/relay-metrics-restart"

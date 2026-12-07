@@ -16,7 +16,7 @@ Feature: Pulsar subscription types
         SUBSCRIPTION 'typed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE <type>
         MODE <delivery>
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then within "60s" Pulsar subscription "typed_{{test_id}}" of topic "typed_{{test_id}}" has type "<reported>"
     And within "30s" DESCRIBE INGESTOR "events" on the leader node contains
@@ -77,14 +77,13 @@ Feature: Pulsar subscription types
         SUBSCRIPTION 'rejected_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE <type>
         MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded FROM output
         TO broker TOPIC 'rejected_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING item_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then within "60s" Pulsar subscription "rejected_{{test_id}}" of topic "rejected_{{test_id}}" has type "<reported>"
     When emitter "forwarded" enters fault mode
@@ -248,7 +247,7 @@ Feature: Pulsar subscription types
         SUBSCRIPTION 'keyed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE KEY_SHARED INSTANCES 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING keyed_item_codec
-        TO keyed_output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO keyed_output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then within "60s" Pulsar subscription "keyed_{{test_id}}" of topic "keyed_{{test_id}}" has 2 consumers
     And within "60s" Pulsar subscription "keyed_{{test_id}}" of topic "keyed_{{test_id}}" has type "Key_Shared"
@@ -348,14 +347,14 @@ Feature: Pulsar subscription types
       CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events'
         SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
       CREATE PULSAR TOPIC INGESTOR refused FROM broker TOPIC 'events'
         SUBSCRIPTION 'others' PROVISIONED TYPE <type> INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

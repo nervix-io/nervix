@@ -11,7 +11,7 @@ module RubySuite
       completed("CREATE CLIENT PRODUCER INGESTOR #{prefix}_in FROM SCHEMA suite_row " \
                 'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
                 "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{prefix}_readings INHERIT ALL UNPARAMETRIZED " \
-                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       # The divisor is always zero, so the junction's route fails every row it receives.
       completed("CREATE JUNCTION #{scorer} FROM #{prefix}_readings UNPARAMETRIZED TO #{prefix}_ratios " \
                 'INHERIT ALL SET amount = input.amount / (input.amount - input.amount) ' \

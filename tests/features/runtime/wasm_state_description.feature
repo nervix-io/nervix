@@ -121,8 +121,7 @@ Feature: Guest-rendered WASM state sections
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -132,8 +131,7 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -218,8 +216,7 @@ Feature: Guest-rendered WASM state sections
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -229,8 +226,7 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -562,8 +558,7 @@ Feature: Guest-rendered WASM state sections
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -573,8 +568,7 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -622,8 +616,7 @@ Feature: Guest-rendered WASM state sections
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -632,8 +625,7 @@ Feature: Guest-rendered WASM state sections
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """

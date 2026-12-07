@@ -192,8 +192,8 @@ impl GuestContext<'_> {
     }
 
     /// Reports a global processor error while letting the current callback
-    /// succeed. The host applies `ON GLOBAL ERROR` and the guest latches into
-    /// error state. The error state belongs to this instance and is never saved, so an instance
+    /// succeed. The host offers the failure to the processor's own error arms, once for each input
+    /// the branch holds, and the guest latches into error state. The error state belongs to this instance and is never saved, so an instance
     /// recreated from saved state starts without it.
     pub fn report_global_error(&mut self, reason: impl Into<String>) {
         let reason = reason.into();

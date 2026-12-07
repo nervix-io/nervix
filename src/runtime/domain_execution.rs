@@ -1793,6 +1793,7 @@ mod tests {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 

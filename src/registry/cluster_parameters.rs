@@ -282,9 +282,9 @@ mod tests {
     use nervix_models::{
         AckMode, BuiltinFunctionName, ClientName, ClusterParameterChange, ClusterParameterUpdates,
         CreateEmitter, EmitterBody, EmitterEntity, EmitterName, Expression, FieldName,
-        FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, HttpEmitter,
-        HttpRequestEmitter, HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs,
-        RelayName, RetryPolicy, RouteConstruction,
+        FieldReference, FieldScope, FlushPolicy, HttpEmitter, HttpRequestEmitter,
+        HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs, RelayName, RetryPolicy,
+        RouteConstruction,
     };
 
     use super::*;
@@ -337,7 +337,6 @@ mod tests {
             envelope: Default::default(),
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction {
                 invocations,
@@ -360,9 +359,8 @@ mod tests {
 
     fn polling_headers(headers: Vec<nervix_models::HttpRequestHeader>) -> Model {
         use nervix_models::{
-            CodecName, CreateIngestor, GeneralErrorPolicy, HttpIngestor, HttpRequestIngestMode,
-            HttpRequestIngestor, IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName,
-            TransportIngestorInput,
+            CodecName, CreateIngestor, HttpIngestor, HttpRequestIngestMode, HttpRequestIngestor,
+            IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName, TransportIngestorInput,
         };
 
         Model::Ingestor(CreateIngestor {
@@ -384,7 +382,7 @@ mod tests {
                 codec: CodecName::parse("events").assured("the fixture codec is valid"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         })
     }

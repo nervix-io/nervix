@@ -35,8 +35,7 @@ Feature: Junction metrics
         INHERIT ALL
         PARAMETRIZED BY by_junction_metrics
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION junction_metrics_node
       FROM incoming
       PARAMETRIZED BY by_junction_metrics

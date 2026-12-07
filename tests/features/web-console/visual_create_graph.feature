@@ -108,7 +108,6 @@ Feature: A complete graph is built from the console's visual forms
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='graph_input']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR graph_ingestor FROM graph_endpoint"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "position 8"

@@ -23,7 +23,7 @@ Feature: Establishing a wide subscription row through a slow input handoff
         FROM wide_ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wide_record_codec
         TO wide_records SET sequence = message.sequence, note = message.note UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY wide_records ONTO NODE node-3 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;

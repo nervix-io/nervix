@@ -15,8 +15,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_padded_ingestor
   TO chaos_padded_records
     INHERIT ALL
     PARAMETRIZED BY chaos_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE RELAY chaos_padded_out SCHEMA chaos_record PARAMETRIZED BY chaos_branch CAPACITY 1;
 
@@ -34,7 +33,6 @@ CREATE WASM PROCESSOR chaos_padded
         branch_name = branch_name,
         sequence = sequence,
         content = content
-  ON REJECTED STATE PRESERVE
-  ON GLOBAL ERROR LOG;
+  ON REJECTED STATE PRESERVE;
 
 COMMIT;

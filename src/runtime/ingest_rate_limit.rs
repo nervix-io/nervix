@@ -5,8 +5,8 @@
 //! - **Owns.** The compiled form of an ingestor's rate-limit plan; one execution unit's allowance;
 //!   the read budget an on-demand source is asked for; what each payload costs in each clause,
 //!   measured once per read before its codec decodes it; admission; and the rejection of a payload
-//!   no allowance can ever admit or whose measure fails, reported under the ingestor's
-//!   `ON GENERAL ERROR` policy and counted.
+//!   no allowance can ever admit or whose measure fails, offered to the ingestor's own error arms
+//!   and counted.
 //! - **Depends on.** The typed rate-limit plan, the allowance engine, compiled measure programs,
 //!   the ingest metadata projection, and the node's executor, metrics and runtime events.
 //! - **Must not know.** A connector driver, the codec, how a payload's position is settled, or how
@@ -35,7 +35,9 @@ use uuid::Uuid;
 
 use super::{
     filter_map::{FilterMapBatchInputs, execute_filter_map_program_on_batch},
-    message_error_decode::TransportPosition,
+    message_error_decode::{
+        RefusalContext, TransportPosition, offer_refused_payload, refused_payload_bytes,
+    },
     *,
 };
 use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
@@ -113,10 +115,12 @@ pub(super) struct RateLimitReporting {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) policy: GeneralErrorPolicy,
+    /// The routing publication of the domain execution the ingestor belongs to, whose ingestor's
+    /// own error arms handle and count each rejection.
+    pub(super) routing: SharedDomainRouting,
+    /// The metadata the ingestor's programs and arms read of each payload.
+    pub(super) metadata: Arc<IngestMetadataProjection>,
     pub(super) counters: IngestorRateLimitCounters,
-    /// The ingestor's error counters, which count every rejection by its class.
-    pub(super) errors: NodeMessageErrors,
 }
 
 /// One execution unit's allowance, owned by the one task that admits the unit's payloads.
@@ -460,59 +464,46 @@ impl UnitAllowance {
             .inc_by(held.as_secs_f64());
     }
 
-    /// Consumes the payload `rejection` stands for: reports it under the ingestor's general error
-    /// policy and counts it.
-    pub(super) fn reject(&self, rejection: &RateLimitRejection) {
+    /// Whether a payload this unit rejects keeps its bytes for its ingestor's own arms.
+    pub(super) fn refused_bytes(&self) -> RefusedPayloadBytes {
+        refused_payload_bytes(
+            &self.reporting.routing,
+            &NodeRef::new(ModelKind::Ingestor, self.reporting.ingestor.clone()),
+        )
+    }
+
+    /// Consumes the payload `rejection` stands for: counts it and offers its error to the
+    /// ingestor's own arms. Whatever the arms do, the payload is consumed, because presenting it
+    /// again would meet the same refusal; `refused.acks` resolves once what they send of it is
+    /// accepted.
+    pub(super) async fn reject(&self, rejection: &RateLimitRejection, refused: RefusedPayload<'_>) {
         match rejection.cause {
             RateLimitRejectionCause::AboveBurst { .. } => self.reporting.counters.rejected.inc(),
             RateLimitRejectionCause::MeasureFailed { .. } => {
                 self.reporting.counters.program_rejections.inc();
             }
         }
-        self.reporting
-            .errors
-            .count(rejection.class(), RateLimitRejection::OPERATION);
         let RateLimitReporting {
             runtime,
             domain,
             ingestor,
-            policy,
+            routing,
+            metadata,
             ..
         } = &self.reporting;
-        match policy {
-            GeneralErrorPolicy::Ignore => {
-                debug!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    "consumed a payload its RATE LIMIT rejected under an IGNORE general error policy"
-                );
-            }
-            GeneralErrorPolicy::Log => {
-                runtime.inner.events.report_node_error(
-                    format!(
-                        "ingestor '{}' general error in domain '{}': rate limit rejection \
-                         {rejection}",
-                        ingestor.as_str(),
-                        domain.as_str(),
-                    ),
-                    ReportedError {
-                        class: rejection.class(),
-                        node: NodeRef::new(ModelKind::Ingestor, ingestor.clone()),
-                    },
-                );
-                warn!(
-                    domain = domain.as_str(),
-                    node_kind = ModelKind::Ingestor.as_str(),
-                    node = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    error_class = rejection.class().as_str(),
-                    error_operation = RateLimitRejection::OPERATION.as_ref(),
-                    rejection = %rejection,
-                    "runtime node consumed a payload its RATE LIMIT rejected"
-                );
-            }
-        }
+        let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+        offer_refused_payload(
+            runtime,
+            RefusalContext {
+                routing,
+                domain,
+                node: &node,
+                metadata,
+            },
+            refused,
+            rejection.raised(),
+        )
+        .await;
     }
 }
 
@@ -560,6 +551,20 @@ impl RateLimitRejection {
         match self.cause {
             RateLimitRejectionCause::AboveBurst { .. } => MessageErrorClass::LIMIT,
             RateLimitRejectionCause::MeasureFailed { .. } => MessageErrorClass::EVALUATION,
+        }
+    }
+
+    /// The message error the rejection raises on its ingestor.
+    pub(super) fn raised(&self) -> RaisedMessageError {
+        RaisedMessageError {
+            reference: self.reference,
+            class: self.class(),
+            message: format!("rate limit rejection {self}"),
+            operation: Self::OPERATION,
+            operation_index: None,
+            fields: SortedSet::new(),
+            occurred_at: self.occurred_at,
+            external_code: None,
         }
     }
 

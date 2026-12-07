@@ -328,6 +328,7 @@ impl Runtime {
             connector_host,
         } = connector;
         let IngestorDependencies {
+            routing,
             handles,
             output_routes,
             filter_where,
@@ -348,6 +349,7 @@ impl Runtime {
         let mut tasks = Vec::new();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind,
+            routing,
             handles: handles.clone(),
             runtime: self.clone(),
             domain: domain.clone(),
@@ -364,7 +366,6 @@ impl Runtime {
             readiness,
             intake,
             retry: IngestorRetryCadence::new(retry, self.inner.connector_host.retry),
-            general_error_policy: ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
         });
@@ -440,6 +441,8 @@ fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
 
 pub(super) struct RuntimeIngestorHostSpec {
     pub(super) kind: nervix_models::IngestorEntityKind,
+    /// The routing publication of the domain execution the ingestor belongs to.
+    pub(super) routing: SharedDomainRouting,
     pub(super) handles: IngestTaskHandles,
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
@@ -457,8 +460,6 @@ pub(super) struct RuntimeIngestorHostSpec {
     pub(super) intake: IngestorIntakePolicy,
     /// The cadence the unit tries its transport again on, at its start.
     pub(super) retry: IngestorRetryCadence,
-    /// The ingestor's `ON GENERAL ERROR` policy, which reports the payloads its codec refuses.
-    pub(super) general_error_policy: GeneralErrorPolicy,
     /// The ingestor's `RATE LIMIT` clauses, from which this unit's allowance starts full.
     pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
     /// The handle the unit's connector was opened with.
@@ -555,11 +556,6 @@ impl RuntimeIngestorHost {
             );
         // The unit's allowance starts full when the unit starts, and its counters exist at zero
         // from then on.
-        // Every rejection the intake consumes counts under the ingestor's error counters.
-        let message_errors = spec.runtime.inner.metrics.node_message_errors(
-            &spec.domain,
-            &NodeRef::new(ModelKind::Ingestor, spec.ingestor.clone()),
-        );
         let allowance = match spec.rate_limit {
             Some(bound) => {
                 let counters = spec.runtime.inner.metrics.ingestor_rate_limit_counters(
@@ -575,19 +571,19 @@ impl RuntimeIngestorHost {
                         runtime: spec.runtime.clone(),
                         domain: spec.domain.clone(),
                         ingestor: spec.ingestor.clone(),
-                        policy: spec.general_error_policy.clone(),
+                        routing: spec.routing.clone(),
+                        metadata: spec.output_routes.metadata.clone(),
                         counters,
-                        errors: message_errors.clone(),
                     },
                 ))
             }
             None => None,
         };
         let decode_rejections = DecodeRejections::new(
-            spec.general_error_policy,
+            spec.routing.clone(),
+            spec.output_routes.metadata.clone(),
             decode_rejections_counter,
             status.clone(),
-            message_errors,
         );
         let failure_status = status.clone();
         let failure_observation = interactions
@@ -689,16 +685,34 @@ impl RuntimeIngestorHost {
     }
 
     /// Consumes the payload `refusal` names as a decode rejection, as the ingestor took it in at
-    /// `ingested_at`.
-    fn consume_refused(
+    /// `ingested_at`, once the ingestor's own arms have handled it: `acks` resolves once what they
+    /// send of it is accepted.
+    async fn consume_refused(
         &self,
         refusal: &RefusedEntry<IngestMetadataRow<'_>>,
         ingested_at: Timestamp,
+        acks: AckSet,
     ) {
         let rejection =
             DecodeRejection::new(&self.codec, &refusal.entry, &refusal.report, ingested_at);
         self.decode_rejections
-            .consume(&self.runtime, &self.domain, &self.ingestor, rejection);
+            .consume(
+                &self.runtime,
+                &self.domain,
+                &self.ingestor,
+                rejection,
+                RefusedPayload {
+                    bytes: refusal.payload.clone(),
+                    metadata: Some(&refusal.entry),
+                    acks,
+                },
+            )
+            .await;
+    }
+
+    /// Whether the payloads the ingestor's codec refuses keep their bytes for its own arms.
+    fn refused_bytes(&self) -> RefusedPayloadBytes {
+        self.decode_rejections.refused_bytes(&self.ingestor)
     }
 }
 
@@ -706,8 +720,8 @@ impl RuntimeIngestorHost {
 enum PayloadAdmission {
     /// The allowance admitted the payload, which the host takes in.
     Admitted,
-    /// The payload was consumed as a rate-limit rejection.
-    Rejected,
+    /// The payload is consumed as this rate-limit rejection.
+    Rejected(RateLimitRejection),
     /// The allowance has no room for the payload before this instant.
     HoldUntil(Instant),
 }
@@ -812,24 +826,25 @@ impl RuntimeIngestorHost {
             .await
     }
 
-    /// The charges of a payload `cost` describes, or `None` once the payload it names by `metadata`
-    /// was consumed as a rate-limit rejection.
-    fn charges_or_reject(
-        &self,
+    /// The charges of a payload `cost` describes, or the rejection of a payload whose measure
+    /// failed, which the payload names by `metadata`.
+    fn payload_charges(
         cost: PayloadCost,
         metadata: &IngestMetadataRow<'_>,
-    ) -> Option<Vec<nervix_rate_limit::Charge>> {
+    ) -> Result<Vec<nervix_rate_limit::Charge>, RateLimitRejection> {
         match cost {
-            PayloadCost::Charges(charges) => Some(charges),
-            PayloadCost::Rejected { clause, cause } => {
-                self.reject_rate_limited(clause, cause, metadata);
-                None
-            }
+            PayloadCost::Charges(charges) => Ok(charges),
+            PayloadCost::Rejected { clause, cause } => Err(RateLimitRejection::new(
+                clause,
+                cause,
+                metadata,
+                actual_utc_now(),
+            )),
         }
     }
 
     /// Admits the payload `metadata` names, which costs `charges`, through this unit's allowance.
-    fn admit_or_reject(
+    fn admit_payload(
         &mut self,
         charges: &[nervix_rate_limit::Charge],
         metadata: &IngestMetadataRow<'_>,
@@ -848,34 +863,55 @@ impl RuntimeIngestorHost {
                 clause,
                 cost,
                 burst,
-            } => {
-                self.reject_rate_limited(
-                    clause,
-                    RateLimitRejectionCause::AboveBurst { cost, burst },
-                    metadata,
-                );
-                Ok(PayloadAdmission::Rejected)
-            }
+            } => Ok(PayloadAdmission::Rejected(RateLimitRejection::new(
+                clause,
+                RateLimitRejectionCause::AboveBurst { cost, burst },
+                metadata,
+                actual_utc_now(),
+            ))),
         }
     }
 
-    /// Consumes the payload `metadata` names as the rejection of the clause at `clause`, from 1.
-    fn reject_rate_limited(
+    /// Consumes `message` as `rejection`, once the ingestor's own arms have handled it: `acks`
+    /// resolves once what they send of it is accepted.
+    async fn reject_rate_limited(
         &self,
-        clause: usize,
-        cause: RateLimitRejectionCause,
-        metadata: &IngestMetadataRow<'_>,
+        rejection: &RateLimitRejection,
+        message: &IngestorIntakeMessage<'_>,
+        acks: AckSet,
     ) {
         let allowance = self
             .allowance
             .as_ref()
             .verified("only an ingestor with a RATE LIMIT allowance costs its payloads");
-        allowance.reject(&RateLimitRejection::new(
-            clause,
-            cause,
-            metadata,
-            actual_utc_now(),
-        ));
+        let bytes = match allowance.refused_bytes() {
+            RefusedPayloadBytes::Keep => Some(bytes::Bytes::copy_from_slice(message.payload)),
+            RefusedPayloadBytes::Discard => None,
+        };
+        allowance
+            .reject(
+                rejection,
+                RefusedPayload {
+                    bytes,
+                    metadata: Some(&message.metadata),
+                    acks,
+                },
+            )
+            .await;
+    }
+
+    /// Consumes `message` of an acknowledged batch as `rejection`: its root, which joins the
+    /// batch's acknowledgement, waits for what the ingestor's own arms send of it.
+    async fn reject_acknowledged(
+        &self,
+        rejection: &RateLimitRejection,
+        message: &IngestorIntakeMessage<'_>,
+        acknowledgement: &mut Option<RuntimeBatchAcknowledgement>,
+    ) {
+        let mut roots = BatchRoots::new(&self.ack_root_trackers, 1);
+        let root = roots.dispatched();
+        self.reject_rate_limited(rejection, message, root).await;
+        join_run(acknowledgement, self.batch_acknowledgement(roots));
     }
 
     /// Holds this intake back until `until`, when the unit's allowance has room for the payload
@@ -1090,6 +1126,7 @@ impl RuntimeIngestorHost {
                 &mut collector,
                 &self.codec,
                 messages.iter().map(batch_payload),
+                self.refused_bytes(),
             );
             let mut transport = WaitingTransport {
                 maintenance: reborrow_maintenance(&mut maintenance),
@@ -1132,8 +1169,9 @@ impl RuntimeIngestorHost {
         let mut roots = BatchRoots::new(&self.ack_root_trackers, messages.len());
         for refusal in &payloads.refused {
             nervix_primitives::task::consume_budget().await;
-            self.consume_refused(refusal, ingested_at);
-            roots.consumed();
+            // The payload's root waits for what the ingestor's arms send of it.
+            let root = roots.dispatched();
+            self.consume_refused(refusal, ingested_at, root).await;
         }
         let metadata = payloads.decoded;
         if metadata.is_empty() {
@@ -1217,10 +1255,12 @@ impl RuntimeIngestorHost {
         let held = NodeQuiesceWorkGuard::begin(self.work.clone());
         let payloads = loop {
             nervix_primitives::task::consume_budget().await;
+            let refused_bytes = self.refused_bytes();
             let decode = self.runtime.decode_raw_ingest_payload(
                 &mut self.collector,
                 &self.codec,
                 messages.iter().map(batch_payload),
+                refused_bytes,
             );
             let mut transport = WaitingTransport {
                 maintenance: reborrow_maintenance(&mut maintenance),
@@ -1353,10 +1393,12 @@ impl RuntimeIngestorHost {
         let _held = NodeQuiesceWorkGuard::begin(self.work.clone());
         let decoded = loop {
             nervix_primitives::task::consume_budget().await;
+            let refused_bytes = self.refused_bytes();
             let decode = self.runtime.decode_raw_ingest_payload(
                 &mut self.collector,
                 &self.codec,
                 payload.indexed_payloads(),
+                refused_bytes,
             );
             let mut transport = WaitingTransport {
                 maintenance: reborrow_maintenance(&mut maintenance),
@@ -1444,7 +1486,8 @@ impl RuntimeIngestorHost {
     ) -> Vec<IngestMetadataRow<'m>> {
         for refusal in &payloads.refused {
             nervix_primitives::task::consume_budget().await;
-            self.consume_refused(refusal, ingested_at);
+            self.consume_refused(refusal, ingested_at, AckSet::empty())
+                .await;
         }
         payloads.decoded
     }
@@ -1508,17 +1551,26 @@ impl IngestorLoopServices for RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            let Some(charges) = self.charges_or_reject(cost, &message.metadata) else {
-                continue;
+            let charges = match Self::payload_charges(cost, &message.metadata) {
+                Ok(charges) => charges,
+                Err(rejection) => {
+                    self.reject_rate_limited(&rejection, &message, AckSet::empty())
+                        .await;
+                    continue;
+                }
             };
             loop {
                 nervix_primitives::task::consume_budget().await;
-                match self.admit_or_reject(&charges, &message.metadata)? {
+                match self.admit_payload(&charges, &message.metadata)? {
                     PayloadAdmission::Admitted => {
                         run.push(message);
                         break;
                     }
-                    PayloadAdmission::Rejected => break,
+                    PayloadAdmission::Rejected(rejection) => {
+                        self.reject_rate_limited(&rejection, &message, AckSet::empty())
+                            .await;
+                        break;
+                    }
                     PayloadAdmission::HoldUntil(until) => {
                         // What the allowance admitted goes on before the hold, so a payload never
                         // waits for the allowance of the payloads behind it.
@@ -1567,17 +1619,26 @@ impl IngestorLoopServices for RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            let Some(charges) = self.charges_or_reject(cost, &message.metadata) else {
-                continue;
+            let charges = match Self::payload_charges(cost, &message.metadata) {
+                Ok(charges) => charges,
+                Err(rejection) => {
+                    self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
+                        .await;
+                    continue;
+                }
             };
             loop {
                 nervix_primitives::task::consume_budget().await;
-                match self.admit_or_reject(&charges, &message.metadata)? {
+                match self.admit_payload(&charges, &message.metadata)? {
                     PayloadAdmission::Admitted => {
                         run.push(message);
                         break;
                     }
-                    PayloadAdmission::Rejected => break,
+                    PayloadAdmission::Rejected(rejection) => {
+                        self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
+                            .await;
+                        break;
+                    }
                     PayloadAdmission::HoldUntil(until) => {
                         // What the allowance admitted is dispatched before the hold, and its roots
                         // join the batch's acknowledgement, which arms its ACK TIMEOUT only once
@@ -1808,10 +1869,12 @@ impl RuntimeIngestorHost {
         let Some(retained) = self.quiesce.take_buffered() else {
             return Ok(false);
         };
+        let refused_bytes = self.refused_bytes();
         let decode = self.runtime.decode_raw_ingest_payload(
             &mut self.collector,
             &self.codec,
             retained.payload().indexed_payloads(),
+            refused_bytes,
         );
         let decoded = retained.run_until_interrupted(&self.shutdown, decode).await;
         let Some(decoded) = decoded else {

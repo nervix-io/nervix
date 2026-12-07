@@ -1147,10 +1147,9 @@ mod tests {
     use nervix_models::{
         AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeName,
         CreateGenerator, CreateIngestor, CreateReingestor, CreateWireSchema, ErrorArms, Expression,
-        FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, JsonType,
-        KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor,
-        MaterializedRelayState, ParseAsType, ProcessorInputs, SchemaField, WireSchemaField,
-        WireSchemaName,
+        FieldReference, FieldScope, FlushPolicy, IngestorEntity, JsonType, KafkaIngestMode,
+        KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MaterializedRelayState, ParseAsType,
+        ProcessorInputs, SchemaField, WireSchemaField, WireSchemaName,
     };
     use nervix_primitives::sync::Arc;
     use nonzero_ext::nonzero;
@@ -1595,7 +1594,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
                         filter_where: None,
                     }),
                 ],
@@ -1991,6 +1990,7 @@ mod tests {
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),
+                        error_arms: nervix_models::ErrorArms::NONE,
                     }),
                 ],
             )

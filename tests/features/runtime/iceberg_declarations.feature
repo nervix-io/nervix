@@ -22,7 +22,7 @@ Feature: Iceberg declarations
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION '<location>' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -50,7 +50,7 @@ Feature: Iceberg declarations
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION '<location>' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -92,7 +92,7 @@ Feature: Iceberg declarations
       TO storage TABLE 'Events' NAMESPACE 'Analytics.Events'
       LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE;
       SHOW CREATE EMITTER output;
       """
     Then the last command output contains
@@ -128,7 +128,7 @@ Feature: Iceberg declarations
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE <limit> MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -194,8 +194,7 @@ Feature: Iceberg declarations
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
         <storage_endpoint>'region' = 'us-east-1',
@@ -209,8 +208,7 @@ Feature: Iceberg declarations
         'warehouse' = 's3://nervix-iceberg/warehouse'<catalog_properties>
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'namespace_{{test_id}}' NAMESPACE 'Analytics_{{test_id}}.Events' LOCATION 's3://nervix-iceberg/tables/namespace_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "iceberg-namespace-{{test_id}}.example.com" path "/notifications"
@@ -289,8 +287,7 @@ Feature: Iceberg declarations
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE S3 CLIENT s3_main
       CONFIG {
         'endpoint' = '{{rustfs_addr}}',
@@ -305,8 +302,7 @@ Feature: Iceberg declarations
         'warehouse' = 's3://nervix-iceberg/warehouse'
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'moved_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/moved_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action }
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "iceberg-alteration-{{test_id}}.example.com" path "/notifications"
@@ -372,7 +368,7 @@ Feature: Iceberg declarations
       TO storage TABLE 'Events' NAMESPACE 'Analytics.Events'
       LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE <mode> RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } <clause> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } <clause> FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -410,7 +406,7 @@ Feature: Iceberg declarations
         CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { 'user_id' = input.user_id }
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains

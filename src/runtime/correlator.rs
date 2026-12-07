@@ -125,7 +125,6 @@ pub(super) struct CorrelatorComparisonContext<'a> {
     pub(super) branch: &'a BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -140,7 +139,6 @@ impl CorrelatorComparisonFailure {
             branch,
             node_kind,
             processor,
-            general_error_policy,
             execution_now,
         } = context;
         let Self { incoming, cause } = self;
@@ -160,7 +158,7 @@ impl CorrelatorComparisonFailure {
                         branch.routing_snapshot.as_deref(),
                         &branch.domain,
                         NodeRef::new(node_kind, processor.clone()),
-                        None,
+                        Some(ErrorArmsSite::Node),
                         vec![planned],
                     )
                     .await;
@@ -170,7 +168,6 @@ impl CorrelatorComparisonFailure {
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     std::iter::once(&incoming.message.acks),
                     &error,
                 );
@@ -1244,7 +1241,6 @@ pub(super) struct CorrelatorOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
 }
 
@@ -1258,7 +1254,6 @@ pub(super) async fn enqueue_correlator_output(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         output_routes,
     } = context;
     if messages.is_empty() {
@@ -1311,7 +1306,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 failure.preserved.iter(),
                 &failure.error.change_context(CorrelatorError::OutputBatch),
             );
@@ -1326,7 +1320,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RouteOutputError::BufferClock),
             );
@@ -1345,7 +1338,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 acks.iter(),
                 &error.change_context(RouteOutputError::StartFlushDeadline {
                     relay: output_relay.clone(),
@@ -1369,7 +1361,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 pending_acks.iter(),
                 &error.change_context(RouteOutputError::Concatenate {
                     relay: output_relay.clone(),
@@ -1396,7 +1387,6 @@ pub(super) async fn enqueue_correlator_output(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(RouteOutputError::Forward {
                 relay: output_relay.clone(),
@@ -1409,7 +1399,6 @@ pub(super) struct CorrelatorTimeoutContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1422,7 +1411,6 @@ pub(super) async fn handle_correlator_timeout_action(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         execution_now,
     } = context;
     match action {
@@ -1477,7 +1465,6 @@ pub(super) async fn handle_correlator_timeout_action(
                             &branch.domain,
                             node_kind,
                             processor,
-                            general_error_policy,
                             failure.preserved.iter(),
                             &failure.error.change_context(CorrelatorError::TimeoutBatch {
                                 relay: relay.clone(),
@@ -1504,7 +1491,6 @@ pub(super) async fn handle_correlator_timeout_action(
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     batch.acks.iter(),
                     &Report::new(CorrelatorError::ForwardTimeout {
                         relay: relay.clone(),
@@ -1523,7 +1509,7 @@ pub(super) async fn handle_correlator_timeout_action(
 mod tests {
     use ahash::HashMap;
     use futures_util::FutureExt as _;
-    use nervix_models::{CorrelationTimeoutAction, GeneralErrorPolicy, ParseAsType};
+    use nervix_models::{CorrelationTimeoutAction, ParseAsType};
     use nervix_primitives::sync::{Arc, StdArc};
 
     use super::*;
@@ -2105,7 +2091,6 @@ mod tests {
                 Unit::SINGLE,
             ),
             root_relay,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: HashMap::default(),
             materialized_states: HashMap::default(),
             relay_state_epoch: None,
@@ -2157,7 +2142,6 @@ mod tests {
                     branch: &branch,
                     node_kind: ModelKind::Correlator,
                     processor: &processor,
-                    general_error_policy: &GeneralErrorPolicy::Log,
                     execution_now: now,
                 })
                 .await;
@@ -2208,7 +2192,6 @@ mod tests {
                 branch: &mut branch,
                 node_kind: ModelKind::Correlator,
                 processor: &processor,
-                general_error_policy: &GeneralErrorPolicy::Log,
                 execution_now: Timestamp::now(),
             },
             &CorrelationTimeoutAction::SendTo { relay: unpaid },

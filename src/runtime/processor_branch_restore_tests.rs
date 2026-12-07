@@ -6,8 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, GeneralErrorPolicy, ModelKind, ModelName, ParametrizerName,
-    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType, RelayName,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -87,7 +87,6 @@ impl OpenWindowFixture {
             processor: processor.clone(),
             input_relays: vec![input_relay.clone()],
             input_collect_policies: HashMap::default(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -122,7 +121,6 @@ impl OpenWindowFixture {
             parametrizer: Some(named::<ParametrizerName>("by_tenant")),
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 output_relay,
                 RelayProcessorRelayTemplate {

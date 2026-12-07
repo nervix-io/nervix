@@ -19,10 +19,10 @@ use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, DomainWrites, GeneralErrorPolicy, Model, NodeParametrization, NodeSchedule,
-    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
-    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
-    WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
+    DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, ProcessorInputs,
+    ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
+    ResourceReplicaKey, ScheduledDomain, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
+    WasmStateGeneration,
 };
 use openraft::{
     entry::RaftEntry as _, storage::RaftLogStorageExt as _, type_config::TypeConfigExt as _,
@@ -547,7 +547,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
                 max_memory_bytes: NonZeroU64::MIN,
                 max_table_elements: 4_096,
             },
-            global_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,

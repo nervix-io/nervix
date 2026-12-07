@@ -28,8 +28,7 @@ Feature: Gossip subscription interest
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -122,8 +121,7 @@ Feature: Gossip subscription interest
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """

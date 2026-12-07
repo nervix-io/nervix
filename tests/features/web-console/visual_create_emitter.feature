@@ -17,7 +17,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -52,7 +52,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-add-argument" is clicked
     And selector ".create-emitter-invocation-arguments [data-argument='1'] textarea" is filled with "input.message"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -121,7 +120,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT visual_client CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE SCHEMA visual_key (user_id I64);
       CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m;
@@ -130,7 +129,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT INGESTOR visual_other_ingest FROM visual_other_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_parametrized INHERIT ALL PARAMETRIZED BY visual_branch SET user_id = message.user_id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -160,7 +159,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "ACK maximum"
     When selector ".create-emitter-ack-max" is filled with "2"
@@ -214,7 +212,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT visual_client POOL SIZE MIN 1 MAX 2 CONFIG {'addr' = '{{postgres_addr}}'};
       """
     And the web console is opened on the leader node
@@ -242,7 +240,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -286,7 +283,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE S3 CLIENT visual_client CONFIG {
         'endpoint' = '{{rustfs_addr}}', 'region' = 'us-east-1',
         'access_key_id' = 'rustfsadmin', 'secret_access_key' = 'rustfsadmin', 'path_style_access' = true
@@ -323,7 +320,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -363,7 +359,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_input_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -394,7 +390,6 @@ Feature: Web console visual emitter creation
     Then selector ".create-emitter-inherit-field [data-value='message']" contains "SENSITIVE"
     When selector ".create-emitter-inherit-field [data-value='message']" is clicked
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
@@ -443,7 +438,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -483,7 +478,6 @@ Feature: Web console visual emitter creation
     And selector ".create-error-arm-class" is set to option "ANY"
     And selector ".create-error-action-add-log" is clicked
     And selector ".create-error-arm-rethrow" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     And selector ".create-preview" contains "ON VALIDATION ERROR WHERE error.operation = 'publish' SEND TO visual_errors SET reason = error.message"
     And selector ".create-preview" contains "ON ANY ERROR LOG RETHROW"
@@ -526,7 +520,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -556,7 +550,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-body [data-body='without-body']" is clicked
     And selector ".create-emitter-inherit [data-inherit='none']" is clicked
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
@@ -589,7 +582,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -627,7 +620,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-add-argument" is clicked
     And selector ".create-emitter-invocation-arguments [data-argument='1'] textarea" is filled with "input.message"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     When leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
@@ -671,7 +663,7 @@ Feature: Web console visual emitter creation
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
       };
@@ -696,7 +688,6 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-body [data-body='without-body']" is clicked
     And selector ".create-emitter-inherit [data-inherit='none']" is clicked
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
-    And selector ".create-emitter-general-error [data-error='log']" is clicked
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked
     And selector ".domain-menu [data-domain='{{domain}}_other']" is clicked

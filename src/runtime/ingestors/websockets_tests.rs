@@ -84,7 +84,7 @@ fn planned_connection(
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             }),
         ],

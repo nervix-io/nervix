@@ -80,7 +80,7 @@ async fn pulsar_ingestor_reads_subscription(
               FROM broker TOPIC '{topic}' SUBSCRIPTION '{subscription}' {ownership}
               {SCENARIO_MODE}
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
             "#
         ),
     );

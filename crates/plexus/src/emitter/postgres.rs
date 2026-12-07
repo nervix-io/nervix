@@ -115,7 +115,7 @@ mod tests {
         format!(
             "CREATE POSTGRES TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
              RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ {values} }} {conflict} BATCH MAX MESSAGES \
-             2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             2 MAX SIZE 1MiB FLUSH IMMEDIATE;"
         )
     }
 

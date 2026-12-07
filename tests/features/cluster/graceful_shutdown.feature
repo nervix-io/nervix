@@ -168,14 +168,13 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_codec
         TO handoff_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER handoff_output FROM handoff_records
         ATTACHED
         TO handoff_kafka TOPIC 'shutdown_handoff_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING handoff_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -252,14 +251,13 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING flush_codec
         TO flush_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER flush_output FROM flush_records
         ATTACHED
         TO flush_kafka TOPIC 'shutdown_flush_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING flush_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -352,7 +350,7 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -490,7 +488,7 @@ Feature: Graceful shutdown
       CREATE HTTP ENDPOINT INGESTOR shutdown_ack_ingestor
         FROM shutdown_ack_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING shutdown_ack_codec
-        TO shutdown_ack_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO shutdown_ack_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNPARAMETRIZED
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
@@ -499,7 +497,7 @@ Feature: Graceful shutdown
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING shutdown_ack_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING shutdown_ack_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_shutdown_ack_downstream_local
         FROM shutdown_ack_route TO shutdown_ack_output_emitter REQUIRE COLOCATION;
       START;
@@ -563,8 +561,7 @@ Feature: Graceful shutdown
         TO held_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION held_route FROM held_ingested UNPARAMETRIZED
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
@@ -575,8 +572,7 @@ Feature: Graceful shutdown
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     And http payload is posted to node "node-1" with host "held-shutdown-{{test_id}}.example.com" path "/events"
@@ -611,13 +607,12 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to node "node-1"
@@ -661,8 +656,7 @@ Feature: Graceful shutdown
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'linger.ms' = '120000'
@@ -672,8 +666,7 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "held-finish-{{test_id}}.example.com" path "/events"
@@ -741,8 +734,7 @@ Feature: Graceful shutdown
           INHERIT ALL
           PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
         DEDUPLICATE ON input.order_id
         MAX TIME 10m
@@ -758,8 +750,7 @@ Feature: Graceful shutdown
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING shutdown_order_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -825,13 +816,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING confirm_codec
         TO confirm_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER confirm_output FROM confirm_records
         TO confirm_kafka TOPIC 'shutdown_confirm_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING confirm_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And Kafka message is published to topic "shutdown_confirm_in_{{test_id}}"
@@ -878,13 +868,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_confirm_codec
         TO handoff_confirm_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER handoff_confirm_output FROM handoff_confirm_records
         TO handoff_confirm_kafka TOPIC 'shutdown_confirm_handoff_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING handoff_confirm_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -936,13 +925,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_stop_codec
         TO refused_stop_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER refused_stop_output FROM refused_stop_records
         TO refused_stop_kafka TOPIC 'refused_stop_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING refused_stop_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And mock Kafka message is published to topic "refused_stop_in_{{test_id}}"
@@ -1004,8 +992,7 @@ Feature: Graceful shutdown
         TO eligible_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
@@ -1018,8 +1005,7 @@ Feature: Graceful shutdown
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING eligible_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       UNCORDON NODE node-2;
       """
@@ -1079,8 +1065,7 @@ Feature: Graceful shutdown
         TO eligible_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
@@ -1093,8 +1078,7 @@ Feature: Graceful shutdown
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING eligible_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       UNCORDON NODE node-2;
       """
@@ -1162,8 +1146,7 @@ Feature: Graceful shutdown
         TO everyone_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION everyone_route FROM everyone_ingested UNPARAMETRIZED
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
@@ -1174,8 +1157,7 @@ Feature: Graceful shutdown
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING everyone_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE PLACEMENT everyone_together FROM everyone_ingestor TO everyone_output REQUIRE COLOCATION;
       START;
       UNCORDON NODE node-2;
@@ -1233,8 +1215,7 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING peer_codec
         TO peer_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       """
@@ -1314,8 +1295,7 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING unactivated_codec
         TO unactivated_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       """
@@ -1423,8 +1403,7 @@ Feature: Graceful shutdown
           INHERIT ALL
           PARAMETRIZED BY by_generated_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR tenant_totals
         USING MATERIALIZED STATE tenant_amounts
         EACH 100ms
@@ -1441,8 +1420,7 @@ Feature: Graceful shutdown
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING tenant_total_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to node "node-1" with host "generated-shutdown-{{test_id}}.example.com" path "/amounts"
@@ -1496,8 +1474,7 @@ Feature: Graceful shutdown
         TO waiting_input
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE VHOST edge wait-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wait_state_ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR wait_state_ingestor
@@ -1506,8 +1483,7 @@ Feature: Graceful shutdown
         TO wait_state
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE wait_state REQUIRED WAIT
         TO waiting_output
@@ -1522,8 +1498,7 @@ Feature: Graceful shutdown
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING wait_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION waiting_input_seen TO waiting_input;
       START;
       """
@@ -1581,8 +1556,7 @@ Feature: Graceful shutdown
         TO stalled_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -1591,8 +1565,7 @@ Feature: Graceful shutdown
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING stalled_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "stalled_output" enters stall mode
@@ -1661,8 +1634,7 @@ Feature: Graceful shutdown
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -1760,8 +1732,7 @@ Feature: Graceful shutdown
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
         TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1817,8 +1788,7 @@ Feature: Graceful shutdown
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
         TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE;
       START;

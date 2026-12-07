@@ -734,12 +734,26 @@ impl Runtime {
                 root.no_ack("codec refused the endpoint payload");
                 let rejection =
                     DecodeRejection::new(&binding.codec, &metadata, &report, observed_at);
-                binding.decode_rejections.consume(
-                    self,
-                    &binding.domain,
-                    &binding.ingestor,
-                    rejection,
-                );
+                let bytes = match binding.decode_rejections.refused_bytes(&binding.ingestor) {
+                    RefusedPayloadBytes::Keep => Some(bytes::Bytes::copy_from_slice(payload)),
+                    RefusedPayloadBytes::Discard => None,
+                };
+                // The request answers that its codec refused it, so what the ingestor's arms send
+                // of it waits for nothing the request waits for.
+                binding
+                    .decode_rejections
+                    .consume(
+                        self,
+                        &binding.domain,
+                        &binding.ingestor,
+                        rejection,
+                        RefusedPayload {
+                            bytes,
+                            metadata: Some(&metadata),
+                            acks: AckSet::empty(),
+                        },
+                    )
+                    .await;
                 return EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec);
             }
         }
@@ -886,18 +900,29 @@ impl Runtime {
             Err(PayloadDecodeFailure::Codec(report)) => {
                 // Sending the body again would only repeat the refusal, so the endpoint accepts it
                 // and consumes it as a decode rejection.
-                let rejection = DecodeRejection::new(
-                    &binding.codec,
-                    &payload.first_metadata_row(),
-                    &report,
-                    payload.observed_at(),
-                );
-                binding.decode_rejections.consume(
-                    self,
-                    &binding.domain,
-                    &binding.ingestor,
-                    rejection,
-                );
+                let metadata = payload.first_metadata_row();
+                let rejection =
+                    DecodeRejection::new(&binding.codec, &metadata, &report, payload.observed_at());
+                let bytes = match binding.decode_rejections.refused_bytes(&binding.ingestor) {
+                    RefusedPayloadBytes::Keep => {
+                        Some(bytes::Bytes::copy_from_slice(payload.payload()))
+                    }
+                    RefusedPayloadBytes::Discard => None,
+                };
+                binding
+                    .decode_rejections
+                    .consume(
+                        self,
+                        &binding.domain,
+                        &binding.ingestor,
+                        rejection,
+                        RefusedPayload {
+                            bytes,
+                            metadata: Some(&metadata),
+                            acks: AckSet::empty(),
+                        },
+                    )
+                    .await;
                 EndpointNoAckIntake::DecodeRejected
             }
         }

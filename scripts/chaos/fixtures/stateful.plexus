@@ -30,8 +30,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_state_ingestor
   TO chaos_state_records
     INHERIT ALL
     PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE RELAY chaos_unique SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
@@ -52,8 +51,7 @@ CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_state_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 CREATE SCHEMA chaos_window_summary (
   branch_name STRING,
@@ -112,8 +110,7 @@ CREATE KAFKA TOPIC EMITTER chaos_window_emitter
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_window_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 CREATE SCHEMA chaos_profile (
   branch_name STRING,
@@ -137,8 +134,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_profile_ingestor
   TO chaos_profiles
     INHERIT ALL
     PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE SCHEMA chaos_enriched_record (
   event_id STRING,
@@ -186,8 +182,7 @@ CREATE KAFKA TOPIC EMITTER chaos_enriched_emitter
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_enriched_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 CREATE SCHEMA chaos_counted_record (
   event_id STRING,
@@ -232,8 +227,7 @@ CREATE WASM PROCESSOR chaos_counter
         dedup_key = dedup_key,
         content = content,
         branch_count = branch_count
-  ON REJECTED STATE PRESERVE
-  ON GLOBAL ERROR LOG;
+  ON REJECTED STATE PRESERVE;
 
 CREATE KAFKA TOPIC EMITTER chaos_counted_emitter
   FROM chaos_counted
@@ -242,7 +236,6 @@ CREATE KAFKA TOPIC EMITTER chaos_counted_emitter
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_counted_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 COMMIT;

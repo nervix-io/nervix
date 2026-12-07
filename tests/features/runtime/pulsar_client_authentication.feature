@@ -38,15 +38,13 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER authenticated_out FROM notifications
         TO authenticated TOPIC 'authenticated_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And authenticated Pulsar message is published to topic "authenticated_in_{{test_id}}"
@@ -99,8 +97,7 @@ Feature: Pulsar clients authenticate to their broker
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE EMITTER "refused_out" on the leader node contains
@@ -147,8 +144,7 @@ Feature: Pulsar clients authenticate to their broker
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE EMITTER "checked_out" on the leader node contains
@@ -197,8 +193,7 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -248,8 +243,7 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -311,8 +305,7 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And the stallable endpoint "pulsar" is paused
     # While a node cannot start the ingestor, START keeps its client waiting and the node keeps

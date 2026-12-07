@@ -19,7 +19,7 @@ use arrow_buffer::BooleanBuffer;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
 use nervix_models::{
     AckMode, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, GeneralErrorPolicy, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
+    CreateWireSchema, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
     ResolvedCodecWireFormat, SchemaField, Timestamp, WireSchemaField,
 };
 use nervix_primitives::{
@@ -468,7 +468,7 @@ async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
     ];
 
     let payloads = runtime
-        .decode_raw_ingest_payload(&mut collector, &codec, batch)
+        .decode_raw_ingest_payload(&mut collector, &codec, batch, RefusedPayloadBytes::Discard)
         .await
         .expect("a codec refusal leaves the batch's other payloads to decode");
 
@@ -519,7 +519,7 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
 
     let decoding = nervix_primitives::task::spawn(async move {
         let payloads = runtime
-            .decode_raw_ingest_payload(&mut collector, &codec, batch)
+            .decode_raw_ingest_payload(&mut collector, &codec, batch, RefusedPayloadBytes::Discard)
             .await;
         (collector, payloads)
     });
@@ -1324,7 +1324,6 @@ async fn parametrized_root_without_children_acks_success() {
             Unit::SINGLE,
         ),
         root_relay: root_relay.clone(),
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
@@ -1426,7 +1425,6 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay,
                 RelayProcessorRelayTemplate {
@@ -1522,7 +1520,6 @@ impl UnreadRelay {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(root_relay, RelayProcessorRelayTemplate { services })]
                 .into_iter()
                 .collect(),
@@ -1846,7 +1843,6 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     parametrizer: None,
                     branch_ttl: None,
                     branch_max_branches: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         root_relay,
                         RelayProcessorRelayTemplate {
@@ -2188,7 +2184,10 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         Some(RuntimeValue::I64(2))
     );
     assert!(remaining.ingest_metadata.refusal(0).is_none());
-    assert!(!collector.input_refused, "no route logs the refusal");
+    assert!(
+        collector.input_refused,
+        "the ingestor writes no arm of its own, so its own list refuses the error"
+    );
     assert_eq!(
         timeout(Duration::from_secs(1), refused_completion.wait())
             .await

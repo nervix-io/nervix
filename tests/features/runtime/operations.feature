@@ -32,7 +32,7 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -40,7 +40,7 @@ Feature: An operator ends a waiting operation by its id, from any session
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_cancel_group_{{test_id}}" eventually has 1 consumers
@@ -194,7 +194,7 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -202,7 +202,7 @@ Feature: An operator ends a waiting operation by its id, from any session
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_enforce_group_{{test_id}}" eventually has 1 consumers
@@ -307,7 +307,7 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -315,7 +315,7 @@ Feature: An operator ends a waiting operation by its id, from any session
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_withdraw_group_{{test_id}}" eventually has 1 consumers
@@ -433,7 +433,7 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -441,7 +441,7 @@ Feature: An operator ends a waiting operation by its id, from any session
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_leader_group_{{test_id}}" eventually has 1 consumers
@@ -515,7 +515,7 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -523,7 +523,7 @@ Feature: An operator ends a waiting operation by its id, from any session
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_repl_group_{{test_id}}" eventually has 1 consumers

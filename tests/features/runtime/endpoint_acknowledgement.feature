@@ -19,7 +19,7 @@ Feature: Acknowledged endpoint intake
       CREATE HTTP ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 5s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -57,10 +57,10 @@ Feature: Acknowledged endpoint intake
       CREATE HTTP ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER output FROM events TO SCHEMA event
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to the leader node
@@ -109,7 +109,7 @@ Feature: Acknowledged endpoint intake
       CREATE HTTP ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     When endpoint request "refused" is posted on node "node-1" host "ack-{{test_id}}.example.com" path "/events"
@@ -143,10 +143,10 @@ Feature: Acknowledged endpoint intake
       CREATE HTTP ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 1 ACK TIMEOUT <ack_timeout>
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER output FROM events TO SCHEMA event
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to the leader node
@@ -186,7 +186,7 @@ Feature: Acknowledged endpoint intake
       CREATE WEBSOCKETS ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 5s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     When an endpoint websocket is opened on node "node-1" host "ack-{{test_id}}.example.com" path "/events"
@@ -236,17 +236,17 @@ Feature: Acknowledged endpoint intake
       CREATE HTTP ENDPOINT INGESTOR first_ingestor
         FROM intake MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO first_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO first_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR second_ingestor
         FROM intake MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO second_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO second_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER first_output FROM first_events TO SCHEMA event
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER second_output FROM second_events TO SCHEMA event
         MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to the leader node

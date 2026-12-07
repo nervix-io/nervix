@@ -74,6 +74,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         })),
         scheduled_model(nervix_models::Model::Reingestor(CreateReingestor {
             labels: Default::default(),
@@ -85,6 +86,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })),
         scheduled_model(nervix_models::Model::Generator(CreateGenerator {
             labels: Default::default(),

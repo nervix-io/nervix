@@ -37,8 +37,7 @@ Feature: Reingestor metrics
         INHERIT ALL
         PARAMETRIZED BY by_reingestor_metrics_source
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR reingestor_metrics_node FROM notifications
         TO tenant_notifications
         INHERIT ALL

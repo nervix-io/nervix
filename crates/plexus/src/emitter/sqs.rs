@@ -97,7 +97,7 @@ mod tests {
         format!(
             "CREATE SQS QUEUE EMITTER publishing FROM events TO sqs_main QUEUE '{queue}' \
              {options} {publishing} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         )
     }
 

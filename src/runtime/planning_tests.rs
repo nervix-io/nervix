@@ -18,13 +18,13 @@ use std::num::NonZeroU32;
 
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateDeduplicator,
-    CreateInferencer, CreateJunction, CreateSchema, CreateWasmProcessor, CreateWindowProcessor,
-    DurationTextError, EmitterEntity, InferencerExecutionMode, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
-    InferencerTensorRepresentation, InferencerTensorSchema, NodeParametrization, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayParametrization, RetryPolicy, SchemaField,
-    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, ZeroMqEmitter, ZeroMqIngestMode,
-    ZeroMqIngestor, ZeroMqPullIngestor, ZeroMqPushEmitter,
+    CreateInferencer, CreateJunction, CreateSchema, CreateWindowProcessor, DurationTextError,
+    EmitterEntity, InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorDimension,
+    InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
+    InferencerTensorSchema, NodeParametrization, ParseAsType, ProcessorOutput, ProcessorOutputs,
+    RelayParametrization, RetryPolicy, SchemaField, WasmProcessorLimits, WasmRejectedStatePolicy,
+    WindowBound, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
+    ZeroMqPushEmitter,
 };
 use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
@@ -54,7 +54,6 @@ fn inferencer_node(input_relays: Vec<RelayName>) -> ParametrizedProcessorSpec {
         input_relays,
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -85,7 +84,6 @@ fn window_node(output_routes: ParametrizedProcessorOutputsSpec) -> ParametrizedP
         input_relays: vec![named("metrics")],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -122,7 +120,6 @@ fn processor_spec(
         input_relays,
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -1043,7 +1040,6 @@ fn processor_instance_materialization_requires_an_input_relay() {
             input_relays: Vec::new(),
             input_collect_policies: HashMap::default(),
             mode: AckMode::Attached,
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             filter_where: None,
             materialized_state: Vec::new(),
@@ -1103,7 +1099,6 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
         input_relays: vec![input_relay.clone()],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -1249,7 +1244,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             },
@@ -1272,6 +1267,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1292,6 +1288,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1327,7 +1324,6 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                     },
                     mode: AckMode::Attached,
                     error_arms: nervix_models::ErrorArms::NONE,
-                    general_error_policy: GeneralErrorPolicy::Log,
                     construction: nervix_models::RouteConstruction::default(),
                     materialized_state: Vec::new(),
                 }),
@@ -1407,7 +1403,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             },
@@ -1435,6 +1431,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1455,6 +1452,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -1525,7 +1523,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             },
@@ -1556,6 +1554,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                     mode: AckMode::Attached,
                     filter_where: Some(expression("input.active")),
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1576,6 +1575,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -1649,6 +1649,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1669,6 +1670,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -1721,7 +1723,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             },
@@ -1761,6 +1763,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                     mode: AckMode::Attached,
                     filter_where: Some(expression("input.active")),
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1781,6 +1784,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1801,6 +1805,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -1875,7 +1880,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
 
                     filter_where: None,
                 }),
@@ -1906,7 +1911,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
 
                     filter_where: None,
                 }),
@@ -1930,6 +1935,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -1950,6 +1956,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -2023,7 +2030,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
 
                     filter_where: None,
                 }),
@@ -2052,6 +2059,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                     mode: AckMode::Attached,
                     filter_where: Some(expression("input.active")),
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
             PlannedModel {
@@ -2072,6 +2080,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -2140,7 +2149,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
 
                     filter_where: None,
                 }),
@@ -2163,6 +2172,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -2210,6 +2220,7 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             },
         ]
@@ -2220,57 +2231,6 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
     assert_eq!(specs.processors[0].spec.processor, named("dedup_orders"));
     assert_eq!(specs.processors[0].spec.input_relays, vec![named("orders")]);
     assert_eq!(specs.processors[0].branch_ttl, None);
-}
-
-#[test]
-fn parametrized_wasm_processor_specs_preserve_global_error_policy() {
-    let specs = parametrized_node_specs_from_models(
-        [
-            PlannedModel {
-                kind: ModelKind::Relay,
-                identifier: named("orders"),
-                model: nervix_models::Model::Relay(CreateRelay {
-                    labels: Default::default(),
-                    name: named("orders"),
-                    schema: named("order_event"),
-                    buffer: nonzero!(1usize),
-                    parametrization: RelayParametrization::unparametrized(),
-                    materialized_state: None,
-                }),
-            },
-            PlannedModel {
-                kind: ModelKind::WasmProcessor,
-                identifier: named("filter_orders"),
-                model: nervix_models::Model::WasmProcessor(CreateWasmProcessor {
-                    labels: Default::default(),
-                    name: named("filter_orders"),
-                    from: ProcessorInputs::single(named("orders")),
-                    output_routes: ProcessorOutputs::single(named("filtered_orders")),
-                    parametrized_by: NodeParametrization::unparametrized(),
-                    resource: named("filter_resource"),
-                    resource_version: 1,
-                    file: "filter.wasm".to_string(),
-                    limits: nervix_models::WasmProcessorLimits {
-                        max_fuel: nonzero!(1_000_000_000u64),
-                        max_memory_bytes: nonzero!(67_108_864u64),
-                        max_table_elements: 4_096,
-                    },
-                    global_error_policy: GeneralErrorPolicy::Ignore,
-                    rejected_state_policy: Default::default(),
-                    mode: AckMode::Attached,
-                    filter_where: None,
-                    materialized_state: Vec::new(),
-                }),
-            },
-        ]
-        .into_iter(),
-    );
-
-    assert_eq!(specs.processors.len(), 1);
-    assert_eq!(
-        specs.processors[0].spec.general_error_policy,
-        GeneralErrorPolicy::Ignore
-    );
 }
 
 #[test]
@@ -2360,7 +2320,6 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
         input_relays: vec![input_relay.clone()],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),

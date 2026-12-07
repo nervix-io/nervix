@@ -100,7 +100,7 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
@@ -134,7 +134,6 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EmitterBatchPolicy,
     ModelChangeAspect::EmitterConstruction,
     ModelChangeAspect::EmitterErrorArms,
-    ModelChangeAspect::EmitterGeneralError,
     ModelChangeAspect::EmitterMaterializedState,
     ModelChangeAspect::EmitterInstances,
     ModelChangeAspect::IngestorSource,
@@ -142,12 +141,13 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::IngestorTimestamp,
     ModelChangeAspect::IngestorFilter,
     ModelChangeAspect::IngestorRoutes,
-    ModelChangeAspect::IngestorGeneralError,
+    ModelChangeAspect::IngestorErrorArms,
     ModelChangeAspect::ReingestorInputs,
     ModelChangeAspect::ReingestorRoutes,
     ModelChangeAspect::ReingestorMode,
     ModelChangeAspect::ReingestorFilter,
     ModelChangeAspect::ReingestorMaterializedState,
+    ModelChangeAspect::ReingestorErrorArms,
     ModelChangeAspect::GeneratorMaterializedState,
     ModelChangeAspect::GeneratorCadence,
     ModelChangeAspect::GeneratorParametrization,
@@ -161,7 +161,6 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::InferencerTensors,
     ModelChangeAspect::WasmBinding,
     ModelChangeAspect::WasmLimits,
-    ModelChangeAspect::WasmGlobalError,
     ModelChangeAspect::WasmRejectedState,
     ModelChangeAspect::SchemaDefinition,
     ModelChangeAspect::WireSchemaDefinition,

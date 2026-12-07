@@ -42,7 +42,7 @@ referenced client's `timeout_ms` bounds each attempt.
 
 The ordinary emitter clauses surround this emitter: source relays and their predicates, optional
 `COLLECT FOR` and materialized dependencies, route construction where a codec is used, optional
-route `WHERE`, optional `INVOKE`, required `FLUSH`, optional error arms, and a general error policy.
+route `WHERE`, optional `INVOKE`, required `FLUSH`, and optional error arms.
 The optional `ATTACHED | DETACHED` input acknowledgement clause follows the complete `FROM`
 inputs and any `COLLECT FOR`, before materialized dependencies and `TO`. Its default is `ATTACHED`.
 
@@ -93,8 +93,7 @@ CREATE HTTP REQUEST EMITTER deliver_event
   INVOKE write_header('Content-Type', 'application/json'),
          write_header('X-Tenant', input.tenant),
          write_header('Idempotency-Key', input.event_id)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 For an input with method `PATCH`, path `/v1/events/42?notify=true`, and tenant `north`, the
@@ -114,8 +113,7 @@ CREATE HTTP REQUEST EMITTER delete_event
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 `WITHOUT BODY` sends zero content octets and does not require a codec or an output schema. It
@@ -366,9 +364,9 @@ routes preserve the source branch and use the emitter's declared flush policy. E
 cannot re-enter the same policy if constructing its error record fails.
 
 Infrastructure failures appear in emitter status and runtime events while pending requests retain
-their acknowledgement leases. Normal retryable failures stay pending; `ON GENERAL ERROR` does
-not silently convert a non-successful HTTP response into delivery success. Existing general-error
-semantics govern initialization failures and work abandoned when execution cannot continue.
+their acknowledgement leases. Normal retryable failures stay pending; no error arm silently converts
+a non-successful HTTP response into delivery success. Work abandoned when execution cannot continue
+is a batch failure, which is always reported and refuses the work it held.
 
 ### Configuration changes
 

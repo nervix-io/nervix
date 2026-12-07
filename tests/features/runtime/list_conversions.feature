@@ -54,8 +54,7 @@ Feature: List conversions
         TO raw_lists
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION convert_lists
         FROM raw_lists
         UNPARAMETRIZED
@@ -168,8 +167,7 @@ Feature: List conversions
         TO routed_lists
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION route_lists
         FROM routed_lists
         UNPARAMETRIZED
@@ -242,8 +240,7 @@ Feature: List conversions
         TO integer_grids
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE INFERENCER transform_grid FROM integer_grids
         USING RESOURCE inference VERSION 1
         FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED

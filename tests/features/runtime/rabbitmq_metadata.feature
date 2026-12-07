@@ -70,8 +70,7 @@ Feature: RabbitMQ delivery metadata
             AND is_null(metadata.user_id) AND is_null(metadata.priority)
             AND is_null(metadata.expiration) AND is_null(metadata.timestamp)
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION orders_subscription TO orders;
       START;
       """
@@ -138,14 +137,12 @@ Feature: RabbitMQ delivery metadata
         MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL SET redelivered = metadata.redelivered UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out
         TOPIC 'redelivered_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
         INHERIT ALL EXCEPT redelivered
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -194,8 +191,7 @@ Feature: RabbitMQ delivery metadata
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TIMESTAMP AT metadata.timestamp
         TO readings INHERIT ALL SET published_at = metadata.timestamp UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR totals FROM readings WIDTH 30ms DURATION STEP 30ms DURATION
         UNPARAMETRIZED
         TO summaries SET total = SUM(input.value), samples = COUNT(input.value),
@@ -247,19 +243,17 @@ Feature: RabbitMQ delivery metadata
         FROM rabbit_main QUEUE 'stamped_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING reading_codec
-        TO readings INHERIT ALL SET source = 'stamped', published_at = metadata.timestamp UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO refusals
+        ON VALIDATION ERROR SEND TO refusals
           SET value = input.value, code = error.class, operation = error.operation,
             message = error.message
-        ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL SET source = 'stamped', published_at = metadata.timestamp UNPARAMETRIZED
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE INGESTOR unstamped
         FROM rabbit_main QUEUE 'unstamped_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'unstamped' UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION reading_observations TO readings;
       CREATE SUBSCRIPTION refusal_observations TO refusals;
       START;

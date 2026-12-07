@@ -35,8 +35,7 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO physical_poll_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     Then within "2s" clock source recorder "{{test_id}}" records 1 requests
@@ -94,8 +93,7 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO physical_prometheus_samples
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
     Then within "2s" clock source recorder "{{test_id}}" records 1 requests
@@ -143,8 +141,7 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO physical_timeout_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     Then within "2s" clock source recorder "{{test_id}}" records 1 requests
@@ -231,8 +228,7 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR physical_wait_input_ingestor
         FROM physical_wait_input_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING physical_wait_notification_codec
@@ -241,8 +237,7 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR physical_wait_processor FROM physical_wait_pending
         DEDUPLICATE ON input.id
         MAX TIME 1h
@@ -327,16 +322,14 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO physical_ack_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER physical_ack_emitter
         FROM physical_ack_records
         TO physical_ack_kafka TOPIC 'physical_ack_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING physical_ack_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START AT '1980-01-01T00:00:00Z' TIME RATE <rate>;
       """
     And emitter "physical_ack_emitter" enters stall mode

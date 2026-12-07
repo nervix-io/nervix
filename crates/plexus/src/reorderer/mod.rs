@@ -19,7 +19,7 @@ use crate::{
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_expression_list,
         alter_op_separator, alter_processor_operation, completion_context, completion_tokens,
-        duration_lit, expression_list, filter_where_clause, flushed_processor_outputs,
+        duration_lit, error_arms, expression_list, filter_where_clause, flushed_processor_outputs,
         from_relay_clauses, if_not_exists_clause, into_parse_error, kw, kw_phrase2, lex_input,
         materialized_state_dependencies, node_parametrization, reorderer_name, reorderer_ref,
         suggest_from, suggestions_from_errors, tok,
@@ -53,7 +53,7 @@ pub fn create_reorderer_parser<'src>()
             .then(duration_lit())
             .then(node_parametrization())
             .then(materialized_state_dependencies())
-            .then(flushed_processor_outputs())
+            .then(error_arms().then(flushed_processor_outputs()))
             .map(
                 |(
                     (
@@ -69,7 +69,7 @@ pub fn create_reorderer_parser<'src>()
                         ),
                         materialized_state,
                     ),
-                    outputs,
+                    (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateReorderer {
@@ -83,6 +83,7 @@ pub fn create_reorderer_parser<'src>()
                             mode: mode.unwrap_or_default(),
                             filter_where,
                             materialized_state,
+                            error_arms,
                         },
                         if_not_exists,
                     )
@@ -373,13 +374,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reorderer_global_error_policy() {
+    fn parses_reorderer_error_arms_of_its_own_before_its_first_route() {
         let tokens = to_tokens(
             "CREATE REORDERER order_notifications FROM s1 BY input.id MAX TIME 10s PARAMETRIZED \
-             BY tenant TO s2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR \
-             LOG;",
+             BY tenant ON EVALUATION ERROR DROP TO s2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
+             1MiB;",
         );
-        assert!(parse_create_reorderer_tokens(&tokens).is_err());
+        let parsed = parse_create_reorderer_tokens(&tokens).expect("node error arms parse");
+        assert_eq!(parsed.body.error_arms.len(), 1);
+        assert!(parsed.body.output_routes.routes[0].error_arms.is_empty());
     }
 
     #[test]

@@ -124,7 +124,7 @@ revision.
 Opening a WebSockets ingest metadata builder validates the frame-label byte capacity derived from
 the group's row bound and the vocabulary's frame labels. An estimate that exceeds the address space
 is a typed error before allocation; the ingest group adds the opening operation's context and
-retains the cause for its general-error policy.
+retains the cause for the batch failure it reports.
 
 An SQS received message validates its system-attribute numbers at construction. The receive count
 is an optional `U32`, and send and first-receive times are optional `Timestamp` values converted
@@ -359,7 +359,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX ERROR ARM` archive signature identifies the current Model layout, including
+The registry's `NERVIX NODE ARMS` archive signature identifies the current Model layout, including
 the `parametrizer` kind text of the declared entity that defines a parametrization, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses an ingestor body writes, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
@@ -376,8 +376,8 @@ that header state, inferencer state bindings with their initial expressions, an 
 required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
 declaration, the `DURATION` type with the duration literals expressions, subscription
 bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
-emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, and the error arms each route and
-emitter writes.
+emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, and the error arms each route, each
+node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
 rule. Domain configuration contains its pace; named placement rules belong to the Model index.
 Relocation selects whole nodes or exact partition/instance indices using the shared node identity.
@@ -388,8 +388,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_072c680a1e8fe09f_` keyspaces and `ClusterState`
-metadata encoding 74 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_1d3953f2d9f5eb3b_` keyspaces and `ClusterState`
+metadata encoding 75 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

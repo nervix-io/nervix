@@ -4,8 +4,7 @@
 //!
 //! - **Owns.** Browser editing of a WASM processor's `MAX FUEL`, `MAX MEMORY` and
 //!   `MAX TABLE ELEMENTS` limits, its
-//!   `ON REJECTED STATE` choice with the consequence the choice has, and its `ON GLOBAL ERROR`
-//!   policy.
+//!   `ON REJECTED STATE` choice with the consequence the choice has.
 //! - **Depends on.** The WASM processor draft and Leptos signals.
 //! - **Must not know.** Guest compilation, fuel or memory accounting, or state recovery.
 
@@ -15,7 +14,7 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{GeneralErrorPolicy, WasmRejectedStatePolicy};
+use nervix_models::WasmRejectedStatePolicy;
 
 use super::{
     CreateSignals, event_target_value,
@@ -89,10 +88,9 @@ pub(super) fn ProcessorWasmLimitsEditor(signals: CreateSignals) -> impl IntoView
 pub(super) fn ProcessorWasmPoliciesEditor(signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     let rejected = move || read_wasm(signals, |wasm| wasm.rejected_state);
-    let global = move || read_wasm(signals, |wasm| wasm.global_error.clone());
     let section = view! {
         <section class="create-wasm-policies">
-            <h3>"Guest state and errors"</h3>
+            <h3>"Guest state"</h3>
             <fieldset class="create-field create-wasm-rejected-state">
                 <legend>"ON REJECTED STATE"</legend>
                 <button type="button" data-policy="preserve"
@@ -105,17 +103,6 @@ pub(super) fn ProcessorWasmPoliciesEditor(signals: CreateSignals) -> impl IntoVi
                     on:click=move |_| edit_wasm(signals, |wasm| wasm.rejected_state = WasmRejectedStatePolicy::Reset)>"RESET"</button>
             </fieldset>
             <p class="create-wasm-rejected-state-consequence">{move || rejected_state_consequence(rejected())}</p>
-            <fieldset class="create-field create-wasm-global-error">
-                <legend>"ON GLOBAL ERROR"</legend>
-                <button type="button" data-error="log"
-                    class:active=move || global() == Some(GeneralErrorPolicy::Log)
-                    disabled=pending
-                    on:click=move |_| edit_wasm(signals, |wasm| wasm.global_error = Some(GeneralErrorPolicy::Log))>"LOG"</button>
-                <button type="button" data-error="ignore"
-                    class:active=move || global() == Some(GeneralErrorPolicy::Ignore)
-                    disabled=pending
-                    on:click=move |_| edit_wasm(signals, |wasm| wasm.global_error = Some(GeneralErrorPolicy::Ignore))>"IGNORE"</button>
-            </fieldset>
         </section>
     };
     // Erased at the section boundary, as every section of a create form is.

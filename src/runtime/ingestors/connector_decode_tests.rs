@@ -30,7 +30,7 @@ const WHOLE_POLL: NonZeroUsize = NonZeroUsize::MAX;
 
 /// The report the fixture's ingestor logs for a payload its codec refused.
 const REJECTION: &str =
-    "ingestor 'event_source' general error in domain 'default': decode rejection ";
+    "ingestor 'event_source' message error in domain 'default': decode rejection ";
 
 fn message(payload: &[u8]) -> IngestorIntakeMessage<'_> {
     IngestorIntakeMessage {
@@ -294,7 +294,7 @@ async fn a_poll_consumes_a_message_its_codec_refuses_and_delivers_the_rest() {
 }
 
 /// A message a poll read but its connector could not decode is consumed as a decode rejection of
-/// the connector under the ingestor's `ON GENERAL ERROR`: it is reported with its class and the
+/// the connector, which no arm of the ingestor handles: it is reported with its class and the
 /// connector's whole cause, counted and described as the ingestor's last decode rejection, and the
 /// poll's other messages are delivered.
 #[nervix_primitives::test]

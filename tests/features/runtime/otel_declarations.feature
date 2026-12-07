@@ -14,7 +14,7 @@ Feature: OTEL declarations
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "VALUES key '<key>' requires <constraint>"
       """
@@ -25,15 +25,15 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | statement                                    | flush                                | key             | value              | constraint                              |
-      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
-      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
-      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
-      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | nodes | statement                                    | flush           | key             | value              | constraint                              |
+      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE | severity_number | (25 AS I32)        | 0..=24                                  |
+      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE | severity_number | (25 AS I32)        | 0..=24                                  |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                 | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                 | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
+      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                 | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                 | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
 
   Scenario Outline: OTEL requires the declared severity type at CREATE on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -51,7 +51,7 @@ Feature: OTEL declarations
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -96,7 +96,7 @@ Feature: OTEL declarations
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { <values> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -129,7 +129,7 @@ Feature: OTEL declarations
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
         <mapping>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -159,7 +159,7 @@ Feature: OTEL declarations
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'count' = <count>,
           'bucket_counts' = input.buckets, 'explicit_bounds' = input.bounds <extra> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -203,7 +203,7 @@ Feature: OTEL declarations
       """
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE NO ACK VALUES { 'time' = now(), 'body' = 'event' }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -19,5 +19,5 @@ Feature: Ingestor instance counts fit the execution-unit representation
         FROM broker TOPIC 'events' OFFSET BY DOMAIN INSTANCES 18446744073709551615
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """

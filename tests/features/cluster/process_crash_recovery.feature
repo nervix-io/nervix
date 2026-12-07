@@ -23,7 +23,7 @@ Feature: Real process crash recovery
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_window_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR crash_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_window_tenant
         TO window_outputs
@@ -40,7 +40,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to the server process with host "window-crash-{{test_id}}.example.com" path "/events"
@@ -107,7 +107,7 @@ Feature: Real process crash recovery
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR aggregate_readings FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_tenant
         TO reading_windows
@@ -131,7 +131,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('copied:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER unique_output FROM unique_readings
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
@@ -139,7 +139,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('unique:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER window_output FROM reading_windows
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
@@ -147,7 +147,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('window:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to the server process with host "readings-{{test_id}}.example.com" path "/events"
@@ -230,8 +230,7 @@ Feature: Real process crash recovery
           INHERIT ALL
           PARAMETRIZED BY by_crash_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR crash_deduplicator FROM crash_input
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
@@ -251,8 +250,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to the server process with host "crash-{{test_id}}.example.com" path "/events"

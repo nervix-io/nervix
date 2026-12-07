@@ -72,14 +72,14 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX ERROR ARM` registry signature and `raft_072c680a1e8fe09f_`
+The `NERVIX NODE ARMS` registry signature and `raft_1d3953f2d9f5eb3b_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
 response timing of each endpoint pause buffer, the `DURATION` type with the duration literals
 expressions, subscription bindings and branch selections hold, a WASM processor's
-`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER`, the error arms of each route and
-emitter, and a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
+`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER`, the error arms of each route, of each
+node with routes but a generator, and of each emitter, and a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
 their rounding words.
 
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
@@ -92,9 +92,12 @@ placement stored in the previous shape fails to load and is recreated.
 own grammar writes: a locator, a declared option and the `DROP` of an optional one, `SET MODE`,
 Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` where the entity reads
 or writes through a client. They mix them with the shared operations, the in-place construction
-changes of a route or an emitter, and an emitter's envelope clauses and properties. The
+changes of a route or an emitter, the changes of a node's own error arms, and an emitter's envelope
+clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INFERENCER` and
+`ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
+The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_072c680a1e8fe09f_` consensus namespace identifies the
+and the `raft_1d3953f2d9f5eb3b_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -102,7 +105,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_072c680a1e8fe09f_` namespace and `ClusterState` encoding 74
+`raft_1d3953f2d9f5eb3b_` namespace and `ClusterState` encoding 75
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

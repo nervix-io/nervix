@@ -40,8 +40,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         TO events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER retried FROM events
         ATTACHED
         TO kafka_main TOPIC 'retried_out_{{test_id}}'
@@ -52,8 +51,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
-              error_code = error.class
-        ON GENERAL ERROR LOG;
+              error_code = error.class;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -121,8 +119,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         TO events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER detached_retried FROM events
         DETACHED
         TO kafka_main TOPIC 'detached_retried_out_{{test_id}}'
@@ -130,8 +127,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 4 MAX SIZE 1KiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "detached_retried_group_{{test_id}}" eventually has 1 consumers
@@ -193,8 +189,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_small_messages CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'message.max.bytes' = '1000'
@@ -210,8 +205,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
-              operation = error.operation
-        ON GENERAL ERROR LOG;
+              operation = error.operation;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -263,8 +257,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mongodb_addr}}',
         'database' = 'nervix'
@@ -278,8 +271,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
-              source_user_id = input.user_id
-        ON GENERAL ERROR LOG;
+              source_user_id = input.user_id;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """

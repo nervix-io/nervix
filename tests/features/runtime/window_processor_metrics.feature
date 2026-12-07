@@ -38,8 +38,7 @@ Feature: Window processor metrics
         INHERIT ALL
         PARAMETRIZED BY by_window_metrics_source
         SET tenant = message.tenant
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR window_metrics_node FROM metrics_input
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES

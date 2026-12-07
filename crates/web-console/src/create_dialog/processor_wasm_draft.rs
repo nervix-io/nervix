@@ -4,8 +4,7 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Browser editing of a WASM processor's guest binding, the text of its `MAX FUEL`,
-//!   `MAX MEMORY` and `MAX TABLE ELEMENTS` limits, its `ON REJECTED STATE` and `ON GLOBAL ERROR`
-//!   choices, the
+//!   `MAX MEMORY` and `MAX TABLE ELEMENTS` limits, its `ON REJECTED STATE` choice, the
 //!   consequence each rejected-state policy has under the guest-state contract, and their
 //!   conversion to the WASM processor Model.
 //! - **Depends on.** Typed WASM vocabulary, the shared processor binding draft, and the number
@@ -20,7 +19,7 @@
 use std::num::NonZeroU64;
 
 use error_stack::Report;
-use nervix_models::{GeneralErrorPolicy, WasmProcessorLimits, WasmRejectedStatePolicy};
+use nervix_models::{WasmProcessorLimits, WasmRejectedStatePolicy};
 
 use super::{
     processor_binding_draft::{ProcessorBinding, ProcessorBindingDraft},
@@ -41,7 +40,6 @@ pub(super) struct WasmDraft {
     /// `PRESERVE` unless the operator opts in to a reset, as the language assumes when the clause
     /// is left out.
     pub(super) rejected_state: WasmRejectedStatePolicy,
-    pub(super) global_error: Option<GeneralErrorPolicy>,
 }
 
 /// The checked guest binding and limits of a WASM processor.
@@ -81,17 +79,6 @@ impl WasmDraft {
                 max_table_elements,
             },
         })
-    }
-
-    /// The `ON GLOBAL ERROR` policy, the processor's last clause, which the form checks after its
-    /// routes.
-    pub(super) fn global_error_policy(
-        &self,
-    ) -> error_stack::Result<GeneralErrorPolicy, ProcessorDraftError> {
-        match &self.global_error {
-            Some(policy) => Ok(policy.clone()),
-            None => Err(Report::new(ProcessorDraftError::GlobalError)),
-        }
     }
 }
 
@@ -184,24 +171,9 @@ mod tests {
     }
 
     #[test]
-    fn the_global_error_policy_is_chosen_and_the_rejected_state_defaults_to_preserve() {
-        let mut draft = bound();
+    fn the_rejected_state_defaults_to_preserve() {
+        let draft = bound();
         assert_eq!(draft.rejected_state, WasmRejectedStatePolicy::Preserve);
-        assert_eq!(
-            draft
-                .global_error_policy()
-                .err()
-                .assured("no global error policy is chosen")
-                .current_context(),
-            &ProcessorDraftError::GlobalError
-        );
-        draft.global_error = Some(GeneralErrorPolicy::Ignore);
-        assert_eq!(
-            draft
-                .global_error_policy()
-                .verified("a global error policy is chosen"),
-            GeneralErrorPolicy::Ignore
-        );
         assert!(
             rejected_state_consequence(WasmRejectedStatePolicy::Preserve)
                 .contains("keeps the snapshot")

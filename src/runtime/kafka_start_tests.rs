@@ -91,7 +91,7 @@ impl Fixture {
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
         );
         for source in [
             "CREATE SCHEMA event (value I64)",

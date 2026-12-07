@@ -25,11 +25,12 @@ use super::*;
 /// waits on.
 ///
 /// A dispatched payload's root resolves once the graph has acknowledged every message the payload
-/// produced. A payload the host consumed without dispatching it, one its codec refused, has nothing
-/// left to wait for, so its root resolves at once. It still takes a confirmed root, because the
-/// payload's position is settled on the transport together with the batch's: a drain or an
-/// ownership handoff has to wait for that settlement before another owner may read the payload's
-/// position again, exactly as it waits for a dispatched payload's.
+/// produced. A payload the host consumes without dispatching it, one its codec or its `RATE LIMIT`
+/// refused, resolves its root once the ingestor's own error arms are done with it and what they
+/// sent was accepted. It still takes a confirmed root, because the payload's position is settled
+/// on the transport together with the batch's: a drain or an ownership handoff has to wait for
+/// that settlement before another owner may read the payload's position again, exactly as it
+/// waits for a dispatched payload's.
 pub(super) struct BatchRoots<'t> {
     trackers: &'t IngestorAckRootTrackers,
     completions: Vec<AckCompletion>,
@@ -49,13 +50,6 @@ impl<'t> BatchRoots<'t> {
         let (root, completion) = self.trackers.confirmed_root();
         self.completions.push(completion);
         root
-    }
-
-    /// Resolves the root of a payload the host consumed without dispatching it.
-    pub(super) fn consumed(&mut self) {
-        let (root, completion) = self.trackers.confirmed_root();
-        root.ack_success();
-        self.completions.push(completion);
     }
 
     /// The acknowledgement of the batch, which waits on every root these hold.

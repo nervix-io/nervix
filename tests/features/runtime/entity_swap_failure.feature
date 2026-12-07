@@ -43,8 +43,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -54,8 +53,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -69,8 +67,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -259,8 +256,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -270,8 +266,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -285,8 +280,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node

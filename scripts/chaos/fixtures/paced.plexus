@@ -44,8 +44,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_paced_ingestor
     INHERIT ALL
     SET received_at = now()
     PARAMETRIZED BY chaos_paced_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE SCHEMA chaos_paced_window (
   branch_name STRING,
@@ -93,7 +92,6 @@ CREATE KAFKA TOPIC EMITTER chaos_paced_emitter
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_paced_window_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 COMMIT;

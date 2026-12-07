@@ -34,7 +34,7 @@ Feature: Pulsar transport metadata values
               key = metadata.key, ordering_hex = coalesce(hex_encode(metadata.ordering_key), 'absent'),
               producer = metadata.producer_name, sequence_id = metadata.sequence_id,
               redelivery_count = metadata.redelivery_count, property = read_header('Case')
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Pulsar metadata records are published to topic "values_{{test_id}}"
@@ -89,7 +89,7 @@ Feature: Pulsar transport metadata values
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.event_time
         TO events INHERIT ALL SET event_time = metadata.event_time
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR historical FROM events
         WIDTH 24h DURATION STEP 24h DURATION PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value), event_time = FIRST(input.event_time);
@@ -151,13 +151,13 @@ Feature: Pulsar transport metadata values
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
           SET message_id = metadata.message_id, redelivery_count = metadata.redelivery_count
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded FROM events
         ATTACHED
         TO source TOPIC 'out_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec INHERIT seq
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """

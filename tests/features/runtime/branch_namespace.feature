@@ -54,8 +54,7 @@ Feature: Branch namespace
           INHERIT ALL
           PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR project_notifications
         FROM notifications
@@ -186,8 +185,7 @@ Feature: Branch namespace
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG; CREATE REINGESTOR copy_notifications FROM notifications
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB; CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
         INHERIT ALL
         PARAMETRIZED BY by_copy_notifications

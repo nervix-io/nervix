@@ -50,8 +50,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR enrich_even_rows FROM raw_events
         USING RESOURCE wasm_reference_enricher VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -60,8 +59,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO enriched_events
-        SET value = value, tenant = tenant, message = message, occurred_at = occurred_at, bucket = bucket
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant, message = message, occurred_at = occurred_at, bucket = bucket;
       CREATE SUBSCRIPTION enriched_events_subscription TO enriched_events;
       START;
       """
@@ -131,8 +129,7 @@ Feature: WASM processor runtime behavior
         TO wasm_input_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR emit_uninitialized_optional FROM wasm_input_events
         USING RESOURCE wasm_uninitialized_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -144,8 +141,7 @@ Feature: WASM processor runtime behavior
         SET value = value,
             note = note,
             untouched = untouched,
-            note = coalesce(note, "fallback")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "fallback");
       CREATE SUBSCRIPTION wasm_output_events_subscription TO wasm_output_events;
       START;
       """
@@ -202,8 +198,7 @@ Feature: WASM processor runtime behavior
         TO required_input
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR emit_uninitialized_required FROM required_input
         USING RESOURCE wasm_uninitialized_required_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -212,8 +207,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO required_output
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION required_output_subscription TO required_output;
       START;
       """
@@ -224,7 +218,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm_processor 'emit_uninitialized_required' general error in domain '{{domain}}': wasm processor 'emit_uninitialized_required' output emission failed (unparametrized, resource 'wasm_uninitialized_required_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): failed to build WASM output batch for relay 'required_output': Invalid argument error: Column 'value' is declared as non-nullable but contains null values
+      wasm_processor 'emit_uninitialized_required' message error in domain '{{domain}}': wasm processor 'emit_uninitialized_required' output emission failed (unparametrized, resource 'wasm_uninitialized_required_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): failed to build WASM output batch for relay 'required_output': Invalid argument error: Column 'value' is declared as non-nullable but contains null values
       """
 
     Examples:
@@ -276,8 +270,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
@@ -287,8 +280,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
 
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -383,8 +375,7 @@ Feature: WASM processor runtime behavior
         TO raw_buffered_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_buffered_metrics FROM raw_buffered_metrics
         USING RESOURCE wasm_growing_buffer VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -393,8 +384,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_buffered_metrics
-        SET value = value, message = message
-        ON GLOBAL ERROR LOG;
+        SET value = value, message = message;
       CREATE SUBSCRIPTION filtered_buffered_metrics_subscription TO filtered_buffered_metrics;
       START;
       """
@@ -454,8 +444,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR limited_guest FROM limited_input_events
         USING RESOURCE wasm_limited_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -465,8 +454,7 @@ Feature: WASM processor runtime behavior
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -536,8 +524,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR restoring_guest FROM limited_input_events
         USING RESOURCE wasm_restoring_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -547,8 +534,7 @@ Feature: WASM processor runtime behavior
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -572,8 +558,9 @@ Feature: WASM processor runtime behavior
       """
       {"tenant":"alpha","message":"small-after-limit"}
       """
-    Then within "60s" the active session observes a server error
-    And the last server error contains
+    # The guest's failure is reported once for each input it held, so more reports of it may come
+    # before the restoration failure.
+    Then within "60s" the active session observes a server error containing
       """
       wasm processor 'restoring_guest' application state restoration failed (branch 40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1, resource 'wasm_restoring_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_load_state', saved state revision 1): wasm guest rejected the application state in its saved snapshot: guest refuses its saved counters
       """
@@ -585,8 +572,7 @@ Feature: WASM processor runtime behavior
       """
       {"tenant":"alpha","message":"small-again"}
       """
-    Then within "60s" the active session observes a server error
-    And the last server error contains
+    Then within "60s" the active session observes a server error containing
       """
       wasm processor 'restoring_guest' application state restoration failed (branch 40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1, resource 'wasm_restoring_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_load_state', saved state revision 1): wasm guest rejected the application state in its saved snapshot: guest refuses its saved counters
       """
@@ -632,8 +618,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR refusing_guest FROM limited_input_events
         USING RESOURCE wasm_refusing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -643,8 +628,7 @@ Feature: WASM processor runtime behavior
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -712,8 +696,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_secret_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR refusing_guest FROM secret_input_events
         USING RESOURCE wasm_refusing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -722,8 +705,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_secret_tenant
         TO secret_events
-        SET note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+        SET note = coalesce(note, "ok");
       START;
       """
     When http payload is posted to host "wasm-secret-{{test_id}}.example.com" path "/events"
@@ -777,8 +759,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -788,8 +769,7 @@ Feature: WASM processor runtime behavior
         PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "ok")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "ok");
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -887,8 +867,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_route_filter VERSION 1
@@ -900,8 +879,7 @@ Feature: WASM processor runtime behavior
         TO enriched_metrics
         SET value = value, tenant = tenant, bucket = bucket
         TO audited_metrics
-        SET value = value, tenant = tenant, classification = classification
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant, classification = classification;
 
       CREATE SUBSCRIPTION enriched_metrics_subscription TO enriched_metrics;
       CREATE SUBSCRIPTION audited_metrics_subscription TO audited_metrics;
@@ -984,8 +962,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics FILTER WHERE input.value != 10 AS I32
         USING RESOURCE wasm_route_timing_filter VERSION 1
@@ -1000,8 +977,7 @@ Feature: WASM processor runtime behavior
         SET value = value,
             bucket = bucket,
             bucket = lower(bucket)
-        WHERE value != 4 AS I32
-        ON GLOBAL ERROR LOG;
+        WHERE value != 4 AS I32;
 
       CREATE SUBSCRIPTION routed_metrics_subscription TO routed_metrics;
       START;
@@ -1112,8 +1088,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter_restart VERSION 1
@@ -1123,8 +1098,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
 
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -1207,8 +1181,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR counting_guest FROM counted_input_events
         USING RESOURCE wasm_counting_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1218,8 +1191,7 @@ Feature: WASM processor runtime behavior
         PARAMETRIZED BY by_tenant
         TO counted_events
         SET tenant = branch.tenant,
-            note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, "even");
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1351,8 +1323,7 @@ Feature: WASM processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_checkpointed_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1361,8 +1332,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1470,8 +1440,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_timeout_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1480,8 +1449,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1532,8 +1500,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_go_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1542,8 +1509,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1597,8 +1563,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR rust_filter_even_rows FROM raw_metrics
         USING RESOURCE rust_wasm_filter VERSION 1
         FILE 'nervix_wasm_processor_rust_guest.wasm'
@@ -1607,8 +1572,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO rust_filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE WASM PROCESSOR go_filter_even_rows FROM rust_filtered_metrics
         USING RESOURCE go_wasm_filter VERSION 1
         FILE 'nervix_wasm_processor_go_guest.wasm'
@@ -1617,8 +1581,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO go_filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION rust_filtered_metrics_subscription TO rust_filtered_metrics;
       CREATE SUBSCRIPTION go_filtered_metrics_subscription TO go_filtered_metrics;
       START;
@@ -1691,8 +1654,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR rust_filter_even_rows FROM raw_metrics
         USING RESOURCE rust_wasm_filter VERSION 1
         FILE 'nervix_wasm_processor_rust_guest.wasm'
@@ -1701,8 +1663,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO rust_filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE WASM PROCESSOR go_filter_even_rows FROM rust_filtered_metrics
         USING RESOURCE go_wasm_filter VERSION 1
         FILE 'nervix_wasm_processor_go_guest.wasm'
@@ -1711,8 +1672,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO go_filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION go_filtered_metrics_subscription TO go_filtered_metrics;
       START;
       """
@@ -1772,8 +1732,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 2s MAX BATCH SIZE 100kb
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 100kb;
       CREATE WASM PROCESSOR rust_filter_even_rows FROM raw_metrics
         USING RESOURCE rust_wasm_filter VERSION 1
         FILE 'nervix_wasm_processor_rust_guest.wasm'
@@ -1782,8 +1741,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO rust_filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION rust_filtered_metrics_subscription TO rust_filtered_metrics;
       START;
       """
@@ -1835,8 +1793,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows
         FROM raw_metrics
         USING RESOURCE wasm_filter_message_error VERSION 1
@@ -1852,8 +1809,7 @@ Feature: WASM processor runtime behavior
             error_code = error.class,
             error_message = error.message,
             operation = error.operation,
-            source_value = input.value
-        ON GLOBAL ERROR LOG;
+            source_value = input.value;
       CREATE SUBSCRIPTION error_stream_subscription TO error_stream;
       START;
       """
@@ -1875,7 +1831,7 @@ Feature: WASM processor runtime behavior
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: WASM processor handles guest global errors outside the ack sidecar
+  Scenario Outline: A guest's global error that no arm of the processor handles is reported outside the ack sidecar
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
@@ -1903,8 +1859,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter_global_error VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1913,8 +1868,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1933,7 +1887,7 @@ Feature: WASM processor runtime behavior
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: WASM processor reports guest error state as a global error
+  Scenario Outline: A guest's error state that no arm of the processor handles is reported
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
@@ -1961,8 +1915,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter_error_state VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1971,8 +1924,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1991,7 +1943,7 @@ Feature: WASM processor runtime behavior
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: WASM processor traps are handled as global errors
+  Scenario Outline: A guest trap that no arm of the processor handles is reported
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has trapping WASM processor fixture resource directory "wasm_processor"
@@ -2019,8 +1971,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_trapping_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2029,8 +1980,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -2080,8 +2030,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_invalid_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2090,8 +2039,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -2129,8 +2077,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_two_objects VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2139,8 +2086,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       START;
       """
 
@@ -2179,8 +2125,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_refused_proposal VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2189,8 +2134,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       START;
       """
 
@@ -2229,8 +2173,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR overreaching_generator FROM raw_metrics
         USING RESOURCE wasm_overreaching_generator VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2239,8 +2182,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO generated_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION generated_metrics_subscription TO generated_metrics;
       START;
       """
@@ -2294,8 +2236,7 @@ Feature: WASM processor runtime behavior
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_malformed_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -2304,8 +2245,7 @@ Feature: WASM processor runtime behavior
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics
-        SET value = value
-        ON GLOBAL ERROR LOG;
+        SET value = value;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """

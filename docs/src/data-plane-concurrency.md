@@ -2117,16 +2117,15 @@ Inherited branches commit the observed external set, grouping, epoch and instanc
 schedule. The leader captures the source configurations and its tenure before observing the broker;
 consensus refuses a publication whose captured inputs or tenure no longer apply. Unknown discovery
 starts no branch units. Count disagreement suspends the constructing readers and reports their
-general error. A successful topology change uses the entity swap and offset-transfer path rather
-than rebuilding the domain. Before publication the cluster entity gate suspends intake, drains
-admitted roots and demanded-key claims, and freezes each moved unit's native handoff cut. Captured
-inputs, placement eligibility and leader tenure are revalidated after preparation. The gate stays
-held through cluster-wide schedule installation and ownership activation; cancellation delegates
-release and preparation cleanup to the existing gate and handoff owners. Idle retained keys do not
-hold the drain. Kafka observation uses the leader's configured inspection cadence. The
-production-owner check
-`shuttle_partition_observation_and_instance_assignment_publish_one_epoch` races two publishers and
-reads the resulting set, grouping, epoch and assignment together.
+partition observation failure. A successful topology change uses the entity swap and offset-transfer
+path rather than rebuilding the domain. Before publication the cluster entity gate suspends intake,
+drains admitted roots and demanded-key claims, and freezes each moved unit's native handoff cut.
+Captured inputs, placement eligibility and leader tenure are revalidated after preparation. The gate
+stays held through cluster-wide schedule installation and ownership activation; cancellation
+delegates release and preparation cleanup to the existing gate and handoff owners. Idle retained
+keys do not hold the drain. Kafka observation uses the leader's configured inspection cadence. The
+production-owner check `shuttle_partition_observation_and_instance_assignment_publish_one_epoch`
+races two publishers and reads the resulting set, grouping, epoch and assignment together.
 
 An inherited key carries an immutable external coordinate, observed epoch and actual unit while
 its fingerprint continues to identify its fields. Replacing the registry's key witness preserves

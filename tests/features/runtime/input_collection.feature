@@ -35,8 +35,7 @@ Feature: Runtime node input collection
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION input_collector
       FROM incoming
       COLLECT FOR 3s MAX BATCH SIZE 10MiB
@@ -120,8 +119,7 @@ Feature: Runtime node input collection
       TO incoming
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION input_collector
       FROM incoming
       COLLECT FOR 1h MAX BATCH SIZE 1B

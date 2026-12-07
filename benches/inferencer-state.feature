@@ -18,8 +18,7 @@ Feature: Cluster benchmark for one model with and without carried inference stat
       CREATE HTTP ENDPOINT intake ON benchmark PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR requests FROM intake MODE ACK MAX 16 ACK TIMEOUT 10s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING feature_codec
-        TO features INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO features INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """

@@ -223,8 +223,6 @@ pub enum Identifier {
     Branch,
     Branches,
     Parametrizer,
-    General,
-    Global,
     Error,
     Ignore,
     Log,

@@ -46,8 +46,7 @@ Feature: Relay junction
           INHERIT ALL
           PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -55,8 +54,7 @@ Feature: Relay junction
           INHERIT ALL
           PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION join_streams
         FROM ss1 WHERE input.source != "drop-left",
              ss2 WHERE input.source != "drop-right"
@@ -140,8 +138,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -149,8 +146,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE JUNCTION join_streams FROM ss1, ss2
         PARAMETRIZED BY by_source_one
         TO ss10
@@ -235,8 +231,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_one
         FROM ingress_one MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -244,8 +239,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -253,8 +247,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE JUNCTION join_streams
         FROM ss1, ss2
         PARAMETRIZED BY by_state_source
@@ -370,8 +363,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_default_state
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE JUNCTION apply_defaults
         FROM ss1
         PARAMETRIZED BY by_default_state
@@ -443,8 +435,7 @@ Feature: Relay junction
         INHERIT ALL
         PARAMETRIZED BY by_optional_default
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE JUNCTION apply_optional_defaults
         FROM ss1
         PARAMETRIZED BY by_optional_default

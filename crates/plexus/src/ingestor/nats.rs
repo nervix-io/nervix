@@ -176,7 +176,7 @@ mod tests {
         format!(
             "CREATE NATS SUBJECT INGESTOR intake FROM nats_main SUBJECT '{subject}' QUEUE GROUP \
              '{queue_group}' INSTANCES 2 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec TO \
-             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -263,7 +263,7 @@ mod tests {
         format!(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM '{stream}' CONSUMER \
              '{consumer}' MODE {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events \
-             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -355,15 +355,14 @@ mod tests {
         assert!(refused(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM 'orders' MODE ACK \
              SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND \
-             DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         ));
         assert!(refused(&stream_statement("orders", "nervix", "NO ACK")));
         assert!(refused(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM 'orders' CONSUMER 'nervix' \
              INSTANCES 2 MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s ON \
              QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         ));
     }
 

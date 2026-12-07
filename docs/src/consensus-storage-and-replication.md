@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_072c680a1e8fe09f_logs`, `raft_072c680a1e8fe09f_meta`, `raft_072c680a1e8fe09f_state` and
-`raft_072c680a1e8fe09f_snapshots`, named by the stored-shape marker `072c680a1e8fe09f` ([Keyspace
+`raft_1d3953f2d9f5eb3b_logs`, `raft_1d3953f2d9f5eb3b_meta`, `raft_1d3953f2d9f5eb3b_state` and
+`raft_1d3953f2d9f5eb3b_snapshots`, named by the stored-shape marker `1d3953f2d9f5eb3b` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -660,7 +660,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 74. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 75. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response

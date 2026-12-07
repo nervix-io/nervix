@@ -202,8 +202,7 @@ mod tests {
     fn statement(topic: &str, publication: &str) -> String {
         format!(
             "CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC '{topic}' \
-             {publication} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
-             LOG;"
+             {publication} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 

@@ -225,8 +225,9 @@ deduplicators, reorderers, window processors, correlators, inferencers, WASM pro
 reingestors and emitters. It follows the complete input list and optional `COLLECT FOR`; on a
 correlator it follows the `RIGHT FROM` list and its collection policy. Omission means `ATTACHED`.
 Canonical rendering writes the clause explicitly there. The supported `SET ATTACHED | SET
-DETACHED` operations change the same property; this does not introduce an `ALTER` statement for
-window processors, correlators, inferencers or WASM processors.
+DETACHED` operations change the same property where a kind offers them; the `ALTER` of a window
+processor, correlator, inferencer or WASM processor changes only its error arms and does not offer
+them.
 
 A supported kinded `ALTER` repeats the stored kind. For example, an ingestor or emitter alteration
 retains its connector and entity, and a wire-schema alteration retains its format. Changing a

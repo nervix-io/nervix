@@ -46,8 +46,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_alter_acked
   TO chaos_alter_incoming
     INHERIT ALL
     PARAMETRIZED BY chaos_alter_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC INGESTOR chaos_alter_unacked
   FROM chaos_alter_source TOPIC 'chaos_alter_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_alter_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
@@ -55,8 +54,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_alter_unacked
   TO chaos_alter_incoming
     INHERIT ALL
     PARAMETRIZED BY chaos_alter_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE DEDUPLICATOR chaos_alter_dedup
   FROM chaos_alter_incoming
@@ -75,7 +73,6 @@ CREATE KAFKA TOPIC EMITTER chaos_alter_output
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_alter_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 COMMIT;

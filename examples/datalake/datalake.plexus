@@ -519,8 +519,7 @@ CREATE MQTT TOPIC INGESTOR iot_device_activity
         edge_id = lower(trim(message.edge_id)),
         firmware = lower(trim(message.firmware))
     PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE NATS SUBJECT INGESTOR edge_server_activity
   FROM nats_edge SUBJECT 'datalake_edge_activity' QUEUE GROUP 'datalake_edge_servers' INSTANCES 2 MODE NO ACK ON QUIESCE DROP
@@ -534,8 +533,7 @@ CREATE NATS SUBJECT INGESTOR edge_server_activity
         edge_name = lower(trim(message.edge_name)),
         protocol = lower(trim(message.protocol))
     PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE KAFKA TOPIC INGESTOR auth_server_activity
   FROM kafka_auth TOPIC 'datalake_auth_activity' OFFSET BY CONSUMER GROUP 'datalake_demo_auth' START AT LATEST INSTANCES 4 MODE NO ACK ON QUIESCE SUSPEND
@@ -548,8 +546,7 @@ CREATE KAFKA TOPIC INGESTOR auth_server_activity
         auth_result = lower(trim(message.auth_result)),
         edge_id = lower(trim(message.edge_id))
     PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
-    FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
 
 CREATE DEDUPLICATOR edge_location_lookup
   FROM edge_activity_landing
@@ -675,8 +672,7 @@ CREATE WASM PROCESSOR geoip_device_location_resolver
         nearest_hub = nearest_hub,
         distance_to_hub_km = distance_to_hub_km
     WHERE distance_to_hub_km > 0.0
-  ON REJECTED STATE PRESERVE
-  ON GLOBAL ERROR LOG;
+  ON REJECTED STATE PRESERVE;
 
 CREATE DEDUPLICATOR device_location_distance
   FROM device_location_geo_events
@@ -954,8 +950,7 @@ CREATE KAFKA TOPIC EMITTER kafka_security_events
     MODE ACK PARALLEL MAX 1000 ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING security_event_json_codec
   INHERIT ALL
-  FLUSH EACH 1s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 
 CREATE REDIS PUBSUB EMITTER redis_distance_alerts
   FROM distance_alerts
@@ -964,8 +959,7 @@ CREATE REDIS PUBSUB EMITTER redis_distance_alerts
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING distance_alert_json_codec
   INHERIT ALL
-  FLUSH EACH 1s MAX BATCH SIZE 512kb
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 1s MAX BATCH SIZE 512kb;
 
 CREATE ICEBERG TABLE EMITTER iceberg_connected_sessions
   FROM connected_sessions
@@ -999,8 +993,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_connected_sessions
       'distance_to_edge_km' = input.distance_to_edge_km,
       'risk_score' = input.risk_score
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_device_locations
   FROM device_location_checked_events
@@ -1037,8 +1030,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_device_locations
       'edge_lon' = input.edge_lon,
       'distance_to_edge_km' = input.distance_to_edge_km
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_matched_events
   FROM disconnect_events_matched
@@ -1068,8 +1060,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_matched_events
       'edge_lat' = input.edge_lat,
       'edge_lon' = input.edge_lon
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_device_only_events
   FROM disconnect_events_device_only
@@ -1099,8 +1090,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_device_only_events
       'edge_lat' = input.edge_lat,
       'edge_lon' = input.edge_lon
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_edge_only_events
   FROM disconnect_events_edge_only
@@ -1130,8 +1120,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_edge_only_events
       'edge_lat' = input.edge_lat,
       'edge_lon' = input.edge_lon
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_security_events
   FROM security_events
@@ -1151,8 +1140,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_security_events
       'observed_at' = input.observed_at,
       'source_event_id' = input.source_event_id
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 CREATE ICEBERG TABLE EMITTER iceberg_distance_alerts
   FROM distance_alerts
@@ -1176,8 +1164,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_distance_alerts
       'edge_lat' = input.edge_lat,
       'edge_lon' = input.edge_lon
     }
-  FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 8MiB;
 
 COMMIT;
 

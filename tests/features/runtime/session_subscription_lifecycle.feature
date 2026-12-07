@@ -18,8 +18,7 @@ Feature: Session subscription lifecycle
         TO events
         SET id = message.id, secret = message.secret
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on node "node-1"
@@ -130,8 +129,7 @@ Feature: Session subscription lifecycle
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on node "node-1"
@@ -191,8 +189,7 @@ Feature: Session subscription lifecycle
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "neighbor" is connected to node "<subscriber>"
@@ -309,8 +306,7 @@ Feature: Session subscription lifecycle
         TO seeds
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE GENERATOR flood_generator
         USING MATERIALIZED STATE seeds
         EACH 10ms
@@ -344,8 +340,7 @@ Feature: Session subscription lifecycle
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       CREATE SUBSCRIPTION neighbor_events TO events;
       """

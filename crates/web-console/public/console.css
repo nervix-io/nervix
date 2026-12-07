@@ -3284,7 +3284,6 @@ button {
 .create-ingestor-quiesce,
 .create-ingestor-overflow,
 .create-ingestor-timestamp,
-.create-ingestor-general-error,
 .create-ingestor-parametrization,
 .create-ingestor-inherit,
 .create-ingestor-flush {
@@ -3306,7 +3305,6 @@ button {
 .create-ingestor-quiesce legend,
 .create-ingestor-overflow legend,
 .create-ingestor-timestamp legend,
-.create-ingestor-general-error legend,
 .create-ingestor-parametrization legend,
 .create-ingestor-inherit legend,
 .create-ingestor-flush legend {
@@ -3323,7 +3321,6 @@ button {
 .create-ingestor-quiesce button,
 .create-ingestor-overflow button,
 .create-ingestor-timestamp button,
-.create-ingestor-general-error button,
 .create-ingestor-route-list button,
 .create-ingestor-route-actions button,
 .create-ingestor-parametrization button,
@@ -3350,7 +3347,6 @@ button {
 .create-ingestor-quiesce button.active,
 .create-ingestor-overflow button.active,
 .create-ingestor-timestamp button.active,
-.create-ingestor-general-error button.active,
 .create-ingestor-route-list button.active,
 .create-ingestor-parametrization button.active,
 .create-ingestor-inherit button.active,
@@ -3489,8 +3485,7 @@ button {
 .create-correlator-right-timeout,
 .create-inferencer-state-initial,
 .create-inferencer-working-memory,
-.create-wasm-rejected-state,
-.create-wasm-global-error {
+.create-wasm-rejected-state {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -3516,7 +3511,6 @@ button {
 .create-inferencer-state-initial legend,
 .create-inferencer-working-memory legend,
 .create-wasm-rejected-state legend,
-.create-wasm-global-error legend,
 .create-generator-route-references legend,
 .create-inferencer-route-references legend,
 .create-wasm-route-references legend,

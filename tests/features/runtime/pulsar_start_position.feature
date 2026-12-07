@@ -26,7 +26,7 @@ Feature: Pulsar subscription start position
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -64,7 +64,7 @@ Feature: Pulsar subscription start position
       CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events'
         SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """

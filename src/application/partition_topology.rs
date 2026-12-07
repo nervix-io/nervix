@@ -24,8 +24,8 @@ use nervix_connector_pulsar::PulsarTopicPartitionInspector;
 use nervix_consensus::{DomainPlanningInputs, LeaderTenure};
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    ClusterSchedule, DomainName, ExternalPartitionSet, GeneralErrorPolicy, IngestorName,
-    ParametrizerName, ScheduledDomain, SourcePartitionObservation,
+    ClusterSchedule, DomainName, ExternalPartitionSet, IngestorName, ParametrizerName,
+    ScheduledDomain, SourcePartitionObservation,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
@@ -438,12 +438,10 @@ impl WatcherSpec {
                         );
                     }
                     Err(error) => {
-                        if spec.general_error_policy == GeneralErrorPolicy::Log {
-                            service.broadcast_error(format!(
-                                "ingestor '{}' general error in domain '{}': {error:#}",
-                                spec.ingestor, domain
-                            ));
-                        }
+                        service.broadcast_error(format!(
+                            "ingestor '{}' partition observation failure in domain '{}': {error:#}",
+                            spec.ingestor, domain
+                        ));
                         connected.remove(&spec.ingestor);
                     }
                 }
@@ -492,14 +490,10 @@ impl WatcherSpec {
                     return Ok(());
                 }
                 for (name, error) in &decision.errors {
-                    if specs
-                        .get(name)
-                        .is_some_and(|spec| spec.general_error_policy == GeneralErrorPolicy::Log)
-                    {
-                        service.broadcast_error(format!(
-                            "ingestor '{name}' general error in domain '{domain}': {error}"
-                        ));
-                    }
+                    service.broadcast_error(format!(
+                        "ingestor '{name}' partition observation failure in domain '{domain}': \
+                         {error}"
+                    ));
                 }
                 Ok::<(), Report<ObservationError>>(())
             };

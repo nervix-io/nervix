@@ -300,13 +300,15 @@ pub(super) fn selected_choice(
                     .is_some_and(|selected| selected.selects(ModelKind::Relay, node))
             })
         }
-        (ChoiceControl::IngestErrorRelay, ChoiceValue::Model(node)) => {
-            signals.ingestor.get().active_route().is_some_and(|route| {
-                route.error_arms.current_relay().is_some_and(|relay| {
+        (ChoiceControl::IngestErrorRelay, ChoiceValue::Model(node)) => signals
+            .ingestor
+            .get()
+            .edited_error_arms()
+            .is_some_and(|arms| {
+                arms.current_relay().is_some_and(|relay| {
                     node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                 })
-            })
-        }
+            }),
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().from.active().is_some_and(|input| {
@@ -376,8 +378,8 @@ pub(super) fn selected_choice(
         ) => signals.generated_family_selected(control, value),
         (ChoiceControl::ProcessorErrorRelay, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
-                signal.get().active_route().is_some_and(|route| {
-                    route.error_arms.current_relay().is_some_and(|relay| {
+                signal.get().edited_error_arms().is_some_and(|arms| {
+                    arms.current_relay().is_some_and(|relay| {
                         node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                     })
                 })
@@ -572,15 +574,15 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         }
         (ChoiceControl::IngestErrorRelay, ChoiceValue::Model(node)) => {
             signals.ingestor.update(|draft| {
-                if let Some(route) = draft.active_route_mut() {
-                    route.error_arms.select_relay(&node);
+                if let Some(arms) = draft.edited_error_arms_mut() {
+                    arms.select_relay(&node);
                 }
             });
         }
         (ChoiceControl::IngestErrorField, ChoiceValue::Field(field)) => {
             signals.ingestor.update(|draft| {
-                if let Some(route) = draft.active_route_mut() {
-                    route.error_arms.add_assignment(field);
+                if let Some(arms) = draft.edited_error_arms_mut() {
+                    arms.add_assignment(field);
                 }
             });
         }
@@ -668,8 +670,8 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         (ChoiceControl::ProcessorErrorRelay, ChoiceValue::Model(node)) => {
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
-                    if let Some(route) = draft.active_route_mut() {
-                        route.error_arms.select_relay(&node);
+                    if let Some(arms) = draft.edited_error_arms_mut() {
+                        arms.select_relay(&node);
                     }
                 });
             }
@@ -698,8 +700,8 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         (ChoiceControl::ProcessorErrorField, ChoiceValue::Field(field)) => {
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
-                    if let Some(route) = draft.active_route_mut() {
-                        route.error_arms.add_assignment(field);
+                    if let Some(arms) = draft.edited_error_arms_mut() {
+                        arms.add_assignment(field);
                     }
                 });
             }

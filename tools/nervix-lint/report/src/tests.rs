@@ -548,11 +548,11 @@ fn host_service_catalog_names_only_the_services_a_handle_hands_over() {
     use crate::rules::host_service;
 
     for service in [
+        "batch_failures",
         "cancellation",
         "dns",
         "domain_offsets",
         "executor",
-        "general_errors",
         "listener",
         "metrics",
         "pool",

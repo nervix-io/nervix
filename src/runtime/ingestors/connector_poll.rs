@@ -87,7 +87,8 @@ impl RuntimeIngestorHost {
         // poll goes on.
         for undecodable in &poll.undecodable {
             nervix_primitives::task::consume_budget().await;
-            self.consume_undecodable(undecodable, poll.observed_at);
+            self.consume_undecodable(undecodable, poll.observed_at)
+                .await;
         }
         let mut entered = false;
         for payload in PollIntakeBatches::new(poll.messages, intake_batch, poll.observed_at) {
@@ -105,13 +106,26 @@ impl RuntimeIngestorHost {
 
     /// Consumes one message a paced poll read and its connector could not decode, for the typed
     /// cause `report`, as a decode rejection of the poll observed at `observed_at`.
-    fn consume_undecodable(
+    async fn consume_undecodable(
         &self,
         report: &Report<nervix_connector::IngestorError>,
         observed_at: Timestamp,
     ) {
         let rejection = DecodeRejection::undecodable(self.connector, report, observed_at);
+        // The connector kept neither the message's bytes nor its transport facts, so its arms read
+        // only the error.
         self.decode_rejections
-            .consume(&self.runtime, &self.domain, &self.ingestor, rejection);
+            .consume(
+                &self.runtime,
+                &self.domain,
+                &self.ingestor,
+                rejection,
+                RefusedPayload {
+                    bytes: None,
+                    metadata: None,
+                    acks: AckSet::empty(),
+                },
+            )
+            .await;
     }
 }

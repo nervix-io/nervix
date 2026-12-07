@@ -30,14 +30,14 @@ use nervix_models::{
     AckMode, AckWindow, AlterProcessorOperation, AssignmentTargetScope, ClientConfigEntry,
     ClientName, ClusterNodeName, CodecName, ConstructionAlteration, CorrelatorName,
     DeduplicatorName, DomainClockPeriod, DomainName, EmitterName, EmitterRetryPolicy, EndpointName,
-    Expression, ExternalName, FieldName, FlushPolicy, GeneralErrorPolicy, GeneratorName,
-    InferencerName, IngestorName, InputCollectPolicy, InspectionFormat, JunctionName, LookupName,
-    MaterializedStateDependency, MaterializedStatePolicy, ModelName, MqttQos, NameError,
-    NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
-    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, RouteParametrization,
-    SchemaName, SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName,
-    UserName, VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    Expression, ExternalName, FieldName, FlushPolicy, GeneratorName, InferencerName, IngestorName,
+    InputCollectPolicy, InspectionFormat, JunctionName, LookupName, MaterializedStateDependency,
+    MaterializedStatePolicy, ModelName, MqttQos, NameError, NodeParametrization, ParametrizerName,
+    PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, ReingestorName, RelayName, ReordererName, RequestedResourceVersion,
+    ResourceName, RetryPolicy, RouteConstruction, RouteParametrization, SchemaName,
+    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
+    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 use sorted_vec::SortedSet;
 
@@ -53,7 +53,9 @@ use crate::{
 mod error_arms;
 mod reference_role;
 
-pub(crate) use error_arms::{alter_error_arms, error_arms, error_arms_alteration};
+pub(crate) use error_arms::{
+    alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
+};
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its
@@ -1463,6 +1465,8 @@ where
                     alteration,
                 },
             );
+    let alter_error_arms = error_arms_alteration()
+        .map(|alteration| AlterProcessorOperation::AlterErrorArms { alteration });
 
     let common = choice((
         add_from,
@@ -1480,6 +1484,7 @@ where
         drop_route,
         replace_route,
         alter_route_error_arms,
+        alter_error_arms,
     ))
     .boxed();
 
@@ -1488,34 +1493,6 @@ where
     } else {
         common
     }
-}
-
-pub fn general_error_policy<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::On)
-        .ignore_then(general_error_clause())
-        .boxed()
-}
-
-/// `SET GENERAL ERROR IGNORE|LOG`, which an `ALTER` writes in place of the policy its node
-/// declared.
-pub fn set_general_error_policy<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::Set)
-        .ignore_then(general_error_clause())
-        .boxed()
-}
-
-/// `GENERAL ERROR IGNORE|LOG`, as a statement declares the policy and an `ALTER` replaces it.
-fn general_error_clause<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::General)
-        .then_ignore(kw(Identifier::Error))
-        .ignore_then(choice((
-            kw(Identifier::Ignore).to(GeneralErrorPolicy::Ignore),
-            kw(Identifier::Log).to(GeneralErrorPolicy::Log),
-        )))
-        .boxed()
 }
 
 /// A comma inside an `ALTER` operation that does not begin the next operation, so a list the
@@ -2778,14 +2755,14 @@ mod tests {
                 statement: "CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO \
                             clickhouse_client TABLE 'my_table' MODE ACK RETRY POLICY BACKOFF \
                             250ms MAX 30s VALUES { 'tags' = 1e9 } BATCH MAX MESSAGES 500 MAX SIZE \
-                            8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            8MiB FLUSH IMMEDIATE;",
                 token: "1e9",
                 standalone: expression("1e9"),
             },
             EmbeddedRejection {
                 statement: "CREATE SQS QUEUE EMITTER e FROM r TO sqs_main QUEUE 'q.fifo' FIFO \
                             GROUP input.a + / 1 SEND SINGLE MODE ACK RETRY POLICY BACKOFF 1s MAX \
-                            5s ENCODE USING c FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            5s ENCODE USING c FLUSH IMMEDIATE;",
                 token: "/",
                 standalone: expression("input.a + / 1"),
             },
