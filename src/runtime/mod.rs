@@ -302,6 +302,7 @@ mod kafka_start;
 mod local_drain;
 mod local_save;
 mod lookup_hash_map;
+mod lookup_loading;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
