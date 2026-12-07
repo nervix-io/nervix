@@ -45,15 +45,6 @@ enum InterconnectRelayBranch {
     Invalid,
 }
 
-impl fmt::Display for InterconnectRelayBranch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Valid(key) => fmt::Display::fmt(&BranchScope::from(key), formatter),
-            Self::Invalid => formatter.write_str("invalid branch"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct InterconnectRelayChannel {
     peer_node_id: ClusterNodeName,
@@ -305,6 +296,15 @@ impl SessionServiceImpl {
             .change_context(ControlDispatchError::Send {
                 node: node_id.clone(),
             })
+    }
+}
+
+impl fmt::Display for InterconnectRelayBranch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Valid(key) => fmt::Display::fmt(&BranchScope::from(key), formatter),
+            Self::Invalid => formatter.write_str("invalid branch"),
+        }
     }
 }
 
