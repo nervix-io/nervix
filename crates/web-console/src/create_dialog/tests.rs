@@ -1549,6 +1549,7 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
                 SchemaName::parse("visual_record").assured("valid name"),
             ));
             drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.max_branches = "1024".to_string();
         });
         signals.open(
             CreateKind::Model(ModelKind::Parametrizer),
