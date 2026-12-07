@@ -143,15 +143,8 @@ mod tests {
                 messages: None,
                 duration: Some(step.to_string()),
             };
-            let error = validate(
-                &domain,
-                &identifier,
-                &ModelIndex::new(),
-                &processor,
-                &route,
-                &[],
-            )
-            .expect_err("a sketch needs duration panes");
+            let error = validate(&domain, &identifier, &processor, &route, &[])
+                .expect_err("a sketch needs duration panes");
             assert!(
                 matches!(
                     error.current_context(),

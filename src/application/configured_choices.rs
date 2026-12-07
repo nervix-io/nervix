@@ -1205,7 +1205,7 @@ mod tests {
                 "other_record",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
+            branch("by_tenant", nonzero_ext::nonzero!(1024u64)),
             relay(
                 "input",
                 "order_record",
@@ -1317,8 +1317,8 @@ mod tests {
                 "notification",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
-            branch("by_region", None),
+            branch("by_tenant", nonzero_ext::nonzero!(1024u64)),
+            branch("by_region", nonzero_ext::nonzero!(1024u64)),
             relay(
                 "tenant_state",
                 "notification",
