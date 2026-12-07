@@ -76,7 +76,9 @@ async fn clickhouse_routes_interrupted_records(
             .assured("the error relay sends a JSON object")
             .remove("external_code");
         assert!(
-            external_code.as_ref().is_none_or(serde_json::Value::is_null),
+            external_code
+                .as_ref()
+                .is_none_or(serde_json::Value::is_null),
             "the interrupted insert has no external code: {external_code:?}"
         );
         assert_eq!(
