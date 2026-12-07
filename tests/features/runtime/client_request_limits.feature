@@ -31,10 +31,10 @@ Feature: Shared request limits for outbound clients
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE <connector> CLIENT destination MAX REQUESTS 1 CONFIG { <config> };
       CREATE <entity> EMITTER first FROM outgoing TO destination <target>
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s <lost_in_flight>
         <encoding> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE <entity> EMITTER second FROM outgoing TO destination <target>
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s <lost_in_flight>
         <encoding> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE PLACEMENT first_local FROM outgoing TO first REQUIRE COLOCATION;
       CREATE PLACEMENT second_local FROM outgoing TO second REQUIRE COLOCATION;
@@ -120,8 +120,8 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 2 requests awaiting a response
 
     Examples:
-      | nodes | connector  | entity           | config                                                             | target                                         | encoding                                                                  | lookup_target                               | lookup_answer                      |
-      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |
-      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |
-      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} |
-      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} |
+      | nodes | connector  | entity           | config                                                             | target                                         | encoding                                                                  | lookup_target                               | lookup_answer                      | lost_in_flight           |
+      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |                          |
+      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH concat('/', input.event_id) | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |                          |
+      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'                                 | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} | ON LOST IN FLIGHT RESEND |

@@ -25,7 +25,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unprovisioned_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -73,7 +73,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -129,7 +129,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unmapped_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -178,7 +178,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'reader_{{test_id}}', 'password' = 'reader', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -226,7 +226,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'late_{{test_id}}', 'password' = 'late', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -271,7 +271,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'wrong', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'password_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -314,7 +314,7 @@ Feature: ClickHouse answers and table verification
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'parsed_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.code, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE

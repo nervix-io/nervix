@@ -53,7 +53,7 @@ Feature: ClickHouse name resolution
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)
@@ -128,7 +128,7 @@ Feature: ClickHouse name resolution
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)
@@ -193,7 +193,7 @@ Feature: ClickHouse name resolution
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)

@@ -27,9 +27,11 @@ peer Close diagnostics during signaling, which refusals and closes are shown as 
 how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
-For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures
-reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
-reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
+Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
+ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
+answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
+each action does, which answers reject rows, and client connection settings.
+`DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
