@@ -644,7 +644,7 @@ Feature: Stalled peers
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_main TABLE 'stalled_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;

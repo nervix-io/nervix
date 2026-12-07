@@ -473,7 +473,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
-                    lost_in_flight: None,
+                    lost_in_flight: Some(crate::LostInFlightAction::Resend),
                 },
             },
             client: named("db"),

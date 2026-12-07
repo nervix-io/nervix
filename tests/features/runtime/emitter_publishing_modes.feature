@@ -177,7 +177,7 @@ Feature: Emitter publishing modes
 
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_ack FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
+          MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER postgres_ack FROM outgoing
         TO postgres_main TABLE 'postgres_events'
@@ -605,7 +605,7 @@ Feature: Emitter publishing modes
       """
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_without_batch FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
