@@ -6,20 +6,30 @@
 
 use super::*;
 
-/// Publishes through the broker while a subscription is deliberately refused.
-#[when(expr = "MQTT QoS 2 message is published directly to broker topic {string}")]
-async fn publish_directly_to_broker(world: &mut ScenarioWorld, topic: String, #[step] step: &Step) {
+/// Publishes through the broker as soon as the scenario reaches this step.
+#[when(expr = "MQTT QoS {int} message is published directly to broker topic {string}")]
+async fn publish_directly_to_broker(
+    world: &mut ScenarioWorld,
+    qos: u8,
+    topic: String,
+    #[step] step: &Step,
+) {
     let topic = expand_placeholders(world, &topic);
     let payload = expand_placeholders(world, docstring(step));
+    let qos = match qos {
+        1 => rumqttc::QoS::AtLeastOnce,
+        2 => rumqttc::QoS::ExactlyOnce,
+        other => panic!("the fixture needs a broker-confirmed QoS, got {other}"),
+    };
     common::cluster::publish_mqtt_with_qos(
         world.dependencies.endpoints(),
         &topic,
         &payload,
-        rumqttc::QoS::ExactlyOnce,
+        qos,
         true,
     )
     .await
-    .expect("the broker must confirm the QoS 2 publication");
+    .assured("the broker must confirm the publication");
 }
 
 pub(super) struct Publication {

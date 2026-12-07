@@ -84,8 +84,10 @@ Every ingestor defines:
 window for `FLUSH IMMEDIATE`. It has no size boundary. Every route handles the errors of its rows
 with its own [error arms](processors.md#message-errors), and a route that writes none has every
 error reported and its row refused. Each route buffers and handles message-specific construction
-failures independently. The `SEND TO` of an arm uses that same route's interval and maximum
-batch-size boundaries for error-record delivery. `ON GENERAL ERROR` remains node-level because it
+failures independently. A failed key assignment in `PARAMETRIZED BY ... SET` has operation
+`parametrization` and the arm reads the finalized route output as `partial_output`. The `SEND TO`
+of an arm uses that same route's interval and maximum batch size for error-record delivery.
+`ON GENERAL ERROR` remains node-level because it
 handles ingestor or transport failures that are not tied to one message or output route.
 
 `MAX BATCH SIZE` counts logical Arrow value, offset, and validity bytes. It excludes unused Arrow
@@ -97,10 +99,13 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms; the records of one payload always
-  join one group together, so a payload that unfolds past the remaining room closes its group
-  above 1,024. This bound is independent of every route `FLUSH` policy and caps the first Arrow
-  batch built from external input at 1,023 messages plus one payload's records
+  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
+  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  on into the next group; only one value's records always stay together, so a value that unfolds
+  past the remaining room closes its group above 1,024. With every other codec the records of one
+  payload always join one group together, so a payload that unfolds past the remaining room closes
+  its group above 1,024. This bound is independent of every route `FLUSH` policy and caps the first
+  Arrow batch built from external input at 1,023 messages plus one value's or payload's records
 - executes `FILTER WHERE` once against that whole group
 - executes each route's ordered construction and `WHERE` program once against the surviving group
 - resolves the branch group from the referenced parametrizer
@@ -113,8 +118,9 @@ Branch execution receives these completed Arrow batches and does not buffer them
 flush policy.
 
 Ingestor acknowledgement is per payload. An acknowledged delivery mode acknowledges a payload once
-every record decoded from it has been acknowledged on every route it reached, and a negative
-acknowledgement of any of those records negatively acknowledges the payload.
+it was read to its end and every record decoded from it has been acknowledged on every route it
+reached, and a negative acknowledgement of any of those records negatively acknowledges the
+payload.
 `ACK PARALLEL MAX <n>` windows count payloads. A client ingestor's payload is one submitted batch.
 
 Timestamp selection and admission use one domain execution snapshot when the ingest group is
@@ -592,12 +598,15 @@ alteration decodes payloads buffered during its hold. `TIMESTAMP NOW` therefore 
 time. Bounds are per instance, and an endpoint has an independent buffer on every serving node.
 
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
-until its messages enter their ingest group, and overflow never discards it while it drains. Its
-sender was already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds every data-path permit held, the payload waits for one rather than
-being refused, ahead of work that asks after it, and nothing behind it drains first. A new quiesce
-or a shutdown ends that wait and leaves the payload at the front of the buffer. A payload its codec
-refuses leaves the buffer as a decode rejection; see
+until its messages enter their ingest group, and overflow never discards it while it drains. With a
+`JAQ JSON` or `JAQ CBOR` codec, that is as soon as its first messages are decoded. Its sender was
+already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
+transformation finds every data-path permit held, or no room in the relay class, the payload waits
+for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
+new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
+payload there. From then on the payload has left the buffer and finishes as work in motion. A
+payload its codec refuses leaves the buffer as a decode rejection, after the messages before the
+failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -635,8 +644,10 @@ Neither policy makes the ingestor present the payload again, and the other paylo
 continue through the ingestor's routes. An acknowledged delivery mode settles the refused payload's
 position on its transport together with the rest of the batch, so a Kafka consumer group commits
 past it and a RabbitMQ queue no longer holds it. In `MODE NO ACK` the payload is dropped with its
-rejection. A JAQ-backed codec that refuses one message an unfolding payload produced refuses the
-whole payload, and so does an unfolding that panics.
+rejection. A `JAQ JSON` or `JAQ CBOR` codec that refuses one value or message of an unfolding
+payload ends the payload there: the messages before it stay and move on, and nothing after it is
+read; so does an unfolding that panics. A codec that needs a payload's whole text, such as
+`JAQ YAML` or a protobuf `ON INGESTION`, refuses the whole payload.
 
 A paced poll's message its connector cannot decode into a payload before any codec sees it, such
 as a [Prometheus sample](#prometheus-samples) whose value is no number, takes the same path: the
@@ -657,36 +668,41 @@ The node counts the payloads its ingestor consumed this way in
 `last decode rejection:`, the latest rejection on the node that runs the ingestor, or `-` before
 the first.
 
-A payload that waits for a data-path permit to unfold it has not been judged by its
-codec, so it is not a decode rejection; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
+A payload waiting for a data-path permit has yet to be decoded. The wait leaves the decode
+rejection count unchanged. See [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 An endpoint ingestor in `MODE NO ACK` accepts a body its codec refuses and reports it the same way, including a body
 its quiesce buffer retained.
 
 ## When Every Data-Path Permit Is Held
 
-A codec with an `ON INGESTION` transformation [unfolds](schemas-and-codecs.md#unfolding-payloads)
-every payload behind the node's data-path semaphore, which also admits UDF calls, model runs and
-WASM state renders, one permit for each CPU by default. When every permit is held, a payload a
-source handed over waits for one and is never refused: a busy node delivers late, and it never drops
-what it was handed.
+A codec with an `ON INGESTION` transformation takes a data-path permit to
+[unfold](schemas-and-codecs.md#unfolding-payloads) each payload, and charges the node's relay memory
+for the part of the payload it reads and what it holds. The node makes one permit available per CPU
+by default and shares those permits with UDF calls, model runs and WASM state renders. When every
+permit is held, or the relay class has no room, the ingestor keeps the payload it has accepted and
+waits its turn, holding nothing, before decoding it. The payload is never refused: a busy node
+delivers late. With a `JAQ JSON` or `JAQ CBOR` codec, a payload's first messages move on before the
+rest of it is read, so a large payload waits between the parts it reads, and each wait follows the
+rules below.
 
 - An ingestor's payload, acknowledged or not, waits in its host before it is decoded. The ingestor
   takes nothing further from its source while it waits, so the wait reaches the transport as
   backpressure, and the payloads behind it stay with the transport, in order. An acknowledged batch
   is not rejected and presented again, and its `ACK TIMEOUT` starts only once it is dispatched.
-- A payload that `BUFFER` retained waits for a permit when its buffer drains; see
+- A payload that `BUFFER` retained waits for a permit when its buffer drains. See
   [Quiesce Modes](#quiesce-modes).
 - A paced ingestor's poll waits the same way. Waiting delays the next poll, and the domain cadence
   coalesces the occurrences it missed into one poll at the newest due instant.
 - An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a permit
-  too, for as long as its request lasts: its sender still holds the body and waits for the answer,
-  and a sender that gives up the request gives up its place in line. Only a node that is stopping, or a body
-  whose unfolding needs a charge larger than its whole memory class, is answered 503 without
-  `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the sender to
-  send again. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
-  a permit like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts as
-  work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it, and
-  it ends unprocessed only when its ingestor's intake ends.
+  while its request lasts. The sender still holds the body and waits for an answer. A sender
+  that gives up the request gives up its place in line. Only a node that is stopping is answered
+  503 without `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the
+  sender to send again. A body with a value larger than the whole relay class is a decode
+  rejection: `MODE ACK` answers 400 once the messages before that value were acknowledged. A
+  WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for a permit
+  like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts
+  as work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it,
+  and it ends unprocessed only when its ingestor's intake ends.
 
 While a payload waits, its ingestor keeps its transport within the transport's own bounds:
 
@@ -706,15 +722,17 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops before
-the payload has its permit, the payload is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
+the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
 quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
 `DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
-which a payload the ingestor already handed over still dispatches, lets it wait on until the workers
-have room.
+which a payload the ingestor already handed over still dispatches, lets it wait until a permit and
+room in the relay class are available. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until
+the batch's first messages are decoded: from then on they move on, and the batch is work in motion
+and finishes.
 
 ## Branch Semantics
 
@@ -1158,7 +1176,7 @@ Every clause is required and there are no defaults:
   that admission is suspended, queued batches that were not admitted yet are refused as
   `suspended`, and the producer keeps them to send again once admission reopens.
 
-Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, branch construction, route
+Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, parametrization, route
 `FLUSH`, error arms, and `ON GENERAL ERROR` behave as for every ingestor; `message` and
 `input` read the submitted row. `metadata.user` is the opening session's authenticated user name,
 shared by every row of every batch that producer submits. It is a `STRING` field with the metadata
@@ -1561,8 +1579,9 @@ body.
 
 A poll delivers at most one payload, which enters the graph as an intake batch of its own. The next
 poll waits until that payload has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A poll whose `ON INGESTION` unfolding finds every data-path permit
-held waits for one; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
+has been handed to its buffer. If every data-path permit is held, the payload waits for a permit
+before its `ON INGESTION` transformation can run. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips polls and leaves a gap. `BUFFER` keeps polling on the declared cadence and delivers
 retained payloads in order after resume. It retains each payload whole: `MAX SIZE` counts the bytes
@@ -1574,6 +1593,10 @@ response. A hold that begins or ends during a poll therefore leaves a gap of one
 `BUFFER` too.
 
 #### `HTTP CLIENT`
+
+The optional `MAX REQUESTS` clause sets how many emitted requests can run through the named client
+at once on each node. Polling ingestors keep their own cadence. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
 
 Every key of an `HTTP CLIENT`'s `CONFIG` is Nervix's own. One client serves `HTTP REQUEST`
 ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
@@ -1661,9 +1684,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
-| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a record conversion report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches: driver default, queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
+| External outcomes | `SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
+| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches: driver default, queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -1675,8 +1699,15 @@ See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#
 a string literal of 1 to 255 bytes without control characters, passed to Kafka as written, and
 requires `START AT EARLIEST` or `START AT LATEST`. The ingestor names `ON QUIESCE SUSPEND`, the
 only quiesce mode it declares: the topic keeps its records after they are read, so a suspended
-ingestor resumes from its position, within the topic's retention. It reads a record's headers
-through `read_header` and `read_headers`.
+ingestor resumes from its position, within the topic's retention.
+
+Kafka keeps headers in the order the producer wrote them, including repeated names. Header names
+match exactly, including letter case. [`read_header`](filter-map-functions.md#header-functions)
+returns the first value for a name, and `read_headers` returns all values for that name in order.
+
+If a Kafka fetch fails while the ingestor is collecting a batch, Nervix first hands over the
+records it already read. The next read reports the Kafka error. `DESCRIBE INGESTOR` shows the reason
+and the ingestor's retry status.
 
 The record's metadata also exposes its key as `metadata.key` (`BYTES`), its broker timestamp as
 `metadata.timestamp` (`DATETIME`), its timestamp kind as `metadata.timestamp_type` (`STRING`), and
@@ -1732,7 +1763,7 @@ refuses each of these Nervix-owned keys, even when its value agrees with the val
 | `auto.offset.reset` | The consumer group's `START AT` supplies the start position; domain-offset consumers use `earliest`. The refusal names `START AT`, the statement clause that sets it. |
 | `enable.auto.commit` | Only `OFFSET BY CONSUMER GROUP` with `MODE NO ACK` enables automatic commits. An `ACK` mode commits after downstream acknowledgement. |
 | `enable.partition.eof` | Every consumer disables partition EOF events. |
-| `allow.auto.create.topics` | Every consumer disables topic auto-creation; the producer keeps its driver default, as [Kafka emission](emitters.md#kafka) explains. |
+| `allow.auto.create.topics` | Nervix disables topic auto-creation for both Kafka consumers and producers. |
 | `delivery.report.only.error` | Every producer requests success and failure reports so it can release each retained record, in both publishing modes. |
 
 Other property names and values pass through after validation. The declared key types are checked
@@ -1774,8 +1805,16 @@ These overrides also take precedence over the configurable driver defaults in th
 A Kafka ingestor never creates the topic it reads. Every consumer Nervix runs for it sets
 `allow.auto.create.topics` to `false`, whatever the broker allows, and `CREATE KAFKA CLIENT` refuses a
 Kafka client whose `CONFIG` sets that key. Provision the topic before the ingestor starts. Until it
-exists, `DESCRIBE INGESTOR` reports `transient error: KAFKA topic '<topic>' does not exist`, and the
-ingestor starts reading once the topic is created.
+exists, `DESCRIBE INGESTOR` reports `misconfigured: KAFKA topic '<topic>' does not exist`, and the
+ingestor starts reading once the topic is created. A refused login, denied access to the topic or
+consumer group, or an unknown partition also appears under `misconfigured`. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
+exact driver codes for these setup problems.
+
+Other Kafka driver failures, such as an interrupted connection, are transient. librdkafka uses
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms` to schedule its own attempts to reconnect to
+the broker. Nervix's retry policy paces its next call after a read failure.
 
 Only `OFFSET BY CONSUMER GROUP '<group>'` joins a broker-managed group and commits offsets to it.
 That group belongs to the operator: dropping the ingestor leaves its committed offsets on Kafka
@@ -1803,11 +1842,12 @@ written.
 Under `OFFSET BY CONSUMER GROUP` in an ACK mode, the ingestor commits each acknowledged batch's
 positions and reports progress for the batch only once the group's coordinator answered the commit.
 That costs one commit round trip per batch, which `ACK PARALLEL` spreads over every message of a
-batch. A commit the broker refuses, or does not answer within thirty seconds, is the ingestor's
-transient status in `DESCRIBE INGESTOR`, and the ingestor reads the batch again, so its output can
-repeat; the status clears once a later commit is answered. A graceful stop's save and an ownership
-move wait for the answer to every commit of the work they drain, the move within its entity gate
-deadline.
+batch. When a commit fails, `DESCRIBE INGESTOR` shows the outcome. A setup refusal, such as denied
+access to the consumer group, appears as `misconfigured`. A commit the broker has not answered
+within thirty seconds appears as a transient error. After a failed commit the ingestor reads the
+batch again, so its output can repeat. The status clears once a later commit is answered. A
+graceful stop's save and an ownership move wait for the answer to every commit of the work they
+drain, the move within its entity gate deadline.
 
 Under `OFFSET BY CONSUMER GROUP`, a consumer that stops heartbeating without leaving its group,
 because its node was killed, paused or cut off from the broker, keeps its partitions until the group
@@ -1975,7 +2015,9 @@ it as:
 - `OWNED BY INGESTOR START AT EARLIEST` or `OWNED BY INGESTOR START AT LATEST`: the ingestor owns
   the subscription and declares where a newly created cursor begins. `EARLIEST` reads the topic's
   retained backlog; `LATEST` starts after the messages present when the subscription is created.
-  Dropping the ingestor or its domain removes its owned subscription.
+  If a new `LATEST` subscription must see the first messages you send, wait for its consumer to
+  join on Pulsar before publishing them. Dropping the ingestor or its domain removes its owned
+  subscription.
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
   Before an instance joins it, the instance checks that it exists. A missing subscription is the
   ingestor's transient error, as in `PULSAR subscription 'readers' of topic
@@ -1983,7 +2025,9 @@ it as:
   [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
   keep the ingestor or its domain from starting.
 
-`START AT` is required for an owned subscription and is unavailable for a provisioned subscription.
+`START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
+subscription. `START AT` is required for an owned subscription and is unavailable for a provisioned
+subscription.
 An existing subscription keeps its cursor regardless of the declared start position. `ALTER PULSAR
 TOPIC INGESTOR <name> SET START AT EARLIEST|LATEST` changes the policy for the next creation without
 seeking the existing cursor or discarding its backlog. The alteration is refused for a provisioned
@@ -2108,13 +2152,12 @@ An ingestor that loses its broker shows the failure as its transient error and r
 partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
 partitions it did not lose keep flowing.
 
-An ingestor whose client cannot connect when its domain starts does not start on the node that runs
-it, and that node keeps trying until the client connects, so the ingestor comes up once the broker
-can be reached. A failure that `START` reports names its cause: a broker that refuses the
-connection, such as for a missing or rejected credential, shows
-`failed to connect PULSAR client: the PULSAR broker refused the connection with AuthenticationError: ...`,
-and a connection that never opened, such as a TLS handshake the broker or the client refused, shows
-`no connection to the PULSAR broker opened` with the driver's error beneath it.
+Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
+The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
+connection or subscription failure as the ingestor's transient error, and Nervix retries on its
+[retry cadence](#retry-cadence). A broker that rejects a credential can report `the PULSAR broker
+refused the connection with AuthenticationError: …`. A failed connection or TLS handshake reports
+the driver's cause. When Pulsar accepts the connection and subscription, the ingestor begins reading.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
@@ -2248,7 +2291,7 @@ a parallel read. Neither replaces consumer prefetch. These are consumer controls
 no delivery acknowledgements or rejections. RabbitMQ considers a delivery complete when it sends
 it, so connection loss, broker restart or a stopped consumer can lose a delivery the graph has not
 processed. Lapin's existing delivery queue has no bound in this mode; a publisher that outpaces the
-host can grow that queue, and so does a payload that waits for a data-path permit; see
+host can grow that queue, and so does a payload that waits for a data-path permit. See
 [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). Use an acknowledged
 mode when the broker must retain unprocessed deliveries.
 
@@ -2670,7 +2713,11 @@ through a clean connection, unsubscription and session expiry zero. Cleanup fail
 retained subscription cannot turn the rejection into a successful resume. Suspension preserves that
 pending retirement. Permission granted later permits a fresh subscription attempt. An accepted
 persistent session keeps its original grant across reconnects; changing the filter or QoS retires
-that session.
+that session. Each start of a persistent instance (a domain `START`, a node start, a move or a
+failover) subscribes once to its filter even when the broker kept its session, so a session the
+broker kept without the subscription still delivers the filter. The publishes the broker sends
+before it answers are kept and read in order, and a refused or lower grant fails readiness as above.
+Reconnects within one start resume the session without subscribing again.
 
 After connection setup completes, if a quiesce change cancels the wait for a subscription grant,
 the ingestor retains that pending exchange and continues it on resume. Earlier connection waits
@@ -2797,10 +2844,13 @@ once the broker answers, so it never reads what the broker queued for the preced
 same holds for every changed session of a change that rebuilds the domain: each node tries once, for
 at most five seconds, to clean the preceding sessions, and a broker that does not answer delays the
 change by no more than that. Its silence is then the transient error of each instance that must
-retire its session first. Until an instance has retired its session, that retirement outlives a
-`STOP` and `START` of the domain, and a relocation, drain or other move that keeps the session
-retires it on the node it leaves first, waiting for the broker as a node that has not prepared the
-move does.
+retire its session first. The cluster records, with the alteration itself, which instances still
+owe their sessions that retirement, so it outlives a `STOP` and `START` of the domain, a restart of
+the node that runs the instance, a relocation or drain and a failover: whichever node runs the
+instance next retires the session before it subscribes. An instance records through the cluster
+that it retired its session and subscribes only once that record is committed, so no later start
+retires a session it already subscribed in. A later alteration that changes the topic or QoS again
+owes the retirement again; one that drops the ingestor or makes its session clean owes none.
 
 `SUSPEND` is valid only with `SESSION PERSISTENT` at `QOS 1` or `QOS 2`. CREATE refuses any other
 pairing with `MQTT ON QUIESCE SUSPEND requires SESSION PERSISTENT and QOS 1 or 2`, underlining
@@ -2837,6 +2887,11 @@ of its subjects as it stores a JetStream one, and a subscription receives a JetS
 to its subject as it receives a Core one, so either entity reads what either
 [NATS emitter](emitters.md#nats) publishes to a subject it reads.
 
+Both ingestors preserve header order, including repeated names separated by other headers.
+For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
+returns `one` and `read_headers('Trace')` returns `['one', 'two']`. Names match exactly, so
+`trace` is a different name. The tables call this model `ordered_repeats` with exact names.
+
 <!-- connector-matrix:ingest-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT INGESTOR <name>
@@ -2871,6 +2926,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
 | Buffers | messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
 | Driver limits | None declared. |
@@ -2885,7 +2941,6 @@ the NATS wildcards as whole tokens: `SUBJECT 'orders.*.EU'` matches one token in
 `SUBJECT 'orders.>'` every remaining token, so `>` comes last. `metadata.subject` is the concrete
 subject of the delivered message, including when the subscription uses a wildcard.
 `metadata.reply` is its reply subject, or `NULL` when absent. Both have type `STRING`.
-Header reads retain the wire order, including interleaved repeated names, with exact name matching.
 
 `NATS SUBJECT` ingestors use Core NATS queue subscriptions. `QUEUE GROUP` and `INSTANCES`
 are mandatory. `INSTANCES <n>` creates that many queue-group members across the cluster; use
@@ -2906,13 +2961,24 @@ included, whichever direction it serves; a `nats://` address uses TLS only when 
 announces that it requires it. The client verifies the server's certificate against the
 platform's native roots, or only against `tls_ca_file` when it is set, and presents
 `tls_cert_file` with `tls_key_file` as its client certificate.
-An unreadable or malformed credentials file is a configuration failure; a broker refusing the
-identity is a connection failure reported by the boundary's existing general error policy and
-retry cadence. Nervix does not create accounts or users on the broker.
+An unreadable or malformed credentials file is a configuration failure. A server that refuses the
+client's login answers `Authorization Violation`, which makes every NATS ingestor and emitter of the
+client misconfigured: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Authorization
+Violation`, and the instance waits the `MAX` of its [retry cadence](#retry-cadence) between
+attempts until an operator repairs the client's identity. A server that lets the client log in can still refuse its user a
+subject or a JetStream request; it answers that only with a notice that names the subject, and
+each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
+accounts or users on the broker.
 
 Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced instance remains a member of
 its queue group and keeps receiving its share; that share is buffered or discarded rather than
 shifted to other members.
+
+A server that refuses the client's user the subscription delivers nothing to it and says so in a
+notice of its own. The notice ends the subscription once the messages received before it were
+read: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Permissions Violation for
+Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again after
+the `MAX` of its [retry cadence](#retry-cadence).
 
 A lost connection to the server ends the instance's subscription, and so does a server that stops
 answering the client's pings, once two of them go unanswered. Messages the client received before
@@ -2960,6 +3026,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
 | Buffers | deliveries a pull request brought ahead of the host: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
 | Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
@@ -2973,12 +3040,21 @@ an operator: Nervix creates neither. `STREAM` and `CONSUMER` are string literals
 exactly as written within the [external name rules](#external-names). This entity runs one instance
 and accepts no `INSTANCES` clause.
 
-The instance connects, looks the consumer up, and refuses a consumer it cannot read as it declares:
-a push consumer, which delivers to a subject of its own, and a consumer whose acknowledgement policy
-is not explicit, which would not wait for each message's own acknowledgement. A stream or consumer
-that does not exist is reported by name as the ingestor's transient error, such as `NATS consumer
-'nervix' of stream 'orders' does not exist`, and the instance looks again on its `RETRY POLICY`
-until an operator provisions it.
+After connecting and before pulling messages, the instance looks up the named consumer on the
+configured stream. A pull consumer sends messages when the instance asks for them. It must use
+explicit acknowledgements so that the server tracks each message's confirmation.
+
+A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by name, for example
+`misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
+reports `misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice. A
+push consumer, which delivers to a subject of its own, is also misconfigured, as is a consumer
+with a different acknowledgement policy. The instance tries those checks again at its
+`RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer, for example
+because the connection drops, Nervix treats it as transient and retries on its normal cadence.
+The instance stays unready and makes no pull request until the check succeeds.
+
+A refused pull request, acknowledgement or subscription to the inbox the deliveries arrive on
+ends the instance's pull as misconfigured, after the deliveries it already received were read.
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
@@ -3015,7 +3091,7 @@ Stream messages expose `metadata.subject` and `metadata.reply` as well as `metad
 `metadata.timestamp` (`DATETIME`). The sequence is the stream sequence; the delivery count is the
 number of attempts to deliver this message. The timestamp is when the server accepted the
 publication and can supply `TIMESTAMP AT metadata.timestamp`. A stream delivery's reply subject
-is the server's `$JS.ACK` acknowledgement subject. Header reads preserve the received order.
+is the server's `$JS.ACK` acknowledgement subject.
 Delivery metadata is decoded only where a program reads it. A malformed requested field, a
 nonpositive sequence or delivery count, or a timestamp outside Nervix's signed Unix-nanosecond
 range refuses that row through every route's error arms, after `FILTER WHERE` and before event-time
@@ -3222,6 +3298,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
+| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient<br>`OverLimit`: transient |
 | Buffers | messages gathered for one host read: set by 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10; when full, holds back what fills it |
 | Network waits | gathering further messages after the first under ACK PARALLEL; cancellation hands over every message already gathered: `BATCH TIMEOUT`<br>connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup, a deletion, a batch deletion and a batch visibility change: `timeout_ms`; unbounded when omitted<br>a receive, after the long poll of at most one second it asks the service to hold it for: `timeout_ms`; unbounded when omitted |
 | Driver limits | A request that stalls below 1 byte a second for 5 s is cancelled. |
@@ -3280,7 +3357,8 @@ to direct redeliveries to a retry relay. The values remain attached to their exa
 ingest grouping and an in-flight receive completed during quiesce.
 
 Each ingestor instance prepares its client locally when it opens and looks up its queue on its
-first resume. It keeps the queue's URL from then on, suspensions included. The ingestor
+first resume. It keeps the queue's URL from then on, suspensions included, until the service
+answers that the queue does not exist. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
@@ -3289,13 +3367,27 @@ Without `tls_ca_file` the client trusts the platform's native roots; with it, th
 CA alone. Either way it connects directly: an SQS client takes no proxy, and ignores the
 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables of its node. A missing
 name, a silent name server, an unreachable answer or a service that does not answer within
-`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once, so
-a failed lookup or poll is at once a transient ingestor failure that `DESCRIBE INGESTOR` shows, such as
-`the SQS queue lookup did not finish within timeout_ms 5s`. The ingestor host schedules retries
-using the ingestor's `RETRY POLICY`, so an ingestor started while the service is unreachable
-consumes once the service answers. A queue that does not exist fails the
-lookup with its name, such as `SQS queue 'orders' does not exist`, and is retried the same way;
-Nervix never creates it.
+`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once. A
+request that fails without a service answer is a transient failure that `DESCRIBE INGESTOR` shows,
+such as `could not verify SQS queue 'orders': the SQS queue lookup did not finish within timeout_ms 5s`.
+The ingestor host schedules retries using the ingestor's `RETRY POLICY`, so an ingestor started
+while the service is unreachable consumes once the service answers.
+
+The [SQS ingestor outcome table](connector-capabilities.md#sqs-queue-ingest) classifies service
+refusals of queue lookups, receives, deletes and visibility changes. A lookup recognizes a
+missing-queue code directly and names the queue, as in `SQS queue 'orders' does not exist`. For
+other refusals, Nervix treats a fault the service attributes to itself as transient, even if the
+code matches a row in the table. Unlisted codes, throttling and `KMS.InvalidStateException` are
+also transient. The table classifies a missing queue, denied access to a queue or its encryption
+key, and refusals of a key's configuration or the client's credentials as misconfigurations.
+For example, an access refusal on a poll reports
+`SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
+also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
+queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
+`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operation
+succeeds. An `ExpiredToken` refusal calls for replacing the client's configured `session_token`.
+A missing-queue code in a refusal of a whole receive, delete or visibility change request also
+makes the instance look up its queue again before it receives anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
 which the service answers as soon as a message arrives or after a one-second wait without one.
@@ -3308,26 +3400,30 @@ batch. The batch's messages then wait on their acknowledgements together. The se
 message it returns from every other receive until the queue's visibility timeout ends, and the
 ingestor deletes a batch's messages only once the batch is acknowledged, with one
 `DeleteMessageBatch` request for each ten of them and one `DeleteMessage` request for a message
-left alone, as every `ACK SEQUENTIAL` batch is, so a failed lookup or poll never removes a message
-from the queue.
+left alone, as every `ACK SEQUENTIAL` batch is.
 
 A batch whose acknowledgement fails or does not arrive within the mode's `ACK TIMEOUT` is rejected:
 one `ChangeMessageVisibilityBatch` request for each ten of its messages makes them visible again at
 once, and the ingestor polls again after its `RETRY POLICY` delay, so it receives them again then
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
-instance can receive them sooner. A rejected message whose receipt handle no longer holds it
-invisible needs no change, because it was deleted or its visibility timeout already ended. A
-deletion that fails, or one the service does not carry out for a message, is a transient error that
-`DESCRIBE INGESTOR` shows, and the batch is then rejected in the same way, so its messages are
-received again, as duplicates if the graph had already processed them. A visibility change that
-fails is a transient error too; the ingestor does not repeat it, and such a message becomes visible
-again once its visibility timeout ends. Deleting needs the client's credentials to allow
-`sqs:DeleteMessage`, and rejecting needs `sqs:ChangeMessageVisibility`, so credentials without the
-latter fail each rejection this way. A queue whose visibility timeout is shorter than the mode's
-`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive. A
-message the service returns without the receipt handle that settles it, or with a system attribute
-that fails its check, stays out of the batch and fails the next poll with a typed error, after the
-batch's other messages reach the relay; it becomes visible again once its visibility timeout ends.
+instance can receive them sooner.
+
+A successful `DeleteMessageBatch` request can still report individual deletes that failed. The
+acknowledgement then fails with a typed error that reports how many deletes failed and the first
+failure code. The host rejects the batch. Messages still on the queue can be received again,
+including messages the graph already processed. For a batch visibility change, Nervix treats a
+failed entry marked as the sender's fault as a sign that its receipt handle no longer keeps the
+message hidden. It reports entries marked as service faults as a typed visibility change failure.
+A message that stays hidden after a failed visibility change becomes visible when the queue's
+visibility timeout expires. Deleting needs `sqs:DeleteMessage`, and rejecting needs
+`sqs:ChangeMessageVisibility`. A queue whose visibility timeout is shorter than the mode's
+`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive.
+
+A receive can return a message without the receipt handle needed to delete it, or with an invalid
+system attribute. Nervix leaves that message on the queue and reports a typed read error that
+identifies the missing handle or names the invalid attribute. If the read gathered other messages,
+it hands them to the host before reporting the error on the next read. The invalid message
+becomes visible again when its visibility timeout expires.
 
 Suspension stops polling. Messages wait in the queue only for its configured retention period, and
 the ingestor resumes by polling past anything the service expired. A poll still waiting when the
@@ -3544,8 +3640,9 @@ The samples of one response enter the graph in intake batches of at most 1024 sa
 batch is decoded and routed as its own group, so a large vector is never taken in as one batch of
 any size. The remaining samples wait while a batch is routed, and the next query waits until every
 sample of the current one has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A query whose `ON INGESTION` unfolding finds every data-path permit
-held waits for one; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
+has been handed to its buffer. If every data-path permit is held, the payload waits for a permit
+before its `ON INGESTION` transformation can run. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips queries and leaves a gap in the series. `BUFFER` keeps querying at the declared
 cadence and delivers retained results in order after resume. It retains each intake batch as one
@@ -3782,7 +3879,7 @@ CREATE HTTP ENDPOINT INGESTOR acknowledged
 | --- | --- | --- | --- |
 | 200 | `completed` | `none` | The payload's graph acknowledgement root completed under the declared error arms and general error policy. |
 | 400 | `processing_failed` | `rejected` | The codec or local route construction refused the input. |
-| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, or the node could not unfold the payload at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Every data-path permit held holds the payload back instead. |
+| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, the node is stopping, or unfolding needs a charge larger than its whole memory class. A payload whose only wait is for a data-path permit keeps its place while the request lasts. |
 | 503 | `not_admitted` | `suspended` | Intake is quiesced, or the deadline or intake ended while the payload was still waiting to enter the graph. |
 | 503 | `processing_failed` | `rejected` | Downstream negatively acknowledged admitted work. |
 | 503 | `processing_failed` | `ack_timeout` | The absolute response deadline expired after admission. |
@@ -3809,10 +3906,10 @@ A codec refusal becomes a decode rejection consumed by `ON GENERAL ERROR`; it al
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
-receives HTTP 503 and its body is discarded. A fresh HTTP body whose unfolding finds every
-data-path permit held waits for one for as long as its request lasts, a fresh WebSocket frame waits
-for one, its connection reading nothing further meanwhile, and buffered payloads retain their place
-until a permit frees. See
+receives HTTP 503 and its body is discarded. When every data-path permit is held, a fresh HTTP body
+waits for one for as long as its request lasts. A fresh WebSocket frame waits for a permit, and its
+connection reads nothing further in the meantime. Buffered payloads keep their places until a
+permit becomes available. See
 [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held) and
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 

@@ -5,7 +5,7 @@
 //! - **Owns.** Registration of the focused node-liveness, readiness-history, node-startup,
 //!   node-stop, phase-deadline, status-request, port-pool, node-bound address, process-cluster
 //!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
-//!   Iceberg-catalog-gate, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
+//!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
 //!   process-observation, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
 //!   with Rust's test runner, and the stand-in nodes, clients, images and processes those regressions
@@ -20,7 +20,7 @@
 //!   It also registers focused feature-file, directory and glob selection regressions.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
-//!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, backup phase, snapshot receive memory, gRPC-receiver,
+//!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
 //!   unaccepted-address, process-observation, process-program, process-report, WebSocket close-reply,
 //!   console-connection, WebSocket peer and materialized-state diagnostic harness modules, the product's shutdown
@@ -181,6 +181,10 @@ mod scenario_weight_tests;
 mod server_executable;
 #[path = "common/server_executable_tests.rs"]
 mod server_executable_tests;
+#[path = "common/sqs_answer_script.rs"]
+mod sqs_answer_script;
+#[path = "common/sqs_answer_script_tests.rs"]
+mod sqs_answer_script_tests;
 #[path = "common/stallable_tcp_proxy.rs"]
 mod stallable_tcp_proxy;
 #[path = "common/stallable_tcp_proxy_tests.rs"]
@@ -6393,11 +6397,11 @@ mod http_receiver_tests {
             "nothing answers a held request before the release"
         );
 
-        receiver.release_held_responses(
+        receiver.set_held_response(Some(
             "respond 202; body released"
                 .parse()
                 .assured("the released response is valid"),
-        );
+        ));
         let released = nervix_primitives::time::timeout(WITHIN, held)
             .await
             .assured("the release answers the held request")

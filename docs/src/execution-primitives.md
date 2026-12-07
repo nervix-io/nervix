@@ -555,8 +555,8 @@ included. Client batch decoding, statement constants, subscription predicates, s
 HTTP endpoint body and the frames of a request one node sends another wait exactly as the unfolding
 of a payload an ingestor handed over, relay and subscription carriage, the answer of an interconnect
 request whose handler already ran, checkpoints and state captures, compilation for a committed
-change, lifecycle steps and the consensus storage worker's jobs, which `submit_storage` admits in
-order. The caller's own limit bounds the wait (a statement's deadline, a request's lifetime, a
+change, lifecycle steps and the consensus store's jobs, which its single ordered lane,
+`OrderedConsensusIo`, admits in order. The caller's own limit bounds the wait (a statement's deadline, a request's lifetime, a
 source's quiesce, shutdown), and dropping the future gives up its turn. A wait ends in a refusal
 only once the executor admits no more work. VM execution still owns its class and charge decisions.
 

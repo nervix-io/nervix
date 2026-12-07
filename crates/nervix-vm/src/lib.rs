@@ -99,9 +99,9 @@ pub use error::{
 pub use extremum::{ClampBoundsDefect, Extremum};
 pub use frontend::{
     ArgumentCount, AssignmentTargetSet, DatetimeLiteral, FrontendError, FrontendErrorKind,
-    FrontendResult, SemanticScopePolicy, lower_branch_construction, lower_expression,
-    lower_finalized_output_filter, lower_generated_route, lower_route_construction,
-    lower_set_only_route, lower_transforming_route,
+    FrontendResult, SemanticScopePolicy, lower_expression, lower_finalized_output_filter,
+    lower_generated_route, lower_parametrization, lower_route_construction, lower_set_only_route,
+    lower_transforming_route,
 };
 pub use ip_address::{IpFamily, IpNetwork, NetworkDefect, NetworkSource};
 pub use ir::{

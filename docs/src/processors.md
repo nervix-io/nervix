@@ -105,7 +105,10 @@ all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
-otherwise. Each generator enumerates only its own partition's materialized rows.
+otherwise. A remote read waits for the owner for as long as the owner lives: an owner whose workers
+are busy costs the message latency, never the message
+([Liveness And Deadlines](interconnect.md#liveness-and-deadlines)). Each generator enumerates
+only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
@@ -1093,6 +1096,11 @@ Creation and alteration reject a matching name and identify the parametrization 
 The destination's `SET` expressions run for each row the route accepts, including when the input
 and destination share a key schema or their keys have equal values.
 
+If a row's key expression fails, the route's [error arms](#message-errors) receive an `EVALUATION`
+error with operation `parametrization`. An error relay uses the input relay's parametrizer. The arm
+can read the original row and the finalized route output. Other rows continue, and each row's
+acknowledgement follows the outcome of its own deliveries.
+
 A message passes its input's `FROM ... WHERE` and then the reingestor's `FILTER WHERE` before any
 route constructs it. State lookup uses the incoming branch. The reingestor resolves the outgoing
 branch before buffering the route, so each concrete outgoing branch has an independent flush
@@ -1226,6 +1234,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source

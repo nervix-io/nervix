@@ -15,7 +15,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, fmt, num::NonZeroU32};
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::{
     ClientConfigSchema, ClientConfigSchemaError, ClientConfigSide, ClientName, ConnectorKind,
-    OptionDeclaration, ResourceName,
+    Model, OptionDeclaration, OptionForm, OptionPresence, OptionValue, ResourceName,
 };
 
 #[derive(
@@ -34,6 +34,149 @@ use crate::{
 pub struct ClientConfigEntry {
     pub key: String,
     pub value: String,
+}
+
+/// Changes the named client in the current domain.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct AlterClient {
+    pub client: ClientName,
+    pub operation: AlterClientOperation,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum AlterClientOperation {
+    SetConfig(Vec<ClientConfigEntry>),
+    SetMaxRequests(NonZeroU32),
+}
+
+impl fmt::Debug for AlterClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("AlterClient");
+        debug.field("client", &self.client);
+        match &self.operation {
+            AlterClientOperation::SetConfig(config) => {
+                let settings: Vec<_> = config.iter().map(|entry| &entry.key).collect();
+                debug.field("settings", &settings);
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                debug.field("max_requests", maximum);
+            }
+        }
+        debug.finish()
+    }
+}
+
+#[derive(Debug, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "applying a client config patch can refuse its target or duplicate keys"
+    )
+)]
+pub enum AlterClientError {
+    #[error("ALTER CLIENT '{client}' requires the configured client of that name")]
+    WrongClient { client: ClientName },
+    #[error("ALTER CLIENT '{client}' requires at least one CONFIG entry")]
+    EmptyPatch { client: ClientName },
+    #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
+    DuplicateKey { client: ClientName, key: String },
+    #[error(
+        "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
+         {connector}"
+    )]
+    RequestLimitUnsupported {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
+}
+
+impl<Version> Model<Version> {
+    /// Applies the written operation. The registry validates the resulting client along with
+    /// the final candidate graph before it can be installed.
+    pub fn apply_client_alter(
+        &mut self,
+        alter: &AlterClient,
+    ) -> error_stack::Result<(), AlterClientError> {
+        let Some(client) = self.configured_client() else {
+            return Err(Report::new(AlterClientError::WrongClient {
+                client: alter.client.clone(),
+            }));
+        };
+        if client.name != &alter.client {
+            return Err(Report::new(AlterClientError::WrongClient {
+                client: alter.client.clone(),
+            }));
+        }
+        let connector = client.connector;
+        match &alter.operation {
+            AlterClientOperation::SetConfig(config) => {
+                self.patch_client_config(&alter.client, config)
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                match self {
+                    Self::ClientHttp(client) => client.max_requests = Some(*maximum),
+                    Self::ClientClickHouse(client) => client.max_requests = Some(*maximum),
+                    _ => {
+                        return Err(Report::new(AlterClientError::RequestLimitUnsupported {
+                            client: alter.client.clone(),
+                            connector,
+                        }));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The maximum number of requests this configured client may run together on one node.
+    pub fn client_max_requests(&self) -> Option<NonZeroU32> {
+        match self {
+            Self::ClientHttp(client) => client.max_requests,
+            Self::ClientClickHouse(client) => client.max_requests,
+            _ => None,
+        }
+    }
+
+    fn patch_client_config(
+        &mut self,
+        client: &ClientName,
+        entries: &[ClientConfigEntry],
+    ) -> error_stack::Result<(), AlterClientError> {
+        if entries.is_empty() {
+            return Err(Report::new(AlterClientError::EmptyPatch {
+                client: client.clone(),
+            }));
+        }
+
+        let mut remaining = BTreeMap::new();
+        for entry in entries {
+            if remaining.insert(entry.key.as_str(), &entry.value).is_some() {
+                return Err(Report::new(ClientConfigSchemaError::DuplicateKey {
+                    key: entry.key.clone(),
+                })
+                .change_context(AlterClientError::DuplicateKey {
+                    client: client.clone(),
+                    key: entry.key.clone(),
+                }));
+            }
+        }
+        let config = self
+            .client_config_mut()
+            .verified("the model was checked to be a configured client");
+        for entry in &mut *config {
+            if let Some(value) = remaining.remove(entry.key.as_str()) {
+                entry.value.clone_from(value);
+            }
+        }
+        // Preserve the order of the existing entries and append new keys in the order written.
+        for entry in entries {
+            if remaining.contains_key(entry.key.as_str()) {
+                config.push(entry.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The one resource version mounted into a client's configuration namespace.
@@ -161,6 +304,21 @@ pub struct ClientDeclaration {
     pub options: &'static [OptionDeclaration],
 }
 
+impl ClientDeclaration {
+    pub fn supports_request_limit(self) -> bool {
+        self.options.contains(&MAX_REQUESTS_OPTION)
+    }
+}
+
+pub(crate) const MAX_REQUESTS_OPTION: OptionDeclaration = OptionDeclaration {
+    keywords: "MAX REQUESTS",
+    presence: OptionPresence::Optional { default: None },
+    form: OptionForm::Value {
+        value: OptionValue::Count,
+        example: "MAX REQUESTS 16",
+    },
+};
+
 /// A borrowed view of the client fields shared by every configured connector kind.
 pub struct ConfiguredClientRef<'a, Version> {
     pub connector: ConnectorKind,
@@ -170,6 +328,19 @@ pub struct ConfiguredClientRef<'a, Version> {
 }
 
 impl<Version> ConfiguredClientRef<'_, Version> {
+    /// The value this client writes for `key`, where it writes one as a literal. A value that
+    /// still holds a mount or instance template is judged once rendered, before the change
+    /// commits, so it answers nothing here, as does a key the client does not write.
+    pub fn literal_value(&self, key: &str) -> Option<&str> {
+        // A client writes each key once, and only the keys its connector declares, so the scan is
+        // bounded by that declaration.
+        let entry = self.config.iter().find(|entry| entry.key == key)?;
+        if entry.value.contains("{{") {
+            return None;
+        }
+        Some(entry.value.as_str())
+    }
+
     /// Refuses a key only the other side of this client's connector reads.
     pub fn validate_side(
         &self,
@@ -195,6 +366,25 @@ macro_rules! configured_client {
         $(#[$meta:meta])*
         $Connector:ident: unpooled, config $Owner:ident, $Client:ident => $Config:ident
     ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            [], &[]
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $Connector:ident: request_limit, config $Owner:ident, $Client:ident => $Config:ident
+    ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            [max_requests: Option<::std::num::NonZeroU32>],
+            &[$crate::connector::configured_client::MAX_REQUESTS_OPTION]
+        );
+    };
+    (
+        @unpooled $(#[$meta:meta])* $Connector:ident, $Owner:ident, $Client:ident => $Config:ident,
+        [$($extra:ident: $ty:ty),*], $options:expr
+    ) => {
         $(#[$meta])*
         #[derive(
             Debug,
@@ -210,12 +400,13 @@ macro_rules! configured_client {
         pub struct $Client<Version = u64> {
             pub labels: $crate::EntityLabels,
             pub name: $crate::ClientName,
+            $(pub $extra: $ty,)*
             pub mount: Option<$crate::ClientResourceMount<Version>>,
             pub config: Vec<$crate::ClientConfigEntry>,
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Unpooled, $Owner, $Client => $Config
+            @connector $Connector: Unpooled, $Owner, $Client => $Config, $options
         );
     };
     (
@@ -243,10 +434,10 @@ macro_rules! configured_client {
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Pooled, $Owner, $Client => $Config
+            @connector $Connector: Pooled, $Owner, $Client => $Config, &[]
         );
     };
-    (@connector $Connector:ident: $Pooling:ident, $Owner:ident, $Client:ident => $Config:ident) => {
+    (@connector $Connector:ident: $Pooling:ident, $Owner:ident, $Client:ident => $Config:ident, $options:expr) => {
         pub type $Config = $crate::ClientConfigEntry;
 
         impl<Version> $Client<Version> {
@@ -257,7 +448,7 @@ macro_rules! configured_client {
             pub const DECLARATION: $crate::ClientDeclaration = $crate::ClientDeclaration {
                 pooling: $crate::ClientPooling::$Pooling,
                 config: $Owner,
-                options: &[],
+                options: $options,
             };
         }
     };

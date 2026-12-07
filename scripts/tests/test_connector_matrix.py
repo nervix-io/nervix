@@ -59,7 +59,9 @@ def declarations():
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
-                              "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
+                              "example": "MSG_SIZE_TOO_LARGE"},
+            "external_outcomes": [],
+            "lost_in_flight": None,
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
@@ -87,6 +89,24 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_lost_in_flight_follows_the_compiled_declaration(self):
+        refused = "| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |"
+        self.assertEqual(matrix.render_matrix(declarations(), reasons()).count(refused), 1)
+
+        partial = declarations()
+        partial["emit"][0]["lost_in_flight"] = {
+            "unit": "the frames of one write", "modes": ["NO ACK"],
+            "transports": {"key": "protocol", "choices": ["tcp", "tls"]},
+            "actions": ["RESEND", "ASSUME DELIVERED", "FAIL"],
+        }
+        rendered = matrix.render_matrix(partial, reasons())
+        self.assertIn(
+            "| ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is "
+            "`tcp` or `tls`, refused elsewhere; the transfer unit is the frames of one write; "
+            "actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |",
+            rendered,
+        )
+
     def test_external_outcomes_follow_the_compiled_declaration(self):
         outcomes = [
             {"answer": "403", "outcome": "misconfigured"},
@@ -96,8 +116,16 @@ class ConnectorMatrixTests(unittest.TestCase):
         self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
 
         emitter = declarations()
-        emitter["emit"][0]["external_code"]["outcomes"] = outcomes
+        emitter["emit"][0]["external_outcomes"] = outcomes
         self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        # An emitter whose outside system answers with no code still states its outcomes.
+        codeless = declarations()
+        codeless["emit"][0]["external_code"] = None
+        codeless["emit"][0]["external_outcomes"] = outcomes
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The broker answers with no code of its own."
+        self.assertEqual(matrix.render_matrix(codeless, notes).count(rendered), 1)
 
         ingestor = declarations()
         ingestor["ingest"][0]["external_outcomes"] = outcomes
@@ -114,6 +142,19 @@ class ConnectorMatrixTests(unittest.TestCase):
         notes = reasons()
         notes["KAFKA TOPIC"]["external_code"] = "The peer answers nothing, so no answer carries a code."
         self.assertEqual(matrix.render_matrix(surface, notes).count(rendered), 2)
+
+    def test_an_entity_whose_answers_judge_whole_operations_states_it_after_its_outcomes(self):
+        meaning = ("every answer judges a whole operation, never a single record: no answer rejects "
+                   "a record, and an answer no declared outcome names is transient")
+        rendered = (f"| External outcomes | `403`: misconfigured<br>`503`: transient<br>"
+                    f"whole_operation: {meaning} |")
+        surface = declarations()
+        surface["emit"][0]["answers"] = {"class": "whole_operation", "meaning": meaning}
+        surface["emit"][0]["external_outcomes"] = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "503", "outcome": "transient"},
+        ]
+        self.assertEqual(matrix.render_matrix(surface, reasons()).count(rendered), 1)
 
     def test_the_host_policy_follows_the_declaration(self):
         surface = declarations()

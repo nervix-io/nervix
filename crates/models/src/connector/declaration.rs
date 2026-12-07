@@ -479,6 +479,15 @@ pub enum ExternalResponseCode<'a> {
     /// A driver's text when it supplies no typed response code. A declaration names a fragment
     /// to look for in that text.
     Text(&'a str),
+    /// A named code with the text the answer carries beside it, for a code that covers several
+    /// refusals only that text tells apart. A declaration names the code and a fragment to look
+    /// for in the text, in any letter case. A declared [`Code`](Self::Code) classifies every
+    /// answer of its code, and a declared [`Class`](Self::Class) every answer whose code it begins,
+    /// whatever text the answer carries.
+    CodeWithText {
+        code: &'a str,
+        text: &'a str,
+    },
 }
 
 impl Display for ExternalResponseCode<'_> {
@@ -488,6 +497,9 @@ impl Display for ExternalResponseCode<'_> {
             Self::Code(code) => formatter.write_str(code),
             Self::Class(class) => write!(formatter, "class {class}"),
             Self::Text(text) => write!(formatter, "text containing {text}"),
+            Self::CodeWithText { code, text } => {
+                write!(formatter, "{code} with text containing {text}")
+            }
         }
     }
 }
@@ -503,7 +515,10 @@ impl ExternalOutcomeDeclaration {
     /// Returns the first outcome `declared` gives the driver's answer. Named and numeric codes
     /// compare exactly, and a named code also matches a declared class it begins with, so a
     /// declaration names a particular code before the class it belongs to. A text-only driver
-    /// matches a declared fragment within its answer.
+    /// matches a declared fragment within its answer. A code with text matches a declared code
+    /// alone and a declared class its code begins with, whatever its text, and a declared code with
+    /// a fragment where the codes are equal and the answer's text holds the fragment in any letter
+    /// case.
     #[inline]
     pub fn outcome_of(
         declared: &[Self],
@@ -517,6 +532,21 @@ impl ExternalOutcomeDeclaration {
                 (ExternalResponseCode::Class(class), ExternalResponseCode::Code(code)) => {
                     code.starts_with(class)
                 }
+                (
+                    ExternalResponseCode::Code(declared),
+                    ExternalResponseCode::CodeWithText { code, .. },
+                ) => declared == code,
+                (
+                    ExternalResponseCode::Class(class),
+                    ExternalResponseCode::CodeWithText { code, .. },
+                ) => code.starts_with(class),
+                (
+                    ExternalResponseCode::CodeWithText {
+                        code: declared,
+                        text: fragment,
+                    },
+                    ExternalResponseCode::CodeWithText { code, text },
+                ) => declared == code && Self::holds_in_any_case(text, fragment),
                 (declared, actual) => declared == actual,
             };
             if matches {
@@ -524,6 +554,33 @@ impl ExternalOutcomeDeclaration {
             }
         }
         None
+    }
+
+    /// Whether `declared` gives any answer the record-rejection outcome, which an entity checks in a
+    /// constant against what its outside system's answers can judge.
+    pub const fn rejects_a_record(declared: &[Self]) -> bool {
+        let mut index = 0;
+        while index < declared.len() {
+            match declared[index].outcome {
+                ConnectorOutcome::RecordRejection => return true,
+                ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => {}
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// Whether `text` holds `fragment`, whatever the ASCII letter case of either.
+    fn holds_in_any_case(text: &str, fragment: &str) -> bool {
+        if fragment.is_empty() {
+            return true;
+        }
+        for window in text.as_bytes().windows(fragment.len()) {
+            if window.eq_ignore_ascii_case(fragment.as_bytes()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -553,21 +610,27 @@ impl ExternalCodeDeclaration {
     }
 }
 
-/// Whether an entity's outside system answers its connector at all, which decides what a failure
-/// can tell the connector about the work it holds.
+/// Whether an entity's outside system answers its connector at all, and what an answer can judge,
+/// which decides what a failure can tell the connector about the work it holds.
 ///
 /// Where the outside system answers, the entity classifies the particular answers it knows by the
 /// outcomes it declares: an ingestor's
 /// [`EXTERNAL_OUTCOMES`](crate::IngestorDeclaration::EXTERNAL_OUTCOMES), an emitter's
 /// [external code](ExternalCodeDeclaration). Where its transport carries no answer, the entity has
-/// nothing to classify, so it declares no outcome and no external code; the declaration of every
-/// entity kind checks that at compile time.
+/// nothing to classify, so it declares no outcome and no external code, and where every answer
+/// judges a whole operation, it declares no record rejection; the declaration of every entity kind
+/// checks both at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum ExternalAnswers {
     /// The outside system answers what the connector sends or asks, and the outcomes the entity
     /// declares classify the answers they name.
     Classified,
+    /// The outside system answers, but every answer judges a whole operation of the connector,
+    /// such as a table check or a commit, and never a single record. No answer rejects a record:
+    /// an operation's outcome applies alike to every record it covers. The outcomes the entity
+    /// declares classify the answers they name, and every other answer is transient.
+    WholeOperation,
     /// The transport carries no answer from the outside system: nothing its peer sends refuses a
     /// record or reports a misconfiguration, and what the connector addresses is a peer, never an
     /// external entity a lookup could confirm. Every failed send or receive is transient, no record
@@ -580,6 +643,10 @@ impl ExternalAnswers {
     pub const fn meaning(self) -> &'static str {
         match self {
             Self::Classified => "the outcomes the entity declares classify the answers they name",
+            Self::WholeOperation => {
+                "every answer judges a whole operation, never a single record: no answer rejects a \
+                 record, and an answer no declared outcome names is transient"
+            }
             Self::None => {
                 "the peer answers nothing; every failed send or receive is transient, no answer \
                  rejects a record or reports a misconfiguration, and no external entity is verified"
@@ -590,8 +657,17 @@ impl ExternalAnswers {
     /// Whether the outside system answers nothing, so the entity declares no outcome.
     pub const fn is_none(self) -> bool {
         match self {
-            Self::Classified => false,
+            Self::Classified | Self::WholeOperation => false,
             Self::None => true,
+        }
+    }
+
+    /// Whether an answer of the outside system can judge a single record, so the entity may
+    /// declare a record rejection.
+    pub const fn judges_records(self) -> bool {
+        match self {
+            Self::Classified => true,
+            Self::WholeOperation | Self::None => false,
         }
     }
 }
@@ -660,6 +736,9 @@ pub enum RuntimeCapability {
     /// An emitter's error route reading the code its outside system gave a refused record or a
     /// failed write as `error.external_code`.
     ExternalCode,
+    /// An emitter settling the records a transfer that broke partway had written by one
+    /// `ON LOST IN FLIGHT` action.
+    LostInFlight(crate::LostInFlightAction),
     /// A statement writing an option that takes a value.
     Option { keywords: &'static str },
     /// A statement making one choice of an option, or leaving the option out where that choice
@@ -731,6 +810,7 @@ impl Display for RuntimeCapability {
             Self::Publishing(kind) => write!(f, "MODE {}", kind.label()),
             Self::GiveUp => f.write_str("GIVE UP AFTER"),
             Self::ExternalCode => f.write_str("error.external_code"),
+            Self::LostInFlight(action) => write!(f, "ON LOST IN FLIGHT {}", action.keywords()),
             Self::Option { keywords } => f.write_str(keywords),
             Self::OptionChoice { keywords, choice } => write!(f, "{keywords} {choice}"),
             Self::Metadata { field } => write!(f, "metadata.{field}"),

@@ -50,7 +50,7 @@ Feature: Syslog listener and collector declarations
     When these Plexus commands fail
       """
       CREATE SYSLOG COLLECTOR EMITTER refused FROM events TO syslog_main
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -88,7 +88,7 @@ Feature: Syslog listener and collector declarations
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO shared
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
@@ -196,7 +196,7 @@ Feature: Syslog listener and collector declarations
     When these Plexus commands fail
       """
       CREATE SYSLOG COLLECTOR EMITTER refused FROM events TO verifying
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -234,7 +234,7 @@ Feature: Syslog listener and collector declarations
     When these Plexus commands are executed on the leader node
       """
       CREATE SYSLOG COLLECTOR EMITTER accepted FROM events TO syslog_main
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s <lost_in_flight> ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER accepted;
       """
@@ -244,17 +244,17 @@ Feature: Syslog listener and collector declarations
       """
 
     Examples:
-      | cluster_size | config                                                                       | expected                                                               |
-      | 1            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |
-      | 3            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |
-      | 1            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port |
-      | 3            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port |
-      | 1            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |
-      | 3            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |
-      | 1            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |
-      | 3            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |
-      | 1            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     |
-      | 3            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     |
+      | cluster_size | config                                                                       | expected                                                               | lost_in_flight           |
+      | 1            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |                          |
+      | 3            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |                          |
+      | 1            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port | ON LOST IN FLIGHT RESEND |
+      | 1            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   | ON LOST IN FLIGHT RESEND |
+      | 1            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |                          |
+      | 3            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |                          |
+      | 1            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     | ON LOST IN FLIGHT RESEND |
 
   Scenario Outline: A Syslog client no side can read is refused at CREATE CLIENT
     Given a <cluster_size> node nervix cluster is started
@@ -534,7 +534,7 @@ Feature: Syslog listener and collector declarations
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}', 'framing' = 'non-transparent'
       };
       CREATE SYSLOG COLLECTOR EMITTER framed_syslog FROM events
-        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         INHERIT ALL
         FLUSH IMMEDIATE

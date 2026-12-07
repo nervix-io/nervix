@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    IngestorEntityKind, KafkaIngestorEntity, RuntimeCapability,
+    IngestorEntityKind, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -367,7 +367,7 @@ fn each_entity_declares_what_the_brokers_answers_mean_to_it() {
 
     let queue = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     assert_eq!(queue.external_outcomes(), &[refused_access, not_found]);
-    let undeclared = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic);
+    let undeclared = IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull);
     assert!(undeclared.external_outcomes().is_empty());
 }
 
@@ -461,6 +461,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),
@@ -481,6 +482,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),

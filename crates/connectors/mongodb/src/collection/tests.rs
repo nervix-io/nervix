@@ -414,7 +414,7 @@ fn rejects_only_the_row_whose_unsigned_value_has_no_bson_integer() {
 #[test]
 fn reports_a_rejected_value_without_the_value_it_refused() {
     let rejected = UnencodableMappedValue::UnsignedIntegerRange {
-        field: "mongodb_user_id".to_string(),
+        field: "MongoUser_ID".to_string(),
     };
 
     let record = rejected.rejected(
@@ -441,11 +441,11 @@ fn reports_a_rejected_value_without_the_value_it_refused() {
             .iter()
             .map(FieldPath::as_str)
             .collect::<Vec<_>>(),
-        ["mongodb.mongodb_user_id"]
+        ["mongodb.MongoUser_ID"]
     );
     assert_eq!(
         record.error.message,
-        "MongoDB VALUES field 'mongodb_user_id' holds an unsigned integer above the BSON signed \
+        "MongoDB VALUES field 'MongoUser_ID' holds an unsigned integer above the BSON signed \
          64-bit range"
     );
 }

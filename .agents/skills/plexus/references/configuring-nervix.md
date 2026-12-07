@@ -50,10 +50,11 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and branch contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
+| Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the lookup before each write, BSON field-name admission, native widths/date precision, conflict filters and upserts, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
-| MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
+| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
@@ -282,7 +283,9 @@ current connection, retry and deadline limits.
   JAQ-backed codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or
   both in that order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per
   batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
-  unfolds into several messages is decoded, acknowledged, and redelivered as a whole.
+  unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
+  `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
+  keeping the messages before it.
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -383,12 +386,17 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter writes: every write first looks it up, and a
-  missing one fails the write as a transient error retried on `RETRY POLICY`. `ON CONFLICT` names
-  mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it. Both
-  forms upsert by equality with the target values, so back them with a unique index on exactly
-  those fields; `DO UPDATE` keeps the document's unmapped fields. See
-  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb).
+- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
+  becomes ready, and a missing collection, or a user without the `listCollections` action on the
+  database (`read` and `readWrite` include it), shows the emitter as misconfigured and is checked
+  again after `RETRY POLICY`'s `MAX`. Writes name the collection by the UUID that check read, so a
+  collection dropped later is never created again by a write, except a time-series collection or a
+  view, which has no UUID. `ON CONFLICT`
+  names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
+  Both forms upsert by equality with the target values, so back them with a unique index on
+  exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
+  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb) and its
+  [answers and outcomes](../../../../docs/src/emitters.md#mongodb-answers-and-outcomes).
 - Every optional `COLLECT FOR` policy follows the complete relay input list, has a positive
   duration, and is absent when immediate input execution is intended. Correlator sides are checked
   independently; ingestors never declare input collection. Treat the duration as domain-logical
@@ -405,7 +413,9 @@ current connection, retry and deadline limits.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
 - Every flush-based route has a flush policy and every failure the user wants handled has an error
-  arm on its route. Treat `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  arm on its route. For key failures, check the [Reingestor](../../../../docs/src/processors.md#reingestor)
+  and [expression error](../../../../docs/src/filter-map-functions.md#errors) contracts. Treat
+  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
   IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
   changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
@@ -421,15 +431,19 @@ current connection, retry and deadline limits.
   transient error while the emitter retries.
 - Provision Iceberg table columns with names and types matching the emitter's `VALUES`. A
   required `NAMESPACE` names the catalog namespace independently of the Nervix domain; provision
-  each of its case-preserving dot-separated levels before starting the emitter. Until the catalog
-  holds the namespace and the table, the emitter retries its open and `DESCRIBE EMITTER` names the
-  namespace or the table it lacks. Move an emitter to another namespace with
+  each of its case-preserving dot-separated levels before starting the emitter. The emitter
+  verifies the table before writing. `DESCRIBE EMITTER` reports a missing namespace or table,
+  incompatible location or schema, and refused catalog or storage credentials as
+  `misconfigured`. Read `Emitters` → `Iceberg answers and outcomes` for the outcome of every
+  catalog and object-store answer, and `Iceberg retries` for how it retries. An Azure `LOCATION`
+  without its container or storage service, or a client TLS file the emitter cannot read, stops
+  it at open until the emitter is replaced. Move an emitter to another namespace with
   `SET NAMESPACE '...', SET LOCATION '...'` in one `ALTER`, naming that table's `LOCATION`, or with
   `SET TO` restating its complete destination. A
   `DATETIME`, at the top level or inside a `VEC` or `ARRAY`, is written at the containing
   microsecond and needs a `timestamptz` column, not `timestamptz_ns`. A commit writes each mapped
   column into the table column of its name, in any `VALUES` order, and a null into each optional
-  column `VALUES` leaves out. Opening the emitter refuses, before staging records, a mapped column
+  column `VALUES` leaves out. Verification refuses, before staging records, a mapped column
   the table lacks or types differently, a required table column `VALUES` leaves out, and a required
   column, or a column whose nested values are required, mapped from an expression that can produce
   a null, such as an `OPTIONAL` field; wrap it in `coalesce(...)` with a never-null argument. A
@@ -591,6 +605,9 @@ current connection, retry and deadline limits.
   names. The stream keeps unread messages only as long as its own retention and limits allow, so
   check them before relying on `SUSPEND` across a long pause. Read `Ingestors` → `NATS` for
   redelivery, `MaxRequestBatch`, `MaxRequestExpires` and `AckWait`.
+- A `NATS SUBJECT` emitter writes one `ON LOST IN FLIGHT` action after its `MODE NO ACK` retry
+  policy. Choose `RESEND`, `ASSUME DELIVERED` or `FAIL` for an uncertain Core NATS write; a
+  `NATS STREAM` emitter refuses the clause. Read `Emitters` → `NATS` for the precise outcomes.
 - For NATS routing by the actual delivery, use the metadata fields declared in `Ingestors` →
   `NATS`; a wildcard subscription's subject is concrete, and a stream's reply is its acknowledgement
   subject. `NATS SUBJECT` emitters can write `REPLY TO`; read `Emitters` → `NATS` for its value
@@ -598,9 +615,11 @@ current connection, retry and deadline limits.
   and a client with `tls_ca_file` trusts only that file, not the platform's roots.
 - A `NATS STREAM` emitter publishes to an operator-provisioned `STREAM '<stream>'` and a literal
   `SUBJECT '<subject>'` that stream captures. Use `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX
-  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter opens, and
-  a missing one keeps the emitter unavailable, holding its records, until an operator provisions
-  it; a subject the named stream does not capture is rejected per record. `MESSAGE ID <expression>`
+  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter connects,
+  and a missing stream, a subject the named stream does not capture, and a login, subject or lookup
+  the server refuses make the emitter misconfigured, holding its records until an operator repairs
+  the setup; a message above the stream's maximum message size or the server's `max_payload` is
+  rejected per record as `destination_limit`. `MESSAGE ID <expression>`
   writes `Nats-Msg-Id` so a retry after a lost PubAck can be deduplicated by JetStream within the
   stream's duplicate window. The emitter's own `Nats-Expected-Stream`, and under `MESSAGE ID` its
   `Nats-Msg-Id`, replace a written header spelled exactly that way. Read `Emitters` → `NATS` for the

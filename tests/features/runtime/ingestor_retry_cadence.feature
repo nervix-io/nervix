@@ -115,8 +115,8 @@ Feature: Ingestor retry cadence
       | 1            |
       | 3            |
 
-  # The broker refuses every commit, so the graph delivers each record and its confirmation fails.
-  # The same record is read again after each wait.
+  # The broker refuses authorization for every commit. The graph delivers each record, and the
+  # ingestor waits the retry policy's maximum before reading it again.
   @ingestor_retry_cadence
   Scenario Outline: An ingestor whose broker refuses its acknowledgements tries again on its declared RETRY POLICY, however short, on <cluster_size> nodes
     Given a mock Kafka broker serves topic "cadence_{{test_id}}"
@@ -151,7 +151,7 @@ Feature: Ingestor retry cadence
       """
     Then within "60s" DESCRIBE INGESTOR "cadence_in" on the leader node contains
       """
-      transient error: GroupAuthorizationFailed (Broker: Group authorization failed)
+      misconfigured: GroupAuthorizationFailed (Broker: Group authorization failed)
       """
     And within "30s" DESCRIBE INGESTOR "cadence_in" on the leader node contains
       """
@@ -161,7 +161,7 @@ Feature: Ingestor retry cadence
     Then within "30s" mock Kafka consumer group "cadence_group_{{test_id}}" next offset for topic "cadence_{{test_id}}" partition 0 is "at least 1"
     And within "30s" DESCRIBE INGESTOR "cadence_in" on the leader node contains
       """
-      transient error: -
+      misconfigured: -
       """
 
     Examples:

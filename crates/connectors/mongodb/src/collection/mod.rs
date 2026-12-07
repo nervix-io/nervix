@@ -102,9 +102,6 @@ use crate::{
 const MONGODB: &str = "mongodb";
 const COLLECTION: &str = "collection";
 
-/// What `MAX SIZE` measures on a MongoDB write, which an oversized row's rejection names.
-const MEASURED_REQUEST: &str = "MongoDB write";
-
 /// The `_id` MongoDB gives a document that carries none: its element type, the name `_id` and its
 /// terminator, and a twelve-byte ObjectId. The driver prepends it to an inserted document before
 /// sending it, and the server adds it to a document an upsert inserts.
@@ -199,6 +196,8 @@ pub struct MongoDbCollectionEmitter {
     verified: Option<VerifiedCollection>,
     conflict_action: MongoDbConflictAction,
     limits: RowRequestLimits,
+    /// The measured write an oversized row names in its `MAX SIZE` rejection.
+    measured_write_label: String,
 }
 
 /// The collection a verification found, as every later write names it.
@@ -522,9 +521,8 @@ fn missing_collection(collection: &MongoDbCollectionName) -> MissingExternalEnti
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "BSON construction checks whether document field names are representable; a \
-                  refusal becomes the typed record or configuration outcome, without exposing \
-                  document contents"
+        reason = "BSON encoding failure is reported as a publish misconfiguration without \
+                  exposing document contents"
     )
 )]
 fn checked_document(document: &Document) -> Result<RawDocumentBuf, mongodb::bson::raw::Error> {
@@ -568,6 +566,7 @@ impl MongoDbCollectionEmitter {
             verified: None,
             conflict_action,
             limits: RowRequestLimits::from(batch),
+            measured_write_label: format!("{} write", Self::KIND.connector()),
             host,
         })
     }
@@ -652,7 +651,7 @@ impl MongoDbCollectionEmitter {
                     outcome.reject(oversize.rejected(
                         document.row.position,
                         document.row.occurred_at,
-                        MEASURED_REQUEST,
+                        &self.measured_write_label,
                     ));
                     continue;
                 }
@@ -745,7 +744,7 @@ impl MongoDbCollectionEmitter {
                     outcome.reject(oversize.rejected(
                         upsert.row.position,
                         upsert.row.occurred_at,
-                        MEASURED_REQUEST,
+                        &self.measured_write_label,
                     ));
                     continue;
                 }
@@ -1211,7 +1210,8 @@ struct StorableDocument {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "unstorable documents produce definitive semantic record rejections"
+        reason = "a document above the BSON size limit rejects its record. Invalid BSON field \
+                  names fail the publish as a misconfiguration"
     )
 )]
 enum UnstorableDocument {
@@ -1468,7 +1468,8 @@ impl RowEmitter for MongoDbCollectionEmitter {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "unencodable mapped values produce definitive semantic record rejections"
+        reason = "an unsigned value beyond the BSON integer range rejects its record. An \
+                  unsupported mapped column type fails the publish before any write"
     )
 )]
 enum UnencodableMappedValue {
@@ -1498,11 +1499,16 @@ impl UnencodableMappedValue {
         let field = match self {
             Self::UnsupportedColumn { field, .. } | Self::UnsignedIntegerRange { field } => field,
         };
+        let connector = MongoDbCollectionEmitter::KIND.connector().keyword();
+        let mut path = format!("{connector}.{field}");
+        path.get_mut(..connector.len())
+            .assured("the path starts with the connector keyword as written above")
+            .make_ascii_lowercase();
         RejectedEmitterMember::invalid(
             position,
             occurred_at,
             self.to_string(),
-            [FieldPath::new(format!("{MONGODB}.{field}"))],
+            [FieldPath::new(path)],
         )
     }
 }

@@ -13,7 +13,8 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands are executed
+    When the DNS fixture answers "iceberg-catalog.nervix.test" with "name not found"
+    And these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
@@ -48,10 +49,21 @@ Feature: Iceberg emission
       ON GENERAL ERROR LOG;
       START;
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-catalog.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
+    When the DNS fixture answers "iceberg-objects.nervix.test" with "name not found"
     And MQTT message is published to topic "iceberg_dns_in_{{test_id}}"
       """
       {"user_id":42}
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-objects.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
     Then the Iceberg table "dns_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":42}
@@ -112,13 +124,13 @@ Feature: Iceberg emission
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: An Iceberg GCS client whose no_auth is false signs its object requests
+  Scenario Outline: An Iceberg GCS client signs its object requests and reports rejected credentials
     Given HTTP receiver "gcs_catalog" is running
     And HTTP receiver "gcs_objects" is running
     And HTTP receiver "gcs_catalog" answers requests for "/v1/config" with 'respond 200; header Content-Type: application/json; body {"defaults":{},"overrides":{}}'
     And HTTP receiver "gcs_catalog" answers requests for "/v1/namespaces/{{domain}}/tables/events" with 'respond 200; header Content-Type: application/json; body {"metadata-location":"gs://nervix-gcs/tables/events/metadata/00000-6f0a3c0e-0d5b-4f0e-9a43-3a1c2b4d5e6f.metadata.json","metadata":{"format-version":2,"table-uuid":"6f0a3c0e-0d5b-4f0e-9a43-3a1c2b4d5e6f","location":"gs://nervix-gcs/tables/events","last-sequence-number":0,"last-updated-ms":1767225600000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"user_id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]},"config":{}}'
     And HTTP receiver "gcs_catalog" answers unscripted requests with "respond 503"
-    And HTTP receiver "gcs_objects" answers unscripted requests with 'respond 200; header Content-Type: application/json; body {"name":"object","bucket":"nervix-gcs","size":"0"}'
+    And HTTP receiver "gcs_objects" answers unscripted requests with "respond 401"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -164,6 +176,18 @@ Feature: Iceberg emission
       """
     Then HTTP receiver "gcs_objects" eventually receives at least 1 request
     And HTTP receiver "gcs_objects" request 1 has header "authorization" with value "Bearer fixture-token"
+    And within "20s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
+      """
+      misconfigured: failed to commit Iceberg staged batches
+      """
+    And the last command output contains
+      """
+      failed to write Iceberg data files
+      """
+    And the last command output contains
+      """
+      status: 401
+      """
 
     Examples:
       | cluster_size |
@@ -858,12 +882,12 @@ Feature: Iceberg emission
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: ICEBERG namespace 'Pending_{{test_id}}.Events' does not exist
+      misconfigured: namespace 'Pending_{{test_id}}.Events' does not exist
       """
     When the operator provisions Iceberg namespace "Pending_{{test_id}}.Events"
     Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: ICEBERG table 'pending_{{test_id}}' does not exist in namespace 'Pending_{{test_id}}.Events'
+      misconfigured: table 'Pending_{{test_id}}.Events.pending_{{test_id}}' does not exist
       """
     When the operator provisions Iceberg table "pending_{{test_id}}" in namespace "Pending_{{test_id}}.Events" at "s3://nervix-iceberg/tables/pending_{{test_id}}" with columns
       """
@@ -924,7 +948,11 @@ Feature: Iceberg emission
       ON GENERAL ERROR LOG;
       START;
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      misconfigured: table '{{domain}}.incompatible_notifications_{{test_id}}' cannot be used as configured
+      """
+    And the last command output contains
       """
       mapped column 'user_id' has Iceberg type string, but the table requires long
       """
@@ -1322,11 +1350,12 @@ Feature: Iceberg emission
       | 1            | 0             | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
       | 3            | 0             | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
 
-  Scenario Outline: Iceberg emitter reports a REST catalog failure while opening its table
+  Scenario Outline: Iceberg emitter distinguishes refused catalog access from a catalog outage
     Given MQTT is running
     And Iceberg dependencies are running
     And HTTP receiver "broken_catalog" is running
-    And HTTP receiver "broken_catalog" answers unscripted requests with "respond 503"
+    And HTTP receiver "broken_catalog" answers requests for "/v1/config" with 'respond 200; header Content-Type: application/json; body {"defaults":{},"overrides":{}}'
+    And HTTP receiver "broken_catalog" answers unscripted requests with "respond <status>"
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1339,6 +1368,7 @@ Feature: Iceberg emission
         user_id I64,
         action STRING
       );
+        CREATE SCHEMA failed_notification (user_id I64, external_code STRING OPTIONAL);
         CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
         user_id integer,
         action string
@@ -1346,9 +1376,8 @@ Feature: Iceberg emission
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+        CREATE RELAY failed_notifications SCHEMA failed_notification UNPARAMETRIZED;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1359,8 +1388,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        PARAMETRIZED BY by_mqtt_notifications
-        SET user_id = message.user_id
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
@@ -1373,26 +1401,146 @@ Feature: Iceberg emission
         };
         CREATE ICEBERG_REST CLIENT iceberg_catalog
         CONFIG {
-          'uri' = '{{http_receiver.broken_catalog}}',
-          'warehouse' = 's3://nervix-iceberg/warehouse'
+          'uri' = '{{http_receiver.broken_catalog}}'
         };
-        CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'init_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/init_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_main TABLE 'init_notifications_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/init_notifications_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO failed_notifications
+          SET user_id = input.user_id, external_code = error.external_code
         ON GENERAL ERROR LOG;
+        CREATE SUBSCRIPTION failed_notifications_subscription TO failed_notifications;
         START;
       """
-    And MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
+    Then within "30s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
       """
       {"user_id":45,"action":"INIT"}
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      transient error: failed to load ICEBERG table 'init_notifications_{{test_id}}' in namespace '{{domain}}':
+      <error_class> <table_diagnostic>
       """
     And the last command output contains
       """
-      503 Service Unavailable
+      <catalog_answer>
       """
-    And HTTP receiver "broken_catalog" eventually receives at least 1 request
+    And HTTP receiver "broken_catalog" eventually receives at least 2 requests
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":45 | "external_code":"<status>"
+      """
+
+    Examples:
+      | cluster_size | replica_count | status | error_class      | table_diagnostic                                                        | catalog_answer          |
+      | 1            | 0             | 401    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 401 Unauthorized        |
+      | 3            | 0             | 401    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 401 Unauthorized        |
+      | 1            | 0             | 403    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 403 Forbidden           |
+      | 3            | 0             | 403    | misconfigured:   | access to table '{{domain}}.init_notifications_{{test_id}}' was refused | 403 Forbidden           |
+      | 1            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
+      | 3            | 0             | 503    | transient error: | could not verify table '{{domain}}.init_notifications_{{test_id}}'      | 503 Service Unavailable |
+
+  # The catalog's port refuses every connection, so nothing answers the emitter's table check: the
+  # emitter stays unready, holds the rows of both branches and gives each of them up once GIVE UP
+  # AFTER passes. A failure that got no answer has no code of an outside system to carry.
+  Scenario Outline: An Iceberg emitter whose catalog refuses every connection gives up the rows of every branch with no external code
+    Given MQTT is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (
+        user_id I64,
+        action STRING
+      );
+      CREATE SCHEMA failed_notification (
+        user_id I64,
+        action STRING,
+        external_code STRING OPTIONAL,
+        no_external_code BOOL
+      );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
+        user_id integer,
+        action string
+      );
+      CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire
+        TO SCHEMA notification;
+      CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
+      CREATE RELAY failed_notifications SCHEMA failed_notification PARAMETRIZED BY by_mqtt_notifications;
+      CREATE MQTT CLIENT mqtt_ingress
+        CONFIG {
+          'addr' = '{{mqtt_addr}}',
+          'client_id' = 'nervix-cucumber-iceberg-unanswered-{{test_id}}'
+        };
+      CREATE MQTT TOPIC INGESTOR mqtt_notifications
+        FROM mqtt_ingress TOPIC 'iceberg_unanswered_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
+        ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        PARAMETRIZED BY by_mqtt_notifications
+        SET user_id = message.user_id
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      CREATE S3 CLIENT s3_down
+        CONFIG {
+          'endpoint' = 'http://127.0.0.1:1',
+          'region' = 'us-east-1',
+          'access_key_id' = 'unanswered',
+          'secret_access_key' = 'unanswered'
+        };
+      CREATE ICEBERG_REST CLIENT catalog_down
+        CONFIG {
+          'uri' = 'http://127.0.0.1:1'
+        };
+      CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications DETACHED TO s3_down TABLE 'unanswered_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/unanswered_{{test_id}}' CATALOG catalog_down COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 2s GIVE UP AFTER 5s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO failed_notifications
+          SET user_id = input.user_id,
+              action = input.action,
+              external_code = error.external_code,
+              no_external_code = is_null(error.external_code)
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_notifications_subscription TO failed_notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":45,"action":"first of 45"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":46,"action":"first of 46"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":45,"action":"second of 45"}
+      """
+    And MQTT message is published to topic "iceberg_unanswered_in_{{test_id}}"
+      """
+      {"user_id":46,"action":"second of 46"}
+      """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      transient error: could not verify table '{{domain}}.unanswered_{{test_id}}'
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":45 | "action":"first of 45" | "no_external_code":true
+      "user_id":46 | "action":"first of 46" | "no_external_code":true
+      "user_id":45 | "action":"second of 45" | "no_external_code":true
+      "user_id":46 | "action":"second of 46" | "no_external_code":true
+      """
 
     Examples:
       | cluster_size | replica_count |

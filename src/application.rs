@@ -227,6 +227,7 @@ mod session;
 mod start_placement;
 #[cfg(test)]
 pub(crate) use session::{ClockDeliveryOrder, NextClockFrame};
+mod mqtt_session_retirement;
 mod session_service;
 mod shutdown;
 mod startup;
@@ -2122,6 +2123,7 @@ impl Application {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         service.register_wasm_state_reset_service(shutdown.clone())?;
+        service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
         service.register_stopping_node_drain_handler()?;
@@ -2873,7 +2875,13 @@ impl Application {
         // stopping them is what releases those, so each stop runs to completion rather than being
         // abandoned. A stop that hangs is ended by the platform supervising the node.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Runtime);
-        runtime.shutdown().await;
+        // An execution no save stopped is what this node's termination itself ends: each of its
+        // tasks finishes the work in its hands, within the termination's own limit, the shutdown
+        // timeout, which ends a task still running then.
+        match deadline.passes_at() {
+            Some(limit) => runtime.shutdown_within(limit).await,
+            None => runtime.shutdown().await,
+        }
         // Failure detection judged the node's peers while the runtime stopped, since a delivery the
         // runtime ended may have waited for it to judge a peer gone. Nothing waits for it any more.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::FailureDetection);

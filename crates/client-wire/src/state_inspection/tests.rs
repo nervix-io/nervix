@@ -578,6 +578,44 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
     );
 }
 
+/// A projection written within a byte limit is exactly the unbounded projection when it fits, and
+/// stops at the limit, naming it, when it needs one byte more, for text and JSON alike and for
+/// every kind of page.
+#[test]
+fn a_projection_within_a_limit_is_whole_when_it_fits_and_stops_at_the_limit_otherwise() {
+    let pages = [
+        inspection(u64::MAX),
+        wasm_inspection(),
+        license_capabilities(&[("licensing.dummy", "enabled", None)]),
+    ];
+    for state in pages {
+        let text = state.display_text().assured("the page's rows conform");
+        let short = text.len().checked_sub(1).assured("every page renders text");
+        assert_eq!(
+            state
+                .display_text_within(text.len())
+                .assured("the page's rows conform"),
+            BoundedRendering::Within(text.clone())
+        );
+        assert_eq!(
+            state
+                .display_text_within(short)
+                .assured("the page's rows conform"),
+            BoundedRendering::Exceeds { limit: short }
+        );
+        let json = state.to_json();
+        let short = json.len().checked_sub(1).assured("every page renders JSON");
+        assert_eq!(
+            state.to_json_within(json.len()),
+            BoundedRendering::Within(json.clone())
+        );
+        assert_eq!(
+            state.to_json_within(short),
+            BoundedRendering::Exceeds { limit: short }
+        );
+    }
+}
+
 #[test]
 fn license_capabilities_render_one_line_each_and_refuse_a_contradictory_row() {
     let deadline = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);

@@ -797,9 +797,54 @@ async fn a_multi_row_insert_refused_for_no_row_fails_the_write_without_isolating
     assert!(
         failure.frames().any(|frame| matches!(
             frame.downcast_ref::<ClickHouseWriteError>(),
-            Some(ClickHouseWriteError::Response { refusal: None })
+            Some(ClickHouseWriteError::Response { answer: None })
         )),
         "the refusal that names no row stays beneath the publish: {failure:?}"
     );
     assert_eq!(server.inserts(), [vec![r#"{"id":1}"#, r#"{"id":3}"#]]);
+}
+
+/// ClickHouse answering an insert that its table does not exist fails the write as a
+/// misconfiguration that names the table, and the emitter verifies its table again before it writes
+/// more.
+#[nervix_primitives::test]
+async fn an_insert_answered_with_a_missing_table_fails_as_a_misconfiguration_and_reverifies() {
+    let mut server = ScriptedClickHouse::start(|_| Answer::Exception {
+        code: 60,
+        exception: "UNKNOWN_TABLE",
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    emitter.emitter.verified = true;
+    let batch = ids(&[1]);
+    let columns = id_column();
+
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &batch, &[0])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, []);
+    assert_eq!(Rejection::all(&outcome), []);
+    let failure = outcome
+        .infrastructure_error
+        .as_ref()
+        .expect("the write failed");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: CLICKHOUSE
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<MissingExternalEntity>(),
+        Some(&MissingExternalEntity {
+            kind: TABLE,
+            name: "events".to_string(),
+        })
+    );
+    assert!(emitter.emitter.needs_resume());
+    assert_eq!(server.inserts(), [vec![r#"{"id":1}"#]]);
 }

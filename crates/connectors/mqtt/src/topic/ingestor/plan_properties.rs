@@ -90,7 +90,6 @@ fn bolero_rendered_mqtt_ingestor_plan_preserves_every_setting() {
             assert_eq!(plan.subscribe_filter, format!("$share/{base_id}/{topic}"));
             assert_eq!(plan.session, session);
             assert_eq!(plan.qos, wire_qos);
-            assert!(plan.first_connection_retirement.is_none());
             let expected_acknowledgement = match window {
                 Some(window) => {
                     let total = window.get() + u64::from(case.headroom) + 1;

@@ -49,6 +49,7 @@
 mod backoff_hint;
 mod client_config;
 mod client_deadline;
+mod client_places;
 mod confirmation_window;
 mod connector_events;
 mod domain_offsets;
@@ -67,6 +68,7 @@ mod pool_minimum;
 mod pooled_client;
 mod row_requests;
 mod service_url;
+mod session_retirement;
 mod tls;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
@@ -77,6 +79,9 @@ pub use client_config::{
     optional_client_config_value, read_tls_file, render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
+pub use client_places::{
+    ClientCapacityWait, ClientPlaces, ClientPlacesUsed, measure_client_capacity_wait,
+};
 pub use confirmation_window::{
     BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
     ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
@@ -138,6 +143,9 @@ pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
+pub use session_retirement::{
+    SessionRetirement, SessionRetirementRecordError, SessionRetirementServices,
+};
 pub use tls::{
     HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
     TlsClientConfigError,

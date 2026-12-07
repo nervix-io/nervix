@@ -18,6 +18,7 @@
 
 mod inferencer;
 mod inspection_pages;
+pub(in crate::application) use inspection_pages::rendered_inspection;
 mod materialized_state;
 mod processor_descriptions;
 mod processor_state;

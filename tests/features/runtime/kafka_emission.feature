@@ -1,4 +1,162 @@
 Feature: Kafka emission
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a missing topic and sends the waiting record after the operator creates it
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-missing-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'socket.timeout.ms' = '5000'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'missing_output_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'missing_output_{{test_id}}' does not exist
+      """
+    And Kafka topic "missing_output_{{test_id}}" does not exist
+    When http payload is posted to host "kafka-missing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":42}
+      """
+    Then Kafka topic "missing_output_{{test_id}}" does not exist
+    When the operator provisions Kafka topic "missing_output_{{test_id}}" with 1 partitions
+    Given Kafka topic "missing_output_{{test_id}}" is observed
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":42}
+      """
+    And within "30s" DESCRIBE EMITTER "publishing" on the leader node reports "messages_total" "sent" relay "events" totalling "1"
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  @kafka_client_authentication
+  Scenario Outline: Kafka connectors report a refused password and recover when the operator changes just the password
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "authenticated_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "authenticated_output_{{test_id}}" exists with 1 partitions
+    And Kafka topic "authenticated_output_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_sasl_addr}}',
+        'security.protocol' = 'sasl_plaintext',
+        'sasl.mechanism' = 'PLAIN',
+        'sasl.username' = 'scenario',
+        'sasl.password' = 'refused-fixture-password',
+        'socket.timeout.ms' = '2000'
+      };
+      CREATE KAFKA TOPIC INGESTOR reading
+        FROM kafka_main TOPIC 'authenticated_input_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'authentication_{{test_id}}' START AT EARLIEST
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'authenticated_output_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "reading" on the leader node contains
+      """
+      misconfigured: Authentication (Local: Authentication failure)
+      """
+    And within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: access to topic 'authenticated_output_{{test_id}}' was refused
+      """
+    When Kafka message is published to topic "authenticated_input_{{test_id}}"
+      """
+      {"seq":42}
+      """
+    And these Plexus commands fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+      """
+      ALTER CLIENT kafka_main SET CONFIG {
+        'sasl.password' = 'kafka-fixture-password',
+        'client.id' = 'rejected-edit',
+        'allow.auto.create.topics' = 'true'
+      };
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output does not contain
+      """
+      'rejected-edit'
+      """
+    Then within "30s" DESCRIBE INGESTOR "reading" on the leader node contains
+      """
+      misconfigured: Authentication (Local: Authentication failure)
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLIENT kafka_main SET CONFIG { 'sasl.password' = 'kafka-fixture-password' };
+      """
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":42}
+      """
+    And within "30s" DESCRIBE INGESTOR "reading" on the leader node contains
+      """
+      misconfigured: -
+      """
+    And within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: -
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'security.protocol' = 'sasl_plaintext'
+      """
+    And the last command output does not contain
+      """
+      kafka-fixture-password
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @kafka_producer_queue_backpressure
   Scenario Outline: A confirmed Kafka emitter delivers its whole window once through a smaller producer queue
     Given Kafka is running
@@ -324,6 +482,7 @@ Feature: Kafka emission
   @kafka_emitter_ack_boundary
   Scenario Outline: Kafka emitter mode controls when the input offset is committed
     Given Kafka is running
+    And a mock Kafka broker serves topic "mode_boundary_out_{{test_id}}"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -331,6 +490,7 @@ Feature: Kafka emission
       CREATE UNPACED DOMAIN {{domain}};
       """
     And Kafka topic "mode_boundary_in_{{test_id}}" exists with 1 partitions
+    And mock Kafka topic "mode_boundary_out_{{test_id}}" is observed
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( user_id I64 );
@@ -344,10 +504,9 @@ Feature: Kafka emission
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
-      CREATE KAFKA CLIENT unavailable_kafka_sink CONFIG {
-        'bootstrap.servers' = '127.0.0.1:1',
-        'delivery.timeout.ms' = '100',
-        'socket.timeout.ms' = '100'
+      CREATE KAFKA CLIENT kafka_sink CONFIG {
+        'bootstrap.servers' = '{{mock_kafka_addr}}',
+        'socket.timeout.ms' = '1000'
       };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
         FROM kafka_ingress TOPIC 'mode_boundary_in_{{test_id}}'
@@ -363,7 +522,7 @@ Feature: Kafka emission
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_mode_boundary FROM notifications
         ATTACHED
-        TO unavailable_kafka_sink TOPIC 'unavailable_mode_boundary'
+        TO kafka_sink TOPIC 'mode_boundary_out_{{test_id}}'
           MODE <publishing_mode>
           ENCODE USING notification_codec
         INHERIT ALL
@@ -374,16 +533,28 @@ Feature: Kafka emission
     Then Kafka consumer group "mode_boundary_group_{{test_id}}" eventually has 1 consumers
     When Kafka message is published to topic "mode_boundary_in_{{test_id}}"
       """
+      {"user_id":1}
+      """
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"user_id":1}
+      """
+    And within "30s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "at least 1"
+    When the mock Kafka broker goes down
+    And Kafka message is published to topic "mode_boundary_in_{{test_id}}"
+      """
       {"user_id":42}
       """
     Then within "3s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "<offset_condition>"
+    When the mock Kafka broker comes back up
+    Then within "30s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "at least 2"
 
     Examples:
       | cluster_size | publishing_mode                                                       | offset_condition |
-      | 1            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 1       |
-      | 3            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 1       |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 1          |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 1          |
+      | 1            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 2       |
+      | 3            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 2       |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 2          |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 2          |
 
   @detached_confirming_mode
   Scenario Outline: A DETACHED confirming emitter commits upstream while retaining publish retries
@@ -693,6 +864,7 @@ Feature: Kafka emission
   @emitter_finish_threads
   Scenario: Kafka emitters whose stop waits for their broker hold up nothing else on their node
     Given a mock Kafka broker serves topic "waiting_out_{{test_id}}"
+    And the mock Kafka broker supports a temporary leader outage
     And the mock Kafka broker also serves topic "flowing_out_{{test_id}}"
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
@@ -1001,10 +1173,9 @@ Feature: Kafka emission
       | 1            |
       | 3            |
 
-  # The producer delivered its one record under ACK, so it holds nothing when its emitter is dropped
-  # and the finish returns at once. Destroying it while the broker holds every answer still runs as
-  # one job on a connector worker of the emitter's owner, which no Kafka ingestor shares here,
-  # while an HTTP ingestor goes on delivering.
+  # Topic verification uses one connector call. After its one acknowledged record, the producer is
+  # empty and the finish returns at once. Destroying the producer while the broker holds its answers
+  # adds one connector call on the emitter's owner. The HTTP ingestor continues delivering.
   @kafka_producer_retirement
   Scenario Outline: A Kafka emitter dropped on <cluster_size> nodes retires its producer on a connector worker while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_out_{{test_id}}"
@@ -1052,7 +1223,7 @@ Feature: Kafka emission
       """
       messages_total sent relay=retired_events physical_node={{kafka_owner}} total=1
       """
-    And within "30s" node "{{kafka_owner}}" sees exactly 0 connector calls submitted
+    And within "30s" node "{{kafka_owner}}" sees exactly 1 connector calls submitted
     Given the mock Kafka broker holds every answer
     When these Plexus statements are executed on the leader node
       """
@@ -1066,7 +1237,7 @@ Feature: Kafka emission
       """
       "seq":42
       """
-    And within "120s" node "{{kafka_owner}}" sees at least 1 connector calls completed
+    And within "120s" node "{{kafka_owner}}" sees exactly 2 connector calls completed
     When the mock Kafka broker releases its answers
     Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
     And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running
@@ -1431,6 +1602,7 @@ Feature: Kafka emission
       CREATE KAFKA CLIENT restarting_kafka CONFIG {
         'bootstrap.servers' = '{{owned_kafka_addr}}',
         'enable.idempotence' = 'true',
+        'socket.timeout.ms' = '2000',
         'reconnect.backoff.max.ms' = '500'
       };
       CREATE KAFKA TOPIC EMITTER restarted FROM events

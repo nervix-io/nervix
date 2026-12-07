@@ -31,6 +31,8 @@ For ClickHouse HTTP connection tuning, client certificates, compression and whic
 reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
 reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+For changes to individual client settings, follow
+[Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
 For delivery durations and direct-value mappings, follow the Ingestors delivery-mode and Emitters
 direct-value sections. Nervix validates the entity's declared limits and exact mapping types at
@@ -48,8 +50,8 @@ For MQTT retained publication, typed publish properties and user-property header
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
 emitter before changing the record, the broker settings or the retry policy.
-For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
-[Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
+For Pulsar topic names, subscription ownership, creation position, startup readiness, `TYPE` and
+instances, read [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar). Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
 keys, redelivery and event-time windows. Choose
 `TIMESTAMP AT metadata.event_time` or `TIMESTAMP AT metadata.publish_time` deliberately: an absent
@@ -64,11 +66,13 @@ published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream 
 pull consumer an operator provisioned, which acknowledges each delivery. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
 keys, the consumer checks, redelivery and what a stream keeps.
-For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` for Core NATS, or
-`NATS STREAM EMITTER` with a provisioned `STREAM`, a literal `SUBJECT` captured by that stream,
-and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a JetStream PubAck. The stream
-emitter may set `MESSAGE ID <expression>`, which JetStream deduplicates across retries within the
-stream's duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
+For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
+`ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
+`ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
+`SUBJECT` captured by that stream, and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a
+JetStream PubAck. The stream emitter refuses `ON LOST IN FLIGHT` and may set
+`MESSAGE ID <expression>`, which JetStream deduplicates across retries within the stream's
+duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
 entities' complete clause order, failure outcomes and retry boundary.
 
 For RabbitMQ consumption, read [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq)
@@ -168,6 +172,8 @@ For activation, refresh, `ROTATE LICENSE CLUSTER KEY`, `RELEASE LICENSE`, `DESCR
 effective policy, capabilities and credential handling, read
 [Node Settings → Cluster Licensing](../../../docs/src/node-settings.md#cluster-licensing) and
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
+Use `DESCRIBE LICENSE` on the node you want to inspect and read reported policy, capabilities
+and transitions together.
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
@@ -175,9 +181,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
-Plexus supplies no service-address or trust-anchor override. The same section owns ephemeral
-expiry and the stop gate: an expired ephemeral cluster refuses `START` until a new
-`ACTIVATE LICENSE`, and the domains licensing stopped still need an explicit `START` afterwards.
+Plexus supplies no service-address or trust-anchor override. With the ephemeral stop gate closed,
+use `RESTORE` without `RESUME` to restore stopped domains. After a new `ACTIVATE LICENSE`, use
+an explicit `START` for each domain that should run.
 For source UUID inspection and restore behavior, read
 [Backup And Restore](../../../docs/src/backup-and-restore.md#what-a-restore-recreates).
 For authentication refusals and retry behavior, follow
@@ -694,14 +700,16 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `ON EMITTING`, or both in that order. At least one direction is required.
 - An `ON INGESTION` program runs once per value a payload holds, and every object it yields becomes
   one message: `.[]` unfolds an array, and a program that yields nothing acknowledges the payload
-  without a message. A payload is decoded or rejected as a whole, unfolds into at most 65,536
-  messages, and stays the unit of ingestor acknowledgement. `ON EMITTING` must yield exactly one
-  value per record.
+  without a message. A `JAQ JSON` or `JAQ CBOR` payload is read value by value: its messages move
+  on in ingest groups while the rest of it is read, it unfolds into any number of messages, and a
+  failure ends it there, keeping the messages before it. A payload stays the unit of ingestor
+  acknowledgement. `ON EMITTING` must yield exactly one value per record.
 - A payload its codec refuses is consumed, never redelivered: the ingestor's `ON GENERAL ERROR LOG`
   reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
   it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
   redelivery or dead-lettering for malformed payloads.
-- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs.
+- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
+  charges relay memory for what it holds, waiting when there is no room.
   Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
   `Ingestors` → `When Every Data-Path Permit Is Held`: what each transport keeps or drops while a
   payload waits is the transport's own.
@@ -792,6 +800,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
   configured maximum from the first failure. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
+- Where a transfer can break after part of it was written, the mode must end with `ON LOST IN
+  FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after the retry policy and its `GIVE UP AFTER`: today a
+  `SYSLOG COLLECTOR` emitter over a `tcp` or `tls` client, and never over `udp` or on any other
+  emitter, which refuse it. Ask the user which outcome hurts less: `RESEND` writes the frames that
+  may already have arrived again (duplicates), `ASSUME DELIVERED` counts them as delivered (they may
+  be missing), and `FAIL` hands each to the error arms as `unavailable` / `publish` with its outcome
+  unknown. Moving a collector between `udp` and `tcp` or `tls` writes the clause change in the
+  same `ALTER`, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`. Read [Lost in
+  flight](../../../docs/src/emitters.md#lost-in-flight).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -808,6 +825,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
+- Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
+  requests through that named client on each node. Local emitters share the places, and waiting for
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
+  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted
@@ -1139,7 +1161,8 @@ watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/no
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
 For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-payload unfolding or local ingest and snapshot capacity, read
+when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
+read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.

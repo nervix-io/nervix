@@ -171,6 +171,7 @@ where
         Ok(UnitServices {
             domain_offsets,
             signaling_protocol: None,
+            session_retirement: None,
         })
     }
 

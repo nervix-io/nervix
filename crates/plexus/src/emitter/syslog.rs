@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], SyslogCollectorPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(SyslogCollectorPublishingMode)
+    unconfirmed_mode!(SyslogCollectorPublishingMode, SyslogCollectorEmitter)
 }
 
 pub(super) fn collector_body<'src>(

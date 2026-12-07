@@ -10,7 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterStartResult;
+use nervix_connector::{EmitterHost, EmitterStartResult};
 use nervix_connector_http::{HttpRequestEmitter, HttpRequestEmitterConfig};
 
 use super::{
@@ -26,6 +26,12 @@ const _: () = assert!(matches!(
 impl EmitterComposition for HttpRequestEmitterPlan {
     type Connector = HttpRequestEmitter;
     type Input = EncodedRequests;
+
+    async fn host(&self, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<EmitterHost> {
+        unit.context
+            .emitter_host_with_client_places(&self.client.name, self.max_requests)
+            .await
+    }
 
     fn connector_plan(
         &self,

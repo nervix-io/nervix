@@ -286,7 +286,7 @@ impl Write for EncodingWriter<'_> {
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the retained admitted file writer flushes its fixed-size \
-                                   buffer on the storage worker after cancellation is checked")
+                                   buffer in its blocking call after cancellation is checked")
     )]
     fn flush(&mut self) -> io::Result<()> {
         self.cancellation.check().map_err(io::Error::other)?;

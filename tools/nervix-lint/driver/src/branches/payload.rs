@@ -157,7 +157,7 @@ fn used_as_row_column(tcx: TyCtxt<'_>, mut value: HirId) -> Option<bool> {
                     return None;
                 };
                 let position = match definition_path(tcx, callee).as_str() {
-                    "nervix_server::runtime::filter_map::evaluate_output_branch_program" => 4,
+                    "nervix_server::runtime::filter_map::evaluate_parametrization_program" => 4,
                     "nervix_server::runtime::processor_output::pending_output_batches_by_key" => 2,
                     _ => return None,
                 };

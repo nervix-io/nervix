@@ -262,6 +262,11 @@ pub struct KafkaTopicIngestor {
 )]
 pub const KAFKA_COMMIT_ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The same reconnect settings apply to the producer and consumer.
+const KAFKA_DRIVER_RECONNECT: &str = "librdkafka uses reconnect.backoff.ms (100 ms) and \
+                                      reconnect.backoff.max.ms (10 s) to schedule its own broker \
+                                      reconnects. The host's retry policy paces its next call.";
+
 /// What the connector of a KAFKA TOPIC ingestor holds and how long it waits.
 const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -276,7 +281,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "a record conversion report after a gathered prefix",
+            holds: "a read failure report after a gathered prefix",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
@@ -343,6 +348,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         "Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor \
          supplies group.id, auto.offset.reset and enable.auto.commit, and disables \
          enable.partition.eof and allow.auto.create.topics.",
+        KAFKA_DRIVER_RECONNECT,
         "An inherited consumer-group reader disables automatic offset storage and stores only \
          positions in its committed external partition set. It pauses and rewinds an unadmitted \
          partition through connector control execution, retaining its position until that work \
@@ -371,7 +377,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "PARTITION FROM BRANCH native topic metadata response",
+            holds: "native topic metadata response for verification or PARTITION FROM BRANCH",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("receive.message.max.bytes 100000000"),
                 overflow: BufferOverflow::FailPublish,
@@ -405,7 +411,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     waits: &[
         DeclaredWait {
-            wait: "PARTITION FROM BRANCH topic metadata, including connector executor admission",
+            wait: "topic verification or PARTITION FROM BRANCH metadata, including connector \
+                   executor admission",
             bound: WaitBound::Driver("socket.timeout.ms, 60 s; maximum 300 s"),
         },
         DeclaredWait {
@@ -431,8 +438,10 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets \
+        "Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter \
+         disables allow.auto.create.topics and checks the topic before publishing. MODE ACK sets \
          delivery.timeout.ms from ACK TIMEOUT.",
+        KAFKA_DRIVER_RECONNECT,
         "librdkafka sends a failed produce request again by itself, up to \
          message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK \
          the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record \
@@ -455,6 +464,45 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// The driver names these outcomes with rd_kafka_err2name. Broker codes are positive. The
+/// leading underscores identify errors librdkafka raises itself, which have no broker code.
+const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::{Misconfiguration, RecordRejection};
+    &[
+        kafka_outcome("INVALID_MSG", RecordRejection),
+        kafka_outcome("INVALID_MSG_SIZE", RecordRejection),
+        kafka_outcome("MSG_SIZE_TOO_LARGE", RecordRejection),
+        kafka_outcome("INVALID_TIMESTAMP", RecordRejection),
+        kafka_outcome("INVALID_RECORD", RecordRejection),
+        kafka_outcome("SASL_AUTHENTICATION_FAILED", Misconfiguration),
+        kafka_outcome("_AUTHENTICATION", Misconfiguration),
+        kafka_outcome("UNSUPPORTED_SASL_MECHANISM", Misconfiguration),
+        kafka_outcome("ILLEGAL_SASL_STATE", Misconfiguration),
+        kafka_outcome("TOPIC_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("GROUP_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("CLUSTER_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("TRANSACTIONAL_ID_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("DELEGATION_TOKEN_AUTHORIZATION_FAILED", Misconfiguration),
+        kafka_outcome("UNKNOWN_TOPIC_OR_PART", Misconfiguration),
+        kafka_outcome("UNKNOWN_TOPIC_ID", Misconfiguration),
+        kafka_outcome("_UNKNOWN_TOPIC", Misconfiguration),
+        kafka_outcome("_UNKNOWN_PARTITION", Misconfiguration),
+    ]
+};
+
+const fn kafka_outcome(
+    code: &'static str,
+    outcome: crate::ConnectorOutcome,
+) -> crate::ExternalOutcomeDeclaration {
+    crate::ExternalOutcomeDeclaration {
+        answer: crate::ExternalResponseCode::Code(code),
+        outcome,
+    }
+}
+
+/// An ingestor handles the common setup refusals. The first five rows describe producer writes.
+const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = KAFKA_OUTCOMES.split_at(5).1;
+
 /// A Kafka record's position, key, timestamp and null-value state.
 /// The external partition coordinate, filled from the connector's native position.
 const PARTITION_METADATA: IngestorMetadataField =
@@ -471,6 +519,8 @@ const KAFKA_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclar
 ]);
 
 impl IngestorDeclaration for KafkaTopicIngestor {
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] = KAFKA_INGESTOR_OUTCOMES;
+
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
@@ -722,6 +772,7 @@ impl EmitterDeclaration for KafkaTopicEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: KafkaTopicPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(KafkaTopicName::DECLARATION),
@@ -742,7 +793,7 @@ impl EmitterDeclaration for KafkaTopicEmitter {
             form: "upper-case words joined by underscores, as rd_kafka_err2name names the code \
                    the broker answered with",
             example: "MSG_SIZE_TOO_LARGE",
-            outcomes: &[],
+            outcomes: KAFKA_OUTCOMES,
         }),
         bounds: KAFKA_EMITTER_BOUNDS,
     };

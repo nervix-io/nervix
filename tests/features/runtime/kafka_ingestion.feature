@@ -551,7 +551,7 @@ Feature: Kafka ingestion
       | 3            |
 
   @kafka_refused_commit
-  Scenario Outline: A Kafka ingestor on <cluster_size> nodes reports a commit its broker refuses as a transient status and reports progress only once the broker commits
+  Scenario Outline: A Kafka ingestor on <cluster_size> nodes reports a refused group authorization and reports progress only once the broker commits
     Given a mock Kafka broker serves topic "refused_commit_{{test_id}}"
     And the mock Kafka broker refuses every offset commit
     And a <cluster_size> node nervix cluster is started
@@ -591,14 +591,14 @@ Feature: Kafka ingestion
       """
     And within "30s" DESCRIBE INGESTOR "refused_commit_ingestor" on the leader node contains
       """
-      transient error: GroupAuthorizationFailed (Broker: Group authorization failed)
+      misconfigured: GroupAuthorizationFailed (Broker: Group authorization failed)
       """
     And within "2s" mock Kafka consumer group "refused_commit_group_{{test_id}}" next offset for topic "refused_commit_{{test_id}}" partition 0 is "below 1"
     When the mock Kafka broker accepts offset commits again
     Then within "30s" mock Kafka consumer group "refused_commit_group_{{test_id}}" next offset for topic "refused_commit_{{test_id}}" partition 0 is "at least 1"
     And within "30s" DESCRIBE INGESTOR "refused_commit_ingestor" on the leader node contains
       """
-      transient error: -
+      misconfigured: -
       """
 
     Examples:
@@ -614,9 +614,9 @@ Feature: Kafka ingestion
   # forty-five-second default can spend most of that wait on just one rebalance. Heartbeats every
   # second keep these live members present. LeaveGroup still has its independent five-second wait.
   # Held heartbeats also lapse that six-second session, after which a consumer closes without a
-  # LeaveGroup. DROP returns only once every instance has stopped, and instances that overrun their
-  # stop grace can take that long. The worker observation therefore runs while DROP is retiring the
-  # consumers, not after it returns.
+  # LeaveGroup. DROP returns only once every instance has stopped, which an instance that waits on its
+  # consumer's close can take that long to do. The worker observation therefore runs while DROP is
+  # retiring the consumers, not after it returns.
   @kafka_consumer_retirement
   Scenario Outline: A Kafka ingestor dropped on <cluster_size> nodes retires its consumers on the connector workers while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_{{test_id}}"
@@ -1098,6 +1098,7 @@ Feature: Kafka ingestion
   Scenario Outline: Kafka ACK SEQUENTIAL ignores detached emitter failures
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
+    And Kafka topic "notifications_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1155,6 +1156,7 @@ Feature: Kafka ingestion
   Scenario Outline: Kafka ACK SEQUENTIAL replays on attached emitter failure
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
+    And Kafka topic "notifications_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1215,6 +1217,7 @@ Feature: Kafka ingestion
   Scenario Outline: Kafka ACK SEQUENTIAL ignores detached deduplicator branch failures
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
+    And Kafka topic "notifications_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1285,6 +1288,7 @@ Feature: Kafka ingestion
   Scenario Outline: Kafka ACK SEQUENTIAL replays on attached deduplicator branch failure
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
+    And Kafka topic "notifications_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1396,7 +1400,7 @@ Feature: Kafka ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      transient error: KAFKA topic 'unprovisioned_{{test_id}}' does not exist
+      misconfigured: KAFKA topic 'unprovisioned_{{test_id}}' does not exist
       """
     And Kafka topic "unprovisioned_{{test_id}}" does not exist
     When the operator provisions Kafka topic "unprovisioned_{{test_id}}" with 1 partitions

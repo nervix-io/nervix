@@ -340,15 +340,57 @@ pub(super) async fn plan_filter_map_messages(
     processor: impl Into<ModelName>,
     operation: MessageErrorOperation,
     program: &CompiledProgramWithMaterializedInterest,
-    mut batch: RelayRecordBatch,
+    batch: RelayRecordBatch,
     side_inputs: &HashMap<String, RuntimeValue>,
 ) -> Result<FilterMapPlan, PlannedGeneralFailure> {
-    let processor = processor.into();
-    let program_name = ProgramName::of(&operation);
-    let lookup_columns = match run
+    let execution =
+        match execute_filter_map_plan(run, operation, program, &batch, side_inputs).await {
+            Ok(execution) => execution,
+            Err(error) => return Err(PlannedGeneralFailure::new(error, batch.acks)),
+        };
+    settle_filter_map_plan(
+        FilterMapSettlement {
+            now: run.now,
+            processor_kind,
+            processor: processor.into(),
+            operation,
+            program,
+            side_inputs,
+        },
+        batch,
+        execution,
+    )
+}
+
+/// What a filter-map program decided for a batch, before any of the batch's acknowledgements is
+/// resolved: the rows it selected and what it built for each.
+pub(super) struct FilterMapExecution {
+    result: nervix_vm::ExecutionResult,
+}
+
+/// Runs `program` over `batch`, which it only borrows: computes the program's lookups and executes
+/// it, keeping the batch's acknowledgements alive while either waits for a worker or for memory.
+///
+/// It resolves none of the batch's acknowledgements, so an owner that ends the run at any of its
+/// waits still holds every share of the batch, exactly as it handed it over.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow access and the admitted expression executor own their generic \
+                  effects"
+    )
+)]
+pub(super) async fn execute_filter_map_plan(
+    run: ProgramRun<'_>,
+    operation: MessageErrorOperation,
+    program: &CompiledProgramWithMaterializedInterest,
+    batch: &RelayRecordBatch,
+    side_inputs: &HashMap<String, RuntimeValue>,
+) -> error_stack::Result<FilterMapExecution, PlannedGeneralError> {
+    let lookup_columns = run
         .ack_timing
         .keep_alive_while_pending(
-            &batch,
+            batch,
             compute_lookup_hash_map_columns(
                 run.executor,
                 program,
@@ -364,13 +406,7 @@ pub(super) async fn plan_filter_map_messages(
             ),
         )
         .await
-    {
-        Ok(columns) => columns,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareLookups { operation });
-            return Err(PlannedGeneralFailure::new(error, batch.acks));
-        }
-    };
+        .change_context(PlannedGeneralError::PrepareLookups { operation })?;
     let uninitialized = VmUninitializedInput {
         fields: program
             .compiled
@@ -381,7 +417,7 @@ pub(super) async fn plan_filter_map_messages(
             .map(|field| field.name().clone())
             .collect(),
     };
-    let vm_batch = match project_vm_input_batch(
+    let vm_batch = project_vm_input_batch(
         &program.compiled.input_schema,
         &VmInputProjectionSources {
             carrier: &batch.batch,
@@ -394,22 +430,12 @@ pub(super) async fn plan_filter_map_messages(
             uninitialized: Some(&uninitialized),
         },
         None,
-    ) {
-        Ok(vm_batch) => vm_batch,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::PrepareInput { operation });
-            return Err(PlannedGeneralFailure::new(error, batch.acks));
-        }
-    };
-    let key = batch.key.clone();
-    let keys = batch.keys.clone();
-    let metadata = batch.metadata.clone();
-    let mut acks = std::mem::take(&mut batch.acks);
-    let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
-    let result = match run
+    )
+    .change_context(PlannedGeneralError::PrepareInput { operation })?;
+    let result = run
         .ack_timing
         .keep_alive_while_pending(
-            acks.as_slice(),
+            batch,
             execute_program_with_selection_in_context(
                 run.executor,
                 &program.compiled,
@@ -421,13 +447,43 @@ pub(super) async fn plan_filter_map_messages(
             ),
         )
         .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let error = error.change_context(PlannedGeneralError::Execute { operation });
-            return Err(PlannedGeneralFailure::new(error, acks));
-        }
-    };
+        .change_context(PlannedGeneralError::Execute { operation })?;
+    Ok(FilterMapExecution { result })
+}
+
+/// Who settles a filter-map program's decision for a batch, and with which inputs.
+pub(super) struct FilterMapSettlement<'a> {
+    pub(super) now: Timestamp,
+    pub(super) processor_kind: &'a str,
+    pub(super) processor: ModelName,
+    pub(super) operation: MessageErrorOperation,
+    pub(super) program: &'a CompiledProgramWithMaterializedInterest,
+    pub(super) side_inputs: &'a HashMap<String, RuntimeValue>,
+}
+
+/// Resolves what `execution` decided for `batch`: acknowledges the rows its program dropped, and
+/// splits the rest into the batch of the rows it kept and the message errors of the rows it
+/// rejected, each holding its row's acknowledgement.
+pub(super) fn settle_filter_map_plan(
+    settlement: FilterMapSettlement<'_>,
+    mut batch: RelayRecordBatch,
+    execution: FilterMapExecution,
+) -> Result<FilterMapPlan, PlannedGeneralFailure> {
+    let FilterMapSettlement {
+        now,
+        processor_kind,
+        processor,
+        operation,
+        program,
+        side_inputs,
+    } = settlement;
+    let FilterMapExecution { result } = execution;
+    let program_name = ProgramName::of(&operation);
+    let key = batch.key.clone();
+    let keys = batch.keys.clone();
+    let metadata = batch.metadata.clone();
+    let mut acks = std::mem::take(&mut batch.acks);
+    let state_snapshot = relay_state_snapshot_from_side_inputs(side_inputs);
 
     acknowledge_dropped_rows(&result.selected_rows, &mut acks);
 
@@ -478,10 +534,10 @@ pub(super) async fn plan_filter_map_messages(
                     record,
                     acks: std::mem::take(&mut acks[input_row]),
                 },
-                program.structured_side_error(run.now, reason, side_error.span, operation),
+                program.structured_side_error(now, reason, side_error.span, operation),
                 partial_output.and_then(Result::ok),
                 state_snapshot.clone(),
-                run.now,
+                now,
             ));
             continue;
         }
@@ -504,7 +560,7 @@ pub(super) async fn plan_filter_map_messages(
                     acks: std::mem::take(&mut acks[input_row]),
                 },
                 raised_message_error(
-                    run.now,
+                    now,
                     MessageErrorClass::EVALUATION,
                     format!(
                         "{} '{}' failed to materialize {} output row: {}",
@@ -519,7 +575,7 @@ pub(super) async fn plan_filter_map_messages(
                 ),
                 None,
                 state_snapshot.clone(),
-                run.now,
+                now,
             ));
             continue;
         }
@@ -974,16 +1030,16 @@ pub(super) async fn execute_filter_map_program_on_batch(
                   effects"
     )
 )]
-pub(super) async fn evaluate_output_branch_program(
+pub(super) async fn evaluate_parametrization_program(
     run: ProgramRun<'_>,
-    program: &CompiledBranchProgram,
+    program: &CompiledParametrizationProgram,
     input: &RuntimeRecordBatch,
     output: &RuntimeRecordBatch,
     keys: &[Option<BranchKey>],
     side_inputs: &HashMap<String, RuntimeValue>,
     external_partitions: Option<&[nervix_models::InheritedPartitionOrigin]>,
-) -> PlannedGeneralResult<Vec<Result<BranchKey, BranchRowError>>> {
-    let operation = MessageErrorOperation::BranchSet;
+) -> PlannedGeneralResult<Vec<Result<BranchKey, ParametrizationRowError>>> {
+    let operation = MessageErrorOperation::Parametrization;
     let row_count = output.batch().num_rows();
     let input_rows = input.batch().num_rows();
     if input_rows != row_count {
@@ -1068,7 +1124,7 @@ pub(super) async fn evaluate_output_branch_program(
     let columns = BranchKeyColumns::of(&result.batch)?;
     // A row the program did not select keeps this outcome. A failed row holds a typed value rather
     // than a report or a message, which only its reporting builds.
-    let mut outcomes = vec![Err(BranchRowError::NotSelected); row_count];
+    let mut outcomes = vec![Err(ParametrizationRowError::NotSelected); row_count];
     for (output_row, input_row) in result.selected_rows.iter().enumerate() {
         let Some(outcome) = outcomes.get_mut(input_row) else {
             return Err(Report::new(PlannedGeneralError::SelectedRowOutOfBounds {
@@ -1078,7 +1134,7 @@ pub(super) async fn evaluate_output_branch_program(
             }));
         };
         if let Some(error) = result.batch.errors().row(output_row).first() {
-            *outcome = Err(BranchRowError::Set(error.clone()));
+            *outcome = Err(ParametrizationRowError::Assignment(error.clone()));
             continue;
         }
         *outcome = Ok(columns.key(
@@ -1089,20 +1145,51 @@ pub(super) async fn evaluate_output_branch_program(
     Ok(outcomes)
 }
 
-/// Why branch construction gave one row no branch key.
+/// Why parametrization gave one row no branch key.
 ///
 /// Every failed row keeps this typed value, and its text is formatted only where the row's failure
 /// is reported, so a batch whose rows fail builds no report or message for any of them.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub(super) enum BranchRowError {
-    #[error("branch construction VM did not preserve the input row")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(outcome, reason = "a failed row reaches its route's error arms")
+)]
+pub(super) enum ParametrizationRowError {
+    #[error("parametrization VM did not preserve the input row")]
     NotSelected,
-    #[error("branch SET failed with {}: {} at {}", .0.code().as_str(), .0.reason, .0.span)]
-    Set(nervix_vm::SideError),
+    #[error("parametrization failed with {}: {} at {}", .0.code().as_str(), .0.reason, .0.span)]
+    Assignment(nervix_vm::SideError),
 }
 
-/// The fields a branch program wrote, read once for its whole batch: each field's name, the type
-/// its values are read as, and its column.
+impl ParametrizationRowError {
+    /// Builds the error record for a reingestor route from the failing assignment's compiled site.
+    pub(super) fn reingestor_message_error(
+        &self,
+        program: &CompiledParametrizationProgram,
+        execution_now: Timestamp,
+    ) -> RaisedMessageError {
+        let operation = MessageErrorOperation::Parametrization;
+        let message = self.to_string();
+        match self {
+            Self::Assignment(error) => {
+                program
+                    .program
+                    .structured_side_error(execution_now, message, error.span, operation)
+            }
+            Self::NotSelected => raised_message_error(
+                execution_now,
+                MessageErrorClass::EVALUATION,
+                message,
+                operation,
+                None,
+                std::iter::empty(),
+            ),
+        }
+    }
+}
+
+/// The fields a parametrization program wrote, read once for its whole batch: each field's name,
+/// the type its values are read as, and its column.
 struct BranchKeyColumns {
     fields: Vec<BranchKeyColumn>,
 }
@@ -1163,9 +1250,8 @@ impl BranchKeyColumns {
             };
             values.push((field.name.clone(), value));
         }
-        // A branch program writes every field of its branch's schema, and a schema declares at
-        // least one, so a key without fields is a defect of the whole program rather than of
-        // this row.
+        // A parametrization program writes a schema with at least one field. A key without
+        // fields is a defect of the whole program.
         match partition {
             Some(partition) => BranchKey::from_inherited_fields(values, partition),
             None => BranchKey::from_fields(values),
