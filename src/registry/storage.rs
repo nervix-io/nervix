@@ -485,6 +485,19 @@ impl Registry {
                     model.labels_mut().apply(mutation);
                     candidate.insert(model);
                 }
+                RegistryMutation::AlterClient(alter) => {
+                    let key = mutation.target_key();
+                    let Some(mut client) = candidate.remove(&key) else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_owned(),
+                            identifier: alter.client.as_str().to_owned(),
+                        }));
+                    };
+                    client.apply_client_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(domain, alter.client.as_str(), rejection)
+                    })?;
+                    candidate.insert(client);
+                }
                 RegistryMutation::AlterSchema(alter) => {
                     info!(
                         domain = domain.as_str(),
@@ -1673,7 +1686,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX ERROR ARM";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX INFLT REQ";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

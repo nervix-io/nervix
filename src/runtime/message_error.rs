@@ -368,7 +368,7 @@ pub(super) fn vm_partial_output_row_to_runtime_batch(
 
 /// The one-record `partial_output` batch of `fields`, whose `columns` each hold that record's
 /// value. Its row count is explicit, so a view without fields still holds its record.
-fn partial_output_batch(
+pub(super) fn partial_output_batch(
     fields: Vec<arrow_schema::FieldRef>,
     columns: Vec<ArrayRef>,
 ) -> error_stack::Result<RuntimeRecordBatch, MessageErrorHandlingError> {

@@ -493,7 +493,7 @@ pub(super) struct RuntimeIngestorHost {
     /// transport services it again on a copy, which grows for as long as that wait lasts.
     retry: IngestorRetryCadence,
     /// The work counters of this ingestor's execution unit. A payload the host holds while it
-    /// waits for a place on the node's extension workers counts there as work the unit admitted,
+    /// waits for a data-path permit counts there as work the unit admitted,
     /// so a drain, an ownership handoff and a graceful stop wait for it rather than cutting it.
     work: Arc<NodeQuiesceCounters>,
     /// Retained ingestor host counters, also handed to endpoint bindings where needed.
@@ -688,17 +688,26 @@ impl RuntimeIngestorHost {
         self.report_error(reason);
     }
 
-    /// Consumes the payload `refusal` names as a decode rejection, as the ingestor took it in at
-    /// `ingested_at`.
+    /// Consumes the payload whose metadata row is `metadata`, which its codec refused as `report`
+    /// says, as a decode rejection, as the ingestor took it in at `ingested_at`.
     fn consume_refused(
         &self,
-        refusal: &RefusedEntry<IngestMetadataRow<'_>>,
+        metadata: &IngestMetadataRow<'_>,
+        report: &Report<CodecError>,
         ingested_at: Timestamp,
     ) {
-        let rejection =
-            DecodeRejection::new(&self.codec, &refusal.entry, &refusal.report, ingested_at);
+        let rejection = DecodeRejection::new(&self.codec, metadata, report, ingested_at);
         self.decode_rejections
             .consume(&self.runtime, &self.domain, &self.ingestor, rejection);
+    }
+
+    /// The rows at which an ingest group of this instance is executed and routed.
+    fn group_row_bound(&self) -> usize {
+        self.runtime
+            .inner
+            .data_plane
+            .ingest_group_max_rows()
+            .arch_into()
     }
 }
 
@@ -712,9 +721,9 @@ enum PayloadAdmission {
     HoldUntil(Instant),
 }
 
-/// The transport of an ingestor whose payload waits for a place on the node's extension workers,
-/// which the host keeps serviced for as long as the payload waits, with what it needs to report a
-/// failure of that service.
+/// The transport of an ingestor whose payload waits for a data-path permit, which the host keeps
+/// serviced for as long as the payload waits, with what it needs to report a failure of that
+/// service.
 struct WaitingTransport<'h> {
     maintenance: Option<&'h mut dyn IngestorReadHold>,
     runtime: &'h Runtime,
@@ -785,8 +794,8 @@ impl RuntimeIngestorHost {
         messages: Vec<IngestorIntakeMessage<'_>>,
         maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        // The decision the batch is taken in under. A batch that waits for the node's extension
-        // workers is decided again once a newer one arrives.
+        // The decision the batch is taken in under. A batch that waits for a permit of the node's
+        // data-path semaphore is decided again once a newer one arrives.
         let decided = self.quiesce.observation();
         if self.intake.quiesced.is_decided() && decided.is_quiesced() {
             return self.retain_unacknowledged(messages, maintenance).await;
@@ -968,7 +977,7 @@ impl RuntimeIngestorHost {
 
     /// Unacknowledged input the quiesce control decides on as one payload, which it buffers,
     /// drops, or lets dispatch: input read while the ingestor is quiesced, or a batch whose
-    /// decision changed while it waited for the node's extension workers.
+    /// decision changed while it waited for a data-path permit.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1047,19 +1056,18 @@ impl RuntimeIngestorHost {
         admitted
     }
 
-    /// Decodes an acknowledged batch into an ingest group of its own and dispatches it, returning
+    /// Decodes an acknowledged batch into ingest groups of its own and dispatches them, returning
     /// the acknowledgement the batch's ingestor waits on.
     ///
-    /// A payload its codec refuses is consumed as a decode rejection: its root resolves at once, so
-    /// the batch's positions are acknowledged once the graph acknowledged the rest. When the node's
-    /// extension workers have no room for the batch's unfolding, the batch waits for a place and
-    /// is never refused: its ingestor takes nothing further from its transport, `maintenance`
-    /// keeps the transport serviced, and the waiting batch counts as work its unit admitted. Its
-    /// `ACK TIMEOUT` starts only once it is dispatched. The wait ends when the ingestor stops, which
-    /// leaves the batch's positions unconfirmed for its transport to present again, or when a
-    /// quiesce decision newer than `decided` arrives: the quiesce control then decides on each of
-    /// its messages as on input read while quiesced, unless the ingestor's input bypasses the
-    /// control, in which case the batch waits again.
+    /// When every data-path permit is held, or the relay class has no room for a payload's next
+    /// piece, the batch waits and is never refused: its ingestor takes nothing further from its
+    /// transport, `maintenance` keeps the transport serviced, and the waiting batch counts as work
+    /// its unit admitted. Its `ACK TIMEOUT` starts only once it is dispatched. Until its first run
+    /// of messages is decoded, the wait ends when the ingestor stops, which leaves the batch's
+    /// positions unconfirmed for its transport to present again, or when a quiesce decision newer
+    /// than `decided` arrives: the quiesce control then decides on each of its messages as on input
+    /// read while quiesced, unless the ingestor's input bypasses the control, in which case the
+    /// batch waits again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1074,7 +1082,8 @@ impl RuntimeIngestorHost {
         mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<RuntimeBatchAcknowledgement> {
         let _held = NodeQuiesceWorkGuard::begin(self.work.clone());
-        let (mut collector, payloads) = loop {
+        let row_bound = self.group_row_bound();
+        loop {
             nervix_primitives::task::consume_budget().await;
             if messages.is_empty() {
                 let roots = BatchRoots::new(&self.ack_root_trackers, 0);
@@ -1086,102 +1095,170 @@ impl RuntimeIngestorHost {
                 self.metrics.clone(),
                 self.runtime.inner.data_plane.ingest_group_idle_flush(),
             );
-            let decode = self.runtime.decode_raw_ingest_payload(
-                &mut collector,
-                &self.codec,
-                messages.iter().map(batch_payload),
-            );
-            let mut transport = WaitingTransport {
-                maintenance: reborrow_maintenance(&mut maintenance),
-                runtime: &self.runtime,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                status: &self.status,
-                retry: self.retry.clone(),
+            let payloads = messages
+                .iter()
+                .map(|message| BatchPayload::Lent(message.payload));
+            let mut decoding = BatchDecoding::new(&self.codec, payloads, row_bound);
+            let mut decoded = Vec::new();
+            let redecided = loop {
+                nervix_primitives::task::consume_budget().await;
+                let next = decoding.next(&self.runtime, &mut collector);
+                let mut transport = WaitingTransport {
+                    maintenance: reborrow_maintenance(&mut maintenance),
+                    runtime: &self.runtime,
+                    domain: &self.domain,
+                    ingestor: &self.ingestor,
+                    status: &self.status,
+                    retry: self.retry.clone(),
+                };
+                let delivery = self
+                    .quiesce
+                    .run_until_redecided(
+                        &mut decided,
+                        &mut self.delivery_stop,
+                        transport.serve(next),
+                    )
+                    .await;
+                match delivery {
+                    LiveDeliveryEnd::Completed(Ok(event)) => {
+                        let starts = decoding.in_motion_after(&event);
+                        decoded.push(event);
+                        if starts {
+                            break false;
+                        }
+                    }
+                    LiveDeliveryEnd::Completed(Err(refusal)) => {
+                        // A wait for a place ends in a refusal only once the node's executor
+                        // admits no more work, which happens only as the node stops.
+                        return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Stopped => {
+                        return Err(Report::new(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Redecide => break true,
+                }
             };
-            let delivery = self
-                .quiesce
-                .run_until_redecided(
-                    &mut decided,
-                    &mut self.delivery_stop,
-                    transport.serve(decode),
-                )
-                .await;
-            match delivery {
-                LiveDeliveryEnd::Completed(Ok(payloads)) => break (collector, payloads),
-                LiveDeliveryEnd::Completed(Err(refusal)) => {
-                    // A wait for a place ends in a refusal only once the node's executor admits no
-                    // more work, which happens only as the node stops.
-                    return Err(refusal.change_context(IngestorIntakeError::Stopped));
+            if !redecided {
+                return self
+                    .finish_acknowledged(&messages, decoding, collector, decoded, maintenance)
+                    .await;
+            }
+            drop(decoding);
+            // An ingestor whose input bypasses the quiesce control dispatches what it already
+            // read whatever the decision, so its batch waits again.
+            if self.intake.quiesced.is_decided() {
+                decided = self.quiesce.observation();
+                messages = self.admit_acknowledged(messages).await;
+            }
+        }
+    }
+
+    /// Accepts and dispatches an acknowledged batch once its first run of messages was decoded,
+    /// starting from the events `decoded` holds, and returns the acknowledgement the batch's
+    /// ingestor waits on.
+    ///
+    /// From its first run on the batch is work in motion: a newer quiesce decision no longer decides
+    /// it, and only the instance's stop ends it, which leaves the batch's positions unconfirmed for
+    /// its transport to present again. A group that reaches its row bound is executed and routed
+    /// at once. Every run takes a share of its payload's root, and a payload's own share resolves
+    /// once the group that holds its last run was dispatched; a payload without any message, or
+    /// that its codec refused before any, resolves its root at once. A payload its codec refused is
+    /// consumed as a decode rejection after the messages before the failure.
+    async fn finish_acknowledged(
+        &mut self,
+        messages: &[IngestorIntakeMessage<'_>],
+        mut decoding: BatchDecoding<'_>,
+        mut collector: IngestRouteCollector,
+        decoded: Vec<DecodeEvent>,
+        mut maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<RuntimeBatchAcknowledgement> {
+        let ingested_at = actual_utc_now();
+        let mut payloads = AcknowledgedPayloads::new(&self.ack_root_trackers, messages.len());
+        let mut runs = Vec::new();
+        let mut decoded = VecDeque::from(decoded);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let event = match decoded.pop_front() {
+                Some(event) => event,
+                None => {
+                    let next = decoding.next(&self.runtime, &mut collector);
+                    let mut transport = WaitingTransport {
+                        maintenance: reborrow_maintenance(&mut maintenance),
+                        runtime: &self.runtime,
+                        domain: &self.domain,
+                        ingestor: &self.ingestor,
+                        status: &self.status,
+                        retry: self.retry.clone(),
+                    };
+                    match until_stopped(&mut self.delivery_stop, transport.serve(next)).await {
+                        Some(Ok(event)) => event,
+                        Some(Err(refusal)) => {
+                            return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                        }
+                        None => return Err(Report::new(IngestorIntakeError::Stopped)),
+                    }
                 }
-                LiveDeliveryEnd::Stopped => {
-                    return Err(Report::new(IngestorIntakeError::Stopped));
+            };
+            match event {
+                DecodeEvent::Run {
+                    payload,
+                    messages: count,
+                    ..
+                } => {
+                    let message = messages
+                        .get(payload)
+                        .verified("a batch decodes only its own payloads");
+                    let acks = payloads.run(payload, self.parametrized_senders.is_empty());
+                    runs.push(IngestRun {
+                        metadata: message.metadata,
+                        acks,
+                        messages: count,
+                    });
                 }
-                LiveDeliveryEnd::Redecide => {
-                    // An ingestor whose input bypasses the quiesce control dispatches what it
-                    // already read whatever the decision, so its batch waits again.
-                    if self.intake.quiesced.is_decided() {
-                        decided = self.quiesce.observation();
-                        messages = self.admit_acknowledged(messages).await;
+                DecodeEvent::Ended { payload, .. } => payloads.ended(payload),
+                DecodeEvent::Failed {
+                    payload, report, ..
+                } => {
+                    let message = messages
+                        .get(payload)
+                        .verified("a batch decodes only its own payloads");
+                    self.consume_refused(&message.metadata, &report, ingested_at);
+                    payloads.ended(payload);
+                }
+                DecodeEvent::GroupFull | DecodeEvent::Finished => {
+                    let finished = matches!(event, DecodeEvent::Finished);
+                    if !runs.is_empty() {
+                        self.runtime
+                            .dispatch_ingested_records(IngestGroupDispatch {
+                                handles: &self.handles,
+                                collector: &mut collector,
+                                domain: &self.domain,
+                                ingestor: &self.ingestor,
+                                timestamp_source: self.timestamp_source.as_ref(),
+                                output_routes: &self.output_routes,
+                                filter_where: self.filter_where.as_ref(),
+                                runs: std::mem::take(&mut runs),
+                                ingested_at,
+                            })
+                            .await
+                            .change_context(IngestorIntakeError::Dispatch)?;
+                    }
+                    self.runtime
+                        .flush_ingest_collector(
+                            &self.domain,
+                            &self.ingestor,
+                            &self.parametrized_senders,
+                            &mut collector,
+                        )
+                        .await
+                        .change_context(IngestorIntakeError::Flush)?;
+                    payloads.flushed();
+                    if finished {
+                        return Ok(self.batch_acknowledgement(payloads.into_roots()));
                     }
                 }
             }
-        };
-
-        let ingested_at = actual_utc_now();
-        let mut roots = BatchRoots::new(&self.ack_root_trackers, messages.len());
-        for refusal in &payloads.refused {
-            nervix_primitives::task::consume_budget().await;
-            self.consume_refused(refusal, ingested_at);
-            roots.consumed();
         }
-        let metadata = payloads.decoded;
-        if metadata.is_empty() {
-            return Ok(self.batch_acknowledgement(roots));
-        }
-
-        let mut dispatched = Vec::with_capacity(metadata.len());
-        let mut acks = Vec::with_capacity(metadata.len());
-        for _ in &metadata {
-            nervix_primitives::task::consume_budget().await;
-            let root = roots.dispatched();
-            if self.parametrized_senders.is_empty() {
-                acks.push(root.clone());
-            } else {
-                acks.push(root.attached());
-            }
-            dispatched.push(root);
-        }
-
-        self.runtime
-            .dispatch_ingested_records(IngestGroupDispatch {
-                handles: &self.handles,
-                collector: &mut collector,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                timestamp_source: self.timestamp_source.as_ref(),
-                output_routes: &self.output_routes,
-                filter_where: self.filter_where.as_ref(),
-                metadata: &metadata,
-                ingested_at,
-                acks,
-            })
-            .await
-            .change_context(IngestorIntakeError::Dispatch)?;
-        self.runtime
-            .flush_ingest_collector(
-                &self.domain,
-                &self.ingestor,
-                &self.parametrized_senders,
-                &mut collector,
-            )
-            .await
-            .change_context(IngestorIntakeError::Flush)?;
-
-        for root in dispatched {
-            root.ack_success();
-        }
-        Ok(self.batch_acknowledgement(roots))
     }
 
     /// The acknowledgement of a batch that waits on `roots`. They are confirmed roots, which the
@@ -1193,14 +1270,15 @@ impl RuntimeIngestorHost {
     /// Decodes an unacknowledged batch read while the ingestor was not quiesced into the instance's
     /// open ingest group, and accepts it there.
     ///
-    /// Its ingestor cannot present the batch again, so when the node's extension workers have no
-    /// room for its unfolding, the batch waits for a place and is never refused: its ingestor takes
-    /// nothing further from its transport, `maintenance` keeps the transport serviced, and the
-    /// waiting batch counts as work its unit admitted. The wait ends when the ingestor stops, which
-    /// leaves the batch's positions unconfirmed for a transport that keeps them to present again,
-    /// or when a quiesce decision newer than `decided` arrives: the quiesce control then decides on
-    /// the batch as on input read while quiesced, unless the ingestor's input bypasses the control,
-    /// in which case the batch waits again.
+    /// Its ingestor cannot present the batch again, so when every data-path permit is held, or the
+    /// relay class has no room for a payload's next piece, the batch waits and is never refused:
+    /// its ingestor takes nothing further from its transport, `maintenance` keeps the transport
+    /// serviced, and the waiting batch counts as work its unit admitted. Until its first run of
+    /// messages is decoded, the wait ends when the ingestor stops, which leaves the batch's
+    /// positions unconfirmed for a transport that keeps them to present again, or when a quiesce
+    /// decision newer than `decided` arrives: the quiesce control then decides on the batch as on
+    /// input read while quiesced, unless the ingestor's input bypasses the control, in which case
+    /// the batch waits again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1215,61 +1293,178 @@ impl RuntimeIngestorHost {
         mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         let held = NodeQuiesceWorkGuard::begin(self.work.clone());
-        let payloads = loop {
+        let row_bound = self.group_row_bound();
+        loop {
             nervix_primitives::task::consume_budget().await;
-            let decode = self.runtime.decode_raw_ingest_payload(
-                &mut self.collector,
-                &self.codec,
-                messages.iter().map(batch_payload),
-            );
-            let mut transport = WaitingTransport {
-                maintenance: reborrow_maintenance(&mut maintenance),
-                runtime: &self.runtime,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                status: &self.status,
-                retry: self.retry.clone(),
-            };
-            let delivery = self
-                .quiesce
-                .run_until_redecided(
-                    &mut decided,
-                    &mut self.delivery_stop,
-                    transport.serve(decode),
-                )
-                .await;
-            match delivery {
-                LiveDeliveryEnd::Completed(Ok(payloads)) => break payloads,
-                LiveDeliveryEnd::Completed(Err(refusal)) => {
-                    // A wait for a place ends in a refusal only once the node's executor admits no
-                    // more work, which happens only as the node stops.
-                    return Err(refusal.change_context(IngestorIntakeError::Stopped));
-                }
-                LiveDeliveryEnd::Stopped => {
-                    self.collector.discard_undispatched_payloads();
-                    self.report_stopped_delivery();
-                    return Err(Report::new(IngestorIntakeError::Stopped));
-                }
-                LiveDeliveryEnd::Redecide => {
-                    self.collector.discard_undispatched_payloads();
-                    // An ingestor whose input bypasses the quiesce control dispatches what it
-                    // already read whatever the decision, so its batch waits again.
-                    if !self.intake.quiesced.is_decided() {
-                        continue;
+            let payloads = messages
+                .iter()
+                .map(|message| BatchPayload::Lent(message.payload));
+            let mut decoding = BatchDecoding::new(&self.codec, payloads, row_bound);
+            let mut decoded = Vec::new();
+            let redecided = loop {
+                nervix_primitives::task::consume_budget().await;
+                let next = decoding.next(&self.runtime, &mut self.collector);
+                let mut transport = WaitingTransport {
+                    maintenance: reborrow_maintenance(&mut maintenance),
+                    runtime: &self.runtime,
+                    domain: &self.domain,
+                    ingestor: &self.ingestor,
+                    status: &self.status,
+                    retry: self.retry.clone(),
+                };
+                let delivery = self
+                    .quiesce
+                    .run_until_redecided(
+                        &mut decided,
+                        &mut self.delivery_stop,
+                        transport.serve(next),
+                    )
+                    .await;
+                match delivery {
+                    LiveDeliveryEnd::Completed(Ok(event)) => {
+                        let starts = decoding.in_motion_after(&event);
+                        decoded.push(event);
+                        if starts {
+                            break false;
+                        }
                     }
-                    // The quiesce control takes the batch over, and counts what it keeps itself.
-                    drop(held);
-                    return self.retain_unacknowledged(messages, maintenance).await;
+                    LiveDeliveryEnd::Completed(Err(refusal)) => {
+                        // A wait for a place ends in a refusal only once the node's executor
+                        // admits no more work, which happens only as the node stops.
+                        self.collector.discard_unaccepted();
+                        return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Stopped => {
+                        self.collector.discard_unaccepted();
+                        self.report_stopped_delivery();
+                        return Err(Report::new(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Redecide => break true,
+                }
+            };
+            if !redecided {
+                let metadata = metadata_rows(&messages);
+                self.finish_unacknowledged(
+                    decoding,
+                    &metadata,
+                    decoded,
+                    actual_utc_now(),
+                    maintenance,
+                )
+                .await?;
+                return Ok(());
+            }
+            self.collector.discard_unaccepted();
+            drop(decoding);
+            // An ingestor whose input bypasses the quiesce control dispatches what it already
+            // read whatever the decision, so its batch waits again.
+            if !self.intake.quiesced.is_decided() {
+                continue;
+            }
+            // The quiesce control takes the batch over, and counts what it keeps itself.
+            drop(held);
+            return self.retain_unacknowledged(messages, maintenance).await;
+        }
+    }
+
+    /// Accepts the rest of an unacknowledged batch into the instance's open ingest group once its
+    /// first run of messages was decoded, starting from the events `decoded` holds, as the batch
+    /// was taken in at `ingested_at`. `metadata` holds the metadata row of each payload, by its
+    /// place in the batch. Answers whether any message entered the group.
+    ///
+    /// From its first run on the batch is work in motion, which only the instance's stop ends: the
+    /// messages decoded and not accepted yet are then dropped, and a transport that keeps the
+    /// batch's positions presents it again. A group that reaches its row bound is executed and
+    /// routed at once. A payload its codec refused is consumed as a decode rejection after the
+    /// messages before the failure.
+    async fn finish_unacknowledged(
+        &mut self,
+        mut decoding: BatchDecoding<'_>,
+        metadata: &[IngestMetadataRow<'_>],
+        decoded: Vec<DecodeEvent>,
+        ingested_at: Timestamp,
+        mut maintenance: Option<&mut dyn IngestorReadHold>,
+    ) -> IngestorIntakeResult<bool> {
+        let mut runs = Vec::new();
+        let mut entered = false;
+        let mut decoded = VecDeque::from(decoded);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let event = match decoded.pop_front() {
+                Some(event) => event,
+                None => {
+                    let next = decoding.next(&self.runtime, &mut self.collector);
+                    let mut transport = WaitingTransport {
+                        maintenance: reborrow_maintenance(&mut maintenance),
+                        runtime: &self.runtime,
+                        domain: &self.domain,
+                        ingestor: &self.ingestor,
+                        status: &self.status,
+                        retry: self.retry.clone(),
+                    };
+                    match until_stopped(&mut self.delivery_stop, transport.serve(next)).await {
+                        Some(Ok(event)) => event,
+                        Some(Err(refusal)) => {
+                            self.collector.discard_unaccepted();
+                            return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                        }
+                        None => {
+                            self.collector.discard_unaccepted();
+                            self.report_stopped_delivery();
+                            return Err(Report::new(IngestorIntakeError::Stopped));
+                        }
+                    }
+                }
+            };
+            match event {
+                DecodeEvent::Run {
+                    payload, messages, ..
+                } => {
+                    let row = metadata
+                        .get(payload)
+                        .verified("a batch decodes only its own payloads");
+                    runs.push(IngestRun {
+                        metadata: *row,
+                        acks: AckSet::empty(),
+                        messages,
+                    });
+                }
+                DecodeEvent::Ended { .. } => {}
+                DecodeEvent::Failed {
+                    payload, report, ..
+                } => {
+                    let row = metadata
+                        .get(payload)
+                        .verified("a batch decodes only its own payloads");
+                    self.consume_refused(row, &report, ingested_at);
+                }
+                DecodeEvent::GroupFull => {
+                    let accepted = std::mem::take(&mut runs);
+                    entered |= self.accept_unacknowledged(accepted, ingested_at).await?;
+                    self.flush().await?;
+                }
+                DecodeEvent::Finished => {
+                    let accepted = std::mem::take(&mut runs);
+                    entered |= self.accept_unacknowledged(accepted, ingested_at).await?;
+                    if self.intake.flushes_each || self.collector.len() >= self.group_row_bound() {
+                        self.flush().await?;
+                    }
+                    return Ok(entered);
                 }
             }
-        };
-
-        let ingested_at = actual_utc_now();
-        let metadata = self.consume_refused_payloads(payloads, ingested_at).await;
-        if metadata.is_empty() {
-            return Ok(());
         }
-        let acks = vec![AckSet::empty(); metadata.len()];
+    }
+
+    /// Accepts `runs` of unacknowledged messages into the instance's open ingest group, as their
+    /// payloads were taken in at `ingested_at`, and answers whether any message entered it.
+    async fn accept_unacknowledged(
+        &mut self,
+        runs: Vec<IngestRun<'_>>,
+        ingested_at: Timestamp,
+    ) -> IngestorIntakeResult<bool> {
+        if runs.is_empty() {
+            return Ok(false);
+        }
         self.runtime
             .dispatch_ingested_records(IngestGroupDispatch {
                 handles: &self.handles,
@@ -1279,24 +1474,12 @@ impl RuntimeIngestorHost {
                 timestamp_source: self.timestamp_source.as_ref(),
                 output_routes: &self.output_routes,
                 filter_where: self.filter_where.as_ref(),
-                metadata: &metadata,
+                runs,
                 ingested_at,
-                acks,
             })
             .await
             .change_context(IngestorIntakeError::Dispatch)?;
-        if self.intake.flushes_each
-            || self.collector.len()
-                >= self
-                    .runtime
-                    .inner
-                    .data_plane
-                    .ingest_group_max_rows()
-                    .arch_into()
-        {
-            self.flush().await?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Hands an unacknowledged payload this instance read to the quiesce control, and delivers it
@@ -1330,13 +1513,13 @@ impl RuntimeIngestorHost {
     /// Delivers an unacknowledged payload the quiesce control let dispatch under `decided`, and
     /// answers whether its messages entered the ingest group.
     ///
-    /// When the node's extension workers have no room for its unfolding, the payload waits for a
-    /// place and is never refused: its ingestor takes nothing further from its transport,
+    /// When every data-path permit is held, or the relay class has no room for a piece of it, the
+    /// payload waits and is never refused: its ingestor takes nothing further from its transport,
     /// `maintenance` keeps the transport serviced, and the waiting payload counts as work its unit
-    /// admitted. The wait ends when the ingestor stops, which leaves the payload undelivered, or
-    /// when a newer quiesce decision arrives, under which the control decides on the payload again:
-    /// a buffer retains it, a drop policy drops and counts it, and a suspension lets it dispatch,
-    /// so it waits on.
+    /// admitted. Until its first run of messages is decoded, the wait ends when the ingestor stops,
+    /// which leaves the payload undelivered, or when a newer quiesce decision arrives, under which
+    /// the control decides on the payload again: a buffer retains it, a drop policy drops and
+    /// counts it, and a suspension lets it dispatch, so it waits on.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1351,124 +1534,160 @@ impl RuntimeIngestorHost {
         mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<bool> {
         let _held = NodeQuiesceWorkGuard::begin(self.work.clone());
-        let decoded = loop {
+        let row_bound = self.group_row_bound();
+        loop {
             nervix_primitives::task::consume_budget().await;
-            let decode = self.runtime.decode_raw_ingest_payload(
-                &mut self.collector,
-                &self.codec,
-                payload.indexed_payloads(),
-            );
-            let mut transport = WaitingTransport {
-                maintenance: reborrow_maintenance(&mut maintenance),
-                runtime: &self.runtime,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                status: &self.status,
-                retry: self.retry.clone(),
-            };
-            let delivery = self
-                .quiesce
-                .run_until_redecided(
-                    &mut decided,
-                    &mut self.delivery_stop,
-                    transport.serve(decode),
-                )
-                .await;
-            match delivery {
-                LiveDeliveryEnd::Completed(Ok(payloads)) => break payloads,
-                LiveDeliveryEnd::Completed(Err(refusal)) => {
-                    // A wait for a place ends in a refusal only once the node's executor admits no
-                    // more work, which happens only as the node stops.
-                    return Err(refusal.change_context(IngestorIntakeError::Stopped));
-                }
-                LiveDeliveryEnd::Stopped => {
-                    self.collector.discard_undispatched_payloads();
-                    self.report_stopped_delivery();
-                    return Err(Report::new(IngestorIntakeError::Stopped));
-                }
-                LiveDeliveryEnd::Redecide => {
-                    self.collector.discard_undispatched_payloads();
-                    decided = self.quiesce.observation();
-                    match self.quiesce.intake(payload, false) {
-                        IngestorQuiesceIntake::Dispatch(returned) => payload = returned,
-                        IngestorQuiesceIntake::Buffered
-                        | IngestorQuiesceIntake::Dropped
-                        | IngestorQuiesceIntake::Rejected => return Ok(false),
+            let mut decoding = BatchDecoding::new(&self.codec, payload.kept_payloads(), row_bound);
+            let mut decoded = Vec::new();
+            let redecided = loop {
+                nervix_primitives::task::consume_budget().await;
+                let next = decoding.next(&self.runtime, &mut self.collector);
+                let mut transport = WaitingTransport {
+                    maintenance: reborrow_maintenance(&mut maintenance),
+                    runtime: &self.runtime,
+                    domain: &self.domain,
+                    ingestor: &self.ingestor,
+                    status: &self.status,
+                    retry: self.retry.clone(),
+                };
+                let delivery = self
+                    .quiesce
+                    .run_until_redecided(
+                        &mut decided,
+                        &mut self.delivery_stop,
+                        transport.serve(next),
+                    )
+                    .await;
+                match delivery {
+                    LiveDeliveryEnd::Completed(Ok(event)) => {
+                        let starts = decoding.in_motion_after(&event);
+                        decoded.push(event);
+                        if starts {
+                            break false;
+                        }
                     }
+                    LiveDeliveryEnd::Completed(Err(refusal)) => {
+                        // A wait for a place ends in a refusal only once the node's executor
+                        // admits no more work, which happens only as the node stops.
+                        self.collector.discard_unaccepted();
+                        return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Stopped => {
+                        self.collector.discard_unaccepted();
+                        self.report_stopped_delivery();
+                        return Err(Report::new(IngestorIntakeError::Stopped));
+                    }
+                    LiveDeliveryEnd::Redecide => break true,
                 }
+            };
+            if !redecided {
+                let metadata = payload.metadata_rows();
+                return self
+                    .finish_unacknowledged(
+                        decoding,
+                        &metadata,
+                        decoded,
+                        payload.observed_at(),
+                        maintenance,
+                    )
+                    .await;
             }
-        };
-
-        let payloads = decoded.map(|index| payload.metadata_row(index));
-        let metadata = self
-            .consume_refused_payloads(payloads, payload.observed_at())
-            .await;
-        if metadata.is_empty() {
-            return Ok(false);
+            self.collector.discard_unaccepted();
+            drop(decoding);
+            decided = self.quiesce.observation();
+            match self.quiesce.intake(payload, false) {
+                IngestorQuiesceIntake::Dispatch(returned) => payload = returned,
+                IngestorQuiesceIntake::Buffered
+                | IngestorQuiesceIntake::Dropped
+                | IngestorQuiesceIntake::Rejected => return Ok(false),
+            }
         }
-        self.runtime
-            .accept_raw_ingest_payload(RawIngestAcceptance {
-                handles: &self.handles,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                timestamp_source: self.timestamp_source.as_ref(),
-                output_routes: &self.output_routes,
-                filter_where: self.filter_where.as_ref(),
-                metadata: &metadata,
-                ingested_at: payload.observed_at(),
-                collector: &mut self.collector,
-            })
-            .await
-            .change_context(IngestorIntakeError::Dispatch)?;
-        if self.intake.flushes_each
-            || self.collector.len()
-                >= self
-                    .runtime
-                    .inner
-                    .data_plane
-                    .ingest_group_max_rows()
-                    .arch_into()
-        {
-            self.flush().await?;
-        }
-        Ok(true)
     }
 
-    /// Consumes every payload of an unacknowledged or retained batch its codec refused, as the
-    /// ingestor took the batch in at `ingested_at`, and returns the metadata rows of the payloads
-    /// that decoded.
-    async fn consume_refused_payloads<'m>(
-        &self,
-        payloads: SplitPayloads<IngestMetadataRow<'m>>,
-        ingested_at: Timestamp,
-    ) -> Vec<IngestMetadataRow<'m>> {
-        for refusal in &payloads.refused {
-            nervix_primitives::task::consume_budget().await;
-            self.consume_refused(refusal, ingested_at);
-        }
-        payloads.decoded
-    }
-
-    /// Records that the ingestor stopped while a payload it took waited for the node's extension
-    /// workers. The payload never entered its ingest group, and its positions stay unconfirmed, so
-    /// a transport that keeps them presents it again.
+    /// Records that the ingestor stopped while a payload it took waited for a permit of the node's
+    /// data-path semaphore. The payload never entered its ingest group, and its positions stay
+    /// unconfirmed, so a transport that keeps them presents it again.
     fn report_stopped_delivery(&self) {
         debug!(
             domain = self.domain.as_str(),
             ingestor = self.ingestor.as_str(),
-            "the ingestor stopped while a payload it took waited for the node's extension workers"
+            "the ingestor stopped while a payload it took waited for a data-path permit"
         );
     }
 }
 
-/// The payload bytes one ingestor message lends to its ingest group, with the metadata row that stays
-/// with them whatever their codec decides.
-fn batch_payload<'a>(
-    message: &IngestorIntakeMessage<'a>,
-) -> BatchPayload<'a, IngestMetadataRow<'a>> {
-    BatchPayload {
-        payload: message.payload,
-        entry: message.metadata,
+/// Runs `delivery`, the rest of a batch already in motion, until it completes or `stop` turns
+/// true. A newer quiesce decision no longer decides the batch: what it accepted is work in motion,
+/// which finishes.
+async fn until_stopped<T>(
+    stop: &mut watch::Receiver<bool>,
+    delivery: impl Future<Output = T>,
+) -> Option<T> {
+    nervix_primitives::select! {
+        biased;
+        output = delivery => Some(output),
+        _ = stop.wait_for(|stop| *stop) => None,
+    }
+}
+
+/// The acknowledgement of an acknowledged batch's payloads while their runs of messages are
+/// accepted.
+struct AcknowledgedPayloads<'t> {
+    roots: BatchRoots<'t>,
+    /// The root of each payload some of whose messages were accepted, by its place in the batch.
+    payloads: Vec<Option<PayloadRoot>>,
+    /// The roots of payloads that ended, whose own share resolves once the group that holds the
+    /// payload's last run was dispatched.
+    after_flush: Vec<AckSet>,
+}
+
+impl<'t> AcknowledgedPayloads<'t> {
+    fn new(trackers: &'t IngestorAckRootTrackers, payloads: usize) -> Self {
+        let mut roots = Vec::with_capacity(payloads);
+        roots.resize_with(payloads, || None);
+        Self {
+            roots: BatchRoots::new(trackers, payloads),
+            payloads: roots,
+            after_flush: Vec::new(),
+        }
+    }
+
+    /// The ACK set the next run of the payload at `payload` takes, opening the payload's root with
+    /// its first run.
+    fn run(&mut self, payload: usize, without_route_senders: bool) -> AckSet {
+        let roots = &mut self.roots;
+        let root = self
+            .payloads
+            .get_mut(payload)
+            .verified("a batch decodes only its own payloads")
+            .get_or_insert_with(|| PayloadRoot::new(roots.dispatched()));
+        root.next_run(without_route_senders)
+    }
+
+    /// The payload at `payload` was read to its end or failed. One without any message accepted
+    /// resolves its root at once.
+    fn ended(&mut self, payload: usize) {
+        let root = self
+            .payloads
+            .get_mut(payload)
+            .verified("a batch decodes only its own payloads")
+            .take();
+        match root {
+            Some(root) => self.after_flush.push(root.into_root()),
+            None => self.roots.consumed(),
+        }
+    }
+
+    /// The group that holds every run accepted so far was dispatched, so the payloads that ended
+    /// resolve their own share.
+    fn flushed(&mut self) {
+        for root in self.after_flush.drain(..) {
+            root.ack_success();
+        }
+    }
+
+    fn into_roots(self) -> BatchRoots<'t> {
+        self.roots
     }
 }
 
@@ -1790,13 +2009,14 @@ impl RuntimeIngestorHost {
     /// Delivers the oldest payload this instance's quiesce buffer retained, and answers whether it
     /// delivered one.
     ///
-    /// Its sender gave the buffer ownership of a retained payload. Its unfolding waits for a place
-    /// on the node's extension
-    /// workers rather than being refused, and the payload stays retained, counted with its bytes,
-    /// until its messages are accepted into the ingest group. A shutdown or a new quiesce ends
-    /// that wait and leaves the payload at the front of the buffer, so it is delivered first when
-    /// the buffer drains again. A payload its codec refuses leaves the buffer as a decode
-    /// rejection.
+    /// Its sender gave the buffer ownership of a retained payload. Its decoding waits for a permit
+    /// of the node's data-path semaphore, and for room in the relay class, rather than being
+    /// refused, and the payload stays retained, counted with its bytes, until its first run of
+    /// messages is decoded. A shutdown or a new quiesce before then ends that wait and leaves the
+    /// payload at the front of the buffer, so it is delivered first when the buffer drains again.
+    /// From its first run on the payload leaves the buffer and is work in motion, which only the
+    /// instance's stop ends. A payload its codec refused leaves the buffer as a decode rejection,
+    /// after the messages before the failure.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1809,41 +2029,49 @@ impl RuntimeIngestorHost {
         let Some(retained) = self.quiesce.take_buffered() else {
             return Ok(false);
         };
-        let decode = self.runtime.decode_raw_ingest_payload(
-            &mut self.collector,
-            &self.codec,
-            retained.payload().indexed_payloads(),
-        );
-        let decoded = retained.run_until_interrupted(&self.shutdown, decode).await;
-        let Some(decoded) = decoded else {
-            // Dropping returns the payload to the front or removes an abandoned request. In the
-            // latter case the host can continue draining under the same pause decision.
-            self.collector.discard_undispatched_payloads();
-            return Ok(retained
-                .reply()
-                .is_some_and(endpoint_pause::EndpointPauseReply::abandoned));
-        };
-        let payloads = match decoded {
-            Ok(payloads) => payloads,
-            Err(refusal) => {
-                // A job that waits for a place is refused only by an executor that no longer
-                // admits work. The refusal judged nothing, so the payload stays retained.
-                debug!(
-                    domain = self.domain.as_str(),
-                    ingestor = self.ingestor.as_str(),
-                    error = ?refusal,
-                    "the node could not take a retained payload's unfolding"
-                );
-                return Ok(false);
+        let row_bound = self.group_row_bound();
+        let mut decoding =
+            BatchDecoding::new(&self.codec, retained.payload().kept_payloads(), row_bound);
+        let mut decoded = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let next = decoding.next(&self.runtime, &mut self.collector);
+            let Some(event) = retained.run_until_interrupted(&self.shutdown, next).await else {
+                // Dropping returns the payload to the front or removes an abandoned request. In the
+                // latter case the host can continue draining under the same pause decision.
+                self.collector.discard_unaccepted();
+                return Ok(retained
+                    .reply()
+                    .is_some_and(endpoint_pause::EndpointPauseReply::abandoned));
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(refusal) => {
+                    // A job that waits for a place is refused only by an executor that no longer
+                    // admits work. The refusal judged nothing, so the payload stays retained.
+                    self.collector.discard_unaccepted();
+                    debug!(
+                        domain = self.domain.as_str(),
+                        ingestor = self.ingestor.as_str(),
+                        error = ?refusal,
+                        "the node could not take a retained payload's unfolding"
+                    );
+                    return Ok(false);
+                }
+            };
+            let starts = decoding.in_motion_after(&event);
+            decoded.push(event);
+            if starts {
+                break;
             }
-        };
+        }
         if retained.is_endpoint() {
             if self.quiesce.is_quiesced() {
-                self.collector.discard_undispatched_payloads();
+                self.collector.discard_unaccepted();
                 return Ok(false);
             }
             if retained.reply().is_some_and(|reply| !reply.admit()) {
-                self.collector.discard_undispatched_payloads();
+                self.collector.discard_unaccepted();
                 if let Some(reply) = retained.refuse_endpoint() {
                     reply.answer(endpoint_pause::EndpointPauseOutcome::Finished(
                         EndpointRequestOutcome::NotAdmitted(
@@ -1855,133 +2083,176 @@ impl RuntimeIngestorHost {
             }
             let mut delivery = retained.into_endpoint(&self.quiesce);
             if let Some(reply) = delivery.reply.take() {
-                self.deliver_waiting_endpoint(&delivery.payload, payloads, reply)
+                self.deliver_waiting_endpoint(&delivery.payload, decoding, decoded, reply)
                     .await?;
             } else {
-                self.dispatch_retained_payload(&delivery.payload, payloads)
+                self.dispatch_retained_payload(&delivery.payload, decoding, decoded)
                     .await?;
             }
             return Ok(true);
         }
-        // What its codec refused is consumed, and the payload's other messages are in the group, so
-        // it leaves the buffer before the group accepts them.
+        // The payload's first run is decoded, so it leaves the buffer before the group accepts
+        // its messages.
         let payload = retained.finish();
-        self.dispatch_retained_payload(&payload, payloads).await?;
+        self.dispatch_retained_payload(&payload, decoding, decoded)
+            .await?;
         Ok(true)
     }
 
+    /// Accepts the rest of a retained payload whose first run of messages `decoded` holds into the
+    /// instance's open ingest group.
     async fn dispatch_retained_payload(
         &mut self,
         payload: &BufferedIngestPayload,
-        payloads: SplitPayloads<usize>,
+        decoding: BatchDecoding<'_>,
+        decoded: Vec<DecodeEvent>,
     ) -> IngestorIntakeResult<()> {
-        let payloads = payloads.map(|index| payload.metadata_row(index));
-        let metadata = self
-            .consume_refused_payloads(payloads, payload.observed_at())
-            .await;
-        if metadata.is_empty() {
-            return Ok(());
-        }
-        self.runtime
-            .accept_raw_ingest_payload(RawIngestAcceptance {
-                handles: &self.handles,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                timestamp_source: self.timestamp_source.as_ref(),
-                output_routes: &self.output_routes,
-                filter_where: self.filter_where.as_ref(),
-                metadata: &metadata,
-                ingested_at: payload.observed_at(),
-                collector: &mut self.collector,
-            })
-            .await
-            .change_context(IngestorIntakeError::Dispatch)?;
-        if self.intake.flushes_each
-            || self.collector.len()
-                >= self
-                    .runtime
-                    .inner
-                    .data_plane
-                    .ingest_group_max_rows()
-                    .arch_into()
-        {
-            self.flush().await?;
-        }
+        let metadata = payload.metadata_rows();
+        self.finish_unacknowledged(decoding, &metadata, decoded, payload.observed_at(), None)
+            .await?;
         Ok(())
     }
 
-    /// Admits one retained endpoint body in order and hands its reply to the waiting request.
-    /// The request waits for the root after the replay task has moved on to the next body.
+    /// Admits one retained endpoint body in order, whose first run of messages `decoded` holds, and
+    /// hands its reply to the waiting request. The request waits for the root after the replay
+    /// task has moved on to the next body.
+    ///
+    /// Every run of the body's messages takes a share of the request's root, which resolves once
+    /// they all did. A body its codec refused partway answers its request with the refusal once
+    /// the messages before the failure were acknowledged, and one refused before any message
+    /// answers at once.
     async fn deliver_waiting_endpoint(
         &mut self,
         payload: &BufferedIngestPayload,
-        decoded: SplitPayloads<usize>,
+        mut decoding: BatchDecoding<'_>,
+        decoded: Vec<DecodeEvent>,
         reply: endpoint_pause::EndpointPauseReply,
     ) -> IngestorIntakeResult<()> {
         use endpoint_acknowledgement::EndpointInputRefusal;
         use endpoint_pause::EndpointPauseOutcome;
 
-        let decoded = decoded.map(|index| payload.metadata_row(index));
-        let metadata = self
-            .consume_refused_payloads(decoded, payload.observed_at())
-            .await;
-        if metadata.is_empty() {
-            reply.answer(EndpointPauseOutcome::Finished(
-                EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec),
-            ));
-            return Ok(());
-        }
-        let response_root = if reply.acknowledged() {
-            Some(self.handles.tracked_root())
-        } else {
-            None
-        };
-        let routed_ack = match &response_root {
-            Some((root, _)) if self.parametrized_senders.is_empty() => root.clone(),
-            Some((root, _)) => root.attached(),
-            None => AckSet::empty(),
-        };
-        let dispatch = self
-            .runtime
-            .dispatch_ingested_records(IngestGroupDispatch {
-                handles: &self.handles,
-                collector: &mut self.collector,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                timestamp_source: self.timestamp_source.as_ref(),
-                output_routes: &self.output_routes,
-                filter_where: self.filter_where.as_ref(),
-                metadata: &metadata,
-                ingested_at: payload.observed_at(),
-                acks: vec![routed_ack],
-            })
-            .await
-            .change_context(IngestorIntakeError::Dispatch);
-        let flush = self.flush().await;
-        let completion = match response_root {
-            Some((root, completion)) => {
-                root.ack_success();
-                Some(completion)
+        let ingested_at = payload.observed_at();
+        let metadata = payload.metadata_rows();
+        let acknowledged = reply.acknowledged();
+        let mut response = None::<(PayloadRoot, AckCompletion)>;
+        let mut refused = None;
+        let mut runs = Vec::new();
+        let mut decoded = VecDeque::from(decoded);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let event = match decoded.pop_front() {
+                Some(event) => event,
+                None => {
+                    let next = decoding.next(&self.runtime, &mut self.collector);
+                    match until_stopped(&mut self.delivery_stop, next).await {
+                        Some(Ok(event)) => event,
+                        Some(Err(refusal)) => {
+                            // Dropping the reply tells the request the intake was interrupted.
+                            self.collector.discard_unaccepted();
+                            return Err(refusal.change_context(IngestorIntakeError::Stopped));
+                        }
+                        None => {
+                            self.collector.discard_unaccepted();
+                            return Err(Report::new(IngestorIntakeError::Stopped));
+                        }
+                    }
+                }
+            };
+            match event {
+                DecodeEvent::Run {
+                    payload: index,
+                    messages,
+                    ..
+                } => {
+                    let row = metadata
+                        .get(index)
+                        .verified("a batch decodes only its own payloads");
+                    let acks = if acknowledged {
+                        let (root, _) = response.get_or_insert_with(|| {
+                            let (root, completion) = self.handles.tracked_root();
+                            (PayloadRoot::new(root), completion)
+                        });
+                        root.next_run(self.parametrized_senders.is_empty())
+                    } else {
+                        AckSet::empty()
+                    };
+                    runs.push(IngestRun {
+                        metadata: *row,
+                        acks,
+                        messages,
+                    });
+                }
+                DecodeEvent::Ended { .. } => {}
+                DecodeEvent::Failed {
+                    payload: index,
+                    report,
+                    ..
+                } => {
+                    let row = metadata
+                        .get(index)
+                        .verified("a batch decodes only its own payloads");
+                    self.consume_refused(row, &report, ingested_at);
+                    refused = Some(EndpointInputRefusal::Codec);
+                }
+                DecodeEvent::GroupFull | DecodeEvent::Finished => {
+                    let finished = matches!(event, DecodeEvent::Finished);
+                    let dispatch = if runs.is_empty() {
+                        Ok(())
+                    } else {
+                        self.runtime
+                            .dispatch_ingested_records(IngestGroupDispatch {
+                                handles: &self.handles,
+                                collector: &mut self.collector,
+                                domain: &self.domain,
+                                ingestor: &self.ingestor,
+                                timestamp_source: self.timestamp_source.as_ref(),
+                                output_routes: &self.output_routes,
+                                filter_where: self.filter_where.as_ref(),
+                                runs: std::mem::take(&mut runs),
+                                ingested_at,
+                            })
+                            .await
+                            .change_context(IngestorIntakeError::Dispatch)
+                    };
+                    let flush = self.flush().await;
+                    if let Err(error) = dispatch.and(flush) {
+                        if let Some((root, _)) = response.take() {
+                            root.into_root().ack_success();
+                        }
+                        reply.answer(EndpointPauseOutcome::Finished(
+                            EndpointRequestOutcome::ProcessingFailed(
+                                nervix_models::ClientProcessingFailure::Rejected,
+                            ),
+                        ));
+                        return Err(error);
+                    }
+                    if finished {
+                        break;
+                    }
+                }
             }
-            None => None,
-        };
-        if let Err(error) = dispatch.and(flush) {
-            reply.answer(EndpointPauseOutcome::Finished(
-                EndpointRequestOutcome::ProcessingFailed(
-                    nervix_models::ClientProcessingFailure::Rejected,
-                ),
-            ));
-            return Err(error);
         }
-        let outcome = match completion {
-            Some(_) if self.collector.input_refused() => EndpointPauseOutcome::Finished(
-                EndpointRequestOutcome::Refused(EndpointInputRefusal::Route),
-            ),
-            Some(completion) => EndpointPauseOutcome::Acknowledging {
-                completion,
-                intake_ending: self.shutdown.clone(),
+        let outcome = match response {
+            Some((root, completion)) => {
+                root.into_root().ack_success();
+                if self.collector.input_refused() {
+                    EndpointPauseOutcome::Finished(EndpointRequestOutcome::Refused(
+                        EndpointInputRefusal::Route,
+                    ))
+                } else {
+                    EndpointPauseOutcome::Acknowledging {
+                        completion,
+                        intake_ending: self.shutdown.clone(),
+                        refused,
+                    }
+                }
+            }
+            None => match refused {
+                Some(refusal) => {
+                    EndpointPauseOutcome::Finished(EndpointRequestOutcome::Refused(refusal))
+                }
+                None => EndpointPauseOutcome::Finished(EndpointRequestOutcome::Completed),
             },
-            None => EndpointPauseOutcome::Finished(EndpointRequestOutcome::Completed),
         };
         reply.answer(outcome);
         Ok(())
@@ -2647,8 +2918,8 @@ mod tests;
 mod shuttle_tests;
 
 #[cfg(test)]
-#[path = "connector_extension_tests.rs"]
-mod extension_tests;
+#[path = "connector_data_path_tests.rs"]
+mod data_path_tests;
 
 #[cfg(test)]
 #[path = "connector_observation_tests.rs"]

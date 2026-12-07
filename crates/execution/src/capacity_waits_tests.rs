@@ -3,15 +3,10 @@
 
 use std::{future::Future, num::NonZeroUsize, pin::pin, task::Poll, time::Duration};
 
-use error_stack::Report;
 use nervix_primitives::{task::JoinHandle, time::timeout};
 
 use super::*;
-use crate::{
-    ConnectorStorageWorkers, CpuClass, ExecutionConfig, Executor, MemoryClass, StorageClass,
-    WorkerCounts,
-    workers::{HeldWorker, WorkerPool},
-};
+use crate::{CpuClass, ExecutionConfig, Executor, MemoryClass, WorkerCounts, workers::HeldWorker};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -21,51 +16,13 @@ fn single_worker_executor() -> Executor {
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one,
-            credentials_cpu: one,
             data_cpu: one,
-            extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
         },
+        connector_blocking_permits: Some(one),
         ..ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
-}
-
-/// Which class a test fills.
-#[derive(Clone, Copy)]
-enum Class {
-    Cpu(CpuClass),
-    Storage(StorageClass),
-}
-
-impl Class {
-    async fn run(
-        self,
-        executor: &Executor,
-        job: impl FnOnce() + Send + 'static,
-    ) -> Result<(), Report<crate::ExecutionError>> {
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        match self {
-            Self::Cpu(class) => executor.run_cpu(class, charge, move |_, _| job()).await,
-            Self::Storage(class) => executor.run_storage(class, charge, move |_, _| job()).await,
-        }
-    }
-
-    /// The workers this class runs its jobs on.
-    fn pool(self, executor: &Executor) -> &WorkerPool {
-        match self {
-            Self::Cpu(class) => executor.cpu_pool(class),
-            Self::Storage(class) => executor.storage_pool(class),
-        }
-    }
-
-    fn waiting(self, executor: &Executor) -> usize {
-        self.pool(executor).snapshot().waiting
-    }
 }
 
 /// The only worker of one class, held by the pool's owner hold until the test releases it, with a
@@ -80,16 +37,20 @@ struct BusyClass {
 }
 
 impl BusyClass {
-    async fn fill(executor: &Executor, class: Class) -> Self {
-        let worker = HeldWorker::new(class.pool(executor));
+    async fn fill(executor: &Executor, class: CpuClass) -> Self {
+        let worker = HeldWorker::new(executor.cpu_pool(class));
         let submitting = executor.clone();
         let waiting = nervix_primitives::task::spawn(async move {
-            class
-                .run(&submitting, || ())
+            submitting
+                .run_cpu(
+                    class,
+                    submitting.charge_nothing(MemoryClass::Bulk),
+                    |_, _| (),
+                )
                 .await
                 .expect("the waiting job runs once the held worker is released");
         });
-        while class.waiting(executor) < 1 {
+        while executor.snapshot().cpu_class(class).waiting < 1 {
             nervix_primitives::task::yield_now().await;
         }
         Self { worker, waiting }
@@ -115,12 +76,20 @@ async fn first_poll<F: Future + Unpin>(mut future: F) -> (F, bool) {
     (future, pending)
 }
 
-async fn waits_for_a_worker_in(class: Class) {
+async fn waits_for_a_worker_in(class: CpuClass) {
     let executor = single_worker_executor();
     let busy = BusyClass::fill(&executor, class).await;
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
-    let waiting = nervix_primitives::task::spawn(async move { class.run(&reporting, || ()).await });
+    let waiting = nervix_primitives::task::spawn(async move {
+        reporting
+            .run_cpu(
+                class,
+                reporting.charge_nothing(MemoryClass::Bulk),
+                |_, _| (),
+            )
+            .await
+    });
 
     timeout(WAIT, waits.began())
         .await
@@ -143,19 +112,32 @@ async fn waits_for_a_worker_in(class: Class) {
 
 #[nervix_primitives::test]
 async fn a_cpu_job_waiting_for_a_worker_tells_its_owner_until_one_takes_it() {
-    waits_for_a_worker_in(Class::Cpu(CpuClass::Bulk)).await;
+    waits_for_a_worker_in(CpuClass::Bulk).await;
 }
 
 #[nervix_primitives::test]
-async fn a_storage_job_waiting_for_a_worker_tells_its_owner_until_one_takes_it() {
-    waits_for_a_worker_in(Class::Storage(StorageClass::Filesystem)).await;
+async fn waiting_for_a_connector_permit_reports_capacity_and_clears_on_cancel() {
+    let executor = single_worker_executor();
+    let held = executor.connector_blocking_permit().await;
+    let waits = CapacityWaits::new();
+    let reporting = executor.reporting_waits_to(&waits);
+    let (waiting, pending) = first_poll(Box::pin(reporting.connector_blocking_permit())).await;
+    assert!(pending);
+    assert!(waits.is_waiting());
+    drop(waiting);
+    assert!(!waits.is_waiting());
+    drop(held);
+    let (ready, pending) = first_poll(Box::pin(reporting.connector_blocking_permit())).await;
+    assert!(!pending);
+    assert!(!waits.is_waiting());
+    drop(ready);
 }
 
 /// A job that carries state for its caller reports the same wait.
 #[nervix_primitives::test]
 async fn a_carrying_cpu_job_tells_its_owner_while_it_waits() {
     let executor = single_worker_executor();
-    let busy = BusyClass::fill(&executor, Class::Cpu(CpuClass::Data)).await;
+    let busy = BusyClass::fill(&executor, CpuClass::Data).await;
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let charge = executor
@@ -193,8 +175,12 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
     let changes = waits.waiting.subscribe();
     let reporting = executor.reporting_waits_to(&waits);
 
-    Class::Cpu(CpuClass::Bulk)
-        .run(&reporting, || ())
+    reporting
+        .run_cpu(
+            CpuClass::Bulk,
+            reporting.charge_nothing(MemoryClass::Bulk),
+            |_, _| (),
+        )
         .await
         .expect("an idle class admits the job at once");
     assert!(
@@ -203,11 +189,13 @@ async fn only_a_job_that_actually_waits_tells_its_owner_and_dropping_it_ends_the
             .expect("the count's sender lives in the waits"),
         "a job admitted at once did not tell the owner it waited"
     );
-    let busy = BusyClass::fill(&executor, Class::Cpu(CpuClass::Bulk)).await;
+    let busy = BusyClass::fill(&executor, CpuClass::Bulk).await;
 
-    let waiting = Box::pin(Class::Cpu(CpuClass::Bulk).run(&reporting, || {
-        panic!("a job dropped while it waits never runs")
-    }));
+    let waiting = Box::pin(reporting.run_cpu(
+        CpuClass::Bulk,
+        reporting.charge_nothing(MemoryClass::Bulk),
+        |_, _| panic!("a job dropped while it waits never runs"),
+    ));
     let (waiting, pending) = first_poll(waiting).await;
     assert!(pending, "the job waits for a worker of the busy class");
     assert!(waits.is_waiting(), "the owner is told while the job waits");

@@ -135,6 +135,9 @@ pub(super) struct UnitServices {
     /// The signaling protocol the domain compiled for a unit that names one, as the shared value
     /// its connector reads through its handle.
     pub(super) signaling_protocol: Option<Box<dyn Any + Send + Sync>>,
+    /// The retirement the unit's instance owes its broker session, which its connector takes
+    /// through its handle.
+    pub(super) session_retirement: Option<nervix_connector::SessionRetirement>,
 }
 
 /// The client a unit's connector reads through, as this node renders it.
@@ -380,6 +383,7 @@ impl Runtime {
         let UnitServices {
             domain_offsets,
             signaling_protocol,
+            session_retirement,
         } = plan.services(&unit).await?;
         let (offset_service, offset_originator) = match domain_offsets {
             Some(UnitDomainOffsets {
@@ -393,6 +397,7 @@ impl Runtime {
             IngestorEntityServices {
                 domain_offsets: offset_service,
                 signaling_protocol,
+                session_retirement,
             },
         );
         let host_loop = P::Loop::of(&plan);

@@ -152,6 +152,46 @@ fn bolero_nats_stream_emitter_plan() {
 }
 
 #[test]
+fn bolero_sqs_queue_plans() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let queue = generator.sqs_queue_name();
+            let entries = generator.config_entries();
+            let config = ResolvedClientConfig {
+                entries: entries.clone(),
+                mounts: None,
+            };
+
+            let ingestor =
+                SqsQueueIngestorStartPlan::connector_config(queue.clone(), config.clone());
+            assert_eq!(ingestor.queue, queue);
+            assert_eq!(ingestor.config, entries);
+
+            for send in [
+                nervix_models::SqsSend::Single,
+                nervix_models::SqsSend::Batch,
+            ] {
+                let emitter = SqsQueueEmitterPlan {
+                    client: EmitterClientSpec {
+                        name: named("publisher"),
+                        config: config.clone(),
+                    },
+                    queue: queue.clone(),
+                    send,
+                    batch: None,
+                }
+                .connector_config();
+                assert_eq!(emitter.queue, queue);
+                assert_eq!(emitter.config, entries);
+                assert_eq!(emitter.send, send);
+            }
+        });
+}
+
+#[test]
 fn bolero_clickhouse_table_emitter_plan() {
     // The mapping is the host's and never reaches the connector's plan, so one lowered column
     // serves every case.
@@ -175,6 +215,7 @@ fn bolero_clickhouse_table_emitter_plan() {
             let table = generator.clickhouse_table_name();
             let batch = generator.batch_policy();
             let opened = ClickHouseTableEmitterPlan {
+                max_requests: None,
                 client: EmitterClientSpec {
                     name: named("warehouse"),
                     config: ResolvedClientConfig {
@@ -286,6 +327,7 @@ fn bolero_postgres_conflict_plan() {
             ] {
                 let PostgresTableEmitterConfig {
                     table: opened_table,
+                    columns: opened_columns,
                     conflict_action,
                     batch: opened_batch,
                 } = PostgresTableEmitterPlan {
@@ -298,6 +340,7 @@ fn bolero_postgres_conflict_plan() {
                 }
                 .connector_config();
                 assert_eq!(opened_table, table);
+                assert_eq!(opened_columns, mapping.columns);
                 assert_eq!(opened_batch, batch);
                 let read_back = match conflict_action {
                     PgAction::None => Declared::None,
@@ -389,6 +432,7 @@ fn bolero_mysql_conflict_plan() {
                 };
                 let MySqlTableEmitterConfig {
                     table,
+                    columns,
                     conflict_action,
                     batch,
                 } = plan.connector_config();
@@ -398,6 +442,7 @@ fn bolero_mysql_conflict_plan() {
                     MySqlAction::DoUpdate => Declared::DoUpdate,
                 };
                 assert_eq!(table, plan.table);
+                assert_eq!(columns, plan.mapping.columns);
                 assert_eq!(batch, plan.batch);
                 assert_eq!(read_back, plan.conflict_action);
             }

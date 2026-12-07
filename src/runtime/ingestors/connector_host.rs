@@ -21,7 +21,8 @@ use std::{any::Any, net::SocketAddr, time::Duration};
 
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, UndeclaredConnectorEvent,
+    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, SessionRetirement,
+    UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -38,6 +39,8 @@ pub(super) struct IngestorEntityServices {
     /// The signaling protocol the domain compiled for an ingestor that names one, as the shared
     /// value its connector reads.
     pub(super) signaling_protocol: Option<Box<dyn Any + Send + Sync>>,
+    /// The retirement the unit's instance owes its broker session, as the cluster committed it.
+    pub(super) session_retirement: Option<SessionRetirement>,
 }
 
 /// One ingestor unit's connector handle, together with the end of the instance it serves.
@@ -243,6 +246,10 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
 
     fn domain_offsets(&self) -> Option<DomainOffsets> {
         self.entity.domain_offsets.clone()
+    }
+
+    fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.entity.session_retirement.clone()
     }
 
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)> {

@@ -26,7 +26,6 @@ async-rs = { workspace = true }
 async-trait = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
-humantime = { workspace = true }
 lapin = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
@@ -38,7 +37,6 @@ rustls = { workspace = true }
 shuttle = { workspace = true, optional = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]

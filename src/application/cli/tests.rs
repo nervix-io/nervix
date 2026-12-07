@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 255] = [
+const SETTING_NAMES: [&str; 252] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -59,6 +59,7 @@ const SETTING_NAMES: [&str; 255] = [
     "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
+    "runtime-stop-report-after",
     "runtime-catch-up-concurrency",
     "runtime-catch-up-pages",
     "runtime-retained-removals",
@@ -169,13 +170,11 @@ const SETTING_NAMES: [&str; 255] = [
     "memory-limit",
     "node-detection-timeout",
     "execution-control-cpu-workers",
-    "execution-credentials-cpu-workers",
     "execution-data-cpu-workers",
-    "execution-extension-cpu-workers",
     "execution-bulk-cpu-workers",
-    "execution-consensus-storage-workers",
-    "execution-filesystem-storage-workers",
-    "execution-connector-storage-workers",
+    "execution-data-path-permits",
+    "execution-password-permits",
+    "execution-connector-blocking-permits",
     "execution-management-memory-bytes",
     "execution-commands-memory-bytes",
     "execution-relay-memory-bytes",
@@ -192,7 +191,6 @@ const SETTING_NAMES: [&str; 255] = [
     "execution-resident-replication-batches",
     "execution-bulk-chunk-bytes",
     "runtime-worker-threads",
-    "runtime-max-blocking-threads",
     "runtime-thread-stack-size",
     "client-producer-node-bytes",
     "client-consumer-node-bytes",
@@ -226,7 +224,6 @@ const SETTING_NAMES: [&str; 255] = [
     "listener-tcp-keepalive-time",
     "listener-tcp-keepalive-interval",
     "listener-tcp-keepalive-retries",
-    "payload-unfold-limit",
     "forced-recovery-budget",
     "ownership-handoff-poll-interval",
     "entity-gate-poll-interval",

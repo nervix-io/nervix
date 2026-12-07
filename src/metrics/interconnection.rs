@@ -241,6 +241,7 @@ const DIRECTION_REASON: &[&str] = &["direction", "reason"];
 const OPERATION: &[&str] = &["operation"];
 const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
+const SEMAPHORE: &[&str] = &["semaphore"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -433,6 +434,50 @@ const SERIES: &[SeriesSpec] = &[
         help: "Time completed jobs spent holding a worker of one execution class.",
         kind: SeriesKind::Counter,
         labels: CLASS,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permits",
+        help: "Jobs one CPU semaphore lets run on the blocking pool at once.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_running",
+        help: "Permits of one CPU semaphore held now, by running jobs or by jobs granted one \
+               their task has not taken yet.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_waiting",
+        help: "Jobs waiting for a permit of one CPU semaphore whose permits are all held, rather \
+               than being refused.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_total",
+        help: "Jobs one CPU semaphore has granted a permit.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_completed_total",
+        help: "Jobs that have given back a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_wait_seconds_total",
+        help: "Time admitted jobs spent waiting for a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_work_seconds_total",
+        help: "Time jobs spent running while they held a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
     },
     SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
@@ -876,40 +921,12 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             budget: executor.credentials_memory,
         },
     ];
-    let workers = [
-        WorkerClassSample {
-            class: "control_cpu",
-            workers: executor.control_cpu,
-        },
-        WorkerClassSample {
-            class: "credentials_cpu",
-            workers: executor.credentials_cpu,
-        },
-        WorkerClassSample {
-            class: "data_cpu",
-            workers: executor.data_cpu,
-        },
-        WorkerClassSample {
-            class: "extension_cpu",
-            workers: executor.extension_cpu,
-        },
-        WorkerClassSample {
-            class: "bulk_cpu",
-            workers: executor.bulk_cpu,
-        },
-        WorkerClassSample {
-            class: "consensus_storage",
-            workers: executor.consensus_storage,
-        },
-        WorkerClassSample {
-            class: "filesystem_storage",
-            workers: executor.filesystem_storage,
-        },
-        WorkerClassSample {
-            class: "connector_storage",
-            workers: executor.connector_storage,
-        },
-    ];
+    let workers = executor
+        .worker_classes()
+        .map(|(class, workers)| WorkerClassSample {
+            class: class.as_str(),
+            workers,
+        });
 
     let mut limits = families.open("nervix_execution_operation_limit_bytes");
     for (operation, bytes) in [
@@ -1001,6 +1018,57 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
         worked.sample(
             &[("class", entry.class)],
             entry.workers.worked.as_secs_f64(),
+        );
+    }
+
+    let semaphores = executor.semaphores();
+    let mut permits = families.open("nervix_execution_permits");
+    for (semaphore, state) in &semaphores {
+        permits.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.permits.approx_into(),
+        );
+    }
+    let mut permit_running = families.open("nervix_execution_permit_jobs_running");
+    for (semaphore, state) in &semaphores {
+        permit_running.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.running.approx_into(),
+        );
+    }
+    let mut permit_waiting = families.open("nervix_execution_permit_jobs_waiting");
+    for (semaphore, state) in &semaphores {
+        permit_waiting.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.waiting.approx_into(),
+        );
+    }
+    let mut permit_admitted = families.open("nervix_execution_permit_jobs_total");
+    for (semaphore, state) in &semaphores {
+        permit_admitted.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.admitted.approx_into(),
+        );
+    }
+    let mut permit_completed = families.open("nervix_execution_permit_jobs_completed_total");
+    for (semaphore, state) in &semaphores {
+        permit_completed.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.completed.approx_into(),
+        );
+    }
+    let mut permit_waited = families.open("nervix_execution_permit_wait_seconds_total");
+    for (semaphore, state) in &semaphores {
+        permit_waited.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.waited.as_secs_f64(),
+        );
+    }
+    let mut permit_worked = families.open("nervix_execution_permit_work_seconds_total");
+    for (semaphore, state) in &semaphores {
+        permit_worked.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.worked.as_secs_f64(),
         );
     }
 }

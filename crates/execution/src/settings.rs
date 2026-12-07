@@ -1,7 +1,8 @@
 //! Capability-derived execution settings and their checked projection into executor limits.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Execution setting declarations, CPU shares and memory derivations.
+//! - **Owns.** Execution setting declarations, CPU shares, CPU semaphore permits and memory
+//!   derivations.
 //! - **Depends on.** Typed node capabilities, setting definitions and the executor's limits.
 //! - **Must not know.** Detection, command-line parsing, graphs, peers or running tasks.
 
@@ -18,19 +19,20 @@ use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 use nervix_primitives::sync::Semaphore;
 use ubyte::ByteUnit;
 
-use crate::{ExecutionConfig, ExecutionConfigError, MemoryBudgets, OperationLimits, WorkerCounts};
+use crate::{
+    CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, OperationLimits,
+    WorkerCounts,
+};
 
 /// Local overrides kept optional until the node has resolved its detected capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionOverrides {
     pub control_cpu_workers: Option<NonZeroUsize>,
-    pub credentials_cpu_workers: Option<NonZeroUsize>,
     pub data_cpu_workers: Option<NonZeroUsize>,
-    pub extension_cpu_workers: Option<NonZeroUsize>,
     pub bulk_cpu_workers: Option<NonZeroUsize>,
-    pub consensus_storage_workers: Option<NonZeroUsize>,
-    pub filesystem_storage_workers: Option<NonZeroUsize>,
-    pub connector_storage_workers: Option<NonZeroUsize>,
+    pub data_path_permits: Option<NonZeroUsize>,
+    pub password_permits: Option<NonZeroUsize>,
+    pub connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Option<ByteUnit>,
     pub commands_memory_bytes: Option<ByteUnit>,
     pub relay_memory_bytes: Option<ByteUnit>,
@@ -48,17 +50,36 @@ pub struct ExecutionOverrides {
     pub bulk_chunk_bytes: Option<ByteUnit>,
 }
 
-/// The CPU-share defaults, after reserving the control and credentials capacities.
+/// The CPU-share defaults, after reserving the control capacity.
 #[derive(Debug)]
 pub struct WorkerDefaults {
     control_cpu: NonZeroUsize,
-    credentials_cpu: NonZeroUsize,
     data_cpu: NonZeroUsize,
-    extension_cpu: NonZeroUsize,
     bulk_cpu: NonZeroUsize,
-    consensus_storage: NonZeroUsize,
-    filesystem_storage: NonZeroUsize,
 }
+
+/// How many compute classes share the CPUs the control capacity leaves: data and bulk.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the executor's compute worker classes are exactly data and bulk; operator code \
+                  and password work run behind CPU semaphores instead"
+    )
+)]
+const COMPUTE_CLASSES: usize = 2;
+
+/// The fewest CPU places a node runs its worker classes with, whatever its CPU count: one for each
+/// of the control, data and bulk classes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the executor's worker classes are exactly control, data and bulk, and each \
+                  needs one place"
+    )
+)]
+const WORKER_CLASSES: u64 = 3;
 
 impl WorkerDefaults {
     fn resolve(
@@ -66,30 +87,20 @@ impl WorkerDefaults {
         cpus: Option<NonZeroU64>,
     ) -> Result<Self, Report<ExecutionConfigError>> {
         let control = overrides.control_cpu_workers.unwrap_or(NonZeroUsize::MIN);
-        let credentials = overrides
-            .credentials_cpu_workers
-            .unwrap_or(NonZeroUsize::MIN);
         let cpu_count = match cpus {
             Some(cpus) => usize::try_from(cpus.get()).map_err(|_| {
                 Report::new(ExecutionConfigError::CpuCountTooLarge { cpus: cpus.get() })
             })?,
             None => NonZeroUsize::MIN.get(),
         };
-        let reserved = control
-            .get()
-            .checked_add(credentials.get())
-            .ok_or_else(|| Report::new(ExecutionConfigError::UnaddressableWorkers))?;
-        // Three independent compute classes each need one admission place on small nodes.
+        let reserved = control.get();
+        // The independent compute classes each need one admission place on small nodes.
         // This clamps a CPU allocation, not arithmetic used to decode or account for data.
         let available = match cpu_count.checked_sub(reserved) {
-            Some(remaining) => remaining.max(3),
-            None => 3,
+            Some(remaining) => remaining.max(COMPUTE_CLASSES),
+            None => COMPUTE_CLASSES,
         };
-        let requests = [
-            overrides.data_cpu_workers,
-            overrides.extension_cpu_workers,
-            overrides.bulk_cpu_workers,
-        ];
+        let requests = [overrides.data_cpu_workers, overrides.bulk_cpu_workers];
         let mut requested = 0usize;
         let mut omitted = 0usize;
         for value in requests {
@@ -102,7 +113,7 @@ impl WorkerDefaults {
                 None => {
                     omitted = omitted
                         .checked_add(1)
-                        .assured("there are exactly three compute classes")
+                        .assured("there are exactly two compute classes")
                 }
             }
         }
@@ -111,7 +122,7 @@ impl WorkerDefaults {
             Some(remaining) => remaining.max(omitted),
             None => omitted,
         };
-        let mut shares = [NonZeroUsize::MIN; 3];
+        let mut shares = [NonZeroUsize::MIN; COMPUTE_CLASSES];
         let mut ordinal = 0usize;
         for (index, request) in requests.into_iter().enumerate() {
             shares[index] = match request {
@@ -126,7 +137,7 @@ impl WorkerDefaults {
                     let extra = usize::from(ordinal < remainder);
                     ordinal = ordinal
                         .checked_add(1)
-                        .assured("there are exactly three compute classes");
+                        .assured("there are exactly two compute classes");
                     NonZeroUsize::new(
                         share
                             .checked_add(extra)
@@ -143,8 +154,8 @@ impl WorkerDefaults {
                 .ok_or_else(|| Report::new(ExecutionConfigError::UnaddressableWorkers))?;
         }
         if let Some(cpus) = cpus {
-            // Five independently usable CPU classes are the minimum service concurrency.
-            let maximum = cpus.get().max(5);
+            // Three independently usable CPU classes are the minimum service concurrency.
+            let maximum = cpus.get().max(WORKER_CLASSES);
             if u64::try_from(total).assured("usize fits u64 on supported targets") > maximum {
                 return Err(Report::new(ExecutionConfigError::CpuBudgetExceeded {
                     workers: total,
@@ -154,12 +165,8 @@ impl WorkerDefaults {
         }
         Ok(Self {
             control_cpu: control,
-            credentials_cpu: credentials,
             data_cpu: shares[0],
-            extension_cpu: shares[1],
-            bulk_cpu: shares[2],
-            consensus_storage: NonZeroUsize::MIN,
-            filesystem_storage: NonZeroUsize::new(2).verified("two filesystem workers are nonzero"),
+            bulk_cpu: shares[1],
         })
     }
 }
@@ -207,28 +214,85 @@ worker_setting!(
     "execution-control-cpu-workers",
     control_cpu
 );
-worker_setting!(
-    CredentialsCpuWorkers,
-    "execution-credentials-cpu-workers",
-    credentials_cpu
-);
 worker_setting!(DataCpuWorkers, "execution-data-cpu-workers", data_cpu);
-worker_setting!(
-    ExtensionCpuWorkers,
-    "execution-extension-cpu-workers",
-    extension_cpu
-);
 worker_setting!(BulkCpuWorkers, "execution-bulk-cpu-workers", bulk_cpu);
-worker_setting!(
-    ConsensusStorageWorkers,
-    "execution-consensus-storage-workers",
-    consensus_storage
-);
-worker_setting!(
-    FilesystemStorageWorkers,
-    "execution-filesystem-storage-workers",
-    filesystem_storage
-);
+
+/// The resolved CPU count the data-path semaphore's default permits follow.
+#[derive(Debug)]
+pub struct PermitDefaults {
+    cpu_count: NonZeroUsize,
+}
+
+impl PermitDefaults {
+    fn resolve(cpus: Option<NonZeroU64>) -> Result<Self, Report<ExecutionConfigError>> {
+        let cpu_count = match cpus {
+            Some(cpus) => NonZeroUsize::new(usize::try_from(cpus.get()).map_err(|_| {
+                Report::new(ExecutionConfigError::CpuCountTooLarge { cpus: cpus.get() })
+            })?)
+            .verified("a positive CPU count stays positive as a count of places"),
+            None => NonZeroUsize::MIN,
+        };
+        Ok(Self { cpu_count })
+    }
+}
+
+fn validate_permits(
+    name: &'static str,
+    value: NonZeroUsize,
+) -> Result<(), Report<ExecutionConfigError>> {
+    if value.get() > Semaphore::MAX_PERMITS {
+        return Err(Report::new(ExecutionConfigError::PermitCountTooLarge {
+            setting: name,
+            permits: value.get(),
+            maximum: Semaphore::MAX_PERMITS,
+        }));
+    }
+    Ok(())
+}
+
+/// How many jobs of data-path work that consumes CPU and cannot yield, such as operator code the
+/// node cannot bound, run at once.
+pub struct DataPathPermits;
+
+impl SettingDefinition for DataPathPermits {
+    type Class = NodeCapabilities;
+    type Value = NonZeroUsize;
+    type Context = PermitDefaults;
+    type Error = ExecutionConfigError;
+
+    const NAME: &'static str = "execution-data-path-permits";
+    const DERIVATION: Option<&'static str> =
+        Some("one permit for each resolved CPU, or one when the CPU count is unknown");
+
+    fn default_value(context: &PermitDefaults) -> NonZeroUsize {
+        context.cpu_count
+    }
+
+    fn validate(value: &NonZeroUsize, _: &PermitDefaults) -> Result<(), Report<Self::Error>> {
+        validate_permits(Self::NAME, *value)
+    }
+}
+
+/// How many password hashes and verifications run at once.
+pub struct PasswordPermits;
+
+impl SettingDefinition for PasswordPermits {
+    type Class = NodeCapabilities;
+    type Value = NonZeroUsize;
+    type Context = PermitDefaults;
+    type Error = ExecutionConfigError;
+
+    const NAME: &'static str = "execution-password-permits";
+    const DERIVATION: Option<&'static str> = None;
+
+    fn default_value(_: &PermitDefaults) -> NonZeroUsize {
+        NonZeroUsize::MIN
+    }
+
+    fn validate(value: &NonZeroUsize, _: &PermitDefaults) -> Result<(), Report<Self::Error>> {
+        validate_permits(Self::NAME, *value)
+    }
+}
 
 macro_rules! memory_setting {
     ($definition:ident, $name:literal, $default:expr, $divisor:expr, $minimum:expr) => {
@@ -463,13 +527,8 @@ impl SettingDefinition for BulkChunkBytes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerSettings {
     pub control_cpu_workers: Setting<ControlCpuWorkers>,
-    pub credentials_cpu_workers: Setting<CredentialsCpuWorkers>,
     pub data_cpu_workers: Setting<DataCpuWorkers>,
-    pub extension_cpu_workers: Setting<ExtensionCpuWorkers>,
     pub bulk_cpu_workers: Setting<BulkCpuWorkers>,
-    pub consensus_storage_workers: Setting<ConsensusStorageWorkers>,
-    pub filesystem_storage_workers: Setting<FilesystemStorageWorkers>,
-    pub connector_storage_workers: Setting<crate::ConnectorStorageWorkers>,
 }
 
 impl WorkerSettings {
@@ -480,48 +539,53 @@ impl WorkerSettings {
         let defaults = WorkerDefaults::resolve(overrides, cpus)?;
         let control_cpu_workers =
             Setting::<ControlCpuWorkers>::resolve(overrides.control_cpu_workers, &defaults)?;
-        let credentials_cpu_workers = Setting::<CredentialsCpuWorkers>::resolve(
-            overrides.credentials_cpu_workers,
-            &defaults,
-        )?;
         let data_cpu_workers =
             Setting::<DataCpuWorkers>::resolve(overrides.data_cpu_workers, &defaults)?;
-        let extension_cpu_workers =
-            Setting::<ExtensionCpuWorkers>::resolve(overrides.extension_cpu_workers, &defaults)?;
         let bulk_cpu_workers =
             Setting::<BulkCpuWorkers>::resolve(overrides.bulk_cpu_workers, &defaults)?;
-        let consensus_storage_workers = Setting::<ConsensusStorageWorkers>::resolve(
-            overrides.consensus_storage_workers,
-            &defaults,
-        )?;
-        let filesystem_storage_workers = Setting::<FilesystemStorageWorkers>::resolve(
-            overrides.filesystem_storage_workers,
-            &defaults,
-        )?;
-        let connector_storage_workers =
-            crate::ConnectorStorageWorkers::resolve(overrides.connector_storage_workers)?;
         Ok(Self {
             control_cpu_workers,
-            credentials_cpu_workers,
             data_cpu_workers,
-            extension_cpu_workers,
             bulk_cpu_workers,
-            consensus_storage_workers,
-            filesystem_storage_workers,
-            connector_storage_workers,
         })
     }
 
     pub fn counts(&self) -> WorkerCounts {
         WorkerCounts {
             control_cpu: *self.control_cpu_workers.value(),
-            credentials_cpu: *self.credentials_cpu_workers.value(),
             data_cpu: *self.data_cpu_workers.value(),
-            extension_cpu: *self.extension_cpu_workers.value(),
             bulk_cpu: *self.bulk_cpu_workers.value(),
-            consensus_storage: *self.consensus_storage_workers.value(),
-            filesystem_storage: *self.filesystem_storage_workers.value(),
-            connector_storage: self.connector_storage_workers,
+        }
+    }
+}
+
+/// Resolved CPU semaphore permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermitSettings {
+    pub data_path_permits: Setting<DataPathPermits>,
+    pub password_permits: Setting<PasswordPermits>,
+}
+
+impl PermitSettings {
+    pub fn resolve(
+        overrides: &ExecutionOverrides,
+        cpus: Option<NonZeroU64>,
+    ) -> Result<Self, Report<ExecutionConfigError>> {
+        let defaults = PermitDefaults::resolve(cpus)?;
+        let data_path_permits =
+            Setting::<DataPathPermits>::resolve(overrides.data_path_permits, &defaults)?;
+        let password_permits =
+            Setting::<PasswordPermits>::resolve(overrides.password_permits, &defaults)?;
+        Ok(Self {
+            data_path_permits,
+            password_permits,
+        })
+    }
+
+    pub fn counts(&self) -> CpuPermitCounts {
+        CpuPermitCounts {
+            data_path: *self.data_path_permits.value(),
+            password: *self.password_permits.value(),
         }
     }
 }
@@ -530,6 +594,8 @@ impl WorkerSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionSettings {
     pub workers: WorkerSettings,
+    pub permits: PermitSettings,
+    connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Setting<ManagementMemory>,
     pub commands_memory_bytes: Setting<CommandsMemory>,
     pub relay_memory_bytes: Setting<RelayMemory>,
@@ -554,6 +620,7 @@ impl ExecutionSettings {
         memory: Option<NonZeroU64>,
     ) -> Result<Self, Report<ExecutionConfigError>> {
         let workers = WorkerSettings::resolve(&overrides, cpus)?;
+        let permits = PermitSettings::resolve(&overrides, cpus)?;
         let relay_memory_bytes =
             Setting::<RelayMemory>::resolve(overrides.relay_memory_bytes, &memory)?;
         let management_memory_bytes =
@@ -582,6 +649,8 @@ impl ExecutionSettings {
             Setting::<CredentialsMemory>::resolve(overrides.credentials_memory_bytes, &memory)?;
         let settings = Self {
             workers,
+            permits,
+            connector_blocking_permits: overrides.connector_blocking_permits,
             management_memory_bytes,
             commands_memory_bytes,
             relay_memory_bytes,
@@ -634,6 +703,8 @@ impl ExecutionSettings {
     pub fn config(&self) -> ExecutionConfig {
         ExecutionConfig {
             workers: self.workers.counts(),
+            permits: self.permits.counts(),
+            connector_blocking_permits: self.connector_blocking_permits,
             budgets: MemoryBudgets {
                 management: *self.management_memory_bytes.value(),
                 commands: *self.commands_memory_bytes.value(),
@@ -670,26 +741,23 @@ impl ExecutionOverrides {
     pub fn validate(&self) -> Result<(), Report<ExecutionConfigError>> {
         for (name, value) in [
             (ControlCpuWorkers::NAME, self.control_cpu_workers),
-            (CredentialsCpuWorkers::NAME, self.credentials_cpu_workers),
             (DataCpuWorkers::NAME, self.data_cpu_workers),
-            (ExtensionCpuWorkers::NAME, self.extension_cpu_workers),
             (BulkCpuWorkers::NAME, self.bulk_cpu_workers),
-            (
-                ConsensusStorageWorkers::NAME,
-                self.consensus_storage_workers,
-            ),
-            (
-                FilesystemStorageWorkers::NAME,
-                self.filesystem_storage_workers,
-            ),
-            (
-                crate::ConnectorStorageWorkers::NAME,
-                self.connector_storage_workers,
-            ),
         ] {
             if let Some(value) = value {
                 validate_count(name, value)?;
             }
+        }
+        for (name, value) in [
+            (DataPathPermits::NAME, self.data_path_permits),
+            (PasswordPermits::NAME, self.password_permits),
+        ] {
+            if let Some(value) = value {
+                validate_permits(name, value)?;
+            }
+        }
+        if let Some(permits) = self.connector_blocking_permits {
+            crate::ConnectorBlockingPermits::validate(&permits, &permits)?;
         }
         for (name, value) in [
             (ManagementMemory::NAME, self.management_memory_bytes),

@@ -1,6 +1,14 @@
-//! What opening an Iceberg emitter reports of the catalog table its statement names, driven
-//! against Iceberg's in-memory catalog and against the answers a REST catalog gives the same
-//! requests.
+//! What loading the catalog table an Iceberg emitter's statement names reports, driven against
+//! Iceberg's in-memory catalog and against the answers a REST catalog gives the same requests.
+//!
+//! Layer: test harness.
+//! - **Owns.** The declared namespace and table, a catalog that answers as Iceberg's in-memory
+//!   catalog, as a REST catalog or with an outage of the load or of the namespace lookup, and what
+//!   each answer's load must report.
+//! - **Depends on.** The catalog table owner beside it, Iceberg's in-memory catalog, errors and
+//!   schema types, the connector contract's open failures, `error-stack`'s frames and
+//!   `meticulous`.
+//! - **Must not know.** A real REST catalog, staging, commits or the host's retry policy.
 
 use ::iceberg::{
     CatalogBuilder as _, Error as IcebergError, MemoryCatalog, Namespace, Result as IcebergResult,
@@ -8,7 +16,6 @@ use ::iceberg::{
     memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder},
     spec::{NestedField, PrimitiveType, Schema, Type},
 };
-use error_stack::{AttachmentKind, FrameKind};
 use meticulous::OptionExt as _;
 
 use super::*;
@@ -32,15 +39,16 @@ impl DeclaredTable {
         }
     }
 
-    fn catalog_table(&self) -> IcebergCatalogTable<'_> {
+    fn catalog_table(&self) -> IcebergCatalogTable {
         IcebergCatalogTable {
-            namespace: &self.namespace,
-            table: &self.table,
+            namespace: self.namespace.clone(),
+            table: self.table.clone(),
+            location: "memory://warehouse/orders".to_string(),
         }
     }
 
     /// Opens the declared table from `catalog`, which the fixture does not let succeed.
-    async fn refused_by(&self, catalog: &AnsweringCatalog) -> Report<EmitterOpenError> {
+    async fn refused_by(&self, catalog: &AnsweringCatalog) -> Report<EntityVerificationError> {
         let opened = self.catalog_table().load(catalog).await;
         let Err(report) = opened else {
             panic!(
@@ -248,15 +256,8 @@ impl Catalog for AnsweringCatalog {
     }
 }
 
-/// The description the emitter shows as its transient error: the first printable attachment of
-/// its open failure.
-fn description(report: &Report<EmitterOpenError>) -> String {
-    for frame in report.frames() {
-        if let FrameKind::Attachment(AttachmentKind::Printable(attachment)) = frame.kind() {
-            return attachment.to_string();
-        }
-    }
-    panic!("an Iceberg open failure describes itself in a printable attachment: {report:?}");
+fn description(report: &Report<EntityVerificationError>) -> String {
+    EntityVerificationError::description(report).assured("a verification failure describes itself")
 }
 
 #[nervix_primitives::test]
@@ -269,19 +270,22 @@ async fn a_catalog_without_the_namespace_reports_the_namespace_as_the_missing_en
 
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::missing_external_entity(ICEBERG, "namespace", NAMESPACE.to_string()),
-            "{answers:?}"
-        );
-        assert_eq!(
-            report.downcast_ref::<IcebergTableOpenError>(),
-            Some(&IcebergTableOpenError::MissingNamespace {
-                namespace: declared.namespace.clone(),
+            &EntityVerificationError::Missing(MissingExternalEntity {
+                kind: "namespace",
+                name: NAMESPACE.to_string(),
             }),
             "{answers:?}"
         );
         assert_eq!(
+            report
+                .downcast_ref::<IcebergError>()
+                .assured("the catalog cause is retained")
+                .kind(),
+            IcebergErrorKind::NamespaceNotFound
+        );
+        assert_eq!(
             description(&report),
-            "ICEBERG namespace 'Analytics.Events' does not exist",
+            "namespace 'Analytics.Events' does not exist",
             "{answers:?}"
         );
     }
@@ -299,24 +303,19 @@ async fn a_catalog_holding_the_namespace_without_the_table_reports_the_table_as_
 
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::missing_external_entity(
-                ICEBERG,
-                "table",
-                "Analytics.Events.orders".to_string()
-            ),
+            &EntityVerificationError::Missing(declared.catalog_table().table_entity()),
             "{answers:?}"
         );
         assert_eq!(
-            report.downcast_ref::<IcebergTableOpenError>(),
-            Some(&IcebergTableOpenError::MissingTable {
-                namespace: declared.namespace.clone(),
-                table: declared.table.clone(),
-            }),
-            "{answers:?}"
+            report
+                .downcast_ref::<IcebergError>()
+                .assured("the catalog cause is retained")
+                .kind(),
+            IcebergErrorKind::TableNotFound
         );
         assert_eq!(
             description(&report),
-            "ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'",
+            "table 'Analytics.Events.orders' does not exist",
             "{answers:?}"
         );
     }
@@ -346,14 +345,10 @@ async fn a_catalog_that_fails_the_load_leaves_the_emitter_uninitialized_with_its
 
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::Initialize { connector: ICEBERG }
-    );
-    assert_eq!(
-        report.downcast_ref::<IcebergTableOpenError>(),
-        Some(&IcebergTableOpenError::Load {
-            namespace: declared.namespace.clone(),
-            table: declared.table.clone(),
-        })
+        &EntityVerificationError::Unavailable {
+            kind: "table",
+            name: "Analytics.Events.orders".to_string(),
+        }
     );
     let cause = report
         .downcast_ref::<IcebergError>()
@@ -361,8 +356,7 @@ async fn a_catalog_that_fails_the_load_leaves_the_emitter_uninitialized_with_its
     assert_eq!(cause.kind(), IcebergErrorKind::Unexpected);
     let description = description(&report);
     assert!(
-        description
-            .starts_with("failed to load ICEBERG table 'orders' in namespace 'Analytics.Events': "),
+        description.starts_with("could not verify table 'Analytics.Events.orders': "),
         "{description}"
     );
     assert!(
@@ -381,13 +375,10 @@ async fn a_catalog_that_fails_the_namespace_lookup_leaves_the_emitter_uninitiali
 
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::Initialize { connector: ICEBERG }
-    );
-    assert_eq!(
-        report.downcast_ref::<IcebergTableOpenError>(),
-        Some(&IcebergTableOpenError::NamespaceLookup {
-            namespace: declared.namespace.clone(),
-        })
+        &EntityVerificationError::Unavailable {
+            kind: "namespace",
+            name: NAMESPACE.to_string(),
+        }
     );
     let cause = report
         .downcast_ref::<IcebergError>()
@@ -395,7 +386,7 @@ async fn a_catalog_that_fails_the_namespace_lookup_leaves_the_emitter_uninitiali
     assert_eq!(cause.kind(), IcebergErrorKind::Unexpected);
     let description = description(&report);
     assert!(
-        description.starts_with("failed to look up ICEBERG namespace 'Analytics.Events': "),
+        description.starts_with("could not verify namespace 'Analytics.Events': "),
         "{description}"
     );
     assert!(

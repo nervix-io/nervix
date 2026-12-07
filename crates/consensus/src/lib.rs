@@ -674,6 +674,17 @@ pub enum ConsensusCommand {
         since: nervix_models::Timestamp,
         tenure: LeaderTenure,
     },
+    /// Records that the MQTT ingestor instance `unit` of `domain` retired the broker session it
+    /// owed a retirement since the Models write of `generation`, before it subscribes. A debt a later
+    /// write owes again stays. Only the node the committed placement runs the instance on, `payer`,
+    /// may pay: an instance a move or a failover left behind never subscribes after the node that
+    /// runs the instance now read the debt as owed.
+    PayMqttSessionRetirement {
+        domain: DomainName,
+        unit: nervix_models::NodeUnitRef,
+        generation: nervix_models::RecordGeneration,
+        payer: ClusterNodeName,
+    },
     /// Withdraws the verdict about a run that answers the leader of `tenure` again.
     WithdrawNodeLoss {
         run: ClusterNodeIdentity,
@@ -849,6 +860,10 @@ pub enum ConsensusConflict {
     DomainStart { refusal: DomainStartRefusal },
     #[error("{refusal}")]
     NodeLoss { refusal: NodeLossRefusal },
+    /// A node paid the MQTT session retirement of an ingestor instance the committed placement does
+    /// not run there.
+    #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
+    MqttSessionRetirementPayer { payer: ClusterNodeName },
 }
 
 impl From<String> for ConsensusConflict {
@@ -1087,6 +1102,13 @@ impl std::fmt::Display for ConsensusCommand {
             }
             Self::RecordNodeLoss { run, .. } => write!(f, "record-node-loss:{run}"),
             Self::WithdrawNodeLoss { run, .. } => write!(f, "withdraw-node-loss:{run}"),
+            Self::PayMqttSessionRetirement { domain, unit, .. } => write!(
+                f,
+                "pay-mqtt-session-retirement:{}:{}:{}",
+                domain.as_str(),
+                unit.node.identifier.as_str(),
+                unit.unit.status_field()
+            ),
             Self::OpenTransaction { transaction, .. } => {
                 write!(f, "open-transaction:{}", transaction.id)
             }
@@ -1327,6 +1349,9 @@ pub struct ConsensusRuntimeState {
     pub schedule: ClusterSchedule,
     pub domains: BTreeMap<DomainName, DomainState>,
     pub domain_clock_authorities: BTreeMap<DomainName, DomainClockAuthority>,
+    /// The MQTT session retirements each domain's ingestor instances owe, by domain. A domain that
+    /// owes none has no entry.
+    pub mqtt_session_retirements: BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
 }
 
 /// A coherent runtime state read after this process applied a quorum-confirmed Raft log boundary.
@@ -1989,6 +2014,19 @@ impl StateMachineData {
         TransactionControlSnapshot {
             planning_inputs: self.domain_planning_inputs(domain),
             resources: (&self.resources).into(),
+        }
+    }
+
+    /// What every node applies from this state: the schedule, the domains, their clock authorities
+    /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
+    fn runtime_state(&self) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: self.parameters,
+            revision: self.runtime_revision,
+            schedule: (&self.schedule).into(),
+            domains: (&self.domains).into(),
+            domain_clock_authorities: (&self.domain_clock_authorities).into(),
+            mqtt_session_retirements: self.schedule.owed_session_retirements(),
         }
     }
 
@@ -3172,25 +3210,22 @@ impl Consensus {
             .await
             .map_err(io::Error::other)?;
         executor
-            .run_storage(
-                nervix_execution::StorageClass::Consensus,
-                reservation,
-                move |_, _| {
-                    Database::builder(path)
-                        .cache_size(capacity.cache_bytes)
-                        .max_journaling_size(capacity.journal_bytes)
-                        .worker_threads(
-                            usize::try_from(capacity.workers.get())
-                                .assured("validated database workers fit the node"),
-                        )
-                        .max_cached_files(Some(
-                            usize::try_from(capacity.max_open_files.get())
-                                .assured("validated open-file limits fit this platform"),
-                        ))
-                        .open()
-                        .map_err(io::Error::other)
-                },
-            )
+            .ordered_consensus_io()
+            .run(reservation, move |_, _| {
+                Database::builder(path)
+                    .cache_size(capacity.cache_bytes)
+                    .max_journaling_size(capacity.journal_bytes)
+                    .worker_threads(
+                        usize::try_from(capacity.workers.get())
+                            .assured("validated database workers fit the node"),
+                    )
+                    .max_cached_files(Some(
+                        usize::try_from(capacity.max_open_files.get())
+                            .assured("validated open-file limits fit this platform"),
+                    ))
+                    .open()
+                    .map_err(io::Error::other)
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -3901,14 +3936,7 @@ impl Observer {
             .reconciliation(finished_before, retry_fence)
     }
     pub async fn current_runtime_state(&self) -> ConsensusRuntimeState {
-        let state = self.inner.store.inner.state();
-        ConsensusRuntimeState {
-            parameters: state.parameters,
-            revision: state.runtime_revision,
-            schedule: (&state.schedule).into(),
-            domains: (&state.domains).into(),
-            domain_clock_authorities: (&state.domain_clock_authorities).into(),
-        }
+        self.inner.store.inner.state().runtime_state()
     }
 
     /// Return the applied log index of the newest runtime-state change.
@@ -4503,20 +4531,15 @@ impl Proposer {
             }));
         }
 
-        let domains: BTreeMap<DomainName, DomainState> = (&state.domains).into();
-        let planning_inputs = domains
+        let runtime_state = state.runtime_state();
+        let planning_inputs = runtime_state
+            .domains
             .keys()
             .map(|domain| (domain.clone(), state.domain_planning_inputs(domain)))
             .collect();
         let topology = state.schedule_topology_inputs();
         Ok(AutomaticScheduleInput {
-            runtime_state: ConsensusRuntimeState {
-                parameters: state.parameters,
-                revision: state.runtime_revision,
-                schedule: (&state.schedule).into(),
-                domains,
-                domain_clock_authorities: (&state.domain_clock_authorities).into(),
-            },
+            runtime_state,
             planning_inputs,
             topology,
             fence: AutomaticScheduleFence {
@@ -4982,6 +5005,30 @@ impl Proposer {
                 Err(Report::new(ConsensusError::UnexpectedResponse))
             }
         }
+    }
+
+    /// Records through Raft that the MQTT ingestor instance `unit` of `domain`, which the committed
+    /// placement runs on `payer`, retired the broker session it owed a retirement since the Models
+    /// write of `generation`. It returns once the payment is committed, so the instance subscribes
+    /// only after no later start can retire the session again, and fails with a conflict when the
+    /// placement runs the instance elsewhere.
+    pub async fn pay_mqtt_session_retirement(
+        &self,
+        domain: DomainName,
+        unit: nervix_models::NodeUnitRef,
+        generation: nervix_models::RecordGeneration,
+        payer: ClusterNodeName,
+    ) -> error_stack::Result<(), ConsensusError> {
+        let response = self
+            .inner
+            .client_write(ConsensusCommand::PayMqttSessionRetirement {
+                domain,
+                unit,
+                generation,
+                payer,
+            })
+            .await?;
+        Self::applied_response(response.data)
     }
 
     pub async fn set_node_cordoned(
@@ -7239,6 +7286,32 @@ fn apply_consensus_command_at(
         }
         ConsensusCommand::WithdrawNodeLoss { run, tenure } => {
             return node_losses::withdraw(state, run, tenure, context);
+        }
+        ConsensusCommand::PayMqttSessionRetirement {
+            domain,
+            unit,
+            generation,
+            payer,
+        } => {
+            // The node a move or a failover gave the instance to reads the debt in the state it
+            // applies, so an instance it took over from may pay only while it still runs there.
+            let owner = state
+                .schedule
+                .unit(domain, unit)
+                .and_then(|record| record.actual.primary_node.as_ref());
+            if owner != Some(payer) {
+                return AppliedConsensusCommand::conflict(
+                    ConsensusConflict::MqttSessionRetirementPayer {
+                        payer: payer.clone(),
+                    },
+                );
+            }
+            // Every node reads the owed retirements with the runtime state, so a payment advances
+            // the runtime revision; it changes no Models and no placement.
+            changes.schedule_changed =
+                state
+                    .schedule
+                    .pay_session_retirement(domain, unit, *generation);
         }
         ConsensusCommand::OpenTransaction {
             transaction,
@@ -11241,6 +11314,155 @@ mod tests {
         );
         state.record_runtime_revision(43, &changed);
         assert_eq!(state.runtime_revision, 43);
+    }
+
+    /// A domain whose one ingestor, `events`, reads the persistent MQTT topic `topic` with one
+    /// instance.
+    fn mqtt_domain(raw: &str, topic: &str) -> ScheduledDomain {
+        use nervix_models::{
+            CreateIngestor, GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity,
+            IngestorInstances, Model, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
+            MqttTopicFilter, MqttTopicIngestor, NodeSchedule, ProcessorOutputs, SchemaFingerprint,
+        };
+        let input = MqttTopicIngestor {
+            client: "broker".try_into().assured("a valid client name"),
+            topic: MqttTopicFilter::parse(topic).assured("a valid topic filter"),
+            instances: IngestorInstances::ONE,
+            session: MqttSession::Persistent,
+            qos: MqttQos::Qos1,
+            mode: MqttIngestMode::NoAck,
+            rate_limits: nervix_models::RateLimits::NONE,
+            quiesce: IngestQuiesceMode::Suspend,
+        };
+        let ingestor = Model::Ingestor(CreateIngestor {
+            labels: nervix_models::EntityLabels::default(),
+            name: "events".try_into().assured("a valid ingestor name"),
+            output_routes: ProcessorOutputs::new(Vec::new()),
+            input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
+                source: IngestorEntity::Mqtt(MqttIngestor::Topic(input)),
+                codec: "codec".try_into().assured("a valid codec name"),
+            }),
+            timestamp_source: None,
+            general_error_policy: GeneralErrorPolicy::Log,
+            filter_where: None,
+        });
+        let mut node = NodeSchedule::new(ingestor, SchemaFingerprint::from_digest([1; 32]));
+        // Its one instance runs on node-1.
+        for scheduled in node.placement.units.values_mut() {
+            scheduled.primary_node = Some(mqtt_owner());
+            scheduled.assigned_nodes = vec![mqtt_owner()];
+        }
+        ScheduledDomain::new(domain(raw), [node], Vec::new())
+    }
+
+    fn mqtt_owner() -> ClusterNodeName {
+        ClusterNodeName::parse("node-1").assured("a valid node name")
+    }
+
+    #[test]
+    fn a_changed_mqtt_topic_owes_a_retirement_that_only_its_own_payment_clears() {
+        let mut state = StateMachineData::default();
+        let first = mqtt_domain("tenant", "orders");
+        let change = schedule_change(&state, "tenant", Some(&first));
+        let applied = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
+                mutation: None,
+            },
+        );
+        assert!(applied.schedule_changed);
+        assert!(
+            state.schedule.owed_session_retirements().is_empty(),
+            "a new ingestor owes nothing"
+        );
+
+        let altered = mqtt_domain("tenant", "invoices");
+        let change = schedule_change(&state, "tenant", Some(&altered));
+        apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change,
+                mutation: None,
+            },
+        );
+        let generation = state
+            .schedule
+            .models_generation(&domain("tenant"))
+            .assured("the domain has Models");
+        let owed = state.schedule.owed_session_retirements();
+        let debts = owed
+            .get(&domain("tenant"))
+            .assured("the altered topic leaves the instance's session owing");
+        let mut owing = Vec::new();
+        for (unit, owed) in debts.iter() {
+            owing.push((unit.clone(), owed));
+        }
+        let unit = nervix_models::NodeUnitRef::new(
+            nervix_models::NodeRef::new(
+                nervix_models::ModelKind::Ingestor,
+                nervix_models::ModelName::try_from("events").assured("a valid model name"),
+            ),
+            nervix_models::Unit::FIRST_INSTANCE,
+        );
+        assert_eq!(owing, [(unit.clone(), generation)]);
+        assert_eq!(
+            state.runtime_state().mqtt_session_retirements,
+            owed,
+            "every node reads the debts with the runtime state"
+        );
+
+        let earlier = nervix_models::RecordGeneration::FIRST;
+        let stale = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit: unit.clone(),
+                generation: earlier,
+                payer: mqtt_owner(),
+            },
+        );
+        assert!(
+            !stale.schedule_changed,
+            "a payment of an earlier debt leaves the later one owed"
+        );
+        assert!(!state.schedule.owed_session_retirements().is_empty());
+
+        let elsewhere = ClusterNodeName::parse("node-2").assured("a valid node name");
+        let left_behind = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit: unit.clone(),
+                generation,
+                payer: elsewhere.clone(),
+            },
+        );
+        assert_eq!(
+            left_behind.response,
+            ConsensusResponse::Conflict(ConsensusConflict::MqttSessionRetirementPayer {
+                payer: elsewhere,
+            }),
+            "a node the placement does not run the instance on cannot pay its debt"
+        );
+        assert!(!state.schedule.owed_session_retirements().is_empty());
+
+        let paid = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::PayMqttSessionRetirement {
+                domain: domain("tenant"),
+                unit,
+                generation,
+                payer: mqtt_owner(),
+            },
+        );
+        assert!(
+            paid.schedule_changed,
+            "a payment advances the runtime revision"
+        );
+        assert!(state.schedule.owed_session_retirements().is_empty());
     }
 
     #[test]

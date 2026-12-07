@@ -687,7 +687,7 @@ impl SessionServiceImpl {
                 Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
             },
         };
-        rendered_inspection(state, show.format)
+        rendered_inspection(state, show.format, &self.inner.session_limits)
     }
 
     /// The plan of a read, whose layout the read keeps from one unit's page to the next: what it
@@ -1460,6 +1460,7 @@ impl From<&ProcessorStatePageError> for StateInspectionRejection {
             ProcessorStatePageError::Unrestored
             | ProcessorStatePageError::Admission
             | ProcessorStatePageError::Columns => Self::NotReady,
+            ProcessorStatePageError::TooLarge => Self::ReplyTooLarge,
         }
     }
 }

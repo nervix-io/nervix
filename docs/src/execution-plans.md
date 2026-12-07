@@ -145,7 +145,7 @@ both use the same schedule-to-revision planning boundary.
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
 | Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
-| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
+| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
@@ -200,7 +200,7 @@ the S3, GCS or Azure Blob backend while constructing this plan. The runtime rece
 backend.
 
 NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
-through the same options owner; mounted credentials reads take filesystem worker admission and
+through the same options owner; mounted credentials reads use ordinary blocking I/O and
 charge their temporary bytes before allocation. A connector creates no independent executor at
 startup or reconnect.
 
@@ -309,8 +309,8 @@ turn, and the section then runs in a task of the admission's own that holds the 
 section ends. The caller only waits for the outcome. Several kinds of caller begin installations:
 the background supervisor, a command, and a handler answering another node's request. A caller that
 goes away stops waiting and cuts nothing short. That includes a handler the interconnect server
-drops when its requester's deadline passes and the requester resets the request, and a task that
-shutdown ends at its grace. The next installation waits for the turn, so installations stay in
+drops when its requester's deadline passes and the requester resets the request, and a task an
+enforced stop ends at once. The next installation waits for the turn, so installations stay in
 order. Before it stops the runtime, terminal teardown takes the turn and keeps it, so the runtime
 never stops in the middle of an installation and none begins afterwards, even for a caller that
 checked the shutdown just before drain support ended. A stopped domain's teardown, once an
@@ -470,7 +470,10 @@ contract, not a loss.
 An entity swap that fails on a node never rebuilds the domain there. The swap records each part of
 the running execution it stops, replaces or starts, before the operation that can fail after it.
 When a later step fails, a hold that cannot be fenced included, it puts the previous execution
-back, last change first, while the entities stay gated, and only then opens every hold it engaged:
+back, last change first, while the entities stay gated, and only then opens every hold it engaged.
+Before any task restarts, the node makes the last published routing its binding view. A restarted
+source therefore binds the previous relay's services, not the replacement services whose owner
+queues the rollback stops:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
   branches it handed over; a replacement that already took them hands them back first;
@@ -485,8 +488,8 @@ back, last change first, while the entities stay gated, and only then opens ever
   when another part of the change fails;
 - a relay gets back its previous partition count's services and owner tasks, and a rebound or
   materialized node its previous placement and state tasks;
-- every consumer registration a previous task had is restored, and the routing, state identities
-  and relay capacities the swap staged are discarded, so the domain keeps what it last published.
+- every consumer registration a previous task had is restored, and the state identities and relay
+  capacities the swap staged are discarded, so the domain keeps what it last published.
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can
@@ -501,14 +504,13 @@ replacement session at a broker session the preceding input never connected. It 
 preceding sessions and the owned subscription once nothing else of the swap can fail, before the
 revision publishes and the replacement starts. A failed swap therefore starts the previous ingestor
 again on what it left at its broker, with what the broker kept for it meanwhile. A retirement an MQTT
-replacement instance still owes its shared session outlives the domain execution on its node. A
-swap or rebuild that would let that instance run elsewhere under the same session and subscription
-retires the session first, while the change can still fail, and its failure fails the change there.
-A rebuild never puts the previous execution back, so nothing else it owes at a broker fails it: it
-retires the preceding sessions and subscriptions best-effort, reports every failure, and, for MQTT,
-records what each replacement instance it starts owes the session the change left it. A broker that
-does not answer is then the transient error of the instance, which retires its session before it
-first subscribes ([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
+replacement instance still owes its shared session is committed cluster state that the Models
+write records, not part of any plan or node: whichever node starts the instance next reads it with
+the runtime state it applies and retires the session before it first subscribes. A rebuild never
+puts the previous execution back, so nothing it owes at a broker fails it: it retires the preceding
+sessions and subscriptions best-effort and reports every failure. A broker that does not answer is
+then the transient error of the instance
+([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
 
 The swap then fails. The node keeps the previous revision as the one it applied, records the
 failure and its reason in its [application progress](./command-completion.md#application-progress),
@@ -518,8 +520,8 @@ application reports them. Their next change is planned from that schedule: a ret
 revision changes nothing there, and a later revision reaches them in place, by the change between
 the revision they run and the one it installs, without replacing their execution or cutting the
 work it holds. A processor swap waits until the previous task has handed every
-branch over: each branch stops under its own task stop grace, and no limit covers a whole
-handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
+branch over: each branch is waited for until it has handed its state over, with no limit of its
+own, and no limit covers a whole handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
 rather than reconstructing one from live tasks.
 
 The swap sequence fences delivery before stopping an owner, prepares new local placement and

@@ -39,8 +39,10 @@
     nervix::host_services(
         dns,
         metrics,
-        reason = "the MQTT topic ingestor dials its broker through its node's resolver and \
-                  records the publishes its read-ahead has no room for"
+        session_retirement,
+        reason = "the MQTT topic ingestor dials its broker through its node's resolver, records \
+                  the publishes its read-ahead has no room for and records the retirement it owes \
+                  the session it resumes"
     )
 )]
 
@@ -58,14 +60,14 @@ use std::{
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
-use driver::MqttConnection;
+use driver::{MqttConnection, SubscriptionGrant};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
     IngestorMessage, IngestorReadAheadOverflow, IngestorReadCancellation, IngestorResult,
-    IngestorResume, optional_client_config_value,
+    IngestorResume, SessionRetirement, optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -74,16 +76,13 @@ use nervix_models::{
     MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttBroker, MqttClientConfig, MqttQos, MqttSession,
 };
 use nervix_primitives::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Instant, timeout, timeout_at},
 };
 use rumqttc::{
     AckMode, AsyncClient, BrokerSessionResumePolicy, ConnectionError, DisconnectProperties,
     DisconnectReasonCode, Event, EventLoop, Incoming, ManualAck, Outgoing, PubAck, PubRec, Publish,
-    QoS, SessionMode, SubscribeFilter, SubscribeReasonCode, UnsubAckReason,
+    QoS, SessionMode, SubAck, SubscribeFilter, SubscribeReasonCode, UnsubAckReason,
 };
 pub use settings::{MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError};
 use thiserror::Error;
@@ -104,8 +103,6 @@ use crate::topic::{
 )]
 const DECODED_PACKET_BATCH: usize = 1;
 
-const MQTT: &str = "mqtt";
-
 /// Why an MQTT ingestor could not build its client, subscribe, receive, or acknowledge.
 #[derive(Debug, Error)]
 pub enum MqttTopicIngestorError {
@@ -121,7 +118,7 @@ pub enum MqttTopicIngestorError {
     MissingInstance { instance: u64 },
     #[error("failed to connect MQTT ingestor to its broker")]
     Connect,
-    #[error("failed to subscribe MQTT ingestor")]
+    #[error("failed to subscribe {connector} ingestor", connector = ConnectorKind::Mqtt)]
     Subscribe,
     #[error("the MQTT broker refused the subscription: {reasons:?}")]
     SubscriptionRefused { reasons: Vec<SubscribeReasonCode> },
@@ -169,6 +166,9 @@ pub enum MqttTopicIngestorError {
     RetirementDeadline { budget: Duration },
     #[error("failed to retire {connector} ingestor instance {instance}", connector = ConnectorKind::Mqtt)]
     RetireInstance { instance: u64 },
+    /// The host's failure to record the retirement is beneath.
+    #[error("failed to record that {connector} ingestor instance {instance} retired its broker session", connector = ConnectorKind::Mqtt)]
+    RecordRetirement { instance: u64 },
 }
 
 type MqttTopicIngestorResult<T> = Result<T, Report<MqttTopicIngestorError>>;
@@ -206,10 +206,11 @@ impl MqttTopicIngestorError {
     }
 
     fn report_resume(error: Report<Self>) -> Report<IngestorError> {
+        let connector = ConnectorKind::Mqtt.keyword();
         let context = if Self::resume_outcome(&error) == ConnectorOutcome::Misconfiguration {
-            IngestorError::Misconfigured { connector: MQTT }
+            IngestorError::Misconfigured { connector }
         } else {
-            IngestorError::Resume { connector: MQTT }
+            IngestorError::Resume { connector }
         };
         error.change_context(context)
     }
@@ -229,7 +230,36 @@ impl MqttTopicIngestorError {
                 | Self::Acknowledge
                 | Self::ReadAheadFull { .. }
                 | Self::AcknowledgementDeadline { .. }
+                | Self::SubscriptionRefused { .. }
+                | Self::SubscriptionDowngraded { .. }
         )
+    }
+
+    /// Whether `suback` grants the one filter a SUBSCRIBE requested at `qos`.
+    fn subscription_answer(suback: SubAck, qos: QoS) -> MqttTopicIngestorResult<()> {
+        // One SUBSCRIBE requests exactly this one filter.
+        let [SubscribeReasonCode::Success(granted)] = suback.return_codes.as_slice() else {
+            let answer = format!("{suback:?}");
+            return Err(Report::new(Self::SubscriptionRefused {
+                reasons: suback.return_codes,
+            })
+            .attach_printable(answer));
+        };
+        if *granted >= qos {
+            return Ok(());
+        }
+        Err(Report::new(Self::SubscriptionDowngraded {
+            requested: Self::declared_qos(qos),
+            granted: Self::declared_qos(*granted),
+        }))
+    }
+
+    fn declared_qos(qos: QoS) -> MqttQos {
+        match qos {
+            QoS::AtMostOnce => MqttQos::Qos0,
+            QoS::AtLeastOnce => MqttQos::Qos1,
+            QoS::ExactlyOnce => MqttQos::Qos2,
+        }
     }
 }
 
@@ -324,38 +354,47 @@ impl MqttTopicIngestorSessions<'_> {
     }
 }
 
-/// A broker session an instance retires before it first connects, because the session may still
-/// hold a subscription its plan no longer declares.
+/// A broker session an instance retires before it first subscribes, because the session may still
+/// hold a subscription a preceding input of its ingestor declared.
 ///
-/// The host keeps one for each instance of a replacement whose broker session the preceding input
-/// used with another subscription, and hands it to every unit it starts for that instance until an
-/// instance has retired the session and subscribed in its place. An instance that stops before
-/// then leaves the retirement outstanding for the next one.
-#[derive(Debug, Clone)]
-pub struct MqttSessionRetirement {
-    /// Whether no instance has retired the session yet. The flag publishes nothing else: an
-    /// instance completes it from its own task, and the host reads it when it starts the unit's
-    /// next instance, after the previous instance's task ended.
-    outstanding: Arc<AtomicBool>,
+/// The instance takes it from its host once, when it opens. It retires the session, records that
+/// through the host before it subscribes, and then owes nothing more: a session it creates later
+/// holds at most its own subscription. An instance that stops before the record leaves the
+/// retirement owed to the next start, which retires the session again with nothing subscribed.
+#[derive(Debug)]
+struct MqttSessionRetirement {
+    /// Whether the instance has not recorded the retirement yet.
+    outstanding: bool,
+    owed: SessionRetirement,
 }
 
 impl MqttSessionRetirement {
-    /// A session no instance has retired yet.
-    pub fn outstanding() -> Self {
+    fn new(owed: SessionRetirement) -> Self {
         Self {
-            outstanding: Arc::new(AtomicBool::new(true)),
+            outstanding: true,
+            owed,
         }
     }
 
-    /// Whether an instance must still retire the session before it connects.
-    pub fn is_outstanding(&self) -> bool {
-        self.outstanding.load(Ordering::Relaxed)
+    /// Whether the instance must still record the retirement before it subscribes.
+    fn is_outstanding(&self) -> bool {
+        self.outstanding
     }
 
-    /// Records that the session holds no subscription its plan does not declare: an instance
-    /// retired it and subscribed, or the host retired it before an instance connected.
-    pub fn complete(&self) {
-        self.outstanding.store(false, Ordering::Relaxed);
+    /// Whether the instance must retire the session itself before it records the retirement.
+    fn needs_retirement(&self) -> bool {
+        self.outstanding && !self.owed.is_retired_by_host()
+    }
+
+    /// Records that instance `instance` retired the session, and owes nothing more once the record
+    /// is durable.
+    async fn record_retired(&mut self, instance: u64) -> MqttTopicIngestorResult<()> {
+        self.owed
+            .record_retired()
+            .await
+            .change_context(MqttTopicIngestorError::RecordRetirement { instance })?;
+        self.outstanding = false;
+        Ok(())
     }
 }
 
@@ -481,9 +520,6 @@ pub struct MqttTopicIngestorPlan {
     qos: QoS,
     acknowledgement: IngestorAcknowledgement,
     client_id_conflict: Option<MqttClientIdError>,
-    /// The retirement the executing unit's instance owes its broker session before it first
-    /// connects, absent when it owes none.
-    first_connection_retirement: Option<MqttSessionRetirement>,
 }
 
 /// One instance's client and the event loop that carries its session, before a driver owns the
@@ -522,47 +558,29 @@ impl UnstartedConnection {
         }
     }
 
+    /// Queues the SUBSCRIBE of the one filter for the event loop to send.
+    async fn request_subscription(
+        &mut self,
+        filter: SubscribeFilter,
+    ) -> MqttTopicIngestorResult<()> {
+        self.client
+            .subscribe_many([filter])
+            .await
+            .change_context(MqttTopicIngestorError::Subscribe)
+    }
+
     /// Sends the one filter and drives its answer through the broker's QoS grant.
     async fn subscribe(
         &mut self,
         filter: SubscribeFilter,
         qos: QoS,
     ) -> MqttTopicIngestorResult<()> {
-        self.client
-            .subscribe_many([filter])
-            .await
-            .map_err(|error| {
-                Report::new(MqttTopicIngestorError::Subscribe).attach_printable(error.to_string())
-            })?;
+        self.request_subscription(filter).await?;
         loop {
             nervix_primitives::task::consume_budget().await;
             match self.eventloop.poll().await {
                 Ok(Event::Incoming(Incoming::SubAck(suback))) => {
-                    // One SUBSCRIBE requests exactly this one filter.
-                    let [SubscribeReasonCode::Success(granted)] = suback.return_codes.as_slice()
-                    else {
-                        let answer = format!("{suback:?}");
-                        return Err(Report::new(MqttTopicIngestorError::SubscriptionRefused {
-                            reasons: suback.return_codes,
-                        })
-                        .attach_printable(answer));
-                    };
-                    if *granted < qos {
-                        let requested = match qos {
-                            QoS::AtMostOnce => MqttQos::Qos0,
-                            QoS::AtLeastOnce => MqttQos::Qos1,
-                            QoS::ExactlyOnce => MqttQos::Qos2,
-                        };
-                        let granted = match granted {
-                            QoS::AtMostOnce => MqttQos::Qos0,
-                            QoS::AtLeastOnce => MqttQos::Qos1,
-                            QoS::ExactlyOnce => MqttQos::Qos2,
-                        };
-                        let refusal =
-                            MqttTopicIngestorError::SubscriptionDowngraded { requested, granted };
-                        return Err(Report::new(refusal));
-                    }
-                    return Ok(());
+                    return MqttTopicIngestorError::subscription_answer(suback, qos);
                 }
                 Ok(Event::Incoming(_) | Event::Outgoing(_) | Event::Auth(_)) => {}
                 Err(error) => {
@@ -640,14 +658,6 @@ enum GatherPublishOutcome {
 }
 
 impl MqttTopicIngestorPlan {
-    /// Makes the executing unit's instance retire its broker session before it first connects
-    /// while `retirement` is outstanding, and complete `retirement` once the instance has
-    /// subscribed in its place.
-    pub fn with_first_connection_retirement(mut self, retirement: MqttSessionRetirement) -> Self {
-        self.first_connection_retirement = Some(retirement);
-        self
-    }
-
     pub fn new(settings: MqttTopicIngestorSettings) -> Self {
         let MqttTopicIngestorSettings {
             instances,
@@ -675,7 +685,6 @@ impl MqttTopicIngestorPlan {
             },
             acknowledgement: IngestorAcknowledgement::of(acknowledgement_window, read_ahead),
             client_id_conflict,
-            first_connection_retirement: None,
         }
     }
 
@@ -928,8 +937,12 @@ impl MqttTopicIngestorPlan {
         if session == MqttSession::Persistent {
             // Nervix deliberately keeps in-flight messages and ACK state in memory. After an
             // owner change, accept the broker's retained session and let it redeliver pending
-            // QoS messages instead of requiring a local rumqttc protocol checkpoint.
-            options.set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly);
+            // QoS messages instead of requiring a local rumqttc protocol checkpoint. An ingestor
+            // publishes nothing, so its session holds no client packet identifier, and it may
+            // subscribe on that session once each start.
+            options.set_broker_session_resume_policy(
+                BrokerSessionResumePolicy::AllowBrokerOnlySubscriber,
+            );
         }
         options.set_ack_mode(acknowledgement.ack_mode());
         if let IngestorAcknowledgement::Manual {
@@ -1042,6 +1055,9 @@ enum MqttIngestorConnection {
     Disconnected,
     RetiringSubscription,
     Establishing(Box<SubscriptionSetup>),
+    /// A session the broker kept, whose driver keeps every publish it delivers while the
+    /// instance's first SUBSCRIBE of this start waits for its answer.
+    Confirming(Box<MqttConnection>),
     Running(Box<MqttConnection>),
 }
 
@@ -1057,12 +1073,24 @@ pub struct MqttTopicIngestor {
     /// resolves once for the executing unit. Every connection of the instance keeps a clone.
     read_ahead_overflow: IngestorReadAheadOverflow,
     connection: MqttIngestorConnection,
+    /// The retirement the instance owes its broker session before it first subscribes, as its host
+    /// handed it when it opened, absent when it owes none.
+    retirement: Option<MqttSessionRetirement>,
+    /// Whether the broker granted this start's subscription. Until it did, a kept session may hold
+    /// none, so a connection that resumes one subscribes.
+    subscribed: bool,
     replay: VecDeque<Publish>,
 }
 
 impl MqttTopicIngestor {
     /// Hands a subscribed connection to the driver that owns its established session.
     fn install_connection(&mut self, connection: UnstartedConnection) {
+        let connection = self.drive(connection, SubscriptionGrant::Held);
+        self.connection = MqttIngestorConnection::Running(Box::new(connection));
+    }
+
+    /// Starts the driver of `connection`.
+    fn drive(&self, connection: UnstartedConnection, grant: SubscriptionGrant) -> MqttConnection {
         let UnstartedConnection {
             client,
             eventloop,
@@ -1076,22 +1104,32 @@ impl MqttTopicIngestor {
         } else {
             Some(keep_alive)
         };
-        self.connection = MqttIngestorConnection::Running(Box::new(MqttConnection::start(
+        MqttConnection::start(
             client,
             eventloop,
             self.plan.acknowledgement,
             keep_alive,
             admission,
             self.read_ahead_overflow.clone(),
-        )));
+            grant,
+        )
     }
 
     /// Drops the connection, which ends its driver and the broker connection, and with it every
     /// rejected publish, whose packet identifiers belong to the session that ends here. A persistent
     /// session delivers them again on resume.
     fn disconnect(&mut self) {
-        if let MqttIngestorConnection::Running(_) = &self.connection {
-            self.connection = MqttIngestorConnection::Disconnected;
+        match &self.connection {
+            MqttIngestorConnection::Running(connection)
+            | MqttIngestorConnection::Confirming(connection) => {
+                if connection.subscription_granted() {
+                    self.subscribed = true;
+                }
+                self.connection = MqttIngestorConnection::Disconnected;
+            }
+            MqttIngestorConnection::Disconnected
+            | MqttIngestorConnection::RetiringSubscription
+            | MqttIngestorConnection::Establishing(_) => {}
         }
         self.replay.clear();
     }
@@ -1101,7 +1139,7 @@ impl MqttTopicIngestor {
     /// setup created may hold no subscription, so the next attempt retires it again instead of
     /// resuming it.
     fn phase_after_lost_setup(&self) -> MqttIngestorConnection {
-        if let Some(retirement) = &self.plan.first_connection_retirement
+        if let Some(retirement) = &self.retirement
             && retirement.is_outstanding()
         {
             return MqttIngestorConnection::RetiringSubscription;
@@ -1224,13 +1262,15 @@ impl IngestorConnector for MqttTopicIngestor {
             // keeps both for every connection it opens. A node without its resolver opens no
             // instance.
             let read_ahead_overflow = host.read_ahead_overflow();
-            let dns = host
-                .dns()
-                .change_context(IngestorError::Open { connector: MQTT })?;
+            let dns = host.dns().change_context(IngestorError::Open {
+                connector: ConnectorKind::Mqtt.keyword(),
+            })?;
             // A session the preceding input left with another subscription is retired before the
-            // first connection, through the phase a refused subscription retires its session in.
-            let connection = match &plan.first_connection_retirement {
-                Some(retirement) if retirement.is_outstanding() => {
+            // first connection, through the phase a refused subscription retires its session in,
+            // unless the host retired it already.
+            let retirement = host.session_retirement().map(MqttSessionRetirement::new);
+            let connection = match &retirement {
+                Some(retirement) if retirement.needs_retirement() => {
                     MqttIngestorConnection::RetiringSubscription
                 }
                 Some(_) | None => MqttIngestorConnection::Disconnected,
@@ -1241,6 +1281,8 @@ impl IngestorConnector for MqttTopicIngestor {
                 dns,
                 read_ahead_overflow,
                 connection,
+                retirement,
+                subscribed: false,
                 replay: VecDeque::new(),
             })
         }
@@ -1258,9 +1300,11 @@ impl IngestorConnector for MqttTopicIngestor {
     }
 
     async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
+        let connector = ConnectorKind::Mqtt.keyword();
         if let Some(conflict) = self.plan.client_id_conflict.as_ref() {
-            return Err(Report::new(conflict.clone())
-                .change_context(IngestorError::Resume { connector: MQTT }));
+            return Err(
+                Report::new(conflict.clone()).change_context(IngestorError::Resume { connector })
+            );
         }
         if let MqttIngestorConnection::Disconnected | MqttIngestorConnection::RetiringSubscription =
             self.connection
@@ -1270,19 +1314,39 @@ impl IngestorConnector for MqttTopicIngestor {
                     .retire(host, self.instance_index)
                     .await
                     .map_err(MqttTopicIngestorError::report_resume)?;
-                // Keep retirement debt through the cancellable connection phase, until its
-                // subscription exchange is published below. A cancelled replacement may have
-                // left another empty persistent session behind.
+            }
+            // The session is gone and nothing has subscribed since, so the debt is paid. It is
+            // recorded before the subscription: a start that came after the record and retired
+            // again would discard what the subscription queued. A session this instance creates
+            // and leaves empty is subscribed in by the next start.
+            if let Some(retirement) = &mut self.retirement
+                && retirement.is_outstanding()
+            {
+                retirement
+                    .record_retired(self.instance_index)
+                    .await
+                    .map_err(MqttTopicIngestorError::report_resume)?;
             }
             let mut connection = self
                 .plan
                 .client(self.instance_index, &self.dns)
-                .change_context(IngestorError::Resume { connector: MQTT })?;
+                .change_context(IngestorError::Resume { connector })?;
             let session_present = connection
                 .connect()
                 .await
                 .map_err(MqttTopicIngestorError::report_resume)?;
-            if session_present {
+            if session_present && !self.subscribed {
+                // The session may be one an earlier start created and never subscribed in. Its
+                // driver owns the connection before the answer, so a publish the session delivers
+                // first is kept.
+                connection
+                    .request_subscription(self.plan.subscription())
+                    .await
+                    .map_err(MqttTopicIngestorError::report_resume)?;
+                let grant = SubscriptionGrant::Requested(self.plan.qos);
+                let connection = self.drive(connection, grant);
+                self.connection = MqttIngestorConnection::Confirming(Box::new(connection));
+            } else if session_present {
                 // Broker-only resume keeps its accepted grant and queued QoS publishes, without
                 // allocating another outbound packet identifier.
                 self.install_connection(connection);
@@ -1310,12 +1374,28 @@ impl IngestorConnector for MqttTopicIngestor {
                     return Err(MqttTopicIngestorError::report_resume(error));
                 }
             };
+            self.subscribed = true;
             self.install_connection(connection);
         }
-        // A subscribed instance owes its broker session nothing more, whichever phase it began in.
-        if let Some(retirement) = &self.plan.first_connection_retirement {
-            retirement.complete();
+        if let MqttIngestorConnection::Confirming(connection) = &mut self.connection
+            && let Err(error) = connection.subscription_answered().await
+        {
+            // The kept session may hold publishes queued for this ingestor, so a refusal never
+            // discards it: the next attempt asks again.
+            self.connection = self.phase_after_lost_setup();
+            return Err(MqttTopicIngestorError::report_resume(error));
         }
+        let confirmed =
+            std::mem::replace(&mut self.connection, MqttIngestorConnection::Disconnected);
+        self.connection = match confirmed {
+            MqttIngestorConnection::Confirming(connection) => {
+                if connection.subscription_granted() {
+                    self.subscribed = true;
+                }
+                MqttIngestorConnection::Running(connection)
+            }
+            connection => connection,
+        };
         Ok(IngestorResume::Ready)
     }
 
@@ -1351,7 +1431,9 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
                 if error.current_context().ends_connection() {
                     self.disconnect();
                 }
-                Err(error.change_context(IngestorError::Read { connector: MQTT }))
+                Err(error.change_context(IngestorError::Read {
+                    connector: ConnectorKind::Mqtt.keyword(),
+                }))
             }
         }
     }
@@ -1362,9 +1444,11 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         let IngestorAcknowledgement::Manual { .. } = self.plan.acknowledgement else {
             return Ok(());
         };
+        let context = IngestorError::Acknowledge {
+            connector: ConnectorKind::Mqtt.keyword(),
+        };
         let MqttIngestorConnection::Running(connection) = &mut self.connection else {
-            return Err(Report::new(MqttTopicIngestorError::Disconnected)
-                .change_context(IngestorError::Acknowledge { connector: MQTT }));
+            return Err(Report::new(MqttTopicIngestorError::Disconnected).change_context(context));
         };
         let Err(error) = connection.acknowledge(positions).await else {
             return Ok(());
@@ -1373,7 +1457,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         // dropped with it: the broker delivers again what it never saw acknowledged once the
         // ingestor resumes, and a later acknowledgement can never repeat one written late.
         self.disconnect();
-        Err(error.change_context(IngestorError::Acknowledge { connector: MQTT }))
+        Err(error.change_context(context))
     }
 
     /// The broker delivers a QoS 1 publish again only when the session reconnects, so a rejected
@@ -1386,12 +1470,18 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
             MqttIngestorConnection::Running(connection) => connection.has_ended(),
             MqttIngestorConnection::Disconnected
             | MqttIngestorConnection::RetiringSubscription
-            | MqttIngestorConnection::Establishing(_) => true,
+            | MqttIngestorConnection::Establishing(_)
+            | MqttIngestorConnection::Confirming(_) => true,
         };
         if ended {
             self.disconnect();
-            return Err(Report::new(MqttTopicIngestorError::Disconnected)
-                .change_context(IngestorError::Reject { connector: MQTT }));
+            return Err(
+                Report::new(MqttTopicIngestorError::Disconnected).change_context(
+                    IngestorError::Reject {
+                        connector: ConnectorKind::Mqtt.keyword(),
+                    },
+                ),
+            );
         }
         for position in positions.iter().rev() {
             nervix_primitives::task::consume_budget().await;
@@ -1459,6 +1549,28 @@ mod tests {
         )
     }
 
+    #[nervix_primitives::test]
+    async fn a_rejected_subscribe_request_keeps_the_drivers_typed_refusal() {
+        let config = [entry("addr", "mqtt://127.0.0.1:1883")];
+        let mut connection = build_client(&config)
+            .await
+            .expect("the client can open without connecting");
+        let filter = SubscribeFilter::new("", QoS::AtLeastOnce);
+        let error = connection
+            .subscribe(filter, QoS::AtLeastOnce)
+            .await
+            .expect_err("the driver rejects an empty filter before sending it");
+
+        assert!(matches!(
+            error.downcast_ref::<rumqttc::ClientError>(),
+            Some(rumqttc::ClientError::InvalidRequest(_))
+        ));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to subscribe MQTT ingestor: Invalid MQTT request"
+        );
+    }
+
     async fn build_client_error(
         config: &[ClientConfigEntry],
         expectation: &str,
@@ -1501,7 +1613,7 @@ mod tests {
 
         assert_eq!(
             eventloop.options.broker_session_resume_policy(),
-            BrokerSessionResumePolicy::AllowBrokerOnly
+            BrokerSessionResumePolicy::AllowBrokerOnlySubscriber
         );
     }
 
@@ -2264,7 +2376,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Resume { connector: MQTT }
+            IngestorError::Resume { connector: "MQTT" }
         ));
         assert!(matches!(
             error.downcast_ref::<MqttTopicIngestorError>(),
@@ -2303,7 +2415,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Open { connector: MQTT }
+            IngestorError::Open { connector: "MQTT" }
         ));
         assert_eq!(
             error.downcast_ref::<HostServiceError>(),

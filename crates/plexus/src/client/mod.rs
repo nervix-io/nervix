@@ -10,24 +10,27 @@
     nervix::layer(language, reason = "owns the client definition grammar declared above")
 )]
 
+use std::num::NonZeroU32;
+
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    ClientConfigEntry, ClientConfigSchema, ClientName, ClientPoolBounds, ClientResourceMount,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
-    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
-    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    AlterClient, AlterClientOperation, ClientConfigEntry, ClientConfigSchema, ClientName,
+    ClientPoolBounds, ClientResourceMount, CreateClientAzureBlob, CreateClientClickHouse,
+    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
+    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
+    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
+    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, boxed_choice, client_name, if_not_exists_clause, into_parse_error,
-        kw, kw_phrase2, lex_input, nonzero_u32_value, resource_ref, resource_version_clause,
-        signaling_protocol_clause, string_lit, suggest_from, tok, u32_value, word_raw,
+        LexedInput, ParseError, boxed_choice, client_name, client_ref, if_not_exists_clause,
+        into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, nonzero_u32_value, resource_ref,
+        resource_version_clause, signaling_protocol_clause, string_lit, suggest_from, tok,
+        u32_value, word_raw,
     },
     schema::ParseFromSourceError,
 };
@@ -61,10 +64,9 @@ fn config_value<'src>()
 }
 
 fn config_entry<'src>(
-    schema: ClientConfigSchema,
+    key: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone,
 ) -> impl Parser<'src, &'src [Token], ClientConfigEntry, extra::Err<ParseError<'src>>> + Clone {
-    config_key(schema)
-        .then_ignore(tok(Token::Eq))
+    key.then_ignore(tok(Token::Eq))
         .then(config_value())
         .map(|(key, value)| ClientConfigEntry { key, value })
 }
@@ -104,10 +106,16 @@ fn client_pool_bounds<'src>()
         .boxed()
 }
 
+fn max_requests_value<'src>()
+-> impl Parser<'src, &'src [Token], NonZeroU32, extra::Err<ParseError<'src>>> + Clone {
+    nonzero_u32_value("max_requests", "maximum requests must be greater than zero")
+}
+
 /// The shape every connector-headed client definition shares.
 ///
 /// `before_mount` is the one part that varies: the two declared bounds of a pool-capable
-/// client, the optional signaling protocol of a WebSockets client, and nothing at all for the rest.
+/// client, the optional request limit, the optional signaling protocol of a WebSockets client,
+/// and nothing at all for the rest.
 /// Keeping one chain is what makes `IF NOT EXISTS`, the name, the mount, the configuration block
 /// and the optional terminator identical for every client type.
 fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone + 'src>(
@@ -131,7 +139,7 @@ fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone 
             .then(before_mount)
             .then(client_mount())
             .then_ignore(kw(Identifier::Config))
-            .then(transport_config(schema))
+            .then(transport_config(config_key(schema), 0))
             .map(move |((((if_not_exists, name), between), mount), config)| {
                 CreateStatement::new(build(name, between, mount, config), if_not_exists)
             })
@@ -148,6 +156,9 @@ macro_rules! declare_client_parsers {
         }
         pooled {
             $($pooled_parser:ident: $PooledKeyword:ident => $PooledClient:ident($PooledVariant:ident),)+
+        }
+        request_limit {
+            $($limited_parser:ident: $LimitedKeyword:ident => $LimitedClient:ident($LimitedVariant:ident),)+
         }
     ) => {
         $(
@@ -212,6 +223,30 @@ macro_rules! declare_client_parsers {
             }
         )+
 
+        $(
+            pub fn $limited_parser<'src>() -> impl Parser<
+                'src,
+                &'src [Token],
+                CreateStatement<$LimitedClient<RequestedResourceVersion>>,
+                extra::Err<ParseError<'src>>,
+            > + Clone {
+                create_client_parser(
+                    Identifier::$LimitedKeyword,
+                    <$LimitedClient<RequestedResourceVersion>>::DECLARATION.config,
+                    kw_phrase2(Identifier::Max, Identifier::Requests)
+                        .ignore_then(max_requests_value())
+                        .or_not(),
+                    |name, max_requests, mount, config| $LimitedClient {
+                        labels: Default::default(),
+                        name,
+                        max_requests,
+                        mount,
+                        config,
+                    },
+                )
+            }
+        )+
+
         pub fn create_client_model_parser<'src>() -> impl Parser<
             'src,
             &'src [Token],
@@ -239,6 +274,11 @@ macro_rules! declare_client_parsers {
                         create.map_body(Model::$PooledVariant).map_body(Box::new)
                     }),
                 )+
+                $(
+                    $limited_parser().map(|create| {
+                        create.map_body(Model::$LimitedVariant).map_body(Box::new)
+                    }),
+                )+
             )
         }
     };
@@ -248,7 +288,6 @@ declare_client_parsers! {
     before_websockets {
         create_client_kafka_parser: Kafka => CreateClientKafka(ClientKafka),
         create_client_pulsar_parser: Pulsar => CreateClientPulsar(ClientPulsar),
-        create_client_http_parser: Http => CreateClientHttp(ClientHttp),
         create_client_sentry_parser: Sentry => CreateClientSentry(ClientSentry),
         create_client_otel_parser: Otel => CreateClientOtel(ClientOtel),
         create_client_prometheus_parser: Prometheus => CreateClientPrometheus(ClientPrometheus),
@@ -264,13 +303,16 @@ declare_client_parsers! {
     }
     after_websockets {
         create_client_syslog_parser: Syslog => CreateClientSyslog(ClientSyslog),
-        create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
     }
     pooled {
         create_client_redis_parser: Redis => CreateClientRedis(ClientRedis),
         create_client_postgres_parser: Postgres => CreateClientPostgres(ClientPostgres),
         create_client_mysql_parser: Mysql => CreateClientMySql(ClientMySql),
         create_client_mongodb_parser: Mongodb => CreateClientMongoDb(ClientMongoDb),
+    }
+    request_limit {
+        create_client_http_parser: Http => CreateClientHttp(ClientHttp),
+        create_client_clickhouse_parser: Clickhouse => CreateClientClickHouse(ClientClickHouse),
     }
 }
 
@@ -295,14 +337,33 @@ pub fn create_client_websockets_parser<'src>() -> impl Parser<
 }
 
 fn transport_config<'src>(
-    schema: ClientConfigSchema,
+    key: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone,
+    minimum_entries: usize,
 ) -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone
 {
-    config_entry(schema)
+    config_entry(key)
         .separated_by(tok(Token::Comma))
+        .at_least(minimum_entries)
         .allow_trailing()
         .collect::<Vec<_>>()
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
+}
+
+pub(crate) fn alter_client_parser<'src>()
+-> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+    let operation = choice((
+        kw_phrase2(Identifier::Set, Identifier::Config)
+            .ignore_then(transport_config(string_lit().labelled("config_key"), 1))
+            .map(AlterClientOperation::SetConfig),
+        kw_phrase3(Identifier::Set, Identifier::Max, Identifier::Requests)
+            .ignore_then(max_requests_value())
+            .map(AlterClientOperation::SetMaxRequests),
+    ));
+    kw_phrase2(Identifier::Alter, Identifier::Client)
+        .ignore_then(client_ref())
+        .then(operation)
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|(client, operation)| AlterClient { client, operation })
 }
 
 pub fn parse_create_client_kafka_tokens(

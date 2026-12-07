@@ -600,17 +600,18 @@ impl Runtime {
             return true;
         };
         let (published, shutdown) = {
-            let Some(execution) = self.inner.executions.get(domain) else {
+            let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                 self.report_restore_failure(
                     domain,
                     Report::new(EntitySwapRestoreError::ExecutionUnavailable),
                 );
                 return false;
             };
-            (
-                execution.routing.published_snapshot(),
-                execution.shutdown.clone(),
-            )
+            let published = execution.routing.published_snapshot();
+            // A restored ingestor resolves relay services when it starts. Make the previous
+            // published routing its binding view before replaying any restart step.
+            execution.routing.discard_staged();
+            (published, execution.shutdown.clone())
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let restore = SwapRestore {
@@ -631,11 +632,6 @@ impl Runtime {
                 materialized_restored = true;
             }
             Box::pin(self.restore_swap_step(&restore, step, &mut failures)).await;
-        }
-        // Everything the swap staged for publication goes with it: the routing the domain
-        // published before the swap is the one it keeps.
-        if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-            execution.routing.discard_staged();
         }
         if materialized_restored {
             self.bump_relay_state_epoch(domain);
@@ -918,7 +914,10 @@ impl Runtime {
         let Some(task) = task else {
             return true;
         };
-        let Err(failure) = task.stop(self.domain_drain_timeout()).await else {
+        let Err(failure) = task
+            .stop(self.domain_drain_timeout(), self.graceful_task_stop())
+            .await
+        else {
             return true;
         };
         let (error, task) = failure.into_parts();
@@ -1048,18 +1047,18 @@ impl Runtime {
             return;
         };
         let policy = plan.flush_policy.clone();
-        let mut instance_commands = Vec::new();
+        let mut instance_policies = Vec::new();
         if let Some(execution) = self.inner.executions.get(restore.domain) {
             for (owner, task) in &execution.emitter_tasks {
                 if owner.node == node {
-                    instance_commands.push(task.commands.clone());
+                    instance_policies.push(task.flush_policy.clone());
                 }
             }
         }
-        for commands in instance_commands {
+        for flush_policy in instance_policies {
             nervix_primitives::task::consume_budget().await;
             if let Err(error) =
-                ScheduledEmitterTask::reconfigure_via(&commands, policy.clone()).await
+                ScheduledEmitterTask::publish_flush_policy(&flush_policy, policy.clone())
             {
                 self.restore_failed(
                     restore,
@@ -1328,12 +1327,7 @@ impl Runtime {
             let Some(task) = task else {
                 continue;
             };
-            if let Err(error) = task
-                .stop(TaskStopWait::UntilStopped {
-                    report_after: self.branch_task_stop_timeout(),
-                })
-                .await
-            {
+            if let Err(error) = task.stop(self.graceful_task_stop()).await {
                 self.restore_failed(
                     restore,
                     &node,
@@ -1421,7 +1415,7 @@ impl Runtime {
                         .remove(&RelayUnitRef::new(relay.clone(), started.unit))
                 });
             if let Some(task) = task
-                && let Err(error) = task.stop(self.planned_task_stop()).await
+                && let Err(error) = task.stop(self.graceful_task_stop()).await
             {
                 self.restore_failed(
                     restore,

@@ -30,7 +30,7 @@ use super::*;
 use crate::{
     registry::InferencerStatePortPlan,
     runtime::{
-        FilledCpuClass, RuntimeState, RuntimeStatePlacement,
+        FilledCpuPlace, RuntimeState, RuntimeStatePlacement,
         inferencer_state::ReplicatedInferencerState, published_generation::PublishedGenerations,
         single_worker_executor,
     },
@@ -237,7 +237,7 @@ fn carried_values(session: &InferenceSession) -> Vec<f32> {
 }
 
 #[nervix_primitives::test]
-async fn a_model_loads_on_the_bulk_workers_and_runs_on_the_extension_workers() {
+async fn a_model_loads_on_the_bulk_workers_and_runs_behind_the_data_path_semaphore() {
     let executor = Executor::default();
     let matrix = vec![fixed(2), fixed(3)];
     let prepared = prepared(
@@ -272,8 +272,9 @@ async fn a_model_loads_on_the_bulk_workers_and_runs_on_the_extension_workers() {
         vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
     );
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.extension_cpu.admitted, 1);
-    assert_eq!(snapshot.extension_cpu.completed, 1);
+    let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.completed, 1);
     assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
@@ -346,11 +347,17 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
     assert_eq!(output_values(&outputs, 0, 0), vec![0.875]);
     assert_eq!(output_values(&outputs, 0, 1), vec![-0.375]);
     assert_eq!(output_values(&outputs, 0, 2), vec![1.125]);
-    assert_eq!(executor.snapshot().extension_cpu.completed, 1);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed,
+        1
+    );
 }
 
 #[nervix_primitives::test]
-async fn an_accepted_run_waits_for_extension_room_and_keeps_its_rows() {
+async fn an_accepted_run_waits_for_a_data_path_permit_and_keeps_its_rows() {
     let executor = single_worker_executor();
     let prepared = prepared(
         &executor,
@@ -365,7 +372,7 @@ async fn an_accepted_run_waits_for_extension_room_and_keeps_its_rows() {
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
         .expect("the per-message model loads");
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let batch = features(&[[1.0, 0.0]]);
     let mut run = Box::pin(session.run(&executor, &prepared, &batch));
     assert!(
@@ -511,7 +518,13 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
         vec![204.0, 2040.0, 408.0, 4080.0]
     );
     assert_eq!(output_values(&outputs, 0, 2), vec![305.0, 3050.0]);
-    assert_eq!(executor.snapshot().extension_cpu.completed, 1);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed,
+        1
+    );
 }
 
 #[nervix_primitives::test]
@@ -755,10 +768,10 @@ async fn messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_th
 }
 
 #[nervix_primitives::test]
-async fn abandoning_a_wait_for_a_busy_worker_keeps_the_branch_session_and_its_state() {
+async fn abandoning_a_wait_for_a_held_permit_keeps_the_branch_session_and_its_state() {
     let mut config = ExecutionConfig::default();
-    config.workers.extension_cpu = NonZeroUsize::MIN;
-    let executor = Executor::new(config).expect("one extension worker");
+    config.permits.data_path = NonZeroUsize::MIN;
+    let executor = Executor::new(config).expect("one data-path permit");
     let (prepared, mut session) = checked_running(&executor).await;
     let first = session
         .run(&executor, &prepared, &features(&[[1.0, 10.0]]))
@@ -772,27 +785,36 @@ async fn abandoning_a_wait_for_a_busy_worker_keeps_the_branch_session_and_its_st
         .expect("the occupying job has a charge");
     let occupying = nervix_primitives::task::spawn(async move {
         occupied
-            .run_cpu(CpuClass::Extension, occupying_charge, move |_charge, _| {
-                started.send(()).expect("the test waits for occupation");
-                released
-                    .blocking_recv()
-                    .expect("the test releases its worker");
-            })
+            .run_behind(
+                CpuSemaphore::DataPath,
+                occupying_charge,
+                move |_charge, _| {
+                    started.send(()).expect("the test waits for occupation");
+                    released
+                        .blocking_recv()
+                        .expect("the test releases its permit");
+                },
+            )
             .await
     });
     has_started
         .await
-        .expect("the sole extension worker is occupied");
+        .expect("the sole data-path permit is held");
     let queued_executor = executor.clone();
     let queued_charge = executor
         .try_reserve(MemoryClass::Relay, 1)
         .expect("the queued job has a charge");
     let queued = nervix_primitives::task::spawn(async move {
         queued_executor
-            .run_cpu(CpuClass::Extension, queued_charge, |_charge, _| ())
+            .run_behind(CpuSemaphore::DataPath, queued_charge, |_charge, _| ())
             .await
     });
-    while executor.snapshot().extension_cpu.waiting != 1 {
+    while executor
+        .snapshot()
+        .semaphore(CpuSemaphore::DataPath)
+        .waiting
+        != 1
+    {
         nervix_primitives::task::consume_budget().await;
         nervix_primitives::task::yield_now().await;
     }
@@ -803,7 +825,7 @@ async fn abandoning_a_wait_for_a_busy_worker_keeps_the_branch_session_and_its_st
     let batch = features(&[[1.0, 1000.0]]);
     let mut waiting = Box::pin(session.run(&executor, &prepared, &batch));
     let pending = futures_util::poll!(waiting.as_mut()).is_pending();
-    // Abandon the wait for the busy worker without moving the branch's native session into a job.
+    // Abandon the wait for the held permit without moving the branch's native session into a job.
     drop(waiting);
     release
         .send(())
@@ -816,7 +838,7 @@ async fn abandoning_a_wait_for_a_busy_worker_keeps_the_branch_session_and_its_st
         .await
         .expect("the queued task joins")
         .expect("the queued job exits");
-    assert!(pending, "an accepted inference waits for the busy worker");
+    assert!(pending, "an accepted inference waits for the held permit");
     assert!(
         !session.needs_load(),
         "abandoning the wait retains the branch's native session"
@@ -865,20 +887,24 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
         .try_reserve(MemoryClass::Relay, 4096)
         .expect("the tiny diagnostic invocation has bounded working memory");
     let outcome = executor
-        .run_cpu(CpuClass::Extension, charge, move |_charge, cancellation| {
-            tracing::dispatcher::with_default(&dispatch, || {
-                let mut bound = BoundSession::load(&path, &definition, cancellation)
-                    .expect("the production owner loads the diagnostic fixture");
-                bound.run_messages(
-                    &definition,
-                    Some(&*generation),
-                    &batch,
-                    &[0],
-                    limit,
-                    cancellation,
-                )
-            })
-        })
+        .run_behind(
+            CpuSemaphore::DataPath,
+            charge,
+            move |_charge, cancellation| {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let mut bound = BoundSession::load(&path, &definition, cancellation)
+                        .expect("the production owner loads the diagnostic fixture");
+                    bound.run_messages(
+                        &definition,
+                        Some(&*generation),
+                        &batch,
+                        &[0],
+                        limit,
+                        cancellation,
+                    )
+                })
+            },
+        )
         .await
         .expect("the diagnostic invocation is admitted");
     assert_eq!(

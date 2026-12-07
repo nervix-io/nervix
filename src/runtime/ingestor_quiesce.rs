@@ -20,6 +20,7 @@
 
 use std::future::Future;
 
+use bytes::Bytes;
 use nervix_connector::{
     IngestMetadataRow, IngestRowHeaders, RetainedIngestHeaders, RetainedIngestMetadata,
 };
@@ -480,7 +481,8 @@ impl BufferedIngestMetadata {
     )
 )]
 pub(in crate::runtime) struct BufferedIngestPayload {
-    pub(super) payloads: Vec<Vec<u8>>,
+    /// The payloads' bytes, which a delivery decoding them shares rather than copies.
+    pub(super) payloads: Vec<Bytes>,
     /// Row-aligned with `payloads`.
     pub(super) metadata: Vec<BufferedIngestMetadata>,
     observed_at: Timestamp,
@@ -493,7 +495,7 @@ impl BufferedIngestPayload {
         observed_at: Timestamp,
     ) -> Self {
         Self {
-            payloads: vec![payload.to_vec()],
+            payloads: vec![Bytes::copy_from_slice(payload)],
             metadata: vec![metadata],
             observed_at,
         }
@@ -503,7 +505,12 @@ impl BufferedIngestPayload {
         entries: Vec<(Vec<u8>, BufferedIngestMetadata)>,
         observed_at: Timestamp,
     ) -> Self {
-        let (payloads, metadata) = entries.into_iter().unzip();
+        let mut payloads = Vec::with_capacity(entries.len());
+        let mut metadata = Vec::with_capacity(entries.len());
+        for (payload, entry) in entries {
+            payloads.push(Bytes::from(payload));
+            metadata.push(entry);
+        }
         Self {
             payloads,
             metadata,
@@ -529,24 +536,21 @@ impl BufferedIngestPayload {
             .row()
     }
 
-    /// The payloads this buffer holds, each with its place in the buffer, which
-    /// [`Self::metadata_row`] reads the payload's metadata at.
-    pub(super) fn indexed_payloads(&self) -> impl Iterator<Item = BatchPayload<'_, usize>> {
+    /// The payloads this buffer holds, in order, for a delivery that decodes them: the payload at
+    /// a place in the buffer has its metadata at the same place in [`Self::metadata_rows`]. Each
+    /// shares this buffer's bytes, so the delivery outlives whatever holds the buffer.
+    pub(super) fn kept_payloads(&self) -> impl Iterator<Item = BatchPayload<'static>> + '_ {
         self.payloads
             .iter()
-            .enumerate()
-            .map(|(index, payload)| BatchPayload {
-                payload,
-                entry: index,
-            })
+            .map(|payload| BatchPayload::Kept(payload.clone()))
     }
 
-    /// The metadata row of the payload at `index` in this buffer.
-    pub(super) fn metadata_row(&self, index: usize) -> IngestMetadataRow<'_> {
+    /// The metadata row of every payload this buffer holds, in order.
+    pub(super) fn metadata_rows(&self) -> Vec<IngestMetadataRow<'_>> {
         self.metadata
-            .get(index)
-            .assured("the metadata is row-aligned with the payloads every index names")
-            .row()
+            .iter()
+            .map(BufferedIngestMetadata::row)
+            .collect()
     }
 
     pub(super) const fn observed_at(&self) -> Timestamp {
@@ -554,7 +558,7 @@ impl BufferedIngestPayload {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        self.payloads.iter().map(Vec::len).sum()
+        self.payloads.iter().map(Bytes::len).sum()
     }
 }
 
@@ -2356,7 +2360,7 @@ mod tests {
 
     #[cfg(feature = "shuttle")]
     mod shuttle_checks {
-        use nervix_execution::{CpuClass, MemoryClass};
+        use nervix_execution::{CpuSemaphore, MemoryClass};
         use nervix_model_harness::shuttle::check_interleavings;
         use nervix_primitives::{sync::blocking::mpsc, thread};
 
@@ -2470,7 +2474,7 @@ mod tests {
             check_interleavings(open_control_intake_under_held_retention);
         }
 
-        /// What ends a delivery whose unfolding waits for a place the extension class never frees.
+        /// What ends a delivery whose unfolding waits for a data-path permit that never frees.
         #[derive(Debug, Clone, Copy)]
         enum Interruption {
             Quiesce,
@@ -2479,7 +2483,7 @@ mod tests {
 
         /// Runs `job` until its first poll leaves it pending, reports that through `pending`, and
         /// then finishes it. A job the executor admits is pending once it holds its place in the
-        /// queue and waits for a worker.
+        /// semaphore's queue and waits for a permit.
         async fn announce_once_pending<F>(
             job: F,
             pending: nervix_primitives::sync::oneshot::Sender<()>,
@@ -2491,7 +2495,8 @@ mod tests {
             std::future::poll_fn(|context| match job.as_mut().poll(context) {
                 std::task::Poll::Ready(_) => {
                     panic!(
-                        "the class's only worker was expected to stay held while this job queued"
+                        "the semaphore's only permit was expected to stay held while this job \
+                         queued"
                     )
                 }
                 std::task::Poll::Pending => std::task::Poll::Ready(()),
@@ -2503,16 +2508,16 @@ mod tests {
             job.await
         }
 
-        /// The only extension worker of a [`single_worker_executor`], held by a job until
+        /// The only data-path permit of a [`single_worker_executor`], held by a job until
         /// [`Self::release`], with another job waiting behind it. Shuttle's semaphores refuse a
         /// charge of no bytes, so each job is charged one.
-        struct HeldExtensionQueue {
+        struct HeldDataPathQueue {
             release: nervix_primitives::sync::oneshot::Sender<()>,
             running: nervix_primitives::task::JoinHandle<()>,
             queued: nervix_primitives::task::JoinHandle<()>,
         }
 
-        impl HeldExtensionQueue {
+        impl HeldDataPathQueue {
             async fn hold(executor: &Executor) -> Self {
                 let (started, has_started) = nervix_primitives::sync::oneshot::channel::<()>();
                 let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
@@ -2522,8 +2527,8 @@ mod tests {
                     .assured("the untouched relay class has room for one byte");
                 let running = nervix_primitives::task::spawn(async move {
                     holder
-                        .run_cpu(
-                            CpuClass::Extension,
+                        .run_behind(
+                            CpuSemaphore::DataPath,
                             holding_charge,
                             move |_charge, _cancellation| {
                                 started
@@ -2531,16 +2536,16 @@ mod tests {
                                     .assured("the check waits for the holding job to run");
                                 released
                                     .blocking_recv()
-                                    .assured("the check releases the worker before it ends");
+                                    .assured("the check releases the permit before it ends");
                             },
                         )
                         .await
-                        .assured("the holding job takes the class's only worker");
+                        .assured("the holding job takes the semaphore's only permit");
                 });
-                // The job holds the class's only worker once it reports.
+                // The job holds the semaphore's only permit once it reports.
                 has_started
                     .await
-                    .assured("the holding job reports once it holds the worker");
+                    .assured("the holding job reports once it holds the permit");
 
                 let (queued_in, is_queued) = nervix_primitives::sync::oneshot::channel::<()>();
                 let waiter = executor.clone();
@@ -2549,19 +2554,19 @@ mod tests {
                     .assured("the relay class has room for one more byte");
                 let queued = nervix_primitives::task::spawn(async move {
                     announce_once_pending(
-                        waiter.run_cpu(
-                            CpuClass::Extension,
+                        waiter.run_behind(
+                            CpuSemaphore::DataPath,
                             queued_charge,
                             |_charge, _cancellation| (),
                         ),
                         queued_in,
                     )
                     .await
-                    .assured("the queued job runs once the worker frees");
+                    .assured("the queued job runs once the permit frees");
                 });
                 is_queued
                     .await
-                    .assured("the queued job reports once it waits behind the held worker");
+                    .assured("the queued job reports once it waits behind the held permit");
                 Self {
                     release,
                     running,
@@ -2578,12 +2583,12 @@ mod tests {
                     .assured("the holding job ends once released");
                 self.queued
                     .await
-                    .assured("the queued job ends once it had the worker");
+                    .assured("the queued job ends once it had the permit");
             }
         }
 
-        /// A delivery waits for a place on a full extension class while another task quiesces or
-        /// stops the ingestor. Only that interruption can end the wait, so a waiter that registered
+        /// A delivery waits for a data-path permit while another task quiesces or stops the
+        /// ingestor. Only that interruption can end the wait, so a waiter that registered
         /// after reading the state it waits on would never wake, which Shuttle reports as a
         /// deadlock. Once it ends, the payload is back at the front of its buffer, counted as it
         /// was.
@@ -2621,7 +2626,7 @@ mod tests {
                 let retained = control.counters();
 
                 let executor = single_worker_executor();
-                let held = HeldExtensionQueue::hold(&executor).await;
+                let held = HeldDataPathQueue::hold(&executor).await;
                 let (shutdown_tx, shutdown) = watch::channel(false);
                 let delivery = control
                     .take_buffered()
@@ -2646,8 +2651,11 @@ mod tests {
                 let charge = executor
                     .try_reserve(MemoryClass::Relay, 1)
                     .assured("the relay class has room for one more byte");
-                let unfolding =
-                    executor.run_cpu(CpuClass::Extension, charge, |_charge, _cancellation| ());
+                let unfolding = executor.run_behind(
+                    CpuSemaphore::DataPath,
+                    charge,
+                    |_charge, _cancellation| (),
+                );
                 let outcome = delivery.run_until_interrupted(&shutdown, unfolding).await;
                 assert!(
                     outcome.is_none(),
@@ -2682,24 +2690,24 @@ mod tests {
         }
 
         #[test]
-        fn shuttle_a_new_quiesce_ends_a_delivery_waiting_for_extension_room() {
+        fn shuttle_a_new_quiesce_ends_a_delivery_waiting_for_a_data_path_permit() {
             check_interleavings(|| interrupted_delivery_keeps_its_payload(Interruption::Quiesce));
         }
 
         #[test]
-        fn shuttle_a_shutdown_ends_a_delivery_waiting_for_extension_room() {
+        fn shuttle_a_shutdown_ends_a_delivery_waiting_for_a_data_path_permit() {
             check_interleavings(|| interrupted_delivery_keeps_its_payload(Interruption::Shutdown));
         }
 
-        /// What ends the wait of a live payload for a place the extension class never frees.
+        /// What ends the wait of a live payload for a data-path permit that never frees.
         #[derive(Debug, Clone, Copy)]
         enum LiveInterruption {
             BufferingQuiesce,
             Stop,
         }
 
-        /// A live payload the open control let dispatch waits for a place on a full extension
-        /// class while another task quiesces the ingestor under `BUFFER` or stops it. Only that
+        /// A live payload the open control let dispatch waits for a data-path permit while another
+        /// task quiesces the ingestor under `BUFFER` or stops it. Only that
         /// interruption can end the wait, so a waiter that registered after reading the decision
         /// it watches would never wake, which Shuttle reports as a deadlock. A new decision is the
         /// one the payload is decided under next, and the buffer retains it, counted with its
@@ -2738,7 +2746,7 @@ mod tests {
                 };
 
                 let executor = single_worker_executor();
-                let held = HeldExtensionQueue::hold(&executor).await;
+                let held = HeldDataPathQueue::hold(&executor).await;
                 let (stop_tx, mut stop) = watch::channel(false);
                 let interrupter = nervix_primitives::task::spawn({
                     let control = control.clone();
@@ -2760,8 +2768,11 @@ mod tests {
                 let charge = executor
                     .try_reserve(MemoryClass::Relay, 1)
                     .assured("the relay class has room for one more byte");
-                let unfolding =
-                    executor.run_cpu(CpuClass::Extension, charge, |_charge, _cancellation| ());
+                let unfolding = executor.run_behind(
+                    CpuSemaphore::DataPath,
+                    charge,
+                    |_charge, _cancellation| (),
+                );
                 let end = control
                     .run_until_redecided(&mut decided, &mut stop, unfolding)
                     .await;
@@ -2801,14 +2812,14 @@ mod tests {
         }
 
         #[test]
-        fn shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_extension_room() {
+        fn shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_a_data_path_permit() {
             check_interleavings(|| {
                 interrupted_live_delivery(LiveInterruption::BufferingQuiesce);
             });
         }
 
         #[test]
-        fn shuttle_a_stop_ends_a_live_payload_waiting_for_extension_room() {
+        fn shuttle_a_stop_ends_a_live_payload_waiting_for_a_data_path_permit() {
             check_interleavings(|| interrupted_live_delivery(LiveInterruption::Stop));
         }
 

@@ -279,7 +279,7 @@ fn each_answer_has_the_outcome_its_entity_declares() {
 #[test]
 fn an_answered_lookup_says_whether_its_entity_is_missing_refused_or_undecided() {
     let entity = || MissingExternalEntity {
-        kind: "RabbitMQ queue",
+        kind: "RABBITMQ QUEUE",
         name: "orders".to_string(),
     };
     for (code, expected) in [
@@ -287,14 +287,14 @@ fn an_answered_lookup_says_whether_its_entity_is_missing_refused_or_undecided() 
         (
             403,
             EntityVerificationError::Refused {
-                kind: "RabbitMQ queue",
+                kind: "RABBITMQ QUEUE",
                 name: "orders".to_string(),
             },
         ),
         (
             405,
             EntityVerificationError::Unavailable {
-                kind: "RabbitMQ queue",
+                kind: "RABBITMQ QUEUE",
                 name: "orders".to_string(),
             },
         ),
@@ -302,7 +302,7 @@ fn an_answered_lookup_says_whether_its_entity_is_missing_refused_or_undecided() 
             // A declared record rejection says nothing about the entity a lookup asked for.
             311,
             EntityVerificationError::Unavailable {
-                kind: "RabbitMQ queue",
+                kind: "RABBITMQ QUEUE",
                 name: "orders".to_string(),
             },
         ),
@@ -319,8 +319,9 @@ fn an_answered_lookup_says_whether_its_entity_is_missing_refused_or_undecided() 
 #[error("an operation of the check failed")]
 struct OperationFailed;
 
-/// A failure no broker answered is no answer, and an answer is found beneath every context its
-/// owners put above it.
+/// A failure no broker answered is no answer. An operation keeps the answer itself as its typed
+/// cause, found beneath every context its owners put above it, and a failure no broker answered
+/// keeps the driver's error there instead.
 #[test]
 fn only_a_close_the_broker_sent_is_an_answer() {
     for unanswered in [
@@ -331,8 +332,13 @@ fn only_a_close_the_broker_sent_is_an_answer() {
         )),
     ] {
         assert!(BrokerAnswer::of(&unanswered).is_none(), "{unanswered}");
-        let report = Report::new(unanswered).change_context(OperationFailed);
-        assert!(BrokerAnswer::beneath(&report).is_none());
+        let described = unanswered.to_string();
+        let kept = BrokerAnswer::cause_beneath(unanswered, OperationFailed);
+        assert!(BrokerAnswer::beneath(&kept).is_none());
+        assert_eq!(
+            kept.downcast_ref::<lapin::Error>().map(ToString::to_string),
+            Some(described)
+        );
     }
     assert!(BrokerAnswer::beneath(&Report::new(OperationFailed)).is_none());
 
@@ -340,13 +346,16 @@ fn only_a_close_the_broker_sent_is_an_answer() {
     let answer = BrokerAnswer::of(&refused).assured("a close the broker sent is its answer");
     assert_eq!(
         answer.to_string(),
-        "RabbitMQ answered 403: ACCESS_REFUSED - refused"
+        "RABBITMQ answered 403: ACCESS_REFUSED - refused"
     );
-    let kept = Report::new(answer.clone()).change_context(OperationFailed);
-    let carried = Report::new(refused)
-        .change_context(io::Error::other("the step failed"))
-        .change_context(OperationFailed);
-    for report in [kept, carried] {
-        assert_eq!(BrokerAnswer::beneath(&report), Some(answer.clone()));
-    }
+    let kept = BrokerAnswer::cause_beneath(refused, OperationFailed)
+        .change_context(io::Error::other("the step failed"));
+    assert_eq!(BrokerAnswer::beneath(&kept), Some(answer));
+    // The driver's error that carried the answer prints it again, so it is not kept beside it.
+    assert!(kept.downcast_ref::<lapin::Error>().is_none());
+    assert_eq!(
+        format!("{kept:#}"),
+        "the step failed: an operation of the check failed: RABBITMQ answered 403: ACCESS_REFUSED \
+         - refused"
+    );
 }

@@ -8,7 +8,13 @@
 
 use std::{collections::VecDeque, net::Ipv4Addr, num::NonZeroUsize, time::Duration};
 
-use aws_sdk_sqs::types::Message as SqsMessage;
+use aws_sdk_sqs::{
+    error::SdkError,
+    operation::{
+        delete_message::DeleteMessageError, delete_message_batch::DeleteMessageBatchError,
+    },
+    types::Message as SqsMessage,
+};
 use error_stack::Report;
 use nervix_connector::{
     BrokerIngestorConnector as _, IngestorBatch, IngestorBatchRequest, IngestorError, IngestorHost,
@@ -22,8 +28,11 @@ use super::{
     SqsQueueIngestorError, SqsQueueIngestorMessage, SqsQueueIngestorPosition,
     SqsQueueIngestorResult,
 };
-use crate::queue::connection_tests::{
-    Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+use crate::queue::{
+    address::QueueAddress,
+    connection_tests::{
+        Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+    },
 };
 
 /// A message whose body is its id and whose receipt handle names it.
@@ -266,7 +275,9 @@ async fn a_message_without_a_receipt_handle_is_a_typed_read_failure() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),
@@ -307,7 +318,8 @@ async fn a_failure_left_by_the_last_read_fails_the_next_one_before_it_receives()
     let host = fixture.ingestor_host();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor.failure = Some(Report::new(SqsQueueIngestorError::MissingReceiptHandle {
         message_id: None,
     }));
@@ -364,7 +376,8 @@ async fn ingestor_of(host: &IngestorHost, listener: &TcpListener) -> SqsQueueIng
         .port();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor
 }
 
@@ -565,7 +578,9 @@ async fn a_deletion_the_service_refuses_fails_the_acknowledgement() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Acknowledge { connector: SQS }
+        &IngestorError::Acknowledge {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),
@@ -588,12 +603,14 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
         &fixture.ingestor_host(),
     )
     .await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
 
     for (acknowledged, request) in [
         (1..=1, "SQS DeleteMessage failed:"),
         (1..=2, "SQS DeleteMessageBatch failed:"),
     ] {
+        let single = acknowledged.end() == acknowledged.start();
         nervix_primitives::task::consume_budget().await;
         let Err(report) = ingestor.acknowledge(&positions(acknowledged)).await else {
             panic!("a refused connection deletes nothing");
@@ -601,7 +618,9 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
 
         assert_eq!(
             report.current_context(),
-            &IngestorError::Acknowledge { connector: SQS }
+            &IngestorError::Acknowledge {
+                connector: SQS.keyword()
+            }
         );
         assert!(
             matches!(
@@ -610,6 +629,17 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
             ),
             "{report:?}"
         );
+        if single {
+            assert!(matches!(
+                report.downcast_ref::<SdkError<DeleteMessageError>>(),
+                Some(SdkError::DispatchFailure(_))
+            ));
+        } else {
+            assert!(matches!(
+                report.downcast_ref::<SdkError<DeleteMessageBatchError>>(),
+                Some(SdkError::DispatchFailure(_))
+            ));
+        }
         assert!(format!("{report:?}").contains(request), "{report:?}");
     }
 }
@@ -672,7 +702,9 @@ async fn a_visibility_change_the_service_fails_fails_the_rejection() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Reject { connector: SQS }
+        &IngestorError::Reject {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsQueueIngestorError>(),

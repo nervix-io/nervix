@@ -1370,8 +1370,6 @@ quiesced backup, the archive holds three such saves. The run then:
    - `nervix_restore_staging_bytes`, `_keys` and `_limit_bytes`
    - `nervix_restore_staging_sweeps_total` and `nervix_restore_staging_reclaimed_bytes_total`
    - `nervix_restore_keyspaces_disk_bytes`
-   - the `filesystem_storage` class of `nervix_execution_jobs_running` and
-     `nervix_execution_jobs_waiting`
    - the `bulk` and `restore_metadata` classes of `nervix_execution_memory_reserved_bytes`
    - `nervix_jemalloc_resident_bytes`
 
@@ -3080,9 +3078,10 @@ topic into one parametrized relay. A deduplicator keyed on the event ID, paramet
 name, feeds a Kafka emitter with an idempotent producer. Its branch has no instance limit, and its
 relays have room to spare.
 
-**The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` makes the
-task stop grace, one fifteenth of the drain timeout, 100 ms. An image whose swap gives the whole
-handover only that grace cannot hand 6,000 branches over in time. Its swap fails, and the node
+**The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
+drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of
+the drain timeout (100 ms here), and whose swap gives the whole handover only that grace, cannot
+hand 6,000 branches over in time. Its swap fails, and the node
 rebuilds the domain without a drain: it logs `entity-level schedule apply failed; rebuilding domain`
 and aborts its ingestors' tasks, so the records in motion are cut. The acknowledged source reads one
 payload at a time and is still reading its burst, so the payload it holds ends with a negative
@@ -3090,7 +3089,7 @@ outcome: a `shutdown` acknowledgement and an unconfirmed stop position. The chan
 both sources' intake before the swap, so the source without acknowledgements usually holds nothing
 when its task is aborted; a record it reads during the swap itself is lost and shows as missing.
 The red run therefore expects `domain-rebuilt` and `negative-acknowledgements`. An image whose swap
-waits for every branch cuts nothing.
+waits for every branch, as every image without a stop grace does, cuts nothing.
 
 **The sequence.**
 
@@ -3121,8 +3120,9 @@ sources and adds two:
 | `domain-rebuilt` | A node logged `entity-level schedule apply failed; rebuilding domain`: a rebuild without a drain stood in for the failed swap |
 
 How many processor branch tasks the nodes aborted at their stop grace is recorded beside the verdict
-and judges nothing: an idle branch whose state the alteration purges loses nothing when it is
-aborted, and a branch that held records shows its loss in the strict verdict.
+and judges nothing: only an image that still has a stop grace logs such an abort, an idle branch
+whose state the alteration purges loses nothing when it is aborted, and a branch that held records
+shows its loss in the strict verdict.
 
 **Evidence.** `alteration-handover/` holds the backlog observation, the alteration's answer and
 timing, the settle observations, both counter snapshots, the observers' transcripts, the node logs,
@@ -3275,6 +3275,20 @@ and sent again looks like; and every source they judge is Kafka, which sends a d
 so it never shows as missing. The pieces below give a reproduction what it needs instead. They
 belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
 and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
+
+### Window Result Failures
+
+`just chaos run window-result --nodes 3 --image IMAGE` sends two pairs of readings from
+each of two Kafka sources. One source waits for acknowledgements and the other does not.
+The window builds two outputs from each pair. The first acknowledged pair sums to zero,
+so its ratio cannot be computed. The expected total for that pair is still zero.
+
+The verifier calculates the expected totals and ratios from the accepted Kafka records, using
+each result's first and last record IDs to check which readings contributed. It expects one
+evaluation error in the error topic for the failed ratio. It also checks that the acknowledged
+source read each payload once and that no negative-outcome counter increased.
+`window-result/` holds the accepted inputs, observed results, and counter evidence.
+The verdict in `results/symptoms.json` names the failed checks.
 
 ### Burst Loads
 

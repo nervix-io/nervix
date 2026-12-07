@@ -2413,21 +2413,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "conquer-once"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d008a441c0f269f36ca13712528069a86a3e60dffee1d98b976eb3b0b2160b4"
-dependencies = [
- "conquer-util",
-]
-
-[[package]]
-name = "conquer-util"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e763eef8846b13b380f37dfecda401770b0ca4e56e95170237bd7c25c7db3582"
-
-[[package]]
 name = "console"
 version = "0.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5010,8 +4995,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25dd5d1aa2fa92d2c9bc426f72bc16717a27eb73255805beb8845afcca31e58d"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5070,8 +5054,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6adef6989310849467f1d8fdccf4bdb78c736db7c06d302a3b1663a32236373b"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5091,8 +5074,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6de7eea6577fed2290867f7604483e3649297514b873cdac108e0cc7f783c9e1"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5484,8 +5466,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jaq-core"
 version = "3.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "723ad9253808e95daa2d10ad5b258ac4e65c07003e223e08d1d8734c2942d606"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "dyn-clone",
  "once_cell",
@@ -5495,8 +5476,7 @@ dependencies = [
 [[package]]
 name = "jaq-fmts"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe3b8669aa003e5d7a4ac187d411c4d50ae08aa08595ce3705f7298b70a0f3e"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5517,8 +5497,7 @@ dependencies = [
 [[package]]
 name = "jaq-json"
 version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be2f53207ffb1313a2d2ad819cfa8bfaa7936cb85a110eda10fd5da822cec94"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "bstr",
  "bytes",
@@ -5537,8 +5516,7 @@ dependencies = [
 [[package]]
 name = "jaq-std"
 version = "3.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56b378d4f7587d332111a92608348db6d6b9b8f7cb5ee1d2bd162ec715d7c5bf"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -6614,8 +6592,7 @@ dependencies = [
 [[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "366b6ba2b4209ca4bc5ac731ccddf570d09831981eed07e5fbd63564cf0cf1aa"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -7170,6 +7147,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "bolero",
  "bytes",
  "clickhouse",
  "error-stack",
@@ -7458,7 +7436,6 @@ dependencies = [
 name = "nervix-connector-postgres"
 version = "0.1.0-dev"
 dependencies = [
- "ahash",
  "arrow-array",
  "arrow-schema",
  "async-trait",
@@ -7535,7 +7512,6 @@ dependencies = [
  "criterion 0.5.1",
  "error-stack",
  "futures-util",
- "humantime",
  "lapin",
  "meticulous",
  "nervix-connector",
@@ -7966,6 +7942,7 @@ dependencies = [
 name = "nervix-jaq"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "bolero",
  "bytes",
  "ciborium",
@@ -8564,12 +8541,14 @@ dependencies = [
  "arch-into",
  "blake3",
  "clap",
+ "combine",
  "error-stack",
  "hickory-proto 0.26.3",
  "memchr",
  "meticulous",
  "nervix-primitives",
  "nervix-recovery",
+ "redis",
  "reqwest 0.13.5",
  "serde_json",
  "sqlx",
@@ -9129,8 +9108,7 @@ dependencies = [
 [[package]]
 name = "opendal-core"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48dbcef97d3eb7591db2c18d5cae95c836bcce07359b98d98dd6f4e861eb77b7"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "anyhow",
  "asyncband 0.6.7",
@@ -9212,8 +9190,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azdls"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d564484a8f7d091827e825cfc91ed45bd48e64d262451ee041fe843db81bd8a"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "asyncband 0.6.7",
  "base64 0.23.1",
@@ -9233,8 +9210,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azure-common"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcc1bfdac4f54d9018c462dd32ad9e2f68fdf584f825c811550c8ffc87894cd"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "http",
  "opendal-core",
@@ -9257,8 +9233,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-gcs"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da1f2a8c975fd22fea01f0409bcb8774f1ac02ad79863a3490098203121555d3"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9278,8 +9253,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-s3"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c64335f9f24ccb62ac36f1d976342b48611a75ba61979813a4f78a4ebd94de42"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -11444,8 +11418,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249896ab27ed630590971738264baa8f722f18965d2e387c706c40a3c2a572cc"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "rustls-native-certs",
@@ -11459,8 +11432,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477c9bbfba8f3aecc7aad31c6de2eacb75822efaa18e7aeecb8d3d8e534fbf07"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "rumqttc-v5-next",
 ]
@@ -11468,8 +11440,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-v5-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dfa6ddcc7a7dd5688f9bf78d8f81cb94f367bce56c055d8d94cf81ecb0518bf"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "bytes",
@@ -13240,7 +13211,6 @@ dependencies = [
  "async-trait",
  "bollard",
  "bytes",
- "conquer-once",
  "docker_credential",
  "either",
  "etcetera",
@@ -13256,7 +13226,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "signal-hook 0.4.6",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

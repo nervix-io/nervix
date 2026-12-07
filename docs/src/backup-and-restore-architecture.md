@@ -187,10 +187,10 @@ execution reference, so no transaction, alteration or other command changes the 
 captured. A live cut and a configuration-only capture take no lease.
 
 A stopped cut reads what the domain's stop left on disk. That stop completes only once every
-deduplicator and window branch it ended has written what it published last, including a branch
-ended at its stop grace whose snapshot task was still writing, and every materialized relay has
-written what it held once the tasks that change it ended, however long that write outlasts their
-stop grace, as [Saving What The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
+deduplicator and window branch it ended has written what it published last, including a branch an
+enforced stop ended whose snapshot task was still writing, and every materialized relay has written
+what it held once the tasks that change it ended, however long that write takes, as [Saving What
+The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
 cut that begins as soon as `STOP` returns therefore holds the same keyspaces, windows and
 materialized generations a quiesced cut taken just before the stop held.
 
@@ -705,7 +705,7 @@ restore created stays stopped with what it committed; when the domain was create
 usable on every live node, the create step itself stays applied and is reported as failed.
 
 Client configuration inspection within the accepted apply-models step waits for command-memory
-capacity and a filesystem worker. Temporary admission pressure does not fail a step
+capacity and use a blocking thread for I/O. Temporary admission pressure does not fail a step
 after its earlier effects have committed. The node retains the restore's archive and domain lease
 through this wait; it holds no inspection copy before its memory charge is admitted. The service
 task's shutdown cancellation drops the wait, and a worker already running retains its charge until
@@ -727,7 +727,9 @@ State installation runs inside the apply-models step, after the models published
 stopped schedule, so state is staged under the placements the restored schedule computes for this
 cluster.
 Decoded materialized containers keep their metadata and column charges in the independent
-`state_read` pool until installation consumes them or their last source reader ends. Its capacity
+`state_read` pool until a unit's state is built from them or their last source reader ends. A unit's
+state is built as soon as its container is open, so a relay of several units never keeps one unit's
+charges while the next one opens. Its capacity
 equals the relay budget and counts separately in startup sizing, leaving relay work the capacity
 it needs to evaluate, encode and dispatch while those source columns remain admitted.
 
@@ -1299,7 +1301,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   public scenario observes eventual delivery after that boundary, because a loaded runner may delay
   the first post or the read beyond the deadline.
 - The stopped cut outline on one and three nodes makes the last write of every window branch
-  outlast its stop grace, takes a stopped backup as soon as `STOP` returns, and requires the same
+  take longer than the rest of the stop, takes a stopped backup as soon as `STOP` returns, and requires the same
   deduplicator and window sections a quiesced backup took before the stop. A difference names each
   section only one archive holds and the first differing byte of a shared one, never the bytes.
 - The stored-branch capture outline exercises a stopped domain and a stopped restore with a keyspace

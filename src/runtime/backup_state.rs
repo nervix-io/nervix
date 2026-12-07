@@ -34,7 +34,7 @@ use std::io::{Read, Write};
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
     BranchKeyFingerprint, ConnectorKind, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
@@ -1006,7 +1006,7 @@ impl Runtime {
         let executor = self.executor();
         let charge = executor.charge_nothing(MemoryClass::RestoreMetadata);
         let estimate = executor
-            .run_storage(StorageClass::Filesystem, charge, move |_, cancellation| {
+            .run_blocking(charge, move |_, cancellation| {
                 let placements =
                     runtime.backup_native_metadata_placements(&domain, &metadata_units);
                 store.largest_backup_checkpoint_bytes(&domain, placements, cancellation)
@@ -1158,7 +1158,7 @@ impl Runtime {
             let Some(conversion) = native_conversion_bytes(stored_bytes) else {
                 return Err(Report::new(entity()));
             };
-            // The cut runs on a storage worker, which cannot wait: the charge is drawn from the
+            // The cut runs in a blocking call, which cannot wait: the charge is drawn from the
             // capture's share, and a share without room for it fails with the share it needs.
             let _charge = executor
                 .try_reserve(MemoryClass::RestoreMetadata, conversion)
@@ -1477,7 +1477,6 @@ mod branch_state_shuttle_tests;
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::StorageClass;
     use nervix_interconnect::RuntimeState;
     use nervix_models::{ModelKind, SchemaFingerprint, WasmStateGeneration};
 
@@ -1506,11 +1505,7 @@ mod tests {
             .await
             .assured("the storage job is admitted");
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| work(cancellation),
-            )
+            .run_blocking(reservation, move |_charge, cancellation| work(cancellation))
             .await
             .assured("the storage job runs to completion")
     }

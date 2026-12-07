@@ -148,6 +148,11 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
                 crate::ConsensusResponse::Conflict(crate::ConsensusConflict::LicensingStop {
                     reason: arbitrary.licensing_stop_reason(),
                 }),
+                crate::ConsensusResponse::Conflict(
+                    crate::ConsensusConflict::MqttSessionRetirementPayer {
+                        payer: arbitrary.cluster_node(),
+                    },
+                ),
             ] {
                 assert_eq!(stored_and_recovered(&response), response);
             }

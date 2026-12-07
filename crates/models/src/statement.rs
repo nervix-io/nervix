@@ -28,7 +28,7 @@ use strum::{AsRefStr, EnumIter, EnumProperty, EnumString, IntoEnumIterator, Into
 use thiserror::Error;
 
 use crate::{
-    ActivateLicense, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
+    ActivateLicense, AlterClient, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
     AlterReingestor, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup, CborType,
     ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind, CorrelatorName,
     CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob, CreateClientClickHouse,
@@ -130,6 +130,7 @@ pub enum Statement {
     AlterParametrizer(AlterParametrizer),
     DescribeParametrizer(DescribeParametrizer),
     ShowNodes(ShowNodes),
+    AlterClient(AlterClient),
 }
 
 impl Statement {
@@ -161,6 +162,7 @@ impl Statement {
                 matches!(edit.entity, crate::EntityLabelTarget::Model(_))
             }
             Self::Create(_)
+            | Self::AlterClient(_)
             | Self::AlterSchema(_)
             | Self::AlterWireJsonSchema(_)
             | Self::AlterWireCborSchema(_)
@@ -2804,6 +2806,9 @@ pub struct EmitterRetryPolicy {
     pub pacing: RetryPolicy,
     /// The `GIVE UP AFTER` duration, absent when the emitter retries without a limit.
     pub give_up_after: Option<String>,
+    /// The `ON LOST IN FLIGHT` action for a transfer that broke after part of it was written, present
+    /// exactly where the emitter's entity takes it in this mode and over its client's transport.
+    pub lost_in_flight: Option<crate::LostInFlightAction>,
 }
 
 /// How many acknowledgements an acknowledging mode keeps outstanding at once: one for

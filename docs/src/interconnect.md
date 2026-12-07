@@ -687,10 +687,12 @@ A refused byte-stream opening carries the same four operation classes in the fix
 diagnostic remains the bounded error body. Request decoding, execution admission, I/O and encoding
 failures carry no operation class, so their status or display text cannot turn them into ordinary
 state absence. Successful stream framing, content length and quotas are unchanged. This response-header contract is part of the current wire fingerprint. A changed snapshot
-precondition retains its distinct `412` refusal and the original opening deadline. If a fresh
-description has not published a replacement revision, the materialized dependency remains not ready
-and follows its declared wait, skip or default policy; a newly published revision is fetched within
-that same opening budget.
+precondition retains its distinct `412` refusal, and the requester describes the owner again. If
+that description names no replacement revision, the materialized dependency remains not ready and
+follows its declared wait, skip or default policy; a newly published revision is opened in turn,
+for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
+of its own: each waits for the owner for as long as the owner lives
+([Liveness And Deadlines](#liveness-and-deadlines)).
 
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let
@@ -1133,6 +1135,12 @@ partition owner that fanned it out.
 For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
 destinations and transport retries. Delivery metadata, admission state, and attached record
 acknowledgements remain specific to each destination channel.
+
+Each admitted relay batch occupies a range of message positions under its originating relay
+instance's ID. Runtime fan-out sends the ID and first position to each destination. When a delivery
+splits to fit a peer's receive bounds, each piece keeps its position in that range. The receiver uses
+the number of rows to recover the piece's span. The DROP report collects these spans and counts their
+union, so different copies and different splits of a message contribute once.
 
 A destination receives one consumer delivery for a relay batch even when it runs both consumers of
 that batch's partition and consumers shared by all partitions. Its local fan-out selects both from
@@ -1733,13 +1741,17 @@ it holds the sending owner's permit, and two nodes swapping at once must not wai
 
 The receiver decides admission before it hands the batch to the runtime consumers of the relay, and
 it hands the batch to the consumers that run on the node at that moment. An owner routes an attached
-batch to a node because its schedule places an attached consumer of the relay there. That consumer
-can leave the node after the owner routed the batch: a forced recovery moves every runtime node off
-a node that application health or gossip judged unavailable, including one that is still running,
-and the node stops the moved consumer when it applies the published schedule. The gap between
-admission and dispatch can be long: the receiver sends the terminal admission outcome to the owner
-before it dispatches the batch, and that send waits, and is sent again, until it reaches the owner
-or membership removes the owner.
+batch to a node because its schedule places an attached consumer of the relay there. During a
+partition transition, a unit retained only to hold old branch state takes no new input and is not
+a remote consumer route. A retained single unit does not become a whole-relay destination for the
+new partition units.
+
+A consumer can leave the node after the owner routed the batch: a forced recovery moves every
+runtime node off a node that application health or gossip judged unavailable, including one that is
+still running. The node stops the moved consumer when it applies the published schedule. The gap
+between admission and dispatch can be long: the receiver sends the terminal admission outcome to
+the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
+the owner or membership removes the owner.
 
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
@@ -2113,7 +2125,7 @@ published. The leader admits a replicated installation authority carrying its id
 the restore execution, mutation lease revision and installation generation. Every request carries
 that authority. A receiver waits for its generation to apply and authenticates the sending leader.
 A begin request declares placement, length and digest; chunks are ordered and at most 64 KiB;
-finish verifies the staged file, then reads it directly inside a filesystem storage job that
+finish verifies the staged file, then reads it directly inside an ordinary blocking job that
 reserves 2 MiB and stages bounded checkpoint chunks into an invisible installation namespace.
 It retains the upload's disk-quota owner through that job. There is no full checkpoint buffer or nested
 staged-reader reservation. Incomplete transfers expire under the node's staging quota.
@@ -2176,7 +2188,7 @@ toward the owner for as long as its transfer takes, which on a loaded node outla
 opening deadline. A completed fetch releases its stream before the coordinator verifies and stages
 what it received, and every installation action is one request that holds no stream while the
 installer awaits its next snapshot request to that peer.
-Staging and publication run on the admitted filesystem worker class. Authority is checked inside
+Staging and publication run on the blocking runtime. Authority is checked inside
 the storage job after admission, so waiting for a worker cannot preserve an expired installation
 right. Durable synchronization does not run on the async reactor.
 
@@ -2449,7 +2461,8 @@ placement that the request names supplies its schema fingerprint.
 
 Sealing a newer materialized generation may replace a description before its bulk fetch opens.
 The producer then returns a typed precondition refusal (HTTP 412). The requester re-describes and
-opens the replacement within the first opening attempt's original absolute deadline. This is
+opens the replacement, again each time the producer replaces it, and each step waits for as long as
+the owner lives. This is
 neither an absent dependency nor a general execution failure: `REQUIRED WAIT`, `REQUIRED SKIP`
 and defaults still apply to the state actually read. Other refusals and transport, length, digest
 or decoding failures remain errors. An opened stream retains its exact artifact as before; the

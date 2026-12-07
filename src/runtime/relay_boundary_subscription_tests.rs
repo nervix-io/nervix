@@ -208,8 +208,8 @@ async fn the_console_lists_the_branches_the_relay_owner_holds() {
             .is_empty()
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -282,14 +282,14 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
         .encode_arrow_ipc(runtime.executor())
         .await
         .expect("batch ipc should serialize");
-    let payload = |kind, target: &DomainName| RelayPayload {
+    let payload = |route, target: &DomainName| RelayPayload {
         ack_timing: nervix_models::RemoteAckTiming::default(),
         decoded_bytes: 0,
         delivery: RelayDelivery {
             channel_incarnation: [1; 16],
             sequence: 0,
         },
-        kind,
+        route,
         domain: target.clone(),
         relay: relay.clone(),
         unit: Unit::SINGLE,
@@ -303,7 +303,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     let absent = domain("absent");
     let stream = match runtime
         .handle_remote_stream_payload_with_owner_ingress(
-            payload(RelayPayloadKind::Ingress, &absent),
+            payload(RelayPayloadRoute::Ingress, &absent),
             true,
         )
         .await
@@ -318,7 +318,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     for target in [&absent, &installed] {
         let fanout = match runtime
             .handle_remote_subscription_payload(payload(
-                RelayPayloadKind::SubscriptionFanout,
+                RelayPayloadRoute::SubscriptionFanout,
                 target,
             ))
             .await

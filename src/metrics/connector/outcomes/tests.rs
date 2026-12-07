@@ -70,6 +70,7 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
         CONFIRMATION_TIMEOUTS,
         FINISHES,
         UNSENT,
+        LOST_IN_FLIGHT,
         status::EMITTER_FAILURE.name(),
     ];
     let mut samples = 0;
@@ -93,7 +94,10 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
             assert_eq!(labels["connector"], "REDIS");
             assert_eq!(labels["entity"], "PUBSUB");
             for key in labels.keys() {
-                assert!(EMITTER_LABELS.contains(key) || ["code", "cause", "outcome"].contains(key));
+                assert!(
+                    EMITTER_LABELS.contains(key)
+                        || ["code", "cause", "outcome", "action"].contains(key)
+                );
             }
             let value = match family.get_field_type() {
                 MetricType::COUNTER => metric.get_counter().value(),
@@ -103,15 +107,62 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
             assert_eq!(value, 0.0);
         }
     }
-    assert_eq!(families, 13);
+    assert_eq!(families, 14);
     // The rejection family holds one child for each of the six classes of the REJECTED group,
-    // `destination_limit` among them beside the `limit` it refines.
-    assert_eq!(samples, 25);
+    // `destination_limit` among them beside the `limit` it refines, and the lost-in-flight family
+    // one for each `ON LOST IN FLIGHT` action.
+    assert_eq!(samples, 28);
     assert_eq!(
         sample(&metrics, OPENS, &[("outcome", "misconfigured")]),
         0.0
     );
-    assert_eq!(handle.describe_lines().len(), 40);
+    assert_eq!(handle.describe_lines().len(), 44);
+    assert!(
+        handle
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with(LOST_IN_FLIGHT_LAST) && line.ends_with("} -")),
+        "no occurrence is shown before the first"
+    );
+}
+
+/// Each occurrence counts its messages under its action, and the latest one replaces the one
+/// `DESCRIBE` showed before it.
+#[test]
+fn lost_in_flight_counts_each_action_and_shows_the_latest_occurrence() {
+    let (metrics, handle) = fixture();
+
+    handle.record_lost_in_flight(LostInFlightAction::Resend, 2, Timestamp::from_unix_nanos(1));
+    handle.record_lost_in_flight(
+        LostInFlightAction::Fail,
+        3,
+        Timestamp::from_unix_nanos(1_000_000_000),
+    );
+    handle.record_lost_in_flight(LostInFlightAction::Resend, 1, Timestamp::from_unix_nanos(2));
+
+    assert_eq!(
+        sample(&metrics, LOST_IN_FLIGHT, &[("action", "resend")]),
+        3.0
+    );
+    assert_eq!(
+        sample(&metrics, LOST_IN_FLIGHT, &[("action", "assume_delivered")]),
+        0.0
+    );
+    assert_eq!(sample(&metrics, LOST_IN_FLIGHT, &[("action", "fail")]), 3.0);
+    let lines = handle.describe_lines();
+    let Some(last) = lines
+        .iter()
+        .find(|line| line.starts_with(LOST_IN_FLIGHT_LAST))
+    else {
+        panic!("DESCRIBE shows the latest occurrence: {lines:?}");
+    };
+    assert!(
+        last.ends_with(&format!(
+            "action=resend messages=1 at={}",
+            Timestamp::from_unix_nanos(2).to_rfc3339()
+        )),
+        "{last}"
+    );
 }
 
 /// Each unit of work the host gives up counts once, and an empty give-up counts nothing.

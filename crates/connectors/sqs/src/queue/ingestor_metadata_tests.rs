@@ -302,7 +302,9 @@ async fn a_system_metadata_refusal_is_a_read_failure_with_its_exact_parse_cause(
     };
     assert_eq!(
         error.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert!(matches!(
         error.downcast_ref::<SqsQueueIngestorError>(),

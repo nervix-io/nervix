@@ -392,33 +392,39 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   only in the Turmoil build. Timers grant no clock permission: UTC and physical deadlines keep the
   owners `scripts/check_clock_boundaries.py` declares, logical deadlines stay in the domain clock's
   coordinate, and only tests of elapsed-time behavior enable the `test-util` paused clock.
-- **The bounded executor.** Work off the async workers goes through `nervix-execution` with its CPU
-  or storage class, a charged memory class and `Cancellation` checks between bounded units; operator
-  code the node cannot bound (UDF calls, JAQ transformations, ONNX model runs) takes the extension
-  class and password hashing the credentials class. Its worker classes and memory classes are
-  backpressure on machine resources, never a reason to refuse work, requests included. A worker
-  class is a semaphore over its workers, with no queue or setting bounding how many jobs wait: every
-  job waits for a worker in FIFO order and every charge waits for room. Its owner holds back
-  whatever feeds it while it waits, lets its own limit end the wait (a statement's deadline, a
-  request's lifetime, shutdown, a new quiesce) and keeps or re-decides the work. Admission fails
-  only for an operation larger than its whole class, which no wait could hold, and once the executor
-  admits no more work, which its owner treats as its own stop; `try_reserve` and
-  `Reservation::try_grow_to` serve only an optional extra, such as a cache or a row after an
-  inspection page's first, that proceeds without its charge, and within an allowance their miss is
-  never a shortfall that runs the operation again. Nothing waits for room while it holds
-  part of the same class, since a queued charge takes every byte its class frees: an operation takes
-  its whole working set while it holds nothing, as one charge or as an allowance
-  (`Executor::within_allowance`) it draws every charge of that class from without waiting, and a
-  synchronous job that outgrows its charge gives everything back and runs again under the charge it
-  needs (`Executor::run_cpu_growing`). An operation that holds several classes takes them in one
-  order, state-read and restore metadata before bulk and before it opens a bulk stream, and charges
-  what it keeps while a later step waits for memory to the class it takes first. Loss is reserved
-  for cluster disruption ([Planned operations cost backpressure, never
-  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` belongs to the
-  executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
-  by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
-  compilation) is pinned or disabled where the executor already owns that admission. See [Node
-  memory and CPU](#node-memory-and-cpu) for the replacement of the memory and worker classes.
+- **The bounded executor.** Work off the async workers goes through `nervix-execution` with a
+  charged memory class and `Cancellation` checks between bounded units. Operators' files and
+  non-consensus database calls use the blocking runtime directly. Connector calls acquire a turn on
+  one node-wide FIFO semaphore, with no blocking thread occupied during admission. Consensus owns
+  one ordered lane, and its runtime capacity is protected alongside CPU work. Operator code the node
+  cannot bound (UDF calls, JAQ transformations, ONNX model runs, WASM state renders) runs behind the
+  data-path semaphore, one permit for each CPU, and password hashing behind the password semaphore,
+  one permit; a job waits for a permit holding no thread and runs on a protected blocking thread
+  once granted one. Its worker classes, semaphores and memory classes are backpressure on machine
+  resources, never a reason to refuse work, requests included. A worker class is a semaphore over
+  its workers, with no queue or setting bounding how many jobs wait: every job waits for a worker or
+  a permit in FIFO order and every charge waits for room. Its owner holds back whatever feeds it
+  while it waits, lets its own limit end the wait (a statement's deadline, a request's lifetime,
+  shutdown, a new quiesce) and keeps or re-decides the work. Admission fails only for an operation
+  larger than its whole class, which no wait could hold, and once the executor admits no more work,
+  which its owner treats as its own stop; `try_reserve` and `Reservation::try_grow_to` serve only an
+  optional extra, such as a cache or a row after an inspection page's first, that proceeds without
+  its charge, and within an allowance their miss is never a shortfall that runs the operation again.
+  Nothing waits for room while it holds part of the same class, since a queued charge takes every
+  byte its class frees: an operation takes its whole working set while it holds nothing, as one
+  charge or as an allowance (`Executor::within_allowance`) it draws every charge of that class from
+  without waiting, and a synchronous job that outgrows its charge gives everything back and runs
+  again under the charge it needs (`Executor::run_cpu_growing`). An operation that holds several
+  classes takes them in one order, state-read and restore metadata before bulk and before it opens a
+  bulk stream, and charges what it keeps while a later step waits for memory to the class it takes
+  first. Loss is reserved for cluster disruption ([Planned operations cost backpressure, never
+  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` and
+  `task::spawn_blocking_on` belong to the executor's dispatch owner. It uses `task::spawn_blocking`
+  for ordinary I/O and admitted connector jobs, with the consensus lane using the selected blocking
+  primitive in modeled builds. `block_in_place` belongs to no file by default. An embedded engine's
+  own parallelism (ONNX Runtime's threads, WASM parallel compilation) is pinned or disabled where
+  the executor already owns that admission. See [Node memory and CPU](#node-memory-and-cpu) for the
+  replacement of the memory and worker classes.
 - **Memory admission.** Work takes the memory it needs one step ahead of spending it, at an
   admission that holds nothing and waits for room until its owner's own limit ends the wait (the
   caller's deadline); only a size the class could never hold is refused, at once
@@ -622,6 +628,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   TLS set, the outward TLS policy and the paths it governs; a non-approved hash or the purpose a
   site records for it; a dependency that brings cryptography into the `nervix-server` product graph;
   the authored-cryptography check and the `non_aws_lc_crypto` count; the FIPS migration's steps.
+- [Licensing Architecture](docs/src/licensing-architecture.md): cluster identity and trust,
+  the licensing record and its commands, committed licensing time, policy publication and
+  enforcement, disconnected operation, transitions, inspection and test service integration.
+  [Shared Licensing Protocol](docs/src/licensing-protocol.md) owns the signed contract and
+  [Cluster Licensing](docs/src/node-settings.md#cluster-licensing) owns the public statements.
 - [Execution Plans](docs/src/execution-plans.md): revision construction; typed node, resource,
   ingestor, emitter, processor or message-error plans; schedule-delta application; graph publication;
   plan-based recovery.
@@ -934,8 +945,9 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   to its owner's other commands, and never refuses that work to stay responsive: the heavy work a
   command needs runs on the owner's data side, and the command is answered when that work completes
   while the owner keeps answering its other commands. New owners serve the two planes from separate
-  tasks. A loop that still serves both runs the heavy work a command needs as an attempt that runs
-  alone while it makes progress and answers commands beside it while it waits for capacity.
+  tasks. A loop that still serves both runs the heavy work a command needs on a task of its own that
+  reports back to the loop, which holds back only what that work changes, or as an attempt that
+  runs alone while it makes progress and answers commands beside it while it waits for capacity.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#control-commands-beside-data-work)
   owns the rule and names the loops that still serve both planes.
 - In async code, a loop whose body performs async work calls
@@ -968,6 +980,11 @@ in the same change.
 - **One total.** A node accounts for everything its graphs hold in one total. It includes work in
   motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
   a limit on that total. The embedded database stays outside it.
+- **Streaming and allocation.** Stream data wherever possible. When an operation needs a buffer,
+  identify which bytes must coexist and derive the bound from the operation's contract or set it
+  through an explicit operator control. Charge and allocate bytes only as arriving or running work
+  needs them. A declared capacity bounds growth. Memory requests and possible branch populations
+  serve placement planning.
 - **Four extras.** The Data Completion Extra lets accepted work finish. The Transfer Extra covers
   transfer bytes on both nodes, including copies of state. The Emitting Extra supports sends to
   external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
@@ -984,7 +1001,8 @@ in the same change.
 - **At the limit.** Work waits for room. An ingestor stops reading and an endpoint's request
   waits. Each transport determines what happens to input it cannot hold while Nervix stops
   reading. Nervix never drops, rejects or fails work because memory is short. A wait for memory
-  has no time limit and engages no `ON QUIESCE` mode.
+  has no time limit and engages no `ON QUIESCE` mode. A unit keeps its accepted work and resumes
+  when room returns, even when the scheduler has nowhere to move it.
 - **A point of rest.** Work holding memory may wait for more only before it makes an effect
   visible, where it can withdraw its request and be put down. A planned move carries that input
   with the unit and a stop saves it as unprocessed input.
@@ -996,9 +1014,16 @@ in the same change.
   Database write buffers keep their database bounds. Operator bulk work streams in bounded
   chunks and reserves in Data for memory that grows with the state or archive.
 - **Deliveries between nodes.** The sender names the size in the stream head. The receiver
-  reserves room in Data before reading the body. The transport holds the sender back on that
-  stream while other streams, including messages that free memory, can progress. The node sets
-  no limit of its own on the largest delivery.
+  reserves room in Data for that delivery before reading its body. The transport holds the sender
+  back on that stream while other streams, including messages that free memory, can progress. The
+  node sets no limit of its own on the largest delivery.
+- **First placement.** The scheduler applies the placement rules to choose a physical server,
+  even before runtime measurements exist. Multiply each declared per-instance request by the
+  parametrizer's `MAX BRANCHES` for the partition being placed. Unparametrized work contributes
+  one instance, and a shared allocation counts once on its physical target. An omitted optional
+  request stays unspecified. The calculation is for placement only. Report the planning request
+  with the branch maximum used, alongside the live branch count and measured memory. If the known
+  requirements fit and the request alone exceeds available memory, report a request-shortfall warning.
 - **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
   runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
   `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control
@@ -1033,8 +1058,6 @@ apply throughout the transition.
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
-| The storage worker classes | [Node Memory 13](https://app.clickup.com/t/86bd821w7) |
-| The `extension` and `credentials` CPU classes | [Node Memory 14](https://app.clickup.com/t/86bd821z0) |
 | The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
 
@@ -1098,9 +1121,14 @@ apply throughout the transition.
 ### Planned operations cost backpressure, never data
 
 - Only a cluster disruption may lose, refuse or repeat a record: a node crash, a network partition,
-  a failover or forced recovery of a node that stopped answering, or the ceiling the operator set
-  for a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)). Even then the
-  loss is the narrowest the disruption forces, and it is reported.
+  a failover or forced recovery of a node that stopped answering, the ceiling the operator set for
+  a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)), or a connection to
+  an external system that closes, or stops answering, while data is in flight. Even then the loss is
+  the narrowest the disruption forces, and it is reported.
+- When a transfer that carries several messages breaks after part of it was written, Nervix never
+  guesses what the other side kept. The statement's declared `ON LOST IN FLIGHT` policy decides
+  whether those messages are sent again, counted as delivered or failed, and every such outcome is
+  reported and counted. No connector, host or fixed rule decides it for the user.
 - Everything else keeps every record it was given. That covers every planned or routine operation
   (an alteration, a move, a drain, a rebalance, a handoff, a pause or quiesce, a repartition, a
   reconciliation retry, a restart in order) and every temporary condition of a healthy cluster (a
@@ -1223,8 +1251,10 @@ rules state.
 - A value computed from other settings or the machine is a named derivation on its owner, never a
   flag of its own. A derivation states a relationship its owner's contract fixes, such as a failure
   detector's timeout following its heartbeat. A fraction, multiple or offset of another setting
-  picked to reproduce a convenient default is a hidden tunable however it is named; the
-  `nervix::hidden_tunable` diagnostic does not see arithmetic on a setting, so review owns this.
+  picked to reproduce a convenient default is a hidden tunable however it is named. The
+  `nervix::hidden_tunable` diagnostic refuses a duration that a numeric literal divides or
+  multiplies outside a setting's own definition; review owns every other arithmetic on a setting,
+  and whether a definition's own derivation is one its contract fixes.
   Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a deadline, a restated
   default or bound) takes it from the resolved setting or its definition, and a charge covers what
   is allocated at every valid value. Defaults and bounds are written once, in the owning definition,
@@ -1268,6 +1298,20 @@ rules state.
   that resists the class test is not a setting: it is fixed with the reason that fixes it, never
   kept as a literal, and a retained exception is a reason-bearing expectation on that one
   declaration or operation, naming its repair task.
+
+## Licensing
+
+- A licensed permission comes from the node's published `LicensingPolicy`. Owners read its typed
+  verdict, and metrics and inspection report from the same authority. A signature, a successful
+  request, a stream hint or connectivity on its own grants nothing.
+- A licensing command carries its inputs, including observations of time. The state machine
+  performs no clock or network I/O. Licensing time moves forward through committed commands.
+- Verify decisions and trust against the committed identity and activation on apply, and rebuild
+  verification from the original signed bytes on state load and snapshot installation.
+- Licensing never limits base features. The free policy disables optional capabilities. Firm
+  ephemeral expiry uses the committed stop gate, and transitions preserve their committed grace.
+- Use the Component values and shared-crate pins in [Sources of Instruction](#sources-of-instruction)
+  for work spanning Nervix and the licensing service.
 
 ## Cryptography
 

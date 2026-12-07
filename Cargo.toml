@@ -841,7 +841,6 @@ testcontainers = { version = "0.27.3", default-features = false, features = [
   "aws-lc-rs",
   "http_wait",
   "reusable-containers",
-  "watchdog",
 ] }
 thiserror = "2"
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
@@ -897,6 +896,25 @@ zeroize = "1.9"
 zeromq = "0.4"
 
 [patch.crates-io]
+# Keep the Iceberg REST catalog's typed status and OAuth error code for connector outcomes.
+iceberg = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
+iceberg-catalog-rest = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
+# rumqttc-v5-next 0.34.0 refuses SUBSCRIBE on a session only the broker remembers. A persistent MQTT
+# ingestor subscribes once at each start on such a session, which may hold no subscription yet, so
+# take the fork's BrokerSessionResumePolicy::AllowBrokerOnlySubscriber. Nervix ingestors publish
+# nothing, so their sessions hold no client packet identifier.
+# Its sibling packages, below, come from the same revision, so the build holds one copy of each.
+mqttbytes-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+# Preserve typed permission failures from S3, GCS and Azure Data Lake on HTTP 401.
+opendal-core = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azdls = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azure-common = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-gcs = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+# The rumqttc packages of the fork named above, at the same revision.
+rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 # Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
@@ -929,6 +947,15 @@ fjall = { git = "https://github.com/glebpom/fjall.git", rev = "f2fad4eeb774943c0
 # failure. Pin the 1.2.4 fix that sends vectored TCP writes with MSG_NOSIGNAL on Linux and Android
 # until a release carries one.
 mio = { git = "https://github.com/glebpom/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
+# jaq-json 2.0.3's slice reader never says where a value it read ends, so a reader that goes on from
+# that value, such as a payload decoded in pieces, had to find it again with jaq's slower byte
+# reader. Pin the v3.1.2 fork whose `read::Values` reports how far it read until a release carries
+# it; jaq-core, jaq-std and jaq-fmts come from the same commit, so every jaq crate shares one
+# jaq-core.
+jaq-core = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-fmts = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-json = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
 
 [profile.release]
 panic = "unwind"

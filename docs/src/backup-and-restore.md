@@ -355,10 +355,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
   Omit it to leave the restored domain stopped. It precedes `ON EXISTING USER` and `DRY RUN`.
-  While the [licensing stop gate](node-settings.md#cluster-licensing) is closed, `RESUME` is
-  refused. A `RESUME` the gate closes under still completes: each domain it leaves stopped by
-  licensing is reported stopped, and the message reports `restored domains are stopped by
-  licensing: <reason>`, or names those domains when others already run.
+  A closed [licensing stop gate](licensing-architecture.md#grace-and-ephemeral-expiry) refuses a
+  new `RESTORE ... RESUME`. Omit `RESUME` to restore the domains stopped. A restore that began with
+  `RESUME` before the gate closed still completes. Its report says `restored domains are stopped
+  by licensing: <reason>`, or names the affected domains when other restored domains already run.
 - `WITHOUT STATE` restores the configuration and purges state for the target domain.
 - `WITHOUT SOURCE OFFSETS` restores WASM, branch lifecycle, materialized, deduplicator, window and
   inferencer state but starts ingestors without the archived Kafka positions.
@@ -980,7 +980,7 @@ that compare restored and re-exported state.
 | One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
 | Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or worker queue holds a conversion back without limit and never ends it |
-| Restored window rows a branch reopens | No row ceiling of their own; their row views are charged to the independent state-read memory class while the branch reopens the window |
+| Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
 | Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the 60-second domain drain timeout when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |

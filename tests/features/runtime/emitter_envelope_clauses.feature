@@ -74,7 +74,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found MESSAGE"
       """
       CREATE NATS SUBJECT EMITTER generated FROM events TO destination_client SUBJECT 'orders.Created'
-        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec
+        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING events_codec
         MESSAGE ID id
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """

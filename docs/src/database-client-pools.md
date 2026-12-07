@@ -4,11 +4,10 @@ Database clients declare how many connections Nervix may open for them. The pool
 types are `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS`. Every client of those types states both a
 minimum and a maximum connection count as part of its definition.
 
-HTTP clients are outside this contract, including ClickHouse, HTTP polling, Prometheus, Sentry,
-OTEL, SQS, Iceberg REST, and the object-store transports. Broker clients, WebSockets, Syslog, and
-ZeroMQ keep their transport-specific connection policies. The pool clauses are available only for
-the four types listed above. [ClickHouse connections](#clickhouse-connections) describes how a
-ClickHouse client, which has no bounded pool, reuses its connections.
+The four client types above use `POOL SIZE` to control connections. `HTTP` and `CLICKHOUSE`
+clients can limit active requests with [`MAX REQUESTS`](#limiting-active-requests). Other client
+types use their transport's connection policy. [ClickHouse connections](#clickhouse-connections)
+describes how a ClickHouse emitter reuses its connections.
 
 ## Declaring the bounds
 
@@ -70,6 +69,14 @@ writes and during retries. Each insert checks out a connection from that pool wh
 If the pool cannot open, `DESCRIBE EMITTER` reports the client and the cause of the startup failure.
 The host tries again for a transient failure under the emitter's `RETRY POLICY`.
 
+Before a MySQL emitter starts, the node's shared pool service gives it a lease on its named
+client's pool. The first local emitter causes the service to open the pool and validate one
+authenticated connection, even with `MIN 0`. Other local emitters of that client share the pool
+and its connection limit. A running emitter keeps its lease between writes and while it retries a
+write.
+If the pool cannot open, `DESCRIBE EMITTER` shows the client and the cause, such as a connection
+timeout. The host retries a transient startup failure under the emitter's `RETRY POLICY`.
+
 A Redis pool is opened by the node and lent to the client's emitters; a Pub/Sub ingestor of the
 client borrows nothing from it. The node opens the pool for the first local emitter that starts,
 before that emitter opens, with the client's rendered configuration and mounted files, and
@@ -81,6 +88,21 @@ certificate that names another host, and the node opens the pool again on that e
 `RETRY POLICY`. [Redis Pub/Sub](emitters.md#redis-pubsub) describes how each command connection is
 resolved and secured, and [what a login Redis refuses means](emitters.md#redis-answers-and-outcomes).
 
+The pools of a MongoDB client are its driver's own, one for each server, inside the one driver
+client the node opens for the named client and lends to its local emitters. The node opens that
+client for the first local emitter that starts, before that emitter opens, with the client's
+rendered configuration and mounted files: it prepares the private identity file a client's
+`tls_cert_file` and `tls_key_file` become, builds the driver's client with `POOL SIZE` as the bounds
+of each server's pool, and asks the deployment for one `ping`, so opening the client contacts
+MongoDB whatever `MIN` is. An emitter keeps the client it was lent for as long as it runs, its
+retries included, and opens none of its own. If the client cannot open, `DESCRIBE EMITTER` reports
+the client and the cause of the startup failure, and the host tries again for a transient failure,
+such as a deployment that does not answer the `ping`, under the emitter's `RETRY POLICY`.
+The private identity file remains available until the shared client's last handle is released.
+The node's executor then removes the file, including when opening the client fails or is cancelled.
+Node shutdown waits for this cleanup after its emitters have stopped.
+[MongoDB](emitters.md#mongodb) describes the client's address, database and TLS files.
+
 ## Borrowing and waiting
 
 A borrower holds a connection only while it performs an external operation or its necessary
@@ -88,11 +110,12 @@ metadata work. For Postgres the unit is one bounded insert: the metadata lookup 
 its first insert's connection, and an insert the database refuses for one of its rows writes those
 rows one at a time on the same connection before returning it. MySQL likewise keeps one connection
 for a bounded insert and the isolation of any rows it refuses. For Redis the unit is one publish
-and its response. For MongoDB the driver checks a connection out for each command it sends, the
-collection lookup before a write and each insert or bulk-write command, and returns it when the
-command answers. A flush containing several inserts releases capacity between them so other
-emitters can make progress. An emitter waiting out a flush interval or a retry backoff holds no
-connection at all.
+and its response. For MongoDB the driver checks a connection out for each command it sends — the
+collection check, which an emitter instance makes before it becomes ready and again after a write
+MongoDB answered with `NamespaceNotFound`, and each insert or bulk-write command — and returns it
+when the command answers. A flush containing several inserts releases capacity between them so
+other emitters can make progress. An emitter waiting out a flush interval or a retry backoff holds
+no connection at all.
 
 A Postgres or MySQL insert keeps its connection until the insert and any row isolation complete or
 fail, so isolating a rejected row never waits for the pool a second time, whether other emitters
@@ -110,15 +133,24 @@ status: WAITING
 detail: waiting for a connection from client 'postgres_main' for 3s
 ```
 
-A MongoDB write waits for a connection inside its driver, which reports no waiting state, so
-`DESCRIBE EMITTER` never shows that wait as `WAITING`.
+Postgres, MySQL and Redis grant a place before starting the driver's timed checkout. Waiting in
+line for a place uses no checkout time and pauses the emitter's `GIVE UP AFTER` clock. `WAITING`
+covers both the line and a pending checkout. The status clears when the checkout succeeds, fails
+or is cancelled. Completed waits contribute to `nervix_emitter_pool_waits_total` and
+`nervix_emitter_pool_wait_seconds_total` for that emitter.
+
+MongoDB emitters report `WAITING` while the driver's checkout for a collection check, insert or
+bulk write remains pending. They exclude that observed wait from `GIVE UP AFTER`. The driver
+reports checkout as one interval and may open a connection during it. Server selection and the
+reply to the command are separate. The driver's connection deadline applies throughout its
+connection work as described below.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
 failure instead, and follows the emitter's existing retry policy and general-error reporting.
 
-A Postgres client's `pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout: the wait
-for the pool, then opening or testing the connection it hands over, with name resolution, TLS and
-authentication. The pool tries again by itself to open a connection the server refuses, by refusing
+A Postgres client's `pool_acquire_timeout_ms`, 30 seconds by default, starts when the request has a
+place. It bounds opening or testing the connection the pool hands over, including name resolution,
+TLS and authentication. The pool tries again by itself to open a connection the server refuses, by refusing
 the TCP connection or answering SQLSTATE `53300` (`too_many_connections`) or `57P03`
 (`cannot_connect_now`): after 10 ms, then twice as long each time, at most a fifth of what remained
 of the bound at its first try, until the bound has passed. Any other failure to connect ends the
@@ -136,12 +168,13 @@ for its range and retry semantics.
 Returning a healthy Postgres connection starts a separate driver health probe, which keeps the
 pool permit until the peer answers. That probe has no deadline; neither `pool_test_before_acquire`
 nor `timeout_ms` bounds it. A completed INSERT therefore does not establish that its connection is
-available for another borrower. A caller waiting for that capacity still has its own
-`pool_acquire_timeout_ms` budget. The interrupted-query close path keeps the separate five-second
+available for another borrower. Once Nervix grants a new borrower a place, the driver may still
+be testing a returned connection. The borrower's `pool_acquire_timeout_ms` bounds that checkout.
+The interrupted-query close path keeps the separate five-second
 driver bound declared in the [connector contract](connector-contract.md#emitter-boundary).
 
-MySQL uses `pool_acquire_timeout_ms`, 30 seconds by default, for each checkout, including connection
-establishment and authentication. Its optional `timeout_ms` also bounds each checkout, initial
+MySQL uses `pool_acquire_timeout_ms`, 30 seconds by default, for each checkout after a place is
+granted, including connection establishment and authentication. Its optional `timeout_ms` also bounds each checkout, initial
 validation and each insert as separate operations. When both checkout bounds apply, the shorter
 one wins and the diagnostic names its key and duration. The minimum keeper uses that same checkout
 bound. Omitting `timeout_ms` leaves validation after checkout and inserts without an operation
@@ -149,8 +182,8 @@ deadline; checkout remains bounded. Each isolated row's insert receives its own 
 so neither key is a deadline for the entire flush or its retries. See the
 [MySQL emitter contract](emitters.md#mysql) for insert sizing, TLS identity and exact value bindings.
 
-A Redis publish checks its connection out within the client's
-`connect_timeout_ms`, 30 seconds by default, the same deadline that bounds opening each new command
+A Redis publish first waits for a place, then checks its connection out within the client's
+`connect_timeout_ms`, 30 seconds by default. The same key bounds opening each new command
 connection: a checkout that runs out of it reports `checking out a Redis command connection did not
 finish within connect_timeout_ms` with the bound, or the login, database selection or `PING` Redis
 refused, as [Redis answers and outcomes](emitters.md#redis-answers-and-outcomes) describes. Every Redis
@@ -211,12 +244,12 @@ closes a connection, at a lifetime or after a failed `PING`, Nervix brings it ba
 If Redis cannot be reached then, each attempt waits up to `connect_timeout_ms` and the next follows
 as soon as it ends, while a publisher that finds no connection idle still opens one for itself.
 
-For MySQL, opening the pool validates one connection, even with `MIN 0`. The maintenance task
-waits `pool_maintenance_interval_ms` before its first pass and after each completed pass; the
-default is one second. Establishment can take longer: each checkout keeps its own acquire budget,
-rather than one deadline for the complete pass. A failed checkout ends its pass, which returns the
-connections it held; the next pass tries again after the configured interval. An emitter that
-finds no idle connection still opens one for itself.
+For MySQL, the pool service runs one maintenance task while a pool with a positive minimum has
+local users. It waits `pool_maintenance_interval_ms` before its first pass and after each
+completed pass. The default is one second. Each checkout in a pass has its own acquire budget.
+A failed checkout ends the pass and returns the connections it held. The next pass tries again
+after the configured interval. An emitter can still open a connection through the pool when it
+finds none idle. The service stops the maintenance task when the final lease is released.
 
 ## Connection lifetimes
 
@@ -309,7 +342,7 @@ A `MYSQL` client declares its pool policy with these Nervix-owned keys:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `pool_acquire_timeout_ms` | `30000`, 30 seconds | One checkout, including waiting for capacity and opening/authentication |
+| `pool_acquire_timeout_ms` | `30000`, 30 seconds | One checkout after a place is granted, including opening and authentication |
 | `pool_idle_timeout_ms` | `0` | Idle lifetime above `MIN`; zero immediately retires returned connections above `MIN` |
 | `pool_max_lifetime_ms` | Omitted: no maximum age | Maximum connection age, a positive whole number of seconds written in milliseconds |
 | `pool_maintenance_interval_ms` | `1000`, one second | Delay before and between the minimum keeper's passes |
@@ -392,18 +425,16 @@ CREATE POSTGRES CLIENT postgres_main
 
 ## Changing a bound
 
-There is no `ALTER CLIENT`. Change either bound the same way as any other part of a client
-definition: `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction. A client that runtime entities
-reference is replaced together with them, under the existing transactional quiesce contract for
-those entities.
+Change pool bounds with `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction.
+A client that runtime entities reference is replaced together with them under the existing
+transactional quiesce contract. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
 
 ## ClickHouse connections
 
-A ClickHouse client takes no `POOL SIZE` clause, and no declared bound limits how many connections
-it opens. None of this chapter's pool rules apply to it: there is no pool per client, per domain,
-per node, and no minimum is maintained. Each running ClickHouse emitter builds its own HTTP client
-from the client's configuration, so separate emitters of one client never share a connection, and
-adding emitters adds connections.
+Each running ClickHouse emitter opens and reuses its own HTTP connections from the named client's
+configuration. A `CLICKHOUSE CLIENT` can set `MAX REQUESTS` to share a request limit across its
+local emitters. Connection counts and idle lifetimes are still managed by each emitter.
 
 An emitter sends one insert at a time, and an insert uses one connection until ClickHouse answers
 it, so an emitter uses one connection at a time, also while it writes the rows of a refused insert
@@ -415,3 +446,34 @@ next insert that finds none opens a new connection, resolving the host again. `t
 been idle that long. `timeout_ms` bounds each insert, its connection included; none of these keys
 bounds how many connections an emitter opens over time. [Emitters](./emitters.md#clickhouse)
 describes the client's keys.
+
+## Limiting active requests
+
+Set `MAX REQUESTS` on an `HTTP` or `CLICKHOUSE` client to limit concurrent requests per named
+client, per domain, per Nervix node. The clause goes after the name and before an optional
+`MOUNT`. It takes a positive whole number as large as 4,294,967,295. Omit it to leave concurrent
+requests uncapped.
+
+```plexus
+CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
+  'endpoint' = 'https://partner.example.com',
+  'timeout_ms' = 5000
+};
+ALTER CLIENT partner SET MAX REQUESTS 4;
+DESCRIBE CLIENT partner;
+```
+
+The limit is shared by all local emitters of the named client, including work from different
+branches of a graph. Queries through the same client share that limit too. Give query and emitter
+traffic different client names to give each its own budget, even if both use the same service.
+The limit counts active requests. Idle connections can stay open for reuse.
+
+When every place is busy, the next request waits in arrival order. Its request deadline starts
+when it gets a place. The wait also pauses the emitter's `GIVE UP AFTER` clock. A redirect stays
+within the original request's place and deadline. A ClickHouse insert holds a place until its
+result is known. Further inserts, including those used to isolate a rejected row, take their own
+places.
+
+`DESCRIBE CLIENT` shows the configured limit and the answering node's current counts in use and
+waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER CLIENT` installs the new
+limit through the [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).

@@ -4,7 +4,7 @@
 //! - **Owns.** Checks that the production host records every observation into its unit's retained
 //!   children, reports a failed and a timed-out tree as distinct events, and projects its transient
 //!   status only while it lives.
-//! - **Depends on.** The production runtime ingestor host and the extension-worker domain fixture.
+//! - **Depends on.** The production runtime ingestor host and the data-path domain fixture.
 //! - **Must not know.** Broker drivers, the ingestor loops or the metric registry's internals.
 
 #![cfg_attr(
@@ -13,7 +13,7 @@
 )]
 
 use super::{
-    extension_tests::{UnfoldingDomain, WAITING_INTAKE},
+    data_path_tests::{UnfoldingDomain, WAITING_INTAKE},
     *,
 };
 

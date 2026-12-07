@@ -59,23 +59,7 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            credentials_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
             data_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            extension_cpu_workers: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
                         .verified("generated small counts fit usize"),
@@ -91,7 +75,15 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            consensus_storage_workers: if self.entropy.flag() {
+            data_path_permits: if self.entropy.flag() {
+                std::num::NonZeroUsize::new(
+                    usize::try_from(self.entropy.boundary_biased(1..=1024))
+                        .verified("the generated data-path permit count fits usize"),
+                )
+            } else {
+                None
+            },
+            password_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
                         .verified("generated small counts fit usize"),
@@ -99,18 +91,10 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            filesystem_storage_workers: if self.entropy.flag() {
+            connector_blocking_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            connector_storage_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
+                    usize::try_from(self.entropy.boundary_biased(1..=1024))
+                        .verified("the generated connector count fits usize"),
                 )
             } else {
                 None
@@ -567,14 +551,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            max_blocking_threads: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(16..=512))
-                        .verified("bounded thread count"),
-                )
-            } else {
-                None
-            },
             thread_stack_size: if self.entropy.flag() {
                 Some(ByteUnit::Mebibyte(self.entropy.between(1..=16)))
             } else {
@@ -631,6 +607,7 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 relay_memory_recheck: Some(self.cluster_duration()),
                 checkpoint_announcement_retry: Some(self.cluster_duration()),
                 replica_confirmation_recheck: Some(self.cluster_duration()),
+                stop_report_after: Some(self.cluster_duration()),
                 catch_up_concurrency: Some(count),
                 catch_up_pages: Some(count),
                 retained_removals: Some(count),
@@ -751,7 +728,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             operational: self.entropy.node_operational_capabilities(),
             listeners: self.listeners(),
             parameter_seeds: nervix_models::ClusterParameterSeedValues {
-                payload_unfold_limit: Some(count),
                 remote_ack_alive_interval: Some(ack_unit),
                 remote_ack_sweep_interval: Some(ack_unit),
                 remote_relay_total_timeout: Some(ack_unit * 50),
@@ -797,6 +773,7 @@ fn bolero_node_settings_survive_their_command_line() {
                 read, settings,
                 "every setting of every group survives its command line"
             );
+            assert_blocking_capacity(&mut generated, read.execution.connector_blocking_permits);
 
             let duration = generated.duration();
             let read_duration = HumanDuration(duration)
@@ -827,4 +804,55 @@ fn bolero_node_settings_survive_their_command_line() {
                 "the node's tags survive their command line"
             );
         });
+}
+
+fn assert_blocking_capacity(
+    generated: &mut GeneratedSettings<'_>,
+    explicit: Option<std::num::NonZeroUsize>,
+) {
+    use std::num::NonZeroU64;
+
+    use nervix_execution::{
+        ExecutionOverrides, ExecutionSettings, RuntimeThreadOverrides, RuntimeThreadSettings,
+    };
+
+    let cpus = NonZeroU64::new(generated.entropy.boundary_biased(5..=1024))
+        .assured("the generated CPU count is positive");
+    let execution = ExecutionSettings::resolve(
+        ExecutionOverrides {
+            connector_blocking_permits: explicit,
+            ..ExecutionOverrides::default()
+        },
+        Some(cpus),
+        None,
+    )
+    .assured("the CPU count and connector limit fit the execution settings");
+    let config = execution.config();
+    let profile = RuntimeThreadSettings::resolve(
+        RuntimeThreadOverrides::default(),
+        Some(cpus),
+        config.workers,
+        config.permits,
+        explicit,
+        None,
+    )
+    .assured("this thread total and the default stack are addressable on supported hosts");
+    let blocking = profile.blocking_capacity();
+    let cpu_places = usize::try_from(cpus.get()).assured("the generated CPU count fits usize");
+    // The worker classes divide the CPU count, the data-path semaphore has one permit for each
+    // CPU and the password semaphore one, and the consensus lane has one place of its own.
+    let class_and_permit_places = cpu_places
+        .checked_mul(2)
+        .assured("a generated CPU count of at most 1,024 doubles within usize");
+    let protected = class_and_permit_places
+        .checked_add(2)
+        .assured("two places more than twice 1,024 fit usize");
+    let permits = blocking.connector_permits().value().get();
+    let threads = blocking.threads().get();
+    assert_eq!(
+        permits,
+        explicit.map_or(threads / 2, std::num::NonZeroUsize::get)
+    );
+    assert_eq!(threads / 2, 256.max(protected + 2).max(permits));
+    assert!(threads - permits - protected >= 2);
 }

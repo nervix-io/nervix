@@ -1,7 +1,7 @@
-//! Observing the actual storage admission future of an offline client inspection.
+//! Holding the blocking dispatch of an offline client inspection.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** A domain's first-poll observation through the existing pause registry.
+//! - **Owns.** A domain's dispatch pause through the existing pause registry.
 //! - **Depends on.** Typed domain names, shared observation barriers and governed atomics.
 //! - **Must not know.** Configuration values, connector drivers or admission outcomes.
 
@@ -22,7 +22,13 @@ impl FaultInjection {
         .await;
     }
 
-    /// Poll the production future unchanged and publish after its first poll.
+    pub fn release_client_inspection_admission(&self, domain: &DomainName) {
+        self.release_command_pause(&CommandPausePoint::ClientInspectionAdmission(
+            domain.clone(),
+        ));
+    }
+
+    /// Pause the first attempt after it acquires its working charge and reaches blocking dispatch.
     pub(crate) async fn observe_client_inspection_admission<F: Future>(
         &self,
         domain: &DomainName,
@@ -34,17 +40,12 @@ impl FaultInjection {
             .command_pauses
             .get(&point)
             .map(|pause| pause.value().clone());
-        let Some(pause) = pause else {
-            return future.await;
-        };
-        let mut future = std::pin::pin!(future);
-        std::future::poll_fn(|cx| {
-            let result = future.as_mut().poll(cx);
-            if !pause.claimed.swap(true, Ordering::AcqRel) {
-                pause.reach();
-            }
-            result
-        })
-        .await
+        if let Some(pause) = pause
+            && !pause.claimed.swap(true, Ordering::AcqRel)
+        {
+            pause.reach();
+            pause.wait_until_released().await;
+        }
+        future.await
     }
 }

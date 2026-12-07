@@ -20,8 +20,8 @@ use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, PoolClass, ReceivedEnvelope,
-    RelayAdmissionDecision, RelayAdmissionOutcome, RelayDelivery, RelayPayload, RelayPayloadKind,
-    Transport, TransportOptions, TransportSnapshot,
+    RelayAdmissionDecision, RelayAdmissionOutcome, RelayDelivery, RelayMessagePosition,
+    RelayPayload, RelayPayloadRoute, Transport, TransportOptions, TransportSnapshot,
 };
 use nervix_models::{ClusterNodeName, NodeEndpoint, RemoteAckOutcome, RemoteAckTiming, Unit};
 use nervix_primitives::{
@@ -145,7 +145,7 @@ impl RelaySender {
             ack_timing: timing,
             decoded_bytes: 0,
             delivery: self.slot.next_delivery_with_policy(timing),
-            kind: RelayPayloadKind::Routed,
+            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,

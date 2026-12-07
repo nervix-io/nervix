@@ -38,6 +38,9 @@ pub enum PublishAnswer {
     RejectFirst,
     Members(Vec<MemberAnswer>),
     RetryAfter(Duration),
+    /// A row request emitter delivers every request handed over before the `at`-th, then divides
+    /// that one into one part for each row it carries, which ends the write.
+    DivideAt(usize),
 }
 
 /// A finite script refuses an unexpected extra publish; repetition is always explicit.
@@ -69,8 +72,16 @@ impl PublishScript {
     }
 
     fn answer<Id: Copy>(&mut self, members: &[(Id, Timestamp)]) -> PerRecordOutcome<Id> {
-        let mut outcome = PerRecordOutcome::with_capacity(members.len());
         let answer = self.next();
+        Self::answer_with(answer, members)
+    }
+
+    /// What `answer` says of each of `members`.
+    fn answer_with<Id: Copy>(
+        answer: PublishAnswer,
+        members: &[(Id, Timestamp)],
+    ) -> PerRecordOutcome<Id> {
+        let mut outcome = PerRecordOutcome::with_capacity(members.len());
         match answer {
             PublishAnswer::ConfirmAll => {
                 for (id, _) in members {
@@ -134,6 +145,9 @@ impl PublishScript {
                         MemberAnswer::Unanswered => {}
                     }
                 }
+            }
+            PublishAnswer::DivideAt(_) => {
+                panic!("only a row request emitter divides a request it was handed")
             }
         }
         outcome
@@ -878,16 +892,49 @@ impl RowRequestEmitter for FakeEmitter<RowRequests> {
             bound = "one synchronous append of the caller-owned batch; guards end before any await"
         )
     )]
-    async fn publish(
-        &mut self,
-        requests: Vec<EmitterRowRequest>,
-    ) -> PerRecordOutcome<EmitterRecordId> {
-        let members: Vec<_> = requests
-            .iter()
-            .map(|request| (request.id, request.occurred_at))
-            .collect();
-        let outcome = self.script.answer(&members);
+    async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome {
+        let outcome = match self.script.next() {
+            PublishAnswer::DivideAt(at) => Self::divide_at(&requests, at),
+            answer => {
+                let members: Vec<_> = requests
+                    .iter()
+                    .map(|request| (request.id, request.occurred_at))
+                    .collect();
+                RowRequestOutcome::from(PublishScript::answer_with(answer, &members))
+            }
+        };
         self.observations.lock().writes.push(requests);
+        outcome
+    }
+}
+
+impl FakeEmitter<RowRequests> {
+    /// Delivers every request before the `at`-th and divides that one into one part for each row
+    /// it carries, each part's bytes naming the request's and the part's place in it.
+    fn divide_at(requests: &[EmitterRowRequest], at: usize) -> RowRequestOutcome {
+        let mut outcome = RowRequestOutcome::with_capacity(requests.len());
+        for request in requests
+            .get(..at)
+            .assured("the script divides a handed-over request")
+        {
+            outcome.deliver(request.id);
+        }
+        let divided = requests
+            .get(at)
+            .assured("the script divides a handed-over request");
+        let mut parts = Vec::with_capacity(divided.members.get());
+        for part in 0..divided.members.get() {
+            let mut body = divided.body.clone();
+            body.extend_from_slice(format!(" part {part}").as_bytes());
+            parts.push(RowRequestPart {
+                members: NonZeroUsize::MIN,
+                body,
+            });
+        }
+        outcome.divide(RowRequestDivision {
+            id: divided.id,
+            parts,
+        });
         outcome
     }
 }

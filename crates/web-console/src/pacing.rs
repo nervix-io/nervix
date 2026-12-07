@@ -116,8 +116,13 @@ impl Backoff {
 
     /// The wait after one that lasted `previous`.
     pub(crate) fn after(self, previous: Duration) -> Duration {
-        let doubled = previous
-            .checked_mul(2)
+        let doubled = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the console's wait keeps doubling until its repair task decides how it grows \
+             https://app.clickup.com/t/86bd8j4cq",
+            previous.checked_mul(2)
+        );
+        let doubled = doubled
             .assured("a wait of at most a day, the longest console wait, doubles within Duration");
         doubled.min(self.ceiling)
     }

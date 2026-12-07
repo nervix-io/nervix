@@ -55,6 +55,20 @@ path = "crates/nervix-wasm/src/lib.rs"
 reason = "The epoch driver is a dedicated operating-system thread no model runs. Its constructor initializes the real wake handle once; owner drop unparks it even with a long configured tick. The real monotonic clock prevents spurious park wakeups from advancing an epoch early. A guest callback reads its time through Tokio task-local storage, which no model provides."
 
 [[permission]]
+items = ["task_local"]
+limit = "Only emitter wait publication passes through this scope. The MongoDB driver owns checkout scheduling and is exercised against a real server in the public pool scenario."
+owner = "The MongoDB emitter's pool-wait observer."
+path = "crates/connectors/mongodb/src/collection/checkout_wait.rs"
+reason = "The external driver's synchronous pool events need to identify the emitter operation being polled without sharing observation state between emitters."
+
+[[permission]]
+items = ["task_local"]
+limit = "This scope records elapsed time for one attempt. The modeled semaphore still owns admission, wakeups and cancellation. Native tests cover the retry clock's use of the measured time."
+owner = "The connector host's client-capacity wait measurement."
+path = "crates/connector/src/client_places.rs"
+reason = "A driver can report waits while polling inside an emitter attempt. The duration belongs to that attempt's future and follows it across polls without sharing a timer with another emitter."
+
+[[permission]]
 items = [
   "sync::atomic::AtomicBool",
   "sync::atomic::AtomicUsize",

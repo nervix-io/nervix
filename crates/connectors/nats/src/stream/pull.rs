@@ -1,13 +1,18 @@
 //! The pull a NATS STREAM ingestor instance reads its durable consumer's deliveries through.
 //!
 //! Layer: engines and infrastructure.
+//!
 //! - **Owns.** One instance's connection, the inbox its pull requests deliver to, the pull request
-//!   outstanding on it, gathering a requested batch with its physical deadline and cancellation
-//!   handover, a transport failure deferred until every gathered delivery has reached the host,
-//!   the acknowledgement and negative acknowledgement of a delivery, and returning what is in
-//!   transit when the instance lets its pull go.
-//! - **Depends on.** The connector read contract, the primitive clock and channels, and the
-//!   `async-nats` core client, pull consumer and acknowledgement encoding.
+//!   outstanding on it within the consumer's `MaxRequestBatch` and `MaxRequestExpires`, gathering a
+//!   requested batch with its physical deadline and cancellation handover, a transport failure
+//!   deferred until every gathered delivery has reached the host, the acknowledgement and negative
+//!   acknowledgement of a delivery as requests the server answers, the end of a wait on the
+//!   server's refusal of a step, and returning what is in transit when the instance lets its pull
+//!   go, within the client's `timeout_ms` or until its connection is lost.
+//! - **Depends on.** The connector contract's read and deadline types, the stream ingestor's
+//!   messages, positions and errors, the crate's reading of its server's refusals, the recovery
+//!   classes, `error-stack`, the primitives boundary's clock and channels, and the `async-nats`
+//!   core client, pull consumer and acknowledgement encoding.
 //! - **Must not know.** Graphs, acknowledgement trees, placement, or Plexus Models.
 
 #![cfg_attr(
@@ -39,6 +44,7 @@ use super::ingestor::{
     NatsPullRefusal, NatsStreamIngestorError, NatsStreamIngestorMessage,
     NatsStreamIngestorPosition, NatsStreamIngestorResult,
 };
+use crate::answer::{NatsAnswer, NatsRefusalWatch};
 
 /// What the consumer an instance pulls from lets one pull request ask for, as its operator
 /// configured it.
@@ -136,6 +142,10 @@ pub(super) struct NatsStreamPull {
     /// Receives a signal when the client loses its connection to the server, and ends once the
     /// client's connection task has ended.
     connection_lost: mpsc::Receiver<()>,
+    /// The server's refusal of a pull request, an acknowledgement or the inbox subscription, each
+    /// of which it states only in a notice of its own: a refused pull brings no delivery, and a
+    /// refused acknowledgement gets no answer.
+    refusals: NatsRefusalWatch,
     limits: NatsPullLimits,
     /// The deliveries the outstanding pull request may still bring, zero when none is outstanding.
     outstanding: usize,
@@ -151,6 +161,7 @@ impl NatsStreamPull {
         deliveries: Subscriber,
         inbox: Subject,
         connection_lost: mpsc::Receiver<()>,
+        refusals: NatsRefusalWatch,
         limits: NatsPullLimits,
     ) -> Self {
         Self {
@@ -159,6 +170,7 @@ impl NatsStreamPull {
             inbox,
             deliveries,
             connection_lost,
+            refusals,
             limits,
             outstanding: 0,
             failure: None,
@@ -260,16 +272,21 @@ impl NatsStreamPull {
         Ok(())
     }
 
-    /// Waits for what the inbox carries next that the read acts on, or for the connection to end.
+    /// Waits for what the inbox carries next that the read acts on, for the connection to end, or
+    /// for the server's refusal of a step of the pull.
     ///
-    /// A delivery the client already received is taken before a lost connection ends the pull, so
-    /// a loss never discards what reached the client before it.
+    /// A delivery the client already received is taken before a lost connection or a refusal ends
+    /// the pull, so neither discards what reached the client before it.
     async fn next_receipt(&mut self) -> NatsStreamIngestorResult<PullReceipt> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let received = nervix_primitives::select! {
                 biased;
                 message = self.deliveries.next() => message,
+                refusal = self.refusals.next() => {
+                    self.outstanding = 0;
+                    return Err(Self::refused(refusal));
+                }
                 _ = self.connection_lost.recv() => None,
             };
             // The client ends a subscription's stream only when its connection task ended, which
@@ -311,33 +328,42 @@ impl NatsStreamPull {
     /// server's no-responders status included, so it could return without the confirmation the
     /// consumer recorded the acknowledgement.
     pub(super) async fn acknowledge(
-        &self,
+        &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
-        self.client
-            .request(position.acknowledgement_subject(), AckKind::Ack.into())
-            .await
-            .map_err(|source| {
-                Report::new(source).change_context(NatsStreamIngestorError::Acknowledge)
-            })?;
+        let answered = nervix_primitives::select! {
+            biased;
+            answered = self.client.request(position.acknowledgement_subject(), AckKind::Ack.into()) => answered,
+            refusal = self.refusals.next() => return Err(Self::refused(refusal)),
+        };
+        answered.map_err(|source| {
+            Report::new(source).change_context(NatsStreamIngestorError::Acknowledge)
+        })?;
         Ok(())
+    }
+
+    /// The failure of a step the server refused in `refusal`.
+    fn refused(refusal: NatsAnswer) -> Report<NatsStreamIngestorError> {
+        Report::new(refusal).change_context(NatsStreamIngestorError::Refused)
     }
 
     /// Negatively acknowledges the delivery at `position`, so the consumer delivers it again at
     /// once, and returns once the server answered, as [`Self::acknowledge`] does.
     pub(super) async fn reject(
-        &self,
+        &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
-        self.client
-            .request(
+        let answered = nervix_primitives::select! {
+            biased;
+            answered = self.client.request(
                 position.acknowledgement_subject(),
                 AckKind::Nak(None).into(),
-            )
-            .await
-            .map_err(|source| {
-                Report::new(source).change_context(NatsStreamIngestorError::NegativelyAcknowledge)
-            })?;
+            ) => answered,
+            refusal = self.refusals.next() => return Err(Self::refused(refusal)),
+        };
+        answered.map_err(|source| {
+            Report::new(source).change_context(NatsStreamIngestorError::NegativelyAcknowledge)
+        })?;
         Ok(())
     }
 

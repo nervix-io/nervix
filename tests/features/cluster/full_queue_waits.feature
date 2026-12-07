@@ -4,9 +4,8 @@ Feature: Work no caller waits on waits for a place in a full worker class
   accepted, which no caller waits to be answered about, waits for a place on its class's workers
   like every other job: relay slices and subscription deliveries on the data workers, checkpoints,
   state captures, partition moves and the compilation of a committed change on the bulk workers,
-  and checkpoint and resource files on the filesystem workers. Each scenario brings that work up
-  to its full class, sees a job of the class wait for a place, releases the class and sees the
-  work complete once.
+  and checkpoint and resource files that wait for Bulk memory. Each scenario holds the capacity
+  the job needs, then releases it and sees the work complete once.
 
   # A batch the receiving node's relay bound cannot take whole is sent again as slices, and every
   # slice is encoded again on the sending node's data workers. Slicing exists only between nodes.
@@ -317,12 +316,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 3            |
 
   # A materialized relay's checkpoint writer seals its rows into snapshot staging files and
-  # publishes them to the owner's state store, on the filesystem workers, at each snapshot interval
-  # its state changed in. The node's own maintenance also waits in a full filesystem class, so the
-  # checkpoint is held before it seals, and the job it adds once let go is the one that must wait.
+  # publishes them to the owner's state store when its state changes. Hold Bulk memory before
+  # releasing its seal pause, so the filesystem work cannot acquire its working set yet.
   # A restarted node reads the rows back.
   @full_queue_checkpoint_files
-  Scenario Outline: A relay's checkpoint waits for filesystem places and a restarted <cluster_size> node cluster reads its rows back
+  Scenario Outline: A relay's checkpoint waits for Bulk memory and a restarted <cluster_size> node cluster reads its rows back
     Given runtime replication is configured with replica count 0 and snapshot interval "200ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -363,11 +361,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","tier":"silver"}
       """
     Then the checkpoint of relay "profiles" reaches its pause
-    When filesystem storage execution is saturated on every node
-    Then within "30s" a filesystem storage job waits for a place on node "{{relay_owner}}"
-    When the checkpoint of relay "profiles" is released from its pause
-    Then within "30s" another filesystem storage job waits for a place on node "{{relay_owner}}"
-    When filesystem storage execution is released on every node
+    When bulk memory on every node keeps only "0" bytes free
+    And the checkpoint of relay "profiles" is released from its pause
+    Then within "30s" every node reserves only the bulk memory the scenario holds
+    When bulk memory on every node is released
     Then within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
@@ -524,6 +521,91 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            | claimant |
       | 3            | claimant |
 
+  # Beta moves from partition 1 to 5. Gamma stays in partition 1 and still uses the state
+  # task that is releasing beta's row. Keep its materialized reader on the same node so the
+  # probe does not need a bulk worker to fetch the row across the network.
+  @full_queue_partition_release_sibling
+  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for a bulk worker on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY probes SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge release-sibling-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT probe_ingress ON edge PATH '/probes';
+      CREATE HTTP ENDPOINT INGESTOR readings_input FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR probes_input FROM probe_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO probes INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION read_latest FROM probes PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE readings REQUIRED WAIT
+        TO observed INHERIT ALL EXCEPT value SET value = relay_state.readings.value
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT readings_here FOR readings REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT reader_here FOR read_latest REQUIRE NODES WHERE node.name = 'node-1';
+      START;
+      """
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":41}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "readings" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","value":41}}
+      """
+    Given the holder of a moved row of relay "readings" pauses before handling it
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      CREATE SUBSCRIPTION observations TO observed;
+      """
+    Then the holder of a moved row of relay "readings" reaches its pause
+    When bulk execution is saturated on every node
+    And the holder of a moved row of relay "readings" is released from its pause
+    Then within "30s" a bulk job waits for a place on node "node-1"
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":73}
+      """
+    And http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
+      """
+      {"tenant":"gamma","value":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"gamma" | "value":73
+      """
+    When bulk execution is released on every node
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
+      """
+      {"tenant":"beta","value":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "value":41
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Growing the branch moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
   # reopens that window on its node's bulk workers. With every bulk place taken, the reopen waits
@@ -605,13 +687,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
   # asks node-2 to describe and send the row, which node-2 seals for it on its bulk workers. With
-  # every bulk worker busy, the fetch waits for one instead of being refused, so the event is held
-  # back rather than dropped as an internal error. The class frees within the fetch's request
-  # deadline, and the event is enriched and delivered once. The periodic snapshot is ten minutes
-  # away: node-2 would answer the fetch from a generation its checkpoint writer had already sealed,
-  # with no bulk job left to wait.
+  # every bulk worker busy, the fetch waits for one instead of being refused, and only node-2's
+  # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
+  # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
+  # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
+  # checkpoint writer had already sealed, with no bulk job left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -665,11 +747,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","seq":1}
       """
     Then within "20s" a bulk job waits for a place on node "node-2"
-    When bulk execution is released on every node
+    When physical time passes for "40s"
+    And bulk execution is released on every node
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
       """
+    And the relay subscription does not receive a payload within "1s"
 
   # A committed change compiles each user-defined function it adds on the bulk workers. The change
   # is already decided, and a full bulk class holds the compilation back until a place frees.
@@ -791,12 +875,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # Every job of a node's resource store waits for a place on the filesystem workers: the
-  # installation of an upload on the node that receives it, and on three nodes its replication to
-  # each peer, which the upload waits for. The node's own maintenance also waits in a full
-  # filesystem class, so the upload must add a waiting job of its own.
+  # The resource store reserves Bulk memory for chunks as they arrive. An upload remains pending
+  # while that memory is held, then installs one copy on every node.
   @full_queue_resource_store
-  Scenario Outline: A resource upload waits for filesystem places and is installed once on every node of a <cluster_size> node cluster
+  Scenario Outline: A resource upload waits for Bulk memory and is installed once on every node of a <cluster_size> node cluster
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has resource directory "proto_dir" containing
@@ -815,12 +897,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
     Then the current leader node is saved as placeholder "leader"
     Given client "uploader" is connected to the leader node
     When client "uploader" selects domain "{{domain}}"
-    And filesystem storage execution is saturated on every node
-    Then within "30s" a filesystem storage job waits for a place on node "{{leader}}"
-    When client "uploader" begins uploading resource "proto" from "{{proto_dir}}" with identity "full-store" in the background
-    Then within "30s" another filesystem storage job waits for a place on node "{{leader}}"
-    And the background Plexus execution is still running after "1s"
-    When filesystem storage execution is released on every node
+    And bulk memory on every node keeps only "0" bytes free
+    And client "uploader" begins uploading resource "proto" from "{{proto_dir}}" with identity "full-store" in the background
+    Then the background Plexus execution is still running after "1s"
+    When bulk memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on node "node-1"
       """

@@ -367,7 +367,6 @@ parameter_values! {
     licensing_request_timeout: LicensingRequestTimeout(Duration) => Duration,
     licensing_retry_backoff_max: LicensingRetryBackoffMax(Duration) => Duration,
     licensing_stream_idle_timeout: LicensingStreamIdleTimeout(Duration) => Duration,
-    payload_unfold_limit: PayloadUnfoldLimit(u64) => Count<u32>,
     remote_ack_alive_interval: RemoteAckAliveInterval(Duration) => Duration,
     remote_ack_sweep_interval: RemoteAckSweepInterval(Duration) => Duration,
     remote_relay_total_timeout: RemoteRelayTotalTimeout(Duration) => Duration,

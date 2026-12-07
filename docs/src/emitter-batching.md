@@ -184,10 +184,10 @@ still cannot fit.
 
 The count limit bounds prepared members in a candidate and the byte limit bounds encoded output.
 They do not bound arbitrary jaq working memory or execution time. Transform-backed preparation
-and re-encoding use the node's extension workers through the bounded executor. While every worker
-is busy, the encoding waits for a place with the rows the emitter already accepted, which holds the
-emitter back as backpressure; only a node that is stopping refuses it, and that refusal judges no
-record. See
+and re-encoding run behind the node's data-path semaphore through the bounded executor. While every
+permit is held, the encoding waits for one with the rows the emitter already accepted, which holds
+the emitter back as backpressure; only a node that is stopping refuses it, and that refusal judges
+no record. See
 [Execution Primitives](./execution-primitives.md) and the
 [jaq execution contract](./schemas-and-codecs.md#codecs).
 
@@ -243,9 +243,11 @@ members the transport actually identifies.
 | One member cannot be transformed or encoded | Reject that member through the emitter's error arms; seal its run and continue with neighbors |
 | A singleton's bounded encoding cannot fit | Reject that member as `limit` / `encode` |
 | The batch transformation fails, yields zero or multiple values, or writes an invalid format value | Reject the whole candidate with one shared error reference; do not subdivide to invent a culpable member |
-| The destination definitively refuses a payload | Reject every included member with one shared `refused` / `publish` error reference |
+| The destination definitively refuses a payload the emitter does not divide | Reject every included member with one shared `refused` / `publish` error reference |
+| The destination refuses a row request of several members as a whole, in an answer that names none of them, and the emitter divides it | Replace the request with the parts the emitter prepared from its bytes, each a run of its members with the request's execution time, and send them at once ahead of later requests; each part's answer settles only its own members |
 | A native row write reports row-specific refusal | Preserve identified successes; isolate rows where the native contract requires it and reject only refused members |
 | The answer is missing or an infrastructure attempt fails | Keep unresolved membership and prepared bytes; apply physical retry backoff |
+| A transfer breaks after it wrote some payloads | Settle the payloads it wrote by the emitter's `ON LOST IN FLIGHT`: `RESEND` keeps their membership and prepared bytes, `ASSUME DELIVERED` delivers every member and releases the payload, `FAIL` releases the payload and fails each member as `unavailable` / `publish` with its outcome unknown; the payloads it never wrote stay unresolved, and the attempt is retried |
 | The emitter's `GIVE UP AFTER` passes for a unit that still holds unresolved members | Release the retained payloads that carry them, with every carrier any of those payloads also carries, and fail each unresolved member as `unavailable` / `publish`; confirmed members stay delivered |
 
 An ambiguous retry of a retained codec payload, Sentry envelope, OTEL request or client IPC stream
@@ -256,7 +258,7 @@ MongoDB's identified successes are excluded even when the write concern was not 
 
 Giving up keeps this membership whole. The host decides between attempts, so an attempt in flight
 when a unit's limit passes still applies its answers first, and a member it confirmed is delivered
-rather than failed. A retained payload is never split: when one carrier's limit passes, every
+rather than failed. Giving up never splits a retained payload: when one carrier's limit passes, every
 carrier that shares one of its payloads leaves the buffer with it, and their unresolved members fail
 together. [Giving up](./emitters.md#giving-up) states the public contract.
 

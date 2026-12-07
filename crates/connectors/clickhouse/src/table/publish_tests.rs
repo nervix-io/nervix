@@ -1,6 +1,19 @@
 //! Every outcome of one ClickHouse write, observed through the emitter's own `publish` against a
 //! scripted ClickHouse on a loopback listener.
 //!
+//! Layer: test harness.
+//! - **Owns.** The scripted ClickHouse and the answers it gives, the reading of an insert request
+//!   back into the `JSONEachRow` lines its compressed body carries, the writes each check
+//!   publishes, and what every row of a write must get: delivered once, rejected with its class,
+//!   operation and code, or left unanswered by the write's failure, with the measured inserts and
+//!   halvings the host must see.
+//! - **Depends on.** The table module with the resolver of its connection checks, the fake emitter
+//!   host, the connector contract's mapped rows and per-record outcome, the shared columnar JSON
+//!   writer's errors, vocabulary values, Arrow arrays, `lz4_flex`'s block decompression, Tokio's
+//!   I/O traits, and the primitives boundary's sockets, tasks and channels.
+//! - **Must not know.** A real ClickHouse server and its own refusals, the host's retry policy or
+//!   the cadence it publishes on.
+//!
 //! The scripted server reads each insert request whole and recovers the `JSONEachRow` lines its body
 //! carries. The driver streams an insert's body in chunks. Its client compresses, so the body is
 //! ClickHouse's native compressed frames, each holding an LZ4 block, and the request asks the server
@@ -784,9 +797,54 @@ async fn a_multi_row_insert_refused_for_no_row_fails_the_write_without_isolating
     assert!(
         failure.frames().any(|frame| matches!(
             frame.downcast_ref::<ClickHouseWriteError>(),
-            Some(ClickHouseWriteError::Response { refusal: None })
+            Some(ClickHouseWriteError::Response { answer: None })
         )),
         "the refusal that names no row stays beneath the publish: {failure:?}"
     );
     assert_eq!(server.inserts(), [vec![r#"{"id":1}"#, r#"{"id":3}"#]]);
+}
+
+/// ClickHouse answering an insert that its table does not exist fails the write as a
+/// misconfiguration that names the table, and the emitter verifies its table again before it writes
+/// more.
+#[nervix_primitives::test]
+async fn an_insert_answered_with_a_missing_table_fails_as_a_misconfiguration_and_reverifies() {
+    let mut server = ScriptedClickHouse::start(|_| Answer::Exception {
+        code: 60,
+        exception: "UNKNOWN_TABLE",
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    emitter.emitter.verified = true;
+    let batch = ids(&[1]);
+    let columns = id_column();
+
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &batch, &[0])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, []);
+    assert_eq!(Rejection::all(&outcome), []);
+    let failure = outcome
+        .infrastructure_error
+        .as_ref()
+        .expect("the write failed");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: CLICKHOUSE
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<MissingExternalEntity>(),
+        Some(&MissingExternalEntity {
+            kind: TABLE,
+            name: "events".to_string(),
+        })
+    );
+    assert!(emitter.emitter.needs_resume());
+    assert_eq!(server.inserts(), [vec![r#"{"id":1}"#]]);
 }

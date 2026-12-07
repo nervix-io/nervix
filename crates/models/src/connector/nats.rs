@@ -22,7 +22,14 @@ use std::num::NonZeroU64;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
+mod outcomes;
 mod subject;
+
+pub use outcomes::{
+    NATS_AUTHORIZATION_VIOLATION, NATS_MAX_PAYLOAD_EXCEEDED, NATS_NO_RESPONDERS,
+    NATS_PUBLISH_PERMISSION_VIOLATION, NATS_STREAM_EMITTER_CODES,
+    NATS_SUBSCRIPTION_PERMISSION_VIOLATION,
+};
 
 use super::{
     bounds::{
@@ -37,12 +44,12 @@ use crate::{
     AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
-    LocatorDeclaration, LocatorName, NodeResolverUse, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PositionClass, RetryPolicy,
+    EnvelopeClauseKind, ExternalOutcomeDeclaration, HeaderLayout, HeaderModel,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
 configured_client!(Nats: unpooled, config CLIENT_CONFIG, CreateClientNats => NatsConfigEntry);
@@ -314,6 +321,9 @@ impl IngestorDeclaration for NatsSubjectIngestor {
         ],
         bounds: NATS_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::SUBJECT_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for NatsSubjectIngestor {
@@ -520,7 +530,8 @@ impl IngestorDeclaration for NatsStreamIngestor {
             DeclaredQuiesce::BUFFER,
             DeclaredQuiesce::DROP,
         ],
-        // The stream keeps every message until the pull consumer asks for it.
+        // The stream keeps what the pull consumer has not asked for yet, within the operator's
+        // retention limits, so the ingestor can hold its reads back.
         rate_limit: crate::RateLimitDeclaration::Held,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
@@ -536,6 +547,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
         }],
         bounds: NATS_STREAM_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::STREAM_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for NatsStreamIngestor {
@@ -677,6 +691,16 @@ pub struct NatsSubjectEmitter {
     pub subject: NatsPublishSubjectName,
 }
 
+/// A Core NATS write hands records to its client before one connection flushes them. A replaced
+/// connection or an expired write deadline leaves the outcome of those records unknown, since the
+/// server sends no acknowledgement for any of them.
+const NATS_SUBJECT_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::CoreNatsWriteRecords,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Any,
+    });
+
 impl EmitterDeclaration for NatsSubjectEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -690,6 +714,7 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsSubjectPublishingMode::KINDS,
+        lost_in_flight: NATS_SUBJECT_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsPublishSubjectName::DECLARATION),
@@ -698,9 +723,13 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         options: &[],
         envelope: &[EnvelopeClauseKind::ReplyTo],
         properties: &[],
+        // A Core NATS server answers no publish with a code of its own.
         external_code: None,
         bounds: NATS_SUBJECT_EMITTER_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] =
+        outcomes::SUBJECT_EMITTER_OUTCOMES;
 }
 
 /// A publication to one operator-provisioned JetStream stream and one literal subject it captures.
@@ -725,6 +754,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsStreamPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),
@@ -739,12 +769,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         }],
         envelope: &[EnvelopeClauseKind::MessageId],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "JetStream API error code",
-            form: "a decimal number, the err_code of the server's JetStream error",
-            example: "10060",
-            outcomes: &[],
-        }),
+        external_code: Some(NATS_STREAM_EMITTER_CODES),
         bounds: NATS_STREAM_EMITTER_BOUNDS,
     };
 }

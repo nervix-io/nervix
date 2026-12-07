@@ -63,8 +63,8 @@ loaded on the branch's first admitted batch from the one resource version the in
 the node's bulk workers; a full bulk class makes the branch wait, because it already holds the batch
 that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
 execution mode and the initial generation of its `STATE`. A model run moves the session into an
-admitted job on the node's extension workers, and the job hands it back with the run's outcome, so
-no lock guards it. See [Execution](./processors.md#execution) and [Executor Admission And
+admitted job behind the node's data-path semaphore, and the job hands it back with the run's
+outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
 An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
@@ -226,7 +226,7 @@ Each stateful branch has a snapshot task that runs under the runtime, not under 
    state store under the branch's placement and announces the revision to the unit's replicas. A
    changed interval starts a fresh period.
 3. When the branch stops, the task makes its last write of what the branch published last,
-   including when the branch task was already ended at its stop grace; an evicted branch's last
+   including when an enforced stop already ended the branch task; an evicted branch's last
    write is its empty generation. A graceful domain stop completes only after these writes. When
    the runtime stops, the task writes what was published last.
 4. An enforced stop leaves the last snapshot as it was, because the generation published since may

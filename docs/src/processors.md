@@ -105,7 +105,10 @@ all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
-otherwise. Each generator enumerates only its own partition's materialized rows.
+otherwise. A remote read waits for the owner for as long as the owner lives: an owner whose workers
+are busy costs the message latency, never the message
+([Liveness And Deadlines](interconnect.md#liveness-and-deadlines)). Each generator enumerates
+only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
@@ -485,6 +488,13 @@ types, null handling, numerical behavior, errors, and sensitivity, and
 [Approximate Sketches](filter-map-functions.md#approximate-sketches) owns the accuracy, memory, and
 expiry of the sketch aggregates.
 
+If a calculation fails, the [error rules](#message-errors) on that output route decide how to handle
+the failed result. A window result combines several readings, so its rules have no single `input`
+row to read or refuse. Nervix still sends the other results and advances by the declared `STEP`.
+For a width of two readings and a step of one, a failed result for the first pair still leaves the
+second reading available to pair with the third. The failure does not ask the source to resend its
+readings.
+
 Use `COLLECT_VEC` for a variable-length sequence and `COLLECT_ARRAY` for a fixed axis. The
 [collection contracts](filter-map-functions.md#window-aggregates) give their argument, width and
 result types. Choose a new window processor when a different count width changes the result
@@ -693,8 +703,9 @@ In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values
 declared tensors, fails alone. A message that fails alone is offered to each route's error arms
 with a value-free diagnostic, and the messages around it are delivered.
 
-Model calls run on the node's bounded extension workers. A full extension class holds the admitted
-batch until a place frees, without failing it, and the branch keeps its session while it waits. One
+Model calls run behind the node's data-path semaphore, each run holding one permit on a blocking
+thread. When every permit is held, the admitted batch waits until one frees, without failing, and the
+branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
 operation limit fails alone through the general error policy, and the other messages of the batch
@@ -1085,6 +1096,11 @@ Creation and alteration reject a matching name and identify the parametrization 
 The destination's `SET` expressions run for each row the route accepts, including when the input
 and destination share a key schema or their keys have equal values.
 
+If a row's key expression fails, the route's [error arms](#message-errors) receive an `EVALUATION`
+error with operation `parametrization`. An error relay uses the input relay's parametrizer. The arm
+can read the original row and the finalized route output. Other rows continue, and each row's
+acknowledgement follows the outcome of its own deliveries.
+
 A message passes its input's `FROM ... WHERE` and then the reingestor's `FILTER WHERE` before any
 route constructs it. State lookup uses the incoming branch. The reingestor resolves the outgoing
 branch before buffering the route, so each concrete outgoing branch has an independent flush
@@ -1218,6 +1234,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source

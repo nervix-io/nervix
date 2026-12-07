@@ -1,4 +1,16 @@
 //! Live checks of the query-scoped table API exposed by the pinned ClickHouse driver.
+//!
+//! Layer: test harness.
+//! - **Owns.** The ClickHouse container each check starts, and what the pinned driver's
+//!   query-scoped tables must show against it: binary columns returned byte for byte, Native text
+//!   that fails to decode where its bytes are not UTF-8, the server's read-only modes obeyed,
+//!   streamed and empty inputs read in one request, a table that lasts only as long as its request,
+//!   and a column definition the server refuses.
+//! - **Depends on.** The pinned `clickhouse` driver's client, queries, query-scoped tables and
+//!   errors, the test environment's ClickHouse container, `bytes`, `futures-util`'s streams, and
+//!   the primitives boundary's test attribute, which runs each check on the build's runtime.
+//! - **Must not know.** The crate's table emitter, its plan or its client's entries, the connector
+//!   contract or the host.
 
 use std::convert::Infallible;
 

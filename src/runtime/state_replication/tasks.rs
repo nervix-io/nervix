@@ -77,12 +77,12 @@ impl SnapshotCadence {
 /// placement keeps on this node.
 ///
 /// Each task outlives the tasks that change its state. A branch's snapshot task still writes what
-/// the branch published last once its branch task is gone, whether that task stopped or was ended
-/// at its stop grace, and a placement's checkpoint writer makes its last write only once every task
-/// that changes the placement's state has ended. No such task can therefore own one to its end, so
-/// the runtime does, and none outlives the runtime with the node's storage open. Closing the owner
-/// tells every task to write its state now and end; waiting for it returns once each of them has
-/// finished.
+/// the branch published last once its branch task is gone, whether that task stopped or an
+/// enforced stop ended it, and a placement's checkpoint writer makes its last write only once every
+/// task that changes the placement's state has ended. No such task can therefore own one to its
+/// end, so the runtime does, and none outlives the runtime with the node's storage open. Closing
+/// the owner tells every task to write its state now and end; waiting for it returns once each of
+/// them has finished.
 ///
 /// Each task is also counted for its domain. A domain's stop ends every task of the domain's
 /// execution, which leaves each branch's snapshot task making its last write, then tells each
@@ -1342,6 +1342,11 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        // Every unit this revision places here took what was prepared for it. What is left was
+        // prepared by an application that failed, for a unit this one places elsewhere.
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain || placement.branch_key.is_some());
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1473,7 +1478,6 @@ impl Runtime {
 
     pub(in crate::runtime) fn clear_runtime_state_for_domain(&self, domain: &DomainName) {
         self.inner.state_replication_routing.retire_domain(domain);
-        self.clear_mqtt_session_retirements(domain);
         self.forget_drop_ledger(domain);
         self.inner
             .reingestor_discards
@@ -1531,6 +1535,9 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain);
         #[cfg_attr(
             nervix_lint,
             expect(

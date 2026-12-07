@@ -1,7 +1,8 @@
 //! Iceberg declaration checks.
 //!
 //! Layer: test harness.
-//! - **Owns.** Current object-store selection and location validation evidence.
+//! - **Owns.** Current object-store selection, location validation and answer declaration
+//!   evidence.
 //! - **Depends on.** The public Iceberg vocabulary and its declared capabilities.
 //! - **Must not know.** Drivers, registry state or runtime execution.
 
@@ -465,4 +466,18 @@ fn a_catalog_property_its_storage_client_supplies_is_refused_naming_both_keys() 
         assert!(!rendered.contains(&storage[0].value), "{rendered}");
         assert!(!rendered.contains(&catalog[1].value), "{rendered}");
     }
+}
+
+/// The catalog answers a table check or a commit, and the object store a file operation of a
+/// commit, so every answer judges a whole operation: none rejects a row, and an answer the
+/// declaration does not name is transient.
+#[test]
+fn an_iceberg_table_emitter_declares_that_every_answer_judges_a_whole_operation() {
+    let table = crate::EmitterEntityKind::Iceberg(crate::IcebergEmitterEntity::Table);
+
+    assert_eq!(
+        table.external_answers(),
+        crate::ExternalAnswers::WholeOperation
+    );
+    assert!(!table.external_answers().judges_records());
 }

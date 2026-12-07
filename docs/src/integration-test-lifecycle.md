@@ -88,7 +88,7 @@ The Kafka consumer-retirement fixture gives its eight local mock-broker clients 
 session and one-second heartbeat. The mock broker's rebalance delay is the session timeout minus
 one second, so staggered joins fit inside the existing sixty-second first-delivery wait. This
 does not change librdkafka's separate five-second LeaveGroup wait. The fixture still holds broker
-answers during retirement, observes occupied connector workers, delivers through the independent
+answers during retirement, observes occupied connector permits, delivers through the independent
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
@@ -517,7 +517,7 @@ dependency faults do not widen a product deadline or replace a readiness observa
 
 The Kafka control-execution scenario uses librdkafka's mock broker to hold replies after a DOMAIN
 ingestor delivered its first record. A codec alteration resumes that ingestor, and the scenario waits
-for a running connector-storage job before sending a record through another HTTP ingestor. The
+for a running connector call on a blocking thread before sending a record through another HTTP ingestor. The
 same oracle runs on one and three nodes. The broker's native round-trip control releases replies
 in the scenario and again during teardown before diagnostics or node drain, including after a
 failed assertion. It does not change a product deadline or use a readiness sleep.
@@ -544,12 +544,12 @@ host's tracked ingestion and lifecycle locks.
 
 The Kafka consumer-retirement scenario holds the same broker's replies before it drops an ingestor
 whose eight instances joined their group, so destroying each consumer waits for its LeaveGroup
-answer. It waits for a running connector-storage job before sending a record through an HTTP
+answer. It waits for a running connector call on a blocking thread before sending a record through an HTTP
 ingestor, then releases the replies and waits for the class's pending and running jobs to return to
 zero. The same oracle runs on one and three nodes.
 
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
-connector-storage job, holds the same broker's replies and drops the emitter. It then sends a record
+connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
 through an HTTP ingestor and waits for that class's completed jobs on the owner to reach one, the
 producer's destruction, before it releases the replies and waits for the class's pending and running
 jobs to return to zero. The same oracle runs on one and three nodes.
@@ -686,9 +686,14 @@ resubmitting an outcome that might already have produced output.
 | Runner-lag observer | A tick polled beside the whole run on the runner task, which logs every stall of that task of one second or more | `tests/common/runner_lag.rs`, wrapped around the run in `tests/scenarios.rs` |
 | gRPC receivers | Tasks on the binary's runtime, one listener, one task per connection and one per call, owned by the scenario that started them | The gRPC receiver fixture, `tests/common/grpc_receiver.rs` |
 | Broker observers | One task on the binary's runtime per observer, which reads the broker's client and hands each message to the step over a bounded channel and is aborted when the scenario drops the observer. A core NATS observer has no task of its own, because its client already buffers what the server delivers | The cluster fixture, `tests/common/cluster.rs`, the delivery owner, `tests/common/broker_observer.rs`, and the NATS observer, `tests/common/nats_observer.rs` |
-| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold or end that dependency's connections for its own clients alone. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
+| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold, cut partway or end that dependency's connections for its own clients alone, and hold a client while a dependency that restarts refuses connections. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
 | Client probes | A child process per probe of another language, or one blocking task for the in-process probe of the shared Rust binding, owned by the scenario that started it | The client probe fixture, `tests/common/client_conformance.rs` |
 | Snapshot receive probe | One authenticated interconnect transport, using placements from a validated public backup archive. Its listener port comes from the shared scenario pool. An owner-ending channel wakes its cleanup task on normal completion, panic or cancellation; that task shuts down the transport before releasing its temporary credentials and port reservation. A failed bind also returns its reservation. Normal completion awaits cleanup. A scoped reservation holds all but 4096 bytes of the node's Bulk capacity and releases on every exit. Earlier reservation releases cannot enlarge the allowance. Whole-reservation nonblocking attempts share one 60-second fixture deadline and preserve the last typed refusal; they never retain a partial grant while earlier work finishes. Requests retain the snapshot protocol's own deadline, and complete checkpoint bytes and digest are compared before and after a capacity refusal | `tests/common/cluster/snapshot_receive.rs`, driven by `tests/backup/snapshot_receive.rs` |
+
+The controlled NATS endpoint can set a small receive window before it accepts a connection for a
+loss-during-write scenario. Its held publish then backs up the client's real TCP socket while the
+scenario replaces the connection. Other scenarios keep the ordinary listener and socket window;
+the fixture never changes the broker or another scenario's clients.
 
 An armed command pause belongs to its node and stage. A request to another node cannot consume its
 observation, and a `NotLeader` or `TransactionDetached` reply before admission cannot satisfy a
@@ -1881,18 +1886,13 @@ The harness keeps these boundaries explicit.
   scenario releases it. Each barrier is one-shot and uses the shared pause owner's reached and
   released observations. The scenario asserts the original execution reference's outcome and a
   dependent command through the public session protocol; it adds no setup delay or request retry.
-- **Restore client inspection capacity.** The public fixture pauses an accepted model batch,
-  arms its domain's observation, fills the registered executor's filesystem workers with parked
-  zero-byte jobs, and fills its queue with retained test jobs. It releases the model barrier and waits for the actual client
-  inspector's storage-admission future to be polled before releasing capacity. A testing-only
-  observation forwards that future's poll unchanged, then publishes through the existing domain
-  pause registry. An immediate refusal has already decided its result; an accepted wait remains
-  pending until release. The public stream must complete, every restore step must apply and the
-  configured client must remain present on one and three nodes. Teardown releases the parked
-  workers and queue holders before clearing command barriers or stopping nodes. The observation
-  injects no validation result or scheduling policy. Async semaphore waits and test worker parking
-  remain outside Deloxide's lock tracking; owner tests separately check Commands memory and
-  cancellation.
+- **Restore client inspection capacity.** The public fixture pauses an accepted model batch and
+  arms a one-shot domain barrier at the client inspector's actual blocking callback. After the
+  model barrier opens, the fixture observes inspection held there and then releases it. The
+  public stream must complete, every restore step must apply and the configured client must
+  remain present on one and three nodes. Teardown releases the callback before clearing command
+  barriers or stopping nodes. The observation injects no validation result. Owner tests separately
+  saturate a fixture runtime's blocking threads and check Commands memory and cancellation.
 - **Restore publication and staging failures.** A durable state publication failure armed for a
   restored domain fails every publication of that domain's restored state, on whichever node
   publishes and after the store has made the publication durable, until the scenario clears it. A
@@ -2061,18 +2061,20 @@ The harness keeps these boundaries explicit.
   diagnostics and node stop, including when occupation or an assertion fails; explicit release
   removes that node from the retained set. These are harness bounds for class-isolation evidence,
   not additional product deadlines.
-- **Worker class saturation.** `<class> execution is saturated on every node`, and its form for
-  one node, hold every worker of one CPU class (`control`, `credentials`, `data`, `extension`,
-  `bulk`) or storage class (`consensus storage`, `filesystem storage`, `connector storage`), so the
-  next job of that class waits for a worker.
-  Filling one node's class has a 60-second harness bound: it waits only for the jobs already
-  running there to leave their workers. `a <class> job waits for a place on node …` (or
-  `on some node`) reads the public waiting gauge, `nervix_execution_jobs_waiting`. A node's own maintenance can already wait
-  in a full class, as the restore staging sweep does in the filesystem class, so
-  `another <class> job waits for a place on node …` waits for one more job than the node's last
-  waiting step saw. A release names its class and keeps the node's holds of other classes.
-  Scenario cleanup releases every class still held on every node before diagnostics and node stop,
-  including after a failed step, so held workers never outlast the scenario into a node's shutdown.
+- **Worker class and CPU semaphore saturation.** `<place> execution is saturated on every node`,
+  and its form for one node, hold every worker of one CPU class (`control`, `data`, `bulk`) or
+  every permit of one CPU semaphore (`data-path`, `password`), so the next job of that place waits
+  for a worker or a permit.
+  Filling one node's place has a 60-second harness bound: it waits only for the jobs already
+  running there to leave their workers or give back their permits.
+  `a <place> job waits for a place on node …` (or `on some node`) reads the public waiting gauge,
+  `nervix_execution_jobs_waiting` for a class and `nervix_execution_permit_jobs_waiting` for a
+  semaphore. A node's own maintenance can already wait in a full CPU class, so
+  `another <place> job waits for a place on node …` waits for one more job than the node's last
+  waiting step saw. A release names its class or semaphore and keeps the node's other holds.
+  Scenario cleanup releases every class and semaphore still held on every node before diagnostics
+  and node stop, including after a failed step, so held workers and permits never outlast the
+  scenario into a node's shutdown.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product
@@ -3029,7 +3031,7 @@ would replace it, so the replacement has not happened.
 The consensus fault registration keeps an observer of the node's consensus state while the node
 runs. The node gives it back itself as soon as its consensus has stopped, in its terminal teardown
 or in the release of a start that failed after opening its stores, so its consensus database closes
-on the node's own filesystem storage worker before the node's task ends, whoever asked the node to
+on the node's blocking runtime before the node's task ends, whoever asked the node to
 stop: a step, cleanup, or the node itself, as when the cluster refuses its join. A node whose task
 ended by itself can therefore start again at once in the same process. Every observer a step took
 from the registration keeps the database open as well, until the step drops it. The last drop
@@ -4934,6 +4936,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |
 | A stallable or silent endpoint listens only on a port the pool holds for it until it stops, and records each connection it accepted with its client's address, when it accepted it and when it stopped forwarding or holding it | `an_endpoint_listens_on_a_port_the_pool_holds_for_it_until_it_stops`, `an_endpoint_records_each_connections_peer_and_when_it_ended`, `an_endpoint_records_when_it_accepted_each_connection_in_order` |
+| A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
 | An address a node binds keeps its drawn port off every ephemeral pick and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
 | An HTTP receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_receiver_captures_requests_and_answers_its_script_in_order`, `a_lost_response_is_captured_and_the_connection_closes_without_an_answer`, `chunked_bodies_interim_responses_and_raw_bytes_are_served_as_scripted`, `held_responses_and_stalled_bodies_end_within_the_stop_budget`, `requests_awaiting_a_response_are_counted_until_their_final_head_begins`, `a_client_that_leaves_an_unfinished_response_abandons_it`, `a_wait_for_a_request_line_ends_once_that_request_is_captured`, `requests_beyond_the_receiver_bounds_are_faults_not_captures`, `a_tls_receiver_offering_http2_captures_and_answers_requests_over_http2`, `a_tls_receiver_accepts_the_client_certificate_it_issued_and_refuses_others`, `a_tls_receiver_is_refused_by_a_client_that_dials_a_name_its_certificate_lacks`, `every_documented_script_form_parses_and_unknown_forms_are_refused` |
 | A gRPC receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_grpc_receiver_captures_calls_and_answers_its_script_in_order`, `a_lost_grpc_answer_is_captured_and_its_connection_closes_without_one`, `held_grpc_calls_end_when_the_client_resets_them_or_the_receiver_stops`, `a_request_that_is_not_one_bounded_message_is_a_fault_not_a_capture` |

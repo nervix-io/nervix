@@ -44,6 +44,7 @@ single_client_emitter_plan! {
     /// An HTTP emitter: the origin its client sends every request to.
     HttpRequestEmitterPlan {
         origin: HttpOrigin,
+        max_requests: Option<std::num::NonZeroU32>,
     }
 }
 
@@ -258,6 +259,7 @@ single_client_emitter_plan! {
     /// A ClickHouse emitter: the table it inserts into, the mapping of each column, and the most rows
     /// one insert carries.
     ClickHouseTableEmitterPlan {
+        max_requests: Option<std::num::NonZeroU32>,
         table: nervix_models::ClickHouseTableName,
         mapping: MappedValuesPlan,
         batch: EmitterBatchPolicy,

@@ -40,34 +40,52 @@ depth depends on arrivals during the system-owned 100 µs window. See the
 WASM code compilation is shared while mutable guest state is not. See
 [Module Sharing And Branch Memory](wasm-processor-guests.md#module-sharing-and-branch-memory).
 
-UDF-bearing expressions, JAQ transformations and inferencer model runs use the node's extension
-workers, which nothing else uses. Heavy UDF, JAQ or model use and the number of concurrent paths
-that run them are extension sizing inputs. A native UDF that never returns permanently occupies one extension worker,
-and never a worker another class needs. See the
+UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's
+state run behind the node's data-path semaphore, which has one permit for each CPU by default, so a
+graph of such work can keep every CPU of the node busy. Heavy UDF, JAQ or model use then shares the
+CPUs with everything else the node runs, the control plane included, so size the node's CPUs for it.
+A native UDF that never returns permanently holds the one data-path permit it took, and never a
+worker or a permit other work needs. See the
 [UDF watchdog consequences](udfs.md#nulls-errors-and-volatility).
 
 ## Bounded Execution And Transient Memory
 
 Every variable-size encode, decode, validation, hash, compilation and program execution a node
-runs off its asynchronous runtime is admitted into one of eight bounded classes, and is charged
-against a reserved byte budget before it allocates. Each class has its own admission, so work
-saturating one cannot take the slots another is entitled to.
+runs off its asynchronous runtime is admitted into one of three CPU classes or behind one of two
+CPU semaphores, and is charged against a reserved byte budget before it allocates. Each class and
+each semaphore has its own admission, so work saturating one cannot take the places another is
+entitled to.
 
 | Class | Concurrent jobs | Work |
 | --- | --- | --- |
 | Control | 1 | Control-plane and consensus work: heartbeats, votes, acknowledgements, administrative replies |
-| Credentials | 1 | Password hashing and verification for users being created or authenticated |
 | Data | Share of remaining CPUs | Per-message relay body encoding, decoding and validation, expressions over batches above 1,024 messages, and ingest branch preparation |
-| Extension | Share of remaining CPUs | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations and inferencer model runs |
 | Bulk | Share of remaining CPUs | Whole-transfer work: resource archives, large read results, and compiling UDFs, WASM modules, protobuf descriptors and ONNX models |
-| Consensus storage | 1, ordered | Consensus storage batches, applied in the order they were admitted |
-| Filesystem storage | 2 | Every other synchronous filesystem and database operation, including Iceberg's staged files |
-| Connector storage | 2 | Blocking external driver work, independent of filesystem and consensus |
 
-Control and credentials reserve their own admission first. Data, extension and bulk divide the
-remaining CPU claim, with one place each on small nodes; the total is at most the larger of CPU
-count and five. [Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class
-worker and queue overrides and their validation.
+| Semaphore | Concurrent jobs | Work |
+| --- | --- | --- |
+| Data path | One for each CPU | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
+| Password | 1 | Password hashing and verification for users being created or authenticated |
+
+Control reserves its own admission first. Data and bulk divide the remaining CPU claim, with one
+place each on small nodes; the classes' total is at most the larger of CPU count and three. A job
+behind a semaphore waits for a permit holding no thread and runs on a protected blocking thread once
+granted one. The data-path permits come on top of the classes, so under full load operator code
+shares the node's CPUs with the classes' work, the control plane included.
+[Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class CPU worker
+settings, the permit settings and their validation.
+
+Ordinary file and database jobs use the shared blocking threads directly. The number of
+outstanding calls follows the number of submitting owners. Each branch state writer awaits
+its database job before issuing another. Snapshot writers await each staged write and keep
+their existing byte reservations. An Iceberg emitter awaits a staging or read-back job before
+issuing its next one. These call sites keep their own deadlines or cancellation lifetimes.
+
+The consensus store keeps a single ordered lane. The node's blocking ceiling includes
+protected capacity for it, for every admitted CPU job and for every semaphore permit. Blocking driver calls first take a
+permit on one node-wide semaphore. The connector limit and the thread ceiling are resolved
+together so there is room for two ordinary file or database calls with all connector permits
+occupied. See [Execution Capabilities](node-settings.md#execution-capabilities) for the sizing rule.
 
 The staged snapshot encoder uses a buffer of one resolved bulk chunk. When sizing bulk memory
 for concurrent backup and restore work, allow that buffer for each encoding job alongside its
@@ -94,21 +112,18 @@ those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's
 next run. Size node memory for the models and retained working memory of the branches a node runs,
 beyond the executor ceilings below.
 
-These counts bound admission, not threads. Jobs run on the process-wide blocking pool, so a
-class's count is the number of its jobs that may be on that pool at once. A class is guaranteed its
-share of admission; it is not guaranteed an idle thread. Apart from the classes, only the one read
-of the resolver configuration at startup uses the pool.
-A class is its workers and nothing more: a job that finds every worker busy waits for one, in the
-order it asked, and nothing bounds how many jobs wait. Busy workers and a full memory class are
-backpressure on the machine's resources, never a reason to refuse work: every job waits for a
-worker and every charge waits for room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
+Each CPU class and each semaphore has its own admission count. A job that finds every worker busy,
+or every permit held, waits for one, in the order it asked, and nothing bounds how many jobs wait.
+Busy workers, held permits and a full memory class are backpressure on the machine's resources,
+never a reason to refuse work: every job waits for a worker or a permit and every charge waits for
+room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
 (the request's lifetime or the statement's deadline) exactly as the unfolding of a payload an
 ingestor handed over, relay and subscription deliveries, the answer of an interconnect request
 whose handler already ran, checkpoints, consensus storage and lifecycle steps do. Only an operation
 larger than its whole class fails, since no wait could hold it. Holding an ingestor loop pushes
-back into its transport, so a node whose extension workers stay full delays polls and reads, and
+back into its transport, so a node whose data-path permits stay held delays polls and reads, and
 lets each transport keep what it holds within its own bounds; see
-[When The Extension Workers Are Full](./ingestors.md#when-the-extension-workers-are-full).
+[When Every Data-Path Permit Is Held](./ingestors.md#when-every-data-path-permit-is-held).
 
 Transient memory ceilings derive from the node's known memory. Management gets 1/128, commands
 and bulk each 1/32, relay 1/16, bulk receive windows 1/64, credentials 1/256, and restore metadata
@@ -143,7 +158,8 @@ that room for half its delivery's dispatch timeout and is then answered with a c
 sender so refused, and a sender whose own budget has no room to store the acknowledgements of the
 rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
-Decoded materialized snapshots use the independent `state_read` pool; optional source retention
+Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
+which [holds at least the largest of them](sizing.md#what-memory-sizes); optional source retention
 uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained
@@ -160,8 +176,8 @@ while they wait; see
 [Storage Working Sets](./consensus-storage-and-replication.md#storage-working-sets).
 The Credentials memory class retains at least 19 MiB by default for password work and mounted NATS credentials files.
 A password operation charges only the verifier's 64-byte output buffer; native PBKDF2 scratch is
-fixed stack state. The isolated Credentials CPU worker computes one password at a time, and a
-burst waits there without taking another class's budget. Files keep their exact-byte charge until
+fixed stack state. The password semaphore's one permit computes one password at a time by default,
+and a burst waits for it without taking another class's budget or a data-path permit. Files keep their exact-byte charge until
 the temporary contents have been cleared.
 Every presented name performs the same bounded iteration work. Credential construction and decoding
 refuse iteration counts above the declared 1,000,000 bound before CPU admission.

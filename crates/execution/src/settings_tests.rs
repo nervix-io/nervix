@@ -16,8 +16,8 @@ use nervix_models::SettingDefinition as _;
 use ubyte::ByteUnit;
 
 use crate::{
-    ExecutionConfigError, ExecutionOverrides, ExecutionSettings, Executor, ManagementMemory,
-    MemoryClass,
+    CpuSemaphore, ExecutionConfigError, ExecutionOverrides, ExecutionSettings, Executor,
+    ManagementMemory, MemoryClass, PermitSettings,
 };
 
 fn resolve(overrides: ExecutionOverrides, cpus: u64) -> ExecutionSettings {
@@ -34,26 +34,90 @@ fn cpu_classes_share_the_cpu_claim_and_keep_independent_minimum_service() {
     for cpus in [1, 2, 3, 4, 5, 8, 16, 256] {
         let config = resolve(ExecutionOverrides::default(), cpus).config();
         let workers = config.workers;
-        let total = [
-            workers.control_cpu,
-            workers.credentials_cpu,
-            workers.data_cpu,
-            workers.extension_cpu,
-            workers.bulk_cpu,
-        ]
-        .into_iter()
-        .try_fold(0usize, |total, workers| total.checked_add(workers.get()))
-        .expect("test CPU sums are bounded by 256");
+        let total = [workers.control_cpu, workers.data_cpu, workers.bulk_cpu]
+            .into_iter()
+            .try_fold(0usize, |total, workers| total.checked_add(workers.get()))
+            .expect("test CPU sums are bounded by 256");
         assert_eq!(
             u64::try_from(total).expect("test CPU sum fits"),
-            cpus.max(5)
+            cpus.max(3)
         );
         assert_eq!(workers.control_cpu.get(), 1);
-        assert_eq!(workers.credentials_cpu.get(), 1);
         assert!(workers.data_cpu.get() > 0);
-        assert!(workers.extension_cpu.get() > 0);
         assert!(workers.bulk_cpu.get() > 0);
     }
+}
+
+/// The data-path semaphore has one permit for each CPU the node claims and the password semaphore
+/// one, beside the worker classes rather than out of their share.
+#[test]
+fn cpu_semaphores_take_one_data_path_permit_for_each_cpu_and_one_password_permit() {
+    for cpus in [1, 2, 3, 8, 16, 256] {
+        let config = resolve(ExecutionOverrides::default(), cpus).config();
+        assert_eq!(
+            u64::try_from(config.permits.data_path.get()).expect("test CPU count fits"),
+            cpus
+        );
+        assert_eq!(config.permits.password.get(), 1);
+    }
+    let executor = Executor::new(resolve(ExecutionOverrides::default(), 8).config())
+        .expect("eight CPUs fit every operation bound");
+    let snapshot = executor.snapshot();
+    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).permits, 8);
+    assert_eq!(snapshot.semaphore(CpuSemaphore::Password).permits, 1);
+    for (_, semaphore) in snapshot.semaphores() {
+        assert_eq!((semaphore.running, semaphore.waiting), (0, 0));
+    }
+}
+
+#[test]
+fn explicit_permits_are_used_as_given_and_an_unknown_cpu_count_takes_one() {
+    let unknown = ExecutionSettings::resolve(ExecutionOverrides::default(), None, None)
+        .expect("unknown capacity still has valid declared defaults")
+        .config();
+    assert_eq!(unknown.permits.data_path.get(), 1);
+    assert_eq!(unknown.permits.password.get(), 1);
+    let explicit = resolve(
+        ExecutionOverrides {
+            data_path_permits: NonZeroUsize::new(12),
+            password_permits: NonZeroUsize::new(2),
+            ..Default::default()
+        },
+        8,
+    );
+    assert_eq!(explicit.permits.data_path_permits.value().get(), 12);
+    assert_eq!(explicit.permits.password_permits.value().get(), 2);
+    let config = explicit.config();
+    assert_eq!(config.permits.data_path.get(), 12);
+    assert_eq!(config.permits.password.get(), 2);
+    assert_eq!(
+        config.workers,
+        resolve(ExecutionOverrides::default(), 8).config().workers,
+        "explicit permits leave the worker classes' share of the CPUs as it was"
+    );
+}
+
+#[test]
+fn a_permit_count_the_semaphore_cannot_represent_is_a_typed_refusal() {
+    let oversized = nervix_primitives::sync::Semaphore::MAX_PERMITS
+        .checked_add(1)
+        .expect("the semaphore maximum is below usize::MAX");
+    let error = PermitSettings::resolve(
+        &ExecutionOverrides {
+            data_path_permits: NonZeroUsize::new(oversized),
+            ..Default::default()
+        },
+        NonZeroU64::new(8),
+    )
+    .expect_err("the semaphore cannot hold that many permits");
+    assert_eq!(
+        *error.current_context(),
+        ExecutionConfigError::PermitCountTooLarge {
+            setting: "execution-data-path-permits",
+            permits: oversized,
+            maximum: nervix_primitives::sync::Semaphore::MAX_PERMITS,
+        }
+    );
 }
 
 #[test]
@@ -67,17 +131,16 @@ fn explicit_cpu_capacities_are_used_and_remaining_shares_are_derived() {
     )
     .config();
     assert_eq!(config.workers.data_cpu.get(), 3);
-    assert_eq!(config.workers.extension_cpu.get(), 2);
-    assert_eq!(config.workers.bulk_cpu.get(), 1);
+    assert_eq!(config.workers.bulk_cpu.get(), 4);
     let executor = Executor::new(config).expect("all operation bounds fit");
     let snapshot = executor.snapshot();
     let (_, data) = snapshot
         .worker_classes()
         .into_iter()
-        .find(|(class, _)| *class == crate::WorkerClassName::Cpu(crate::CpuClass::Data))
+        .find(|(class, _)| *class == crate::CpuClass::Data)
         .expect("the data worker class is reported");
     assert_eq!((data.workers, data.running, data.waiting), (3, 0, 0));
-    assert_eq!(executor.snapshot().extension_cpu.workers, 2);
+    assert_eq!(executor.snapshot().bulk_cpu.workers, 4);
 }
 
 #[test]
@@ -94,7 +157,7 @@ fn explicit_cpu_overallocation_is_a_typed_refusal() {
     assert_eq!(
         error.current_context(),
         &ExecutionConfigError::CpuBudgetExceeded {
-            workers: 11,
+            workers: 9,
             cpus: 8
         }
     );
@@ -237,7 +300,6 @@ fn unknown_capacity_has_explicit_conservative_defaults_without_a_measured_claim(
         .expect("unknown capacity still has valid declared defaults")
         .config();
     assert_eq!(config.workers.data_cpu.get(), 1);
-    assert_eq!(config.workers.filesystem_storage.get(), 2);
     assert_eq!(config.budgets.total(), Some(ByteUnit::Mebibyte(2851)));
     assert_eq!(config.limits.relay_encoded_bytes, ByteUnit::Mebibyte(32));
 }
@@ -327,6 +389,13 @@ fn scalar_refusals_precede_capacity_detection() {
                 ..Default::default()
             },
             "execution-bulk-cpu-workers",
+        ),
+        (
+            ExecutionOverrides {
+                password_permits: NonZeroUsize::new(usize::MAX),
+                ..Default::default()
+            },
+            "execution-password-permits",
         ),
     ] {
         let error = overrides

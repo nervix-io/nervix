@@ -7,8 +7,9 @@
 //!   verbatim — bytes, envelope or request fields, and members — until the emitter answers for it.
 //!   Checking a row request emitter's preparation against the rows it was handed, checking an emitter's
 //!   answers against the write they answer, and applying them: a delivered record delivers every
-//!   row it carries, a rejected one rejects each of them with the one error the emitter gave it, and a
-//!   payload the emitter left unanswered stays retained for the next attempt.
+//!   row it carries, a rejected one rejects each of them with the one error the emitter gave it, a
+//!   record a broken transfer had written is kept or resolved by the emitter's `ON LOST IN FLIGHT`,
+//!   and a payload the emitter left unanswered stays retained for the next attempt.
 //! - **Depends on.** The emitter's buffered batches and the state of their rows, the request fields
 //!   an HTTP emitter admitted a row with, the connector contract's record identity, prepared
 //!   requests, written values and outcome, and the node's message-error delivery.
@@ -20,17 +21,21 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use nervix_connector::{
     EmitterHttpRequest, EmitterRecord, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     PerRecordOutcome, PreparedRowRequest, RecordEnvelope, RejectedEmitterMember,
+    RowRequestDivision, RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart,
     RowRequestPreparation,
 };
+use nervix_models::LostInFlightAction;
 
 use super::{
     emitter_envelope::BatchEnvelope,
     internal_batch_payloads::{
-        AttemptAnswers, InvalidPayloadAnswer, PayloadObservation, PreparedContent,
-        RetainedPayloads, WrittenPayloads,
+        AttemptAnswers, InvalidPayloadAnswer, InvalidPayloadDivision, PayloadObservation,
+        PayloadPart, PreparedContent, RetainedPayloads, WrittenPayloads,
     },
     *,
 };
@@ -40,18 +45,31 @@ use crate::metrics::{EmitterInteractionMetrics, EmitterWork, EmitterWorkKind};
 struct CheckedAnswers {
     delivered: Vec<EmitterRecordId>,
     rejected: Vec<RejectedEmitterMember<EmitterRecordId>>,
+    /// The records a transfer that broke had at least partly written, with the action the emitter
+    /// declares for them; absent when no transfer broke after writing a record.
+    lost_in_flight: Option<LostInFlightRecords>,
     /// Why the write left records unresolved: the failure the emitter reported, or, when it reported
     /// none, how many records it did not answer for. Nothing says an unanswered record was not
     /// written, so either way the attempt failed in a way the emitter retries.
     unresolved: Option<Report<EmitterRuntimeError>>,
 }
 
+/// The records of one write a transfer that broke had at least partly written, and the action the
+/// emitter declares for them.
+struct LostInFlightRecords {
+    action: LostInFlightAction,
+    /// The records, in the order the transfer wrote them.
+    records: Vec<EmitterRecordId>,
+}
+
 impl CheckedAnswers {
     /// Checks that `outcome` answers only for the `records` the write handed over, and for each
-    /// of them at most once.
+    /// of them at most once, and that records lost in flight come only from an emitter that
+    /// `declared` what happens to them.
     fn check(
         outcome: PerRecordOutcome<EmitterRecordId>,
         records: usize,
+        declared: Option<LostInFlightAction>,
     ) -> EmitterRuntimeResult<Self> {
         let parts = outcome.into_parts();
         let mut answers = AttemptAnswers::new(records);
@@ -72,6 +90,18 @@ impl CheckedAnswers {
         for member in &parts.rejected {
             answers.record(member.id.index()).map_err(report)?;
         }
+        for record in &parts.lost_in_flight {
+            answers.record(record.index()).map_err(report)?;
+        }
+        let lost_in_flight = if parts.lost_in_flight.is_empty() {
+            None
+        } else {
+            let action = LostInFlightRows::declared_action(declared, parts.lost_in_flight.len())?;
+            Some(LostInFlightRecords {
+                action,
+                records: parts.lost_in_flight,
+            })
+        };
         let answered_records = parts
             .delivered
             .len()
@@ -93,6 +123,7 @@ impl CheckedAnswers {
         Ok(Self {
             delivered: parts.delivered,
             rejected: parts.rejected,
+            lost_in_flight,
             unresolved,
         })
     }
@@ -103,30 +134,43 @@ impl CheckedAnswers {
 pub(super) struct RowAnswers {
     delivered: Vec<EmitterRecordPosition>,
     rejected: Vec<RejectedEmitterRecord>,
+    /// The rows a transfer that broke had at least partly written, which the emitter's `ON LOST IN
+    /// FLIGHT` settles; absent when no transfer broke after writing a row.
+    lost_in_flight: Option<LostInFlightRows>,
     /// Why the write left rows unresolved, which the emitter retries.
     unresolved: Option<Report<EmitterRuntimeError>>,
 }
 
-impl From<PerRecordOutcome<EmitterRecordPosition>> for RowAnswers {
-    /// A row emitter's answers, which name every row by its source position already.
-    fn from(outcome: PerRecordOutcome<EmitterRecordPosition>) -> Self {
+impl RowAnswers {
+    /// A row emitter's answers, which name every row by its source position already, with the
+    /// action the emitter `declared` for rows a broken transfer wrote.
+    pub(super) fn of_rows(
+        outcome: PerRecordOutcome<EmitterRecordPosition>,
+        declared: Option<LostInFlightAction>,
+    ) -> EmitterRuntimeResult<Self> {
         let parts = outcome.into_parts();
         let mut rejected = Vec::with_capacity(parts.rejected.len());
         for RejectedEmitterMember { id, error } in parts.rejected {
             rejected.push(RejectedEmitterRecord::member(id, error));
         }
-        Self {
+        let lost_in_flight = if parts.lost_in_flight.is_empty() {
+            None
+        } else {
+            let action = LostInFlightRows::declared_action(declared, parts.lost_in_flight.len())?;
+            Some(LostInFlightRows::new(action, parts.lost_in_flight))
+        };
+        Ok(Self {
             delivered: parts.delivered,
             rejected,
+            lost_in_flight,
             unresolved: parts.infrastructure_error.map(emitter_publish_failure),
-        }
+        })
     }
-}
 
-impl RowAnswers {
     /// Applies these answers to the rows they name: `acknowledgements` says who acknowledges a
-    /// delivered row, and a rejected row follows the emitter's error arms. The write's
-    /// failure, when it has one, is returned once both are applied.
+    /// delivered row, a rejected row follows the emitter's error arms, and a row a broken transfer
+    /// wrote is settled by the emitter's `ON LOST IN FLIGHT`. The write's failure, when it has
+    /// one, is returned once all of them are applied.
     pub(super) async fn apply(
         self,
         context: &EmitterConnectorContext,
@@ -145,6 +189,11 @@ impl RowAnswers {
             })?;
             batch.mark_delivered(row_index, acknowledgements)?;
         }
+        // Rows assumed delivered resolve before anything is awaited, as confirmed rows do.
+        if let Some(lost) = &self.lost_in_flight {
+            lost.deliver_assumed(batches, acknowledgements)?;
+            lost.observe(context, batches)?;
+        }
         finish_rejected_records(
             context,
             batches,
@@ -152,6 +201,9 @@ impl RowAnswers {
             MessageErrorOperation::Publish,
         )
         .await?;
+        if let Some(lost) = self.lost_in_flight {
+            lost.fail(context, batches).await?;
+        }
         match self.unresolved {
             Some(error) => Err(error),
             None => Ok(()),
@@ -257,12 +309,15 @@ impl PreparedContent for PreparedHttpRequest {
     }
 }
 
-/// A request a row request emitter prepared from mapped rows: exactly the bytes it prepared.
+/// A request a row request emitter prepared from mapped rows, or a part of one it divided: exactly
+/// the bytes it prepared.
 #[derive(Debug)]
 pub(super) struct RowRequestBody {
     /// Exactly the bytes the emitter prepared. Every attempt sends these bytes, so the rows the request
     /// carries are never mapped or prepared again for a retry.
     pub(super) body: Vec<u8>,
+    /// How many rows the request carries, which every attempt tells the emitter.
+    pub(super) members: NonZeroUsize,
 }
 
 impl PreparedContent for RowRequestBody {
@@ -283,10 +338,41 @@ impl PreparedContent for RowRequestBody {
         let record = EmitterRecordId::new(index);
         EmitterRowRequest {
             id: record,
+            members: self.members,
             body: self.body.clone(),
             occurred_at,
         }
     }
+}
+
+/// How a row request emitter's division of a request it was handed broke the contract it is checked
+/// against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub(in crate::runtime) enum RowRequestDivisionViolation {
+    #[error("the write did not hand that request over")]
+    Unknown,
+    #[error("it divided the request into {parts} part(s) rather than at least two")]
+    TooFewParts { parts: usize },
+    #[error("its parts do not carry the request's {divided} rows, each once")]
+    Members { divided: usize },
+}
+
+impl From<InvalidPayloadDivision> for RowRequestDivisionViolation {
+    fn from(invalid: InvalidPayloadDivision) -> Self {
+        match invalid {
+            InvalidPayloadDivision::Unknown { .. } => Self::Unknown,
+            InvalidPayloadDivision::TooFewParts { parts } => Self::TooFewParts { parts },
+            InvalidPayloadDivision::Members { divided } => Self::Members { divided },
+        }
+    }
+}
+
+/// What one write of a row request emitter resolved, and whether it ended by dividing a request.
+pub(super) struct RowRequestAnswers {
+    pub(super) answers: RowAnswers,
+    /// Whether the write divided a request: its parts, and every request handed over after it, are
+    /// retained unanswered for the next write, which the host sends at once.
+    pub(super) divided: bool,
 }
 
 /// How a row request emitter's preparation of one projected batch broke the contract it is checked
@@ -408,10 +494,15 @@ impl CheckedPreparation {
                 }
                 previous_member = Some(*member);
             }
+            let carried = NonZeroUsize::new(members.len())
+                .verified("a request without members is refused above");
             checked_requests.push(PreparedPayload {
                 members,
                 occurred_at,
-                content: RowRequestBody { body },
+                content: RowRequestBody {
+                    body,
+                    members: carried,
+                },
             });
         }
         let mut checked_rejections = Vec::with_capacity(rejected.len());
@@ -487,15 +578,20 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
     /// shows that they failed together, while each member keeps its own execution time, branch and
     /// acknowledgement; its members wait for their message errors as pending rows, so a delivery
     /// the stop deadline cuts short leaves them for the next attempt rather than for a payload that
-    /// is gone. A payload the emitter left unanswered stays retained with its bytes and members, and
-    /// the answers carry the write's failure.
+    /// is gone. A payload a broken transfer had written is settled by `lost_in_flight`, the action
+    /// the emitter declares: `RESEND` keeps it retained, `ASSUME DELIVERED` delivers every member as
+    /// a confirmed payload does, and `FAIL` returns its members to the pending rows as a rejected
+    /// payload does, until their message errors are delivered. A payload the emitter left
+    /// unanswered stays retained with its bytes and members, and the answers carry the write's
+    /// failure.
     pub(super) fn answers(
         &mut self,
         batches: &mut [EmitterPublishBatch],
         payloads: WrittenPayloads<EmitterWork>,
         outcome: PerRecordOutcome<EmitterRecordId>,
+        lost_in_flight: Option<LostInFlightAction>,
     ) -> EmitterRuntimeResult<RowAnswers> {
-        let checked = CheckedAnswers::check(outcome, payloads.record_count())?;
+        let checked = CheckedAnswers::check(outcome, payloads.record_count(), lost_in_flight)?;
         for record in checked.delivered {
             let payload = self.take_answered(&payloads, record.index());
             for member in payload.members {
@@ -524,11 +620,68 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
                 rejected.push(RejectedEmitterRecord::member(member, member_error));
             }
         }
+        let lost_in_flight = match checked.lost_in_flight {
+            Some(lost) => Some(self.settle_lost_in_flight(batches, &payloads, lost)?),
+            None => None,
+        };
         Ok(RowAnswers {
             delivered: Vec::new(),
             rejected,
+            lost_in_flight,
             unresolved: checked.unresolved,
         })
+    }
+
+    /// Keeps or stops retaining the payloads of the records a broken transfer had written, by the
+    /// action the emitter declares for them, and answers the source rows they carry.
+    fn settle_lost_in_flight(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: &WrittenPayloads<EmitterWork>,
+        lost: LostInFlightRecords,
+    ) -> EmitterRuntimeResult<LostInFlightRows> {
+        let LostInFlightRecords { action, records } = lost;
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            match action {
+                LostInFlightAction::Resend => {
+                    // The payload stays retained with its bytes and members, so the next attempt
+                    // writes it again.
+                    let payload = self.payload_at(payloads, record.index()).verified(
+                        "answer validation admits only records the write handed over, each \
+                         answered once",
+                    );
+                    rows.extend(payload.members.iter().copied());
+                }
+                LostInFlightAction::AssumeDelivered => {
+                    let payload = self.take_answered(payloads, record.index());
+                    for member in payload.members {
+                        let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
+                            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                                "a record lost in flight references missing emitter batch {}",
+                                member.batch_index
+                            ))
+                        })?;
+                        batch.mark_delivered(member.row_index, DeliveredAcknowledgements::Host)?;
+                        rows.push(member);
+                    }
+                }
+                LostInFlightAction::Fail => {
+                    let payload = self.take_answered(payloads, record.index());
+                    for member in payload.members {
+                        let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
+                            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                                "a record lost in flight references missing emitter batch {}",
+                                member.batch_index
+                            ))
+                        })?;
+                        batch.release_prepared(member.row_index)?;
+                        rows.push(member);
+                    }
+                }
+            }
+        }
+        Ok(LostInFlightRows::new(action, rows))
     }
 
     /// Gives up every batch whose rows the payload written as `record` carries, because the
@@ -556,6 +709,57 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
             batch.give_up_now();
         }
         Ok(())
+    }
+}
+
+impl RetainedPayloads<RowRequestBody, EmitterWork> {
+    /// A row request emitter's answers for one write, applied to the members of the requests they
+    /// name, as [`Self::answers`] applies them.
+    ///
+    /// A write that divided a request ended at it. It answers for the requests before that one
+    /// alone, and the requests after it stay retained unanswered, which is no failure. The divided
+    /// request leaves the store, and its parts take its place: each a run of its rows, in order,
+    /// with the bytes the emitter prepared for it and the execution time of the request, so the
+    /// next write sends the parts and then the requests after them. A division that names a request
+    /// the write did not hand over, or whose parts do not carry its rows once each in at least two
+    /// parts, breaks the contract and resolves nothing.
+    pub(super) fn row_request_answers(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: WrittenPayloads<EmitterWork>,
+        outcome: RowRequestOutcome,
+        lost_in_flight: Option<LostInFlightAction>,
+    ) -> EmitterRuntimeResult<RowRequestAnswers> {
+        let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+        let Some(RowRequestDivision { id, parts }) = division else {
+            let answers = self.answers(batches, payloads, answers, lost_in_flight)?;
+            return Ok(RowRequestAnswers {
+                answers,
+                divided: false,
+            });
+        };
+        let record = id.index();
+        let mut payload_parts = Vec::with_capacity(parts.len());
+        for RowRequestPart { members, body } in parts {
+            payload_parts.push(PayloadPart {
+                members,
+                content: RowRequestBody { body, members },
+            });
+        }
+        let division = self
+            .check_division(&payloads, record, payload_parts)
+            .map_err(|invalid| {
+                Report::new(EmitterRuntimeError::RowRequestDivision {
+                    record,
+                    violation: RowRequestDivisionViolation::from(invalid),
+                })
+            })?;
+        let answers = self.answers(batches, payloads.before(record), answers, lost_in_flight)?;
+        self.divide(division);
+        Ok(RowRequestAnswers {
+            answers,
+            divided: true,
+        })
     }
 }
 
@@ -702,7 +906,7 @@ mod tests {
         let mut outcome = PerRecordOutcome::with_capacity(1);
         outcome.deliver(EmitterRecordId::new(0));
         let answers = prepared
-            .answers(&mut survivors, write.payloads, outcome)
+            .answers(&mut survivors, write.payloads, outcome, None)
             .assured("the remapped write names the surviving fixture rows");
         assert!(answers.unresolved.is_none());
         assert!(answers.rejected.is_empty());
@@ -804,7 +1008,7 @@ mod tests {
         }));
 
         let answers = prepared
-            .answers(&mut batches, write.payloads, outcome)
+            .answers(&mut batches, write.payloads, outcome, None)
             .expect("the answers name records of this write");
         assert!(answers.rejected.is_empty());
         let unresolved = answers
@@ -829,7 +1033,7 @@ mod tests {
         outcome.deliver(EmitterRecordId::new(1));
         outcome.deliver(EmitterRecordId::new(0));
         let answers = prepared
-            .answers(&mut batches, retry.payloads, outcome)
+            .answers(&mut batches, retry.payloads, outcome, None)
             .expect("the answers name records of this write");
         assert!(answers.unresolved.is_none());
         assert!(prepared.is_empty());
@@ -861,7 +1065,7 @@ mod tests {
         ));
 
         let answers = prepared
-            .answers(&mut batches, write.payloads, outcome)
+            .answers(&mut batches, write.payloads, outcome, None)
             .expect("the answers name records of this write");
 
         assert!(prepared.is_empty());
@@ -970,7 +1174,7 @@ mod tests {
         let mut unknown = PerRecordOutcome::with_capacity(1);
         unknown.deliver(EmitterRecordId::new(5));
         let error = prepared
-            .answers(&mut batches, prepared.next_write().payloads, unknown)
+            .answers(&mut batches, prepared.next_write().payloads, unknown, None)
             .expect_err("record 5 is not part of a two-record write");
         assert_eq!(
             *error.current_context(),
@@ -989,7 +1193,7 @@ mod tests {
             None,
         ));
         let error = prepared
-            .answers(&mut batches, prepared.next_write().payloads, twice)
+            .answers(&mut batches, prepared.next_write().payloads, twice, None)
             .expect_err("one record has one answer");
         assert_eq!(
             *error.current_context(),
@@ -1019,7 +1223,7 @@ mod tests {
         outcome.deliver(EmitterRecordId::new(0));
 
         let answers = prepared
-            .answers(&mut batches, prepared.next_write().payloads, outcome)
+            .answers(&mut batches, prepared.next_write().payloads, outcome, None)
             .expect("the answer names a record of this write");
 
         let unresolved = answers
@@ -1037,6 +1241,170 @@ mod tests {
             written(&prepared.next_write()),
             vec![(0, b"second".to_vec())]
         );
+    }
+
+    /// Retains a row request carrying `rows` of batch 0, whose mapping was evaluated at 30.
+    fn retain_row_request(
+        prepared: &mut PreparedPayloads<RowRequestBody>,
+        batches: &mut [EmitterPublishBatch],
+        rows: &[usize],
+        body: &str,
+    ) {
+        let mut members = Vec::with_capacity(rows.len());
+        for row in rows {
+            members.push(position(0, *row));
+        }
+        prepared
+            .retain(
+                PreparedPayload {
+                    members,
+                    occurred_at: Timestamp::from_unix_nanos(30),
+                    content: RowRequestBody {
+                        body: body.as_bytes().to_vec(),
+                        members: NonZeroUsize::new(rows.len())
+                            .expect("a test request carries a row"),
+                    },
+                },
+                batches,
+            )
+            .expect("each row is carried by one request");
+    }
+
+    /// The division of the request written as `record` into parts carrying `members` rows each,
+    /// with the bytes `part <n>`.
+    fn division(record: usize, members: &[usize]) -> RowRequestOutcome {
+        let mut parts = Vec::with_capacity(members.len());
+        for (index, count) in members.iter().enumerate() {
+            parts.push(RowRequestPart {
+                members: NonZeroUsize::new(*count).expect("a test part carries a row"),
+                body: format!("part {index}").into_bytes(),
+            });
+        }
+        let mut outcome = RowRequestOutcome::with_capacity(0);
+        outcome.divide(RowRequestDivision {
+            id: EmitterRecordId::new(record),
+            parts,
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_divided_request_is_replaced_by_its_parts_ahead_of_the_requests_after_it() {
+        let context = emitter_context();
+        let (first, _completions) = batch(&[1, 2, 3, 4], 10);
+        let mut batches = vec![first];
+        let mut prepared = PreparedPayloads::observed(&context.interactions);
+        retain_row_request(&mut prepared, &mut batches, &[0], "first");
+        retain_row_request(&mut prepared, &mut batches, &[1, 2], "second");
+        retain_row_request(&mut prepared, &mut batches, &[3], "third");
+        let write = prepared.next_write();
+
+        let mut outcome = division(1, &[1, 1]);
+        outcome.deliver(EmitterRecordId::new(0));
+        let answered = prepared
+            .row_request_answers(&mut batches, write.payloads, outcome, None)
+            .expect("the division carries its request's rows once each");
+
+        assert!(answered.divided);
+        assert!(
+            answered.answers.unresolved.is_none(),
+            "the requests after a division are no failure"
+        );
+        assert_eq!(batches[0].resolved_rows(), vec![true, false, false, false]);
+        // "part 0", "part 1" and "third" carry rows 1, 2 and 3.
+        assert_work(&context, 3, 0, 3, 17);
+        let next = prepared.next_write();
+        let mut handed = Vec::with_capacity(next.records.len());
+        for request in &next.records {
+            handed.push((
+                request.id,
+                request.members,
+                request.occurred_at,
+                String::from_utf8(request.body.clone()).expect("test bodies are text"),
+            ));
+        }
+        assert_eq!(
+            handed,
+            vec![
+                (
+                    EmitterRecordId::new(0),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "part 0".to_string()
+                ),
+                (
+                    EmitterRecordId::new(1),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "part 1".to_string()
+                ),
+                (
+                    EmitterRecordId::new(2),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "third".to_string()
+                ),
+            ],
+            "the parts take their request's place, ahead of the request packed after it"
+        );
+    }
+
+    #[test]
+    fn a_division_that_does_not_carry_its_requests_rows_once_each_in_parts_breaks_the_contract() {
+        for (record, members, violation) in [
+            (3, vec![1, 1], RowRequestDivisionViolation::Unknown),
+            (
+                1,
+                vec![3],
+                RowRequestDivisionViolation::TooFewParts { parts: 1 },
+            ),
+            // Parts that carry more rows than the request did, in their rows or in their count.
+            (
+                1,
+                vec![1, 3],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+            (
+                1,
+                vec![1, 1, 1, 1],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+            // Parts that leave a row of the request out.
+            (
+                1,
+                vec![1, 1],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+        ] {
+            let context = emitter_context();
+            let (first, _completions) = batch(&[1, 2, 3, 4], 10);
+            let mut batches = vec![first];
+            let mut prepared = PreparedPayloads::observed(&context.interactions);
+            retain_row_request(&mut prepared, &mut batches, &[0], "first");
+            retain_row_request(&mut prepared, &mut batches, &[1, 2, 3], "second");
+            let write = prepared.next_write();
+
+            let mut outcome = division(record, &members);
+            outcome.deliver(EmitterRecordId::new(0));
+            let Err(error) =
+                prepared.row_request_answers(&mut batches, write.payloads, outcome, None)
+            else {
+                panic!("dividing record {record} into {members:?} breaks the contract");
+            };
+
+            assert_eq!(
+                *error.current_context(),
+                EmitterRuntimeError::RowRequestDivision { record, violation }
+            );
+            assert!(!emitter_publish_error_is_retryable(&error));
+            assert_eq!(
+                batches[0].resolved_rows(),
+                vec![false; 4],
+                "a broken division resolves nothing"
+            );
+            assert_eq!(prepared.next_write().records.len(), 2);
+            assert_work(&context, 4, 0, 2, 11);
+        }
     }
 
     fn row_request(rows: &[usize], body: &str) -> PreparedRowRequest {
@@ -1808,7 +2176,7 @@ mod tests {
             let unanswered = first_members.len() - delivered.len() - rejected.len();
             let answered = self
                 .prepared
-                .answers(&mut self.batches, write.payloads, outcome)
+                .answers(&mut self.batches, write.payloads, outcome, None)
                 .assured("the answers name records of this write once each");
             assert_eq!(answered.unresolved.is_some(), failed || unanswered > 0);
 

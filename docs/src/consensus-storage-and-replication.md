@@ -575,8 +575,9 @@ the replacement and current-shape validation succeed.
 | `<db-path>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
 
 The databases have independent journals, memtables, rotation, and synchronization. A consensus
-`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both use
-the bounded storage executor, but consensus has its own single ordered worker.
+`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both
+submit blocking calls through the executor. The consensus store owns one ordered lane with a
+protected blocking thread so it can work even when file and connector calls use the shared pool.
 
 The archived command and response shapes include conditional orphaned model-pause recovery under
 an exact mutation lease, its typed outcome and its mutation-fence and restore-installation
@@ -612,15 +613,16 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_e354fab9994830e1_logs`, `raft_e354fab9994830e1_meta`, `raft_e354fab9994830e1_state` and
-`raft_e354fab9994830e1_snapshots`, named by the stored-shape marker `e354fab9994830e1` ([Keyspace
+`raft_6869a3521c9387c9_logs`, `raft_6869a3521c9387c9_meta`, `raft_6869a3521c9387c9_state` and
+`raft_6869a3521c9387c9_snapshots`, named by the stored-shape marker `6869a3521c9387c9` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities and the local relay and replica cadences. They also carry
+capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
+which a stop still under way is reported. They also carry
 the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
@@ -655,8 +657,11 @@ host, membership, runtime, shutdown, operational (trace export and web console p
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
-the record of each of its units](#domain-schedule-records). Its state metadata
-requires the current `ClusterState` encoding, 73. The state carries the outcome a `CANCEL` or
+the record of each of its units](#domain-schedule-records). Record-family tag `M` holds, under each domain's name, the
+MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
+generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
+that generation clears. Its state metadata
+requires the current `ClusterState` encoding, 78. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
@@ -714,6 +719,7 @@ each under a generation that rises with every write of it:
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
 | `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has
 no unit. The placement of a hard colocation group is the placement of its members. A domain left
@@ -728,6 +734,21 @@ writes takes its next generation, and every other record keeps the one it has: m
 stores that unit's record, and editing a label stores the Models. A change that places a unit of a
 node its Models do not schedule, or that writes the Models of another domain, was planned wrongly and
 is refused whole.
+
+The write that replaces or clears a domain's Models also derives, in the same revision, what its MQTT
+topic ingestor instances owe their broker sessions. An ingestor whose sessions are persistent before
+and after the change, and whose topic or quality of service changes, owes a retirement for every
+instance index the preceding input had, at the generation of that write, since each session may still
+hold the preceding subscription. An unchanged input keeps what it owes, and a clean session, a removed
+ingestor or a domain left without Models owes nothing. A change that writes only placement leaves the
+debts alone. The instance that retires its session records the payment with
+`PayMqttSessionRetirement`, which clears the debt only when it names the generation the debt arose at,
+so a payment never clears a debt a later change owes again. It also names the node that pays, and is
+refused unless the committed placement runs the instance on that node: an instance a move or a
+failover left behind cannot pay, so it never subscribes after the node now running the instance read
+the debt as owed. A payment advances the runtime revision,
+and every node reads the debts with the runtime state. [Connector Crates And The Connector
+Contract](connector-contract.md) owns how an instance pays.
 
 An applying transaction step keeps the domain's whole schedule as its effect found it, until the step
 finishes. Undoing the step puts that schedule back, writing only the records that differ from it, and
@@ -1104,8 +1125,8 @@ snapshot/replay and restore validate metadata under the policy captured with tha
 [Node Settings](node-settings.md#consensus-capacities) lists the local consensus capacity and
 pacing options. The composition root supplies them to storage, the append network factory,
 retention and membership operations. The node and dedicated consensus database each receive
-explicit cache, journal, worker and open-file options through their existing bounded
-storage-executor job. Every keyspace of both databases opens with a fixed 64 MiB memtable, which
+explicit cache, journal, worker and open-file options through their executor blocking jobs.
+Every keyspace of both databases opens with a fixed 64 MiB memtable, which
 the engine records when it creates the keyspace and reuses on every later open. The engine sets no
 total memtable cap and Nervix does not limit either database at runtime, so memtable memory stays
 outside the startup memory check.

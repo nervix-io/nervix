@@ -15,9 +15,7 @@ use std::ops::Range;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuClass, MemoryClass, Reservation, StorageClass,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuClass, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact};
@@ -60,36 +58,32 @@ impl StagedArtifact {
             .change_context(SnapshotStagingError::Admission)?;
         let mapped_executor = executor.clone();
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                memory,
-                move |memory, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    let (file, path) = self.file.into_parts();
-                    path.close()
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    // SAFETY: close successfully removed the private temporary file's name. The only remaining
-                    // file handle is owned here, never cloned or handed to a writer, and is dropped
-                    // after creating this read-only mapping. Its bytes and length cannot change.
-                    let bytes = unsafe { memmap2::Mmap::map(&file) }
-                        .map_err(Report::new)
-                        .change_context(SnapshotStagingError::Read)?;
-                    cancellation
-                        .check()
-                        .change_context(SnapshotStagingError::Cancelled)?;
-                    Ok::<_, Report<SnapshotStagingError>>(MappedArtifact {
-                        inner: Arc::new(MappedArtifactData {
-                            bytes,
-                            executor: mapped_executor,
-                            _memory: memory,
-                            _disk: self._reservation,
-                        }),
-                    })
-                },
-            )
+            .run_blocking(memory, move |memory, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                let (file, path) = self.file.into_parts();
+                path.close()
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                // SAFETY: close successfully removed the private temporary file's name. The only remaining
+                // file handle is owned here, never cloned or handed to a writer, and is dropped
+                // after creating this read-only mapping. Its bytes and length cannot change.
+                let bytes = unsafe { memmap2::Mmap::map(&file) }
+                    .map_err(Report::new)
+                    .change_context(SnapshotStagingError::Read)?;
+                cancellation
+                    .check()
+                    .change_context(SnapshotStagingError::Cancelled)?;
+                Ok::<_, Report<SnapshotStagingError>>(MappedArtifact {
+                    inner: Arc::new(MappedArtifactData {
+                        bytes,
+                        executor: mapped_executor,
+                        _memory: memory,
+                        _disk: self._reservation,
+                    }),
+                })
+            })
             .await
             .change_context(SnapshotStagingError::Execution)?
     }

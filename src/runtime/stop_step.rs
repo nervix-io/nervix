@@ -37,6 +37,8 @@ pub(crate) enum RuntimeStopStep {
     RemoteAcknowledgementWatchers,
     /// The checkpoint announcements end.
     CheckpointAnnouncements,
+    /// Resources released by stopped tasks finish their blocking cleanup.
+    BlockingCleanups,
     /// The stop ended.
     Stopped,
 }
@@ -62,6 +64,7 @@ impl fmt::Display for RuntimeStopStep {
             Self::CheckpointAnnouncements => {
                 formatter.write_str("ending the checkpoint announcements")
             }
+            Self::BlockingCleanups => formatter.write_str("finishing blocking cleanups"),
             Self::Stopped => formatter.write_str("stopped"),
         }
     }

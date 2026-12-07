@@ -77,9 +77,8 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::FutureExt as _;
 pub use ingestor::{
     MqttClientIdError, MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError,
-    MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage,
-    MqttTopicIngestorPlan, MqttTopicIngestorPosition, MqttTopicIngestorSessions,
-    MqttTopicIngestorSettings,
+    MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage, MqttTopicIngestorPlan,
+    MqttTopicIngestorPosition, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
 };
 use meticulous::OptionExt as _;
 #[cfg(test)]
@@ -92,7 +91,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ConnectorOutcome, ExternalErrorCode, ExternalResponseCode,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, ExternalResponseCode,
     MQTT_EMITTER_REASON_CODES, MQTT_MAX_REMAINING_LENGTH, MqttTopicName, PropertyType, Timestamp,
 };
 use nervix_primitives::{
@@ -107,15 +106,13 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 use publication::MqttPublishProperties;
 use rumqttc::{
-    AsyncClient, ClientError as MqttClientError, ConnAck, Event, Incoming, PublishNotice,
-    PublishNoticeError, PublishOptions, SessionMode, ValidatedTopic,
+    AsyncClient, ClientError as MqttClientError, ConnAck, Event, Incoming, InvalidTopic,
+    PublishNotice, PublishNoticeError, PublishOptions, SessionMode, ValidatedTopic,
 };
 #[cfg(test)]
 use rumqttc::{PubAckReason as MqttPubAckReason, PubRecReason as MqttPubRecReason};
 use thiserror::Error;
 use tracing::warn;
-
-const MQTT: &str = "mqtt";
 
 /// The quality of service an MQTT emitter publishes at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,7 +489,7 @@ impl MqttUnsentPublishes {
     fn finish_outcome(&self, failure: Option<PublishNoticeError>) -> EmitterFinishResult {
         if !self.flushes.is_empty() {
             let unsent = EmitterFinishError::Unsent {
-                connector: MQTT,
+                connector: ConnectorKind::Mqtt.keyword(),
                 records: self.flushes.len().arch_into(),
             };
             let report = match failure {
@@ -502,10 +499,11 @@ impl MqttUnsentPublishes {
             return Err(report);
         }
         match failure {
-            Some(error) => {
-                Err(Report::new(error)
-                    .change_context(EmitterFinishError::Flush { connector: MQTT }))
-            }
+            Some(error) => Err(
+                Report::new(error).change_context(EmitterFinishError::Flush {
+                    connector: ConnectorKind::Mqtt.keyword(),
+                }),
+            ),
             None => Ok(EmitterFinish::Flushed),
         }
     }
@@ -589,28 +587,27 @@ impl MqttEventLoopStart {
                     Err(error) => {
                         let failure = MqttConnectionError::report(error);
                         let outcome = failure.current_context().outcome();
-                        // The status shows the connector's specific cause once. The DNS context
-                        // already names the host and describes the resolver's failure beneath it.
-                        let reason = failure.current_context().to_string();
+                        let reason = format!("{failure:#}");
+                        let connector = ConnectorKind::Mqtt.keyword();
                         let wait = backoff.take_next_delay(outcome);
                         let event = if outcome == ConnectorOutcome::Misconfiguration {
                             if let Err(status) = host.record_misconfiguration(reason.clone(), wait)
                             {
                                 host.report_error(format!("{status:#}"));
                             }
-                            "mqtt connection is misconfigured"
+                            "connection is misconfigured"
                         } else {
                             host.record_transient_error(reason.clone(), wait);
-                            "mqtt event loop failed"
+                            "event loop failed"
                         };
                         host.report_error(format!(
-                            "{event}; reconnecting in {}: {reason}",
+                            "{connector} {event}; reconnecting in {}: {reason}",
                             humantime::format_duration(wait),
                         ));
                         warn!(
                             error = %reason,
                             retry_in = %humantime::format_duration(wait),
-                            "mqtt emitter event loop reconnecting"
+                            "{connector} emitter event loop reconnecting"
                         );
                         nervix_primitives::select! {
                             changed = eventloop_shutdown_rx.changed() => {
@@ -631,9 +628,9 @@ impl MqttTopicEmitter {
     fn prepare(config: MqttTopicEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: MQTT })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: ConnectorKind::Mqtt.keyword(),
+        })?;
         let mode = config.mode;
         let (client, eventloop) =
             Self::client_from_config(&config.config, &config.default_client_id, mode, dns)?;
@@ -649,7 +646,7 @@ impl MqttTopicEmitter {
             declared_limit,
             host,
         }));
-        ValidatedTopic::new(config.topic.as_str()).map_err(Self::config_error)?;
+        ValidatedTopic::new(config.topic.as_str()).map_err(Self::topic_validation_error)?;
         let framing = MqttPublishFraming::new(&config.topic, mode);
         Ok(Self {
             client,
@@ -672,7 +669,9 @@ impl MqttTopicEmitter {
         mode: MqttPublishingMode,
         dns: DnsResolver,
     ) -> EmitterStartResult<(AsyncClient, rumqttc::EventLoop)> {
-        let invalid = || EmitterOpenError::InvalidConfiguration { connector: MQTT };
+        let invalid = || EmitterOpenError::InvalidConfiguration {
+            connector: ConnectorKind::Mqtt.keyword(),
+        };
         let mut client = MqttClientOptions::from_config(config, default_client_id.as_str())
             .change_context_lazy(invalid)?;
         let session = match mode {
@@ -751,6 +750,7 @@ impl MqttTopicEmitter {
             Some(reason) => ExternalErrorCode::new(reason.to_string()),
             None => None,
         };
+        let connector = ConnectorKind::Mqtt.keyword();
         let context = match outcome {
             ConnectorOutcome::RecordRejection => {
                 return Ok(BrokerVerdict::Rejected {
@@ -758,12 +758,10 @@ impl MqttTopicEmitter {
                     external_code,
                 });
             }
-            ConnectorOutcome::Misconfiguration => {
-                EmitterWriteError::Misconfigured { connector: MQTT }
-            }
-            ConnectorOutcome::Transient => EmitterWriteError::Publish { connector: MQTT },
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured { connector },
+            ConnectorOutcome::Transient => EmitterWriteError::Publish { connector },
         };
-        let description = format!("mqtt publish failed: {error}");
+        let description = format!("{connector} publish failed: {error}");
         let mut failure = Report::new(error).change_context(context);
         if let Some(code) = external_code {
             failure = failure.attach(code);
@@ -780,9 +778,10 @@ impl MqttTopicEmitter {
     /// The failure that ends a publish whose record the client refused to take for a reason that
     /// is not the record's own, such as a full request queue.
     fn refused_hand_over(error: MqttClientError) -> Report<EmitterWriteError> {
-        let description = format!("mqtt client refused the record: {error}");
+        let connector = ConnectorKind::Mqtt.keyword();
+        let description = format!("{connector} client refused the record: {error}");
         Report::new(error)
-            .change_context(EmitterWriteError::Publish { connector: MQTT })
+            .change_context(EmitterWriteError::Publish { connector })
             .attach_printable(description)
     }
 
@@ -838,7 +837,7 @@ impl MqttTopicEmitter {
         settings: AckConfirmation,
     ) -> PerRecordOutcome<EmitterRecordId> {
         let mut window: ConfirmationWindow<MqttAnswer> =
-            ConfirmationWindow::new(MQTT, settings, records.len());
+            ConfirmationWindow::new(ConnectorKind::Mqtt.keyword(), settings, records.len());
         for mut record in records {
             nervix_primitives::task::consume_budget().await;
             let record_id = record.id;
@@ -871,9 +870,13 @@ impl MqttTopicEmitter {
         window.finish().await
     }
 
-    fn config_error(error: impl std::fmt::Display) -> Report<EmitterOpenError> {
-        Report::new(EmitterOpenError::InvalidConfiguration { connector: MQTT })
-            .attach_printable(error.to_string())
+    fn topic_validation_error(error: InvalidTopic) -> Report<EmitterOpenError> {
+        // The emitter host takes its displayed description from the printable attachment.
+        Report::new(error.clone())
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: ConnectorKind::Mqtt.keyword(),
+            })
+            .attach_printable(error)
     }
 }
 
@@ -1073,7 +1076,7 @@ mod tests {
 
             assert_eq!(
                 failure.current_context(),
-                &EmitterWriteError::Misconfigured { connector: MQTT }
+                &EmitterWriteError::Misconfigured { connector: "MQTT" }
             );
             assert_eq!(failure.downcast_ref::<PublishNoticeError>(), Some(&refusal));
             assert_eq!(
@@ -1641,8 +1644,12 @@ mod tests {
         };
         assert_eq!(
             *invalid.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: MQTT }
+            EmitterOpenError::InvalidConfiguration { connector: "MQTT" }
         );
+        assert!(matches!(
+            invalid.downcast_ref::<MqttClientOptionsError>(),
+            Some(MqttClientOptionsError::Configuration)
+        ));
 
         let unresolving = FakeEmitterHost::default().host();
         let Err(error) = MqttTopicEmitter::open(without_address(), unresolving).await else {
@@ -1653,11 +1660,31 @@ mod tests {
         // opens the emitter again instead of giving it up.
         assert_eq!(
             *error.current_context(),
-            EmitterOpenError::Initialize { connector: MQTT }
+            EmitterOpenError::Initialize { connector: "MQTT" }
         );
         assert_eq!(
             error.downcast_ref::<HostServiceError>(),
             Some(&HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    #[test]
+    fn an_invalid_publish_topic_keeps_the_drivers_typed_refusal() {
+        let refusal = ValidatedTopic::new("orders/#")
+            .expect_err("a publication topic cannot contain wildcards");
+        let error = MqttTopicEmitter::topic_validation_error(refusal.clone());
+
+        assert_eq!(
+            error.downcast_ref::<rumqttc::InvalidTopic>(),
+            Some(&refusal)
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "invalid MQTT emitter configuration: Invalid MQTT topic: 'orders/#'"
+        );
+        assert_eq!(
+            printable_description(&error).as_deref(),
+            Some("Invalid MQTT topic: 'orders/#'")
         );
     }
 
@@ -1861,14 +1888,15 @@ mod tests {
 
         assert_eq!(
             reason,
-            "resolving MQTT host 'missing.nervix.test' failed: the name does not exist"
+            "MQTT broker name lookup failed: resolving 'missing.nervix.test' failed: the name \
+             does not exist"
         );
         assert!(fixture.authority.questions_for("missing.nervix.test") > 0);
     }
 
-    /// The first printable attachment of `failure`: the description an emitter shows as its
-    /// transient error.
-    fn printable_description(failure: &Report<EmitterWriteError>) -> Option<String> {
+    /// The first printable attachment of `failure`, the description an emitter shows in its
+    /// error status.
+    fn printable_description(failure: &Report<impl error_stack::Context>) -> Option<String> {
         for frame in failure.frames() {
             if let FrameKind::Attachment(AttachmentKind::Printable(attachment)) = frame.kind() {
                 return Some(attachment.to_string());
@@ -1942,7 +1970,7 @@ mod tests {
             .expect("the oldest record's failed answer fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: MQTT }
+            &EmitterWriteError::Publish { connector: "MQTT" }
         );
         assert_eq!(
             failure.downcast_ref::<PublishNoticeError>(),
@@ -1952,7 +1980,7 @@ mod tests {
         );
         assert_eq!(
             printable_description(&failure).as_deref(),
-            Some("mqtt publish failed: v5 puback returned non-success reason: QuotaExceeded")
+            Some("MQTT publish failed: v5 puback returned non-success reason: QuotaExceeded")
         );
     }
 
@@ -2122,7 +2150,7 @@ mod tests {
         assert_eq!(
             error.current_context(),
             &EmitterFinishError::Unsent {
-                connector: MQTT,
+                connector: "MQTT",
                 records: 1
             }
         );
@@ -2197,7 +2225,7 @@ mod tests {
         let error = finished.expect_err("a flush that failed fails the finish");
         assert_eq!(
             error.current_context(),
-            &EmitterFinishError::Flush { connector: MQTT }
+            &EmitterFinishError::Flush { connector: "MQTT" }
         );
         assert_eq!(
             error.downcast_ref::<PublishNoticeError>(),
@@ -2236,7 +2264,7 @@ mod tests {
         assert_eq!(
             error.current_context(),
             &EmitterFinishError::Unsent {
-                connector: MQTT,
+                connector: "MQTT",
                 records: 2
             }
         );
@@ -2293,7 +2321,7 @@ mod tests {
             .expect("a record the client cannot queue fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: MQTT }
+            &EmitterWriteError::Publish { connector: "MQTT" }
         );
         assert!(
             matches!(
@@ -2304,7 +2332,7 @@ mod tests {
         );
         assert_eq!(
             printable_description(&failure).as_deref(),
-            Some("mqtt client refused the record: Request channel is full")
+            Some("MQTT client refused the record: Request channel is full")
         );
         assert!(refused.delivered.is_empty());
         assert!(refused.rejected.is_empty());
@@ -2340,7 +2368,7 @@ mod tests {
         ));
         assert_eq!(
             printable_description(&failure).as_deref(),
-            Some("mqtt client refused the record: Request channel is full")
+            Some("MQTT client refused the record: Request channel is full")
         );
     }
 
@@ -2351,33 +2379,33 @@ mod tests {
         let endings = [
             (
                 PublishNoticeError::V5PubAck(MqttPubAckReason::QuotaExceeded),
-                "mqtt publish failed: v5 puback returned non-success reason: QuotaExceeded",
+                "MQTT publish failed: v5 puback returned non-success reason: QuotaExceeded",
                 Some("151"),
             ),
             (
                 PublishNoticeError::V5PubAck(MqttPubAckReason::UnspecifiedError),
-                "mqtt publish failed: v5 puback returned non-success reason: UnspecifiedError",
+                "MQTT publish failed: v5 puback returned non-success reason: UnspecifiedError",
                 Some("128"),
             ),
             (
                 PublishNoticeError::V5PubRec(MqttPubRecReason::QuotaExceeded),
-                "mqtt publish failed: v5 pubrec returned non-success reason: QuotaExceeded",
+                "MQTT publish failed: v5 pubrec returned non-success reason: QuotaExceeded",
                 Some("151"),
             ),
             (
                 PublishNoticeError::V5PubComp(rumqttc::PubCompReason::PacketIdentifierNotFound),
-                "mqtt publish failed: v5 pubcomp returned non-success reason: \
+                "MQTT publish failed: v5 pubcomp returned non-success reason: \
                  PacketIdentifierNotFound",
                 Some("146"),
             ),
             (
                 PublishNoticeError::SessionReset,
-                "mqtt publish failed: message dropped due to session reset",
+                "MQTT publish failed: message dropped due to session reset",
                 None,
             ),
             (
                 PublishNoticeError::Recv,
-                "mqtt publish failed: event loop dropped notice sender",
+                "MQTT publish failed: event loop dropped notice sender",
                 None,
             ),
         ];
@@ -2387,7 +2415,7 @@ mod tests {
 
             assert_eq!(
                 failure.current_context(),
-                &EmitterWriteError::Publish { connector: MQTT }
+                &EmitterWriteError::Publish { connector: "MQTT" }
             );
             assert_eq!(failure.downcast_ref::<PublishNoticeError>(), Some(&ending));
             assert_eq!(
@@ -2418,15 +2446,15 @@ mod tests {
         let refusals = [
             (
                 MqttClientError::RequestChannelFull(Box::new(publish())),
-                "mqtt client refused the record: Request channel is full",
+                "MQTT client refused the record: Request channel is full",
             ),
             (
                 MqttClientError::RequestChannelDisconnected(Box::new(publish())),
-                "mqtt client refused the record: Request channel is disconnected",
+                "MQTT client refused the record: Request channel is disconnected",
             ),
             (
                 MqttClientError::TrackingUnavailable,
-                "mqtt client refused the record: Tracked request API is unavailable for this \
+                "MQTT client refused the record: Tracked request API is unavailable for this \
                  client instance",
             ),
         ];
@@ -2435,7 +2463,7 @@ mod tests {
             let failure = MqttTopicEmitter::refused_hand_over(refusal);
             assert_eq!(
                 failure.current_context(),
-                &EmitterWriteError::Publish { connector: MQTT }
+                &EmitterWriteError::Publish { connector: "MQTT" }
             );
             assert!(failure.downcast_ref::<MqttClientError>().is_some());
             assert_eq!(

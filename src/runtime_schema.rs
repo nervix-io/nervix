@@ -55,7 +55,6 @@ use arrow_select::{
     take::take,
 };
 use base64_simd::AsOut as _;
-use bytes::Bytes;
 use chrono::{DateTime, FixedOffset};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -104,7 +103,7 @@ mod duration_codec_properties;
 #[cfg(test)]
 pub(crate) mod generated_batches;
 mod ipc_stream;
-mod jaq_unfold;
+mod payload_decoding;
 mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
@@ -117,7 +116,11 @@ pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
-pub use jaq_unfold::UnfoldPosition;
+pub use payload_decoding::UnfoldPosition;
+pub(crate) use payload_decoding::{
+    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
+    UnfoldedSet,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledSchema {
@@ -574,8 +577,11 @@ pub enum CodecError {
         position: UnfoldPosition,
         cause: Report<CodecError>,
     },
-    #[error("codec '{codec}' payload exceeds the unfold limit of {limit} messages")]
-    UnfoldLimit { codec: String, limit: usize },
+    /// One value of a payload, with the bytes of the payload it was read from and the messages it
+    /// unfolded into, needs more memory than its whole memory class holds, which no wait could
+    /// grant. The admission refusal beneath names the class and both sizes.
+    #[error("codec '{codec}' cannot hold one value of its payload in memory")]
+    ValueExceedsMemory { codec: String },
     #[error("codec '{codec}' missing field '{field}'")]
     MissingField { codec: String, field: String },
     #[error("codec '{codec}' has unexpected field '{field}'")]
@@ -619,7 +625,7 @@ impl CodecError {
             | Self::JaqTransform { .. }
             | Self::JaqIngestionEvaluation { .. }
             | Self::Unfold { .. }
-            | Self::UnfoldLimit { .. } => None,
+            | Self::ValueExceedsMemory { .. } => None,
         }
     }
 }
@@ -657,10 +663,14 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload on an extension worker panicked; the executor's report of it
-    /// is the cause beneath.
-    #[error("the payload's unfolding panicked on an extension worker")]
+    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
+    /// report of it is the cause beneath.
+    #[error("the payload's unfolding panicked behind the data-path semaphore")]
     UnfoldingPanicked,
+    /// A codec with an ON INGESTION program decodes a payload value by value through its
+    /// payload decoding, never in one call.
+    #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
+    DecodedValueByValue,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
     #[error("SYSLOG schema field '{field}' is outside the fixed field contract")]
@@ -1013,7 +1023,7 @@ impl CompiledCodec {
         Report::new(issue).change_context(self.parse_field(field))
     }
 
-    /// The job that unfolded a payload through this codec on the node's extension workers
+    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
     /// panicking, with the executor's report of it beneath.
     pub(crate) fn unfolding_panicked<C: error_stack::Context>(
         &self,
@@ -1022,6 +1032,22 @@ impl CompiledCodec {
         panic
             .change_context(CodecContractError::UnfoldingPanicked)
             .change_context(self.invalid())
+    }
+
+    /// Whether this codec reads a payload in pieces: a JAQ JSON or CBOR codec with an ON INGESTION
+    /// program, whose payload's messages move on as each value is decoded. Every other codec reads
+    /// a payload whole.
+    pub(crate) fn decodes_in_pieces(&self) -> bool {
+        match &self.wire_schema {
+            CompiledWireSchema::JaqNative(native) => {
+                native.transformations.on_ingestion.is_some() && native.format.streaming().is_some()
+            }
+            CompiledWireSchema::Json(_)
+            | CompiledWireSchema::Cbor(_)
+            | CompiledWireSchema::Avro(_)
+            | CompiledWireSchema::Syslog(_)
+            | CompiledWireSchema::Protobuf(_) => false,
+        }
     }
 
     pub fn transforms_on_ingestion(&self) -> bool {
@@ -3251,13 +3277,13 @@ fn compile_json_wire_schema(
     }
 }
 
-/// Decodes one payload into `builder` and answers how many messages it decoded into.
+/// Decodes one payload of a schemaful codec into `builder`, as the one message it holds.
 ///
-/// The builder belongs to the batch the messages join, so a batch of `n` payloads is decoded into
-/// one set of Arrow columns. A schemaful codec decodes a payload into exactly one message, and a
-/// JAQ-backed codec unfolds it into zero or more. A payload that fails to decode leaves the batch
-/// exactly as it was: every row it had started is closed and dropped, and the error names the
-/// payload that produced it.
+/// The builder belongs to the batch the message joins, so a batch of `n` payloads is decoded into
+/// one set of Arrow columns. A payload that fails to decode leaves the batch exactly as it was:
+/// the row it had started is closed and dropped, and the error names the payload that produced it.
+/// A codec with an ON INGESTION program reads a payload value by value through its
+/// [`PayloadDecoding`] instead.
 ///
 /// `decoder` belongs to the ingest group and reuses both the mutable input copy and simd-json's
 /// parser buffers across every schemaful JSON payload in that group.
@@ -3266,8 +3292,7 @@ pub(crate) fn decode_with_codec(
     payload: &[u8],
     decoder: &mut JsonDecoder,
     builder: &mut RuntimeRecordBatchBuilder,
-    unfold_limit: usize,
-) -> error_stack::Result<usize, CodecError> {
+) -> error_stack::Result<(), CodecError> {
     let appended = match &codec.wire_schema {
         CompiledWireSchema::Json(wire_schema) => {
             decode_json(codec, wire_schema, payload, decoder, builder)
@@ -3275,14 +3300,22 @@ pub(crate) fn decode_with_codec(
         CompiledWireSchema::Cbor(wire_schema) => cbor::decode(codec, wire_schema, payload, builder),
         CompiledWireSchema::Avro(wire_schema) => decode_avro(codec, wire_schema, payload, builder),
         CompiledWireSchema::Syslog(syslog) => syslog.decode(codec, payload, builder),
-        CompiledWireSchema::JaqNative(_) | CompiledWireSchema::Protobuf(_) => {
-            let unfolded =
-                codec.unfold_on_ingestion(Bytes::copy_from_slice(payload), unfold_limit)?;
-            return unfolded.append_to(codec, builder);
+        CompiledWireSchema::JaqNative(native) => {
+            let rule = match native.transformations.on_ingestion {
+                Some(_) => CodecContractError::DecodedValueByValue,
+                None => CodecContractError::JaqNativeOnIngestionRequired,
+            };
+            return Err(codec.contract_violation(rule));
+        }
+        CompiledWireSchema::Protobuf(protobuf) => {
+            let rule = match protobuf.transformations.on_ingestion {
+                Some(_) => CodecContractError::DecodedValueByValue,
+                None => CodecContractError::ProtobufOnIngestionRequired,
+            };
+            return Err(codec.contract_violation(rule));
         }
     };
-    finish_decoded_row(codec, builder, appended)?;
-    Ok(1)
+    finish_decoded_row(codec, builder, appended)
 }
 
 /// Commits the row a codec appended, or closes and drops the row a failed decode left behind.
@@ -6360,15 +6393,14 @@ mod tests {
         payload: &[u8],
     ) -> error_stack::Result<RuntimeRecordBatch, CodecError> {
         let mut builder = codec.schema.batch_builder(1);
+        if codec.transforms_on_ingestion() {
+            // A codec with an ON INGESTION program decodes through its payload decoding.
+            let codec = Arc::new(codec.clone());
+            PayloadDecoding::decode_all_for_tests(&codec, payload, &mut builder)?;
+            return builder.finish().change_context_lazy(|| codec.invalid());
+        }
         let mut decoder = JsonDecoder::default();
-        decode_with_codec(
-            codec,
-            payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )?;
+        decode_with_codec(codec, payload, &mut decoder, &mut builder)?;
         builder.finish().change_context_lazy(|| codec.invalid())
     }
 
@@ -7083,8 +7115,8 @@ mod tests {
         ));
         assert_eq!(
             format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked on an \
-             extension worker: the worker stopped"
+            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
+             data-path semaphore: the worker stopped"
         );
     }
 
@@ -7415,12 +7447,7 @@ mod tests {
             ResolvedCodecWireFormat::Json((&json_wire_schema()).into()),
         )
         .expect("codec should compile");
-        let error = json
-            .unfold_on_ingestion(
-                Bytes::new(),
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
+        let error = PayloadDecoding::new(&json, 0, PieceHistory::default())
             .expect_err("a schemaful codec has no program to unfold with");
         assert_eq!(
             format!("{error:#}"),
@@ -7650,15 +7677,8 @@ mod tests {
         let mut decoder = JsonDecoder::default();
         let payload = b"<34>1 2003-10-11T22:14:15.003Z edge-1 orders 123 ID47 - order accepted";
 
-        let error = decode_with_codec(
-            &codec,
-            payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect_err("the builder's column is not the Arrow type the SYSLOG field appends");
+        let error = decode_with_codec(&codec, payload, &mut decoder, &mut builder)
+            .expect_err("the builder's column is not the Arrow type the SYSLOG field appends");
 
         assert!(
             matches!(
@@ -8459,8 +8479,6 @@ mod tests {
             br#"{"cpu_last_64":[1.0,2.5,3.25],"labels":["prod"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the first payload should decode");
         let rejected = decode_with_codec(
@@ -8468,8 +8486,6 @@ mod tests {
             br#"{"cpu_last_64":[1.0,"two",3.25],"labels":["api"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect_err("an array element of the wrong type should be rejected");
         assert!(
@@ -8481,8 +8497,6 @@ mod tests {
             br#"{"cpu_last_64":[4.0,5.0,6.0],"labels":["batch"]}"#,
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the payload after the rejected one should decode");
 
@@ -8560,15 +8574,8 @@ mod tests {
             br#"{"matrix":[[1.0,2.0,3.0],[4.0,"five",6.0]],"samples":[[1.0,2.0]]}"#.as_slice(),
             br#"{"matrix":[[1.0,2.0,3.0],[4.0,5.0,6.0]],"samples":[[7.0,"eight"]]}"#.as_slice(),
         ] {
-            let rejected = decode_with_codec(
-                &codec,
-                payload,
-                &mut decoder,
-                &mut builder,
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .expect_err("an element of the wrong type should be rejected");
+            let rejected = decode_with_codec(&codec, payload, &mut decoder, &mut builder)
+                .expect_err("an element of the wrong type should be rejected");
             assert!(
                 matches!(rejected.current_context(), CodecError::ParseField { .. }),
                 "the rejection must name the field that did not decode: {rejected:?}"
@@ -8580,15 +8587,8 @@ mod tests {
         }
         let expected = multidimensional_array_record();
         let payload = encode_arrow_record(&codec, &expected).expect("must encode nested arrays");
-        decode_with_codec(
-            &codec,
-            &payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the payload after the rejected ones should decode");
+        decode_with_codec(&codec, &payload, &mut decoder, &mut builder)
+            .expect("the payload after the rejected ones should decode");
 
         assert_eq!(builder.rows(), 1);
         let batch = builder.finish().expect("the batch should build");
@@ -8616,15 +8616,8 @@ mod tests {
         let mut decoder = JsonDecoder::default();
         for label in ["prod", "api", "batch"] {
             let payload = format!(r#"{{"cpu_last_64":[1.0,2.5,3.25],"labels":["{label}"]}}"#);
-            decode_with_codec(
-                &codec,
-                payload.as_bytes(),
-                &mut decoder,
-                &mut builder,
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .expect("every payload should decode");
+            decode_with_codec(&codec, payload.as_bytes(), &mut decoder, &mut builder)
+                .expect("every payload should decode");
         }
 
         builder.abandon_rows_after(1);
@@ -9052,8 +9045,6 @@ mod tests {
             large_payload.as_bytes(),
             &mut decoder,
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect("the first payload should decode");
         let input_allocation = decoder.input.as_ptr();
@@ -9064,8 +9055,7 @@ mod tests {
             &compiled_codec,
             br#"{"user_id":7,"tenant":"b","created_at":"2025-01-02T03:04:06+00:00","latency":1,"active":false}"#,
             &mut decoder,
-            &mut builder,
-         usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).assured("the current default fits usize"))
+            &mut builder)
         .expect("the second payload should decode into reused storage");
 
         assert_eq!(decoder.input.as_ptr(), input_allocation);
@@ -9104,8 +9094,7 @@ mod tests {
                 &compiled_codec,
                 payload,
                 &mut decoder,
-                &mut builder,
-             usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).assured("the current default fits usize"))
+                &mut builder)
             .expect_err("malformed JSON text must be rejected");
             assert!(matches!(
                 error.current_context(),
@@ -9114,15 +9103,8 @@ mod tests {
             assert_eq!(builder.rows(), 0);
         }
 
-        decode_with_codec(
-            &compiled_codec,
-            valid,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the decoder should recover on the next payload");
+        decode_with_codec(&compiled_codec, valid, &mut decoder, &mut builder)
+            .expect("the decoder should recover on the next payload");
         assert_eq!(builder.rows(), 1);
     }
 
@@ -9503,8 +9485,6 @@ mod tests {
             &cbor_payload(&value),
             &mut JsonDecoder::default(),
             &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
         )
         .expect_err("the payload breaks the wire schema");
 
@@ -10204,17 +10184,10 @@ mod tests {
             0x08, 42, 0x12, 4, b'a', b'c', b'm', b'e', 0x1a, 5, b'h', b'e', b'l', b'l', b'o',
         ];
         let mut builder = compiled_codec.schema.batch_builder(2);
-        let mut decoder = JsonDecoder::default();
 
-        let decoded = decode_with_codec(
-            &compiled_codec,
-            &payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .expect("the message should unfold");
+        let decoded =
+            PayloadDecoding::decode_all_for_tests(&compiled_codec, &payload, &mut builder)
+                .expect("the message should unfold");
 
         assert_eq!(decoded, 2);
         let batch = builder.finish().expect("the batch should build");

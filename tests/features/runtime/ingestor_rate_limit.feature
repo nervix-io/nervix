@@ -187,10 +187,7 @@ Feature: Ingestor rate limits
       DESCRIBE INGESTOR limited;
       """
     Then the last command output owner is saved as placeholder "ingestor_owner"
-    And node "{{ingestor_owner}}" observability metric "nervix_execution_jobs_total" with labels is saved as placeholder "control_jobs"
-      """
-      class="connector_storage"
-      """
+    And node "{{ingestor_owner}}" saves the number of connector calls as placeholder "control_jobs"
     When the rate limit start is recorded
     And these Kafka messages are rapidly published to topic "rate_short_{{test_id}}"
       """
@@ -203,10 +200,7 @@ Feature: Ingestor rate limits
       "seq":2
       """
     And arrival 2 came no sooner than "7500ms" after the recorded rate limit start
-    And node "{{ingestor_owner}}" observability metric "nervix_execution_jobs_total" with labels equals saved placeholder "control_jobs"
-      """
-      class="connector_storage"
-      """
+    And node "{{ingestor_owner}}" still has the number of connector calls in placeholder "control_jobs"
 
     Examples:
       | cluster_size |

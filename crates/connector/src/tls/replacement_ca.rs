@@ -54,7 +54,7 @@ mod tests;
 use std::fmt;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::ClientConfigEntry;
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -260,16 +260,12 @@ impl ReplacementCaTls {
             .await
             .change_context(TlsClientConfigError::Prepare)?;
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(TlsClientConfigError::Prepare)?;
-                    job()
-                },
-            )
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(TlsClientConfigError::Prepare)?;
+                job()
+            })
             .await
             .change_context(TlsClientConfigError::Prepare)?
     }

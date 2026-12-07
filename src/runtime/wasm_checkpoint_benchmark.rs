@@ -7,7 +7,7 @@ use std::path::Path;
 
 use fjall::Database;
 use meticulous::ResultExt as _;
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     DomainName, FieldName, ModelKind, ModelName, SchemaFingerprint, SettingDefinition as _,
     WasmStateGeneration,
@@ -104,8 +104,8 @@ impl WasmCheckpointBenchmark {
         futures_util::future::join_all(checkpoints).await;
     }
 
-    /// Write every branch's state once, all of them at the same time, on the storage workers and
-    /// without synchronizing the storage, the way periodic runtime-state snapshots are written.
+    /// Write every branch's state once, all of them at the same time, as ordinary blocking calls
+    /// and without synchronizing the storage, the way periodic runtime-state snapshots are written.
     pub async fn write_every_branch_without_synchronization(&self) {
         let writes = self.branches.iter().map(|branch| async move {
             let captured = branch.capture(
@@ -121,13 +121,9 @@ impl WasmCheckpointBenchmark {
                 .await
                 .assured("a benchmark write is admitted by an idle executor");
             self.executor
-                .run_storage(
-                    StorageClass::Filesystem,
-                    reservation,
-                    move |_charge, _cancellation| {
-                        store.persist_latest_snapshot(&placement, saved.revision(), saved.bytes())
-                    },
-                )
+                .run_blocking(reservation, move |_charge, _cancellation| {
+                    store.persist_latest_snapshot(&placement, saved.revision(), saved.bytes())
+                })
                 .await
                 .assured("a benchmark storage job runs to completion")
                 .assured("a benchmark write reaches its fresh store");
