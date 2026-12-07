@@ -924,6 +924,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Give every hash map an explicit `FROM RESOURCE <resource> VERSION <u64>|LATEST` clause. `LATEST`
   is resolved when the statement is applied, and the stored hash map and `SHOW CREATE HASH MAP`
   contain the resulting number.
+- Pick a hash map's codec by how its file is written: a `JAQ JSON` or `JAQ CBOR` codec reads the
+  file value by value (pretty-printed JSON, values over several lines, CBOR sequences), every other
+  codec one non-blank line per payload. See
+  [Lookups](../../../docs/src/lookups.md).
 - Declare connection-pool bounds on every `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` client, after
   the client name and before an optional `MOUNT`: `POOL SIZE MIN <u32> MAX <positive_u32>`, in that order,
   with the minimum no greater than the maximum. The clause is required even when only ingestors
