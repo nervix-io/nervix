@@ -132,6 +132,13 @@ impl StoreValueChecks {
 ///
 /// The array's type is the mapped column's exact type, from which the column's check was decided,
 /// so every list descends to the one primitive array `domain` describes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the external Arrow array interface supplies the row's null test and its \
+                  concrete array type"
+    )
+)]
 fn holds(array: &dyn Array, index: usize, domain: StorePrecision) -> bool {
     if array.is_null(index) {
         return true;
