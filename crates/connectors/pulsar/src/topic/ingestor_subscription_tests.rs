@@ -20,7 +20,7 @@ fn settings<'a>(
 ) -> PulsarTopicIngestorSettings<'a> {
     PulsarTopicIngestorSettings {
         assignment: None,
-        config,
+        config: Cow::Borrowed(config),
         topic,
         subscription: PulsarSubscription {
             name: PulsarSubscriptionName::try_from("readers")

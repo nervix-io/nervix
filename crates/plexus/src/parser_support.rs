@@ -32,12 +32,13 @@ use nervix_models::{
     DeduplicatorName, DomainClockPeriod, DomainName, EmitterName, EmitterRetryPolicy, EndpointName,
     Expression, ExternalName, FieldName, FlushPolicy, GeneralErrorPolicy, GeneratorName,
     InferencerName, IngestorName, InputCollectPolicy, InspectionFormat, JunctionName, LookupName,
-    MaterializedStateDependency, MaterializedStatePolicy, ModelName, MqttQos, NameError,
-    NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
-    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, RouteParametrization,
-    SchemaName, SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName,
-    UserName, VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    LostInFlightAction, MaterializedStateDependency, MaterializedStatePolicy, ModelName, MqttQos,
+    NameError, NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName,
+    ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName,
+    RelayName, ReordererName, RequestedResourceVersion, ResourceName, RetryPolicy,
+    RouteConstruction, RouteParametrization, SchemaName, SignalingProtocolName, SubscriptionName,
+    TransactionOperationNumber, UdfName, UserName, VhostName, WasmProcessorName,
+    WindowProcessorName, WireSchemaName,
 };
 use sorted_vec::SortedSet;
 
@@ -407,9 +408,18 @@ pub fn ingestor_retry_policy<'src>()
         .boxed()
 }
 
-/// An emitter's `RETRY POLICY`: the shared pacing, then, optionally, `GIVE UP AFTER <duration>`.
-pub fn emitter_retry_policy<'src>()
--> impl Parser<'src, &'src [Token], EmitterRetryPolicy, extra::Err<ParseError<'src>>> + Clone {
+/// An emitter's `RETRY POLICY`: the shared pacing, then, optionally, `GIVE UP AFTER <duration>`,
+/// then what `lost_in_flight` reads, which the entity and the publishing mode decide: an optional
+/// `ON LOST IN FLIGHT` where a transfer can break partway, and nothing elsewhere.
+pub fn emitter_retry_policy<'src>(
+    lost_in_flight: impl Parser<
+        'src,
+        &'src [Token],
+        Option<LostInFlightAction>,
+        extra::Err<ParseError<'src>>,
+    > + Clone
+    + 'src,
+) -> impl Parser<'src, &'src [Token], EmitterRetryPolicy, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase2(Identifier::Retry, Identifier::Policy)
         .ignore_then(retry_pacing())
         .then(
@@ -417,10 +427,14 @@ pub fn emitter_retry_policy<'src>()
                 .ignore_then(duration_lit())
                 .or_not(),
         )
-        .map(|(pacing, give_up_after)| EmitterRetryPolicy {
-            pacing,
-            give_up_after,
-        })
+        .then(lost_in_flight)
+        .map(
+            |((pacing, give_up_after), lost_in_flight)| EmitterRetryPolicy {
+                pacing,
+                give_up_after,
+                lost_in_flight,
+            },
+        )
         .boxed()
 }
 
@@ -639,7 +653,7 @@ pub fn route_parametrization<'src>()
             {
                 return Err(Rich::custom(
                     span,
-                    "branch construction accepts SET assignments with bare or branch targets only",
+                    "parametrization accepts SET assignments with bare or branch targets only",
                 ));
             }
             Ok(RouteParametrization::ParametrizedBy {
@@ -2777,8 +2791,8 @@ mod tests {
             EmbeddedRejection {
                 statement: "CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO \
                             clickhouse_client TABLE 'my_table' MODE ACK RETRY POLICY BACKOFF \
-                            250ms MAX 30s VALUES { 'tags' = 1e9 } BATCH MAX MESSAGES 500 MAX SIZE \
-                            8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'tags' = 1e9 } BATCH \
+                            MAX MESSAGES 500 MAX SIZE 8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
                 token: "1e9",
                 standalone: expression("1e9"),
             },

@@ -322,7 +322,7 @@ Feature: NATS ingestion
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
@@ -691,7 +691,7 @@ Feature: NATS ingestion
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;

@@ -1445,6 +1445,7 @@ mod tests {
         let models = vec![
             Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: ClientName::parse("http_input").assured("valid client"),
                 mount: None,
                 config: Vec::new(),

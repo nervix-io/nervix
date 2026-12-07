@@ -944,13 +944,58 @@ A materialized relay unit captures a row for release in its state task. The task
 release request encodes that row on the bulk workers and asks the state task to confirm it before
 answering. The state task keeps applying input and handling requests while the encoding waits.
 
-New owners serve the two planes from separate tasks. A processor unit still serves both from one
-supervisor loop, which dispatches the unit's input to its branches and handles every
-`ProcessorNodeCommand`. A checkpoint, a handoff and a WASM reset's preparation drain that input
-before they are handled, which orders them within the data stream.
+New owners serve the two planes from separate tasks. A processor unit's supervisor loop hands the
+unit's input to its branches and answers every `ProcessorNodeCommand`. A checkpoint, a handoff and
+a WASM reset's preparation drain that input before they are handled, which orders them within the
+data stream.
 
-Until the planes are separate there, the loop runs three heavy steps as attempts, each of which can
-wait for a place on the workers or for room in a memory class:
+The heavy steps the unit's commands and its own schedule start run on tasks of their own beside
+the loop:
+
+- a checkpoint's visit of every branch;
+- a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest,
+  and the confirmations its commit waits for: the replicas' copy of the recreated branch lifecycle
+  and each fresh branch's first save;
+- a claimant's release of a key, which stops the key's branch, and its forget of a key whose branch
+  runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
+- the branch stops of an expiry scan and of an eviction to the branch limit.
+
+When a step starts, the loop marks the branches it changes as changing, in their own entries of
+the unit's branch list, and hands the step the running branches it stops. When the step ends, the
+loop applies what it reports and answers the command that started it. A step that fails puts back
+what it took: a reset's preparation that stops short restarts every branch it stopped, and a
+release that fails leaves the key's branch where it was. While a step runs, the loop goes on:
+
+- It answers the unit's reads, which arrive on a channel of their own. An inspection's choice of
+  branches omits a branch a step is changing, whose task is stopping for that step.
+- It hands input to every branch no step holds. A batch for a branch a step is changing, or for a
+  branch the scope of a running WASM reset reaches, waits for that step, and the loop takes nothing
+  further from its relays or its commands until it can deliver that batch. A new branch never begins
+  inside a reset's scope while the reset prepares, and the reset's fence refuses that scope's input
+  once it publishes.
+- It starts a command's step whose branches no running step holds, so a claimant's release of a key
+  runs beside a WASM reset of other branches. One step that changes single branches runs at a time,
+  and so does one that needs the whole unit or a reset's scope. A command that needs what a running
+  step holds waits for that step, and the loop takes no further command until that one has started.
+  A claim's report and a retired transition install branches and hand input to them, so they wait
+  for a running checkpoint or reset.
+- It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
+  deadline whose work waits for a step would keep the unit from taking any input until that step
+  ended. A WASM reset offers and confirms the branch lifecycle it changes itself, so from its
+  preparation until it is complete the unit's lifecycle snapshot sets no wake, and the reset's end
+  wakes the unit to take the snapshot it skipped. The owner test
+  `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
+  reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
+
+A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
+takes no input until it ends. An eviction to the branch limit holds the unit's input until the
+branches it stops have stopped, as the loop held it while it stopped them itself. A stop, a handoff
+or a drop, and the end of the domain's clock, wait for every running step and are handled once they
+have ended, while the loop keeps answering reads: a step's branch is never cut short by its unit's
+end.
+
+The loop runs three other heavy steps as attempts, each of which can wait for a place on the
+workers or for room in a memory class:
 
 - restoring the unit's branches, which reopens the retained state of the lifetimes they resume;
 - building a claimed key's branch, which reopens the state the claim brought;
@@ -960,32 +1005,37 @@ wait for a place on the workers or for room in a memory class:
 An attempt runs alone while it makes progress, so commands keep their order behind work that moves.
 Once it waits, the loop answers its commands beside it:
 
-- While the restore waits, the loop answers commands that need the branches as unrestored, as
-  [Restoring Processor Branches](./shutdown.md#restoring-processor-branches) states. Those answers
-  are light, so the loop is soon back driving the restore.
+- While the restore waits, the loop can refuse a checkpoint and answer a state inspection. A
+  handover with queued input waits for the restore to finish, then the old task processes that
+  input before handing over. [Restoring Processor Branches](./shutdown.md#restoring-processor-branches)
+  describes how the loop handles the other commands.
 - A claimed key's build that waits goes on on a task of its own and reports the built branch back
   through the unit's commands. Meanwhile the loop goes on with everything else, further claims build
   beside it, and the key's input stays parked until the report installs the branch ([Partition
   transitions and key claims](#partition-transitions-and-key-claims)).
 - A new key's build that waits goes on on a task of its own too, and its first batch waits with it.
-  Meanwhile the loop takes no new input. It answers state inspections and runs its lifecycle
+  Meanwhile the loop takes no new input. It answers the unit's reads and runs its lifecycle
   snapshots and claim retries beside the build. Every other event follows the build, in the order it
   arrived: input a drain delivers, and every command that drains input, changes the unit's branches
-  or dispatches input. An expiry scan waits too, since it would change the branch registry the
-  build's lifetime was allocated from. A stop or a handoff waits for the build, which holds a batch
-  the unit accepted.
+  or dispatches input. An expiry scan and the end of a running step wait too, since each would
+  change the branch registry the build's lifetime was allocated from. A stop or a handoff waits for
+  the build, which holds a batch the unit accepted.
 
 A build that waits leaves the loop because of how the executor grants capacity. It hands a freed
 place, or freed room, to the waiter first in line, and only that waiter's own progress uses it. So a
 build the loop stopped driving, while it handled a command that itself waits for capacity, could
 hold what that command waits for.
 
-A WASM reset's rebuilds build branches whose guest their branch task instantiates later, so they
-wait for nothing in the loop. The reset's preparation, which builds a fresh guest for each branch
-it reaches, and its commit still run inline. They are heavy work a command starts in a loop that
-still serves both planes: commands queued behind them wait with them until the planes are separate
-tasks. So does data work in that loop, such as a batch dispatched to a branch whose input is full,
-which waits for capacity as backpressure.
+A WASM reset's rebuilds, its abort's restore of the branches it stopped and its commit's start of
+the fresh branches build branches whose guest their branch task instantiates later, so they wait for
+nothing in the loop and run there.
+
+Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
+for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
+answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
+removes it once every branch reads its own relay channel. One other owner still serves both planes
+from one task: a processor branch's task, whose inspections, checkpoints and stop wait behind the
+batch it runs ([its task](https://app.clickup.com/t/86bd8azya)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -998,6 +1048,32 @@ message once after the batch was split among its routes, as the route buffers co
 comes while the task still waits for its domain's routing releases what the task's relay delivered
 to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
 stream.
+
+A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
+commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
+of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
+supervisor keeps answering the checkpoints of its branch record, which a planned move's capture
+and a quiesced backup ask for. A new key's branch build waits for nothing there: the entry point's
+branch has no processors, and a relay part opens its materialized state on the dispatch task at
+its first batch. So the supervisor builds inline, and holds no heavy work of its own.
+
+A checkpoint is answered once every hand-over the entry point accepted before the request has been
+handed on, the dispatches in hand and the batches queued behind them alike. Hand-overs accepted
+after the request do not delay the answer, so input that keeps arriving behind a full relay never
+holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
+stop the entry point's input before they ask, and they treat the answer as the point where
+everything it accepted has been handed on. A planned move's drain sees an acknowledged hand-over
+through its acknowledgement root, but not an unacknowledged one (`MODE NO ACK` input, an endpoint
+request that waits for no reply), whose batch carries no root once the supervisor has it. For that
+input the checkpoint's wait is what keeps the move from capturing, and the successor from
+starting, while the old owner still holds an accepted batch, so a key's batches never reach its
+relay out of order. A planned move therefore still waits behind a slow consumer, as backpressure,
+until a batch waiting for room in a relay can be carried with the move.
+
+The supervisor holds one checkpoint request at a time. It marks the request's place in the order
+of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
+its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
+supervisor's own; no other task reads it.
 
 ## Mutable Execution State
 
@@ -1123,7 +1199,7 @@ further work, while a native call already running retains its permit. Consumer-g
 ownership is separate: it is installed before awaiting its
 answer and survives cancellation of that await; another commit first consumes that exact answer.
 This uses the existing semaphore adapter and makes no new memory-ordering claim. The registered
-`shuttle_occupied_connector_leaves_filesystem_and_consensus_execution_untouched` check holds a
+`shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched` check holds a
 production connector permit while ordinary I/O and consensus jobs complete, then verifies permit
 and byte-reservation return.
 
@@ -1367,8 +1443,9 @@ restore source. The published observation contains no guest bytes.
 Every branch save is addressed by the guest-state generation in the committed schedule. Forced
 recovery publishes a new generation with the replacement schedule, so a late save, replica
 installation, or recovered checkpoint from the generation it replaced cannot address current
-state. The state store performs durable guest-state writes on its storage workers; the async worker
-that owns the branch never performs that storage operation synchronously.
+state. The state store performs durable guest-state writes as ordinary blocking calls, on the
+runtime's blocking threads; the async worker that owns the branch never performs that storage
+operation synchronously.
 
 A coordinated reset enters the selected branch task through its existing supervisor command lane.
 That lane is the serialization point with input callbacks, timeout callbacks, branch eviction, and
@@ -1441,28 +1518,28 @@ closes after domain drain. It joins every cancelled task before withdrawing repl
 so shutdown releases the task's exact retained state without waiting for a remote dispatch to end.
 
 The snapshot task of a deduplicator or window branch has the runtime as its owner too, because it
-outlives its branch task: once that task is gone, stopped or ended at its stop grace, the snapshot
-task still writes what the branch published last. The checkpoint writer of the state a scheduled
-node's placement keeps, a materialized relay's records, a Kafka ingestor's domain offsets or a
-node's branch-aggregated state, has the same owner, because it makes its last write only after every
-task that changes that state has ended. The placement keeps a handle that holds the writer's task
-and a drop guard over a cancellation token: the domain's stop drops the guard once those tasks have
-ended, a placement dropped without its stop drops it as it goes, and either tells the writer to make
-its last write, while a reassignment that replaces the placement's runtime aborts the task and
-disarms the guard. The owner also counts each task for its domain. A domain's stop, once every task
-of its execution has ended and every checkpoint writer has been told, waits for that domain's count
-to reach zero, so a write a branch ended at its grace left behind and every checkpoint writer's last
-write finish before the stop completes, and it waits for no other domain's tasks. A stopping runtime
-then closes the owner, which tells every task still waiting for its branch or its placement to make
-that write, and joins every one of them before it closes the announcement owner. Nothing is
-cancelled: these waits are what keep the node's storage from being released under a write, so they
-last as long as the slowest of those writes. The owner is a task tracker, a cancellation token and a
-concurrent map from each domain with snapshot tasks to a tracker of its own, closed as it is created
-so that a wait returns as soon as it counts nothing. A branch reaches the map once, when its task
-starts, and a placement once for each checkpoint writer it starts, and each counts its task while it
-holds the domain's entry; a domain's stop reads the entry, releases it before it waits, and removes
-it only while it counts nothing, so it never removes a tracker a starting task joins. No lock is
-held across a wait.
+outlives its branch task: once that task is gone, stopped, or ended at once by an enforced stop or
+by the limit of the node's termination, the snapshot task still writes what the branch published
+last. The checkpoint writer of the state a scheduled node's placement keeps, a materialized relay's
+records, a Kafka ingestor's domain offsets or a node's branch-aggregated state, has the same owner,
+because it makes its last write only after every task that changes that state has ended. The
+placement keeps a handle that holds the writer's task and a drop guard over a cancellation token:
+the domain's stop drops the guard once those tasks have ended, a placement dropped without its stop
+drops it as it goes, and either tells the writer to make its last write, while a reassignment that
+replaces the placement's runtime aborts the task and disarms the guard. The owner also counts each
+task for its domain. A domain's stop, once every task of its execution has ended and every
+checkpoint writer has been told, waits for that domain's count to reach zero, so a write a branch
+ended at once left behind and every checkpoint writer's last write finish before the stop completes,
+and it waits for no other domain's tasks. A stopping runtime then closes the owner, which tells
+every task still waiting for its branch or its placement to make that write, and joins every one of
+them before it closes the announcement owner. Nothing is cancelled: these waits are what keep the
+node's storage from being released under a write, so they last as long as the slowest of those
+writes. The owner is a task tracker, a cancellation token and a concurrent map from each domain with
+snapshot tasks to a tracker of its own, closed as it is created so that a wait returns as soon as it
+counts nothing. A branch reaches the map once, when its task starts, and a placement once for each
+checkpoint writer it starts, and each counts its task while it holds the domain's entry; a domain's
+stop reads the entry, releases it before it waits, and removes it only while it counts nothing, so
+it never removes a tracker a starting task joins. No lock is held across a wait.
 
 The announcement, the progress and the announcer's handover change together under a short lock
 that belongs to the one placement and is never held across an await. The placement's originator,
@@ -2356,13 +2433,13 @@ it:
 - accepted branch input and programs wait for a place in their bounded worker class through the
   executor's borrowed `AcceptedWork` contract. The class semaphore preserves arrival order ahead
   of later requests. The owner takes no further input while waiting, holds no queue lock across
-  the wait, and preserves its processor state. Teardown drops the future within its existing
-  grace or drain deadline, returning the wait's charge and place. An inferencer obtains its queue
+  the wait, and preserves its processor state. An enforced teardown drops the future at once,
+  returning the wait's charge and place. An inferencer obtains its queue
   place before handing its native session to a job. Logical deadlines due during the
   wait are handled before the branch takes another input. Borrowed ACK scopes renew active and
   retained rows without copying their sets; endpoint absolute deadlines keep their existing
-  meaning, and a window holds no acknowledgement to renew. The branch stop grace covers both
-  queuing STOP and joining its task
+  meaning, and a window holds no acknowledgement to renew. An enforced stop ends the branch without
+  queuing STOP and joins its task, and a graceful stop waits for both however long they take
 - one already-resolved histogram series serializes its bounded accumulator update, once per
   recording: a batch's delivery latencies arrive as one folded recording, so the lock is taken once
   per batch; counter series are atomic
@@ -2372,8 +2449,9 @@ it:
 - a WASM branch waits for its own checkpoint after each guest callback, bounded by the checkpoint
   deadline. The state store's durability barrier lets one writer at a time run a storage
   synchronization for every writer waiting, through one atomic runner slot and a ticket watermark;
-  it holds no lock across that wait, and the synchronization runs on the storage workers. The round
-  of a synchronization belongs to the storage job that flushes: it frees the runner slot and
+  it holds no lock across that wait, and the synchronization runs as an ordinary blocking call on
+  the runtime's blocking threads. The round of a synchronization belongs to the storage job that
+  flushes: it frees the runner slot and
   records its outcome when that job ends, so a writer that stops waiting neither frees the slot
   while the flush still runs nor loses a failed flush. Replica
   progress reaches the waiting branch through the replication of its own state.
@@ -3969,7 +4047,7 @@ A family of names means each member runs independently through the recipe.
 | Application progress (`src/application/completion/progress.rs`) | `shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance` requires an advance or report racing a barrier's observation to wake that barrier. `shuttle_racing_reports_of_one_incarnation_keep_its_newest_progress` requires late reports to preserve every phase's newest revision. Both drive the production watch owner. |
 | Authority delivery attachments (`src/application/domain_clock/attachments/tests.rs`) | `shuttle_attachment_replacement_and_stop_wake_the_exact_delivery_lifetime` checks that replacement and stop cancel the selected lifetime. `shuttle_an_attachment_survives_a_preceding_availability_snapshot` and `shuttle_a_duplicate_attachment_survives_a_preceding_availability_snapshot` require an attachment accepted during observation to survive the earlier availability read. These checks drive the production attachment owner; network delivery remains outside their scope. |
 | Waiter registration and cancellation (`crates/primitives/src/tests/shuttle_races.rs`) | `shuttle_reaches_a_notify_waiters_published_between_a_read_and_the_registration` and `shuttle_reaches_a_send_between_a_read_and_the_subscription` require a waiter that reads before it registers to deadlock in some schedule, which shows the scheduler reaches a publication between the read and the registration; `shuttle_registering_before_reading_never_misses_a_notify_waiters` and `shuttle_subscribing_before_reading_never_misses_a_send` require the correct order never to lose one. `shuttle_reaches_a_wake_between_a_read_and_the_waker_registration` and `shuttle_registering_the_waker_before_reading_never_misses_a_wake` hold an atomic waker to the same pair. `shuttle_a_notify_one_between_a_read_and_the_registration_is_kept_as_the_permit` shows a single notification's permit makes the other order correct for `notify_one`, and `shuttle_a_waiter_cancelled_as_it_is_notified_passes_the_notification_on` requires the surviving waiter to complete however a cancellation and a notification interleave. |
-| Execution budgets and blocking jobs (`crates/execution/src/tests.rs`) | `shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity` keeps live reservations within each class capacity, including optional state-read retention while the live relay class is full; `shuttle_occupied_bulk_execution_leaves_control_execution_untouched` keeps bulk saturation from charging control; `shuttle_occupied_connector_leaves_filesystem_and_consensus_execution_untouched` keeps a held connector call from consuming filesystem or consensus admission; `shuttle_a_dropped_waiting_job_releases_its_reservation_and_exact_entry` and `shuttle_running_job_observes_cancellation_and_keeps_its_charge_until_exit` balance waiting jobs, workers and charges across drop and cancellation; `shuttle_a_job_that_finds_every_worker_busy_waits_until_one_frees` holds every job that finds the class's worker busy, however many already wait, until a worker takes it; `shuttle_a_waiting_job_takes_the_freed_worker_ahead_of_a_later_job` requires the freed worker to take the job that waited for it before a job that asks after it; `shuttle_a_dropped_waiting_job_gives_its_turn_to_the_job_after_it` returns a dropped waiter's charge, stops counting it among the class's waiting jobs and hands its turn to the job waiting after it; `shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back` requires a carrying job whose caller withdraws it as a worker frees either to run, taking its state with it, or to hand its state back, never both and never neither, with every charge and worker returned; `shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing` grants a charge queued behind a growing job the room the job gave back before it waits for its larger charge; `shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter` checks arrival order and withdrawal from the node-wide connector semaphore; `shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit` checks ordered consensus admissions and permit return. |
+| Execution budgets and blocking jobs (`crates/execution/src/tests.rs`) | `shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity` keeps live reservations within each class capacity, including optional state-read retention while the live relay class is full; `shuttle_occupied_bulk_execution_leaves_control_execution_untouched` keeps bulk saturation from charging control; `shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched` keeps a held connector call from holding back an ordinary blocking call or the consensus lane; `shuttle_a_dropped_waiting_job_releases_its_reservation_and_exact_entry` and `shuttle_running_job_observes_cancellation_and_keeps_its_charge_until_exit` balance waiting jobs, workers and charges across drop and cancellation; `shuttle_a_job_that_finds_every_worker_busy_waits_until_one_frees` holds every job that finds the class's worker busy, however many already wait, until a worker takes it; `shuttle_a_waiting_job_takes_the_freed_worker_ahead_of_a_later_job` requires the freed worker to take the job that waited for it before a job that asks after it; `shuttle_a_dropped_waiting_job_gives_its_turn_to_the_job_after_it` returns a dropped waiter's charge, stops counting it among the class's waiting jobs and hands its turn to the job waiting after it; `shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back` requires a carrying job whose caller withdraws it as a worker frees either to run, taking its state with it, or to hand its state back, never both and never neither, with every charge and worker returned; `shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing` grants a charge queued behind a growing job the room the job gave back before it waits for its larger charge; `shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter` checks arrival order and withdrawal from the node-wide connector semaphore; `shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit` checks ordered consensus admissions and permit return. |
 | Force-flush obligations (`src/runtime/force_flush.rs`) | `shuttle_two_participant_generation_waits_for_every_obligation` prevents completion before all participants live at publication complete and redelivers a dropped, unhandled completion; `shuttle_stale_completions_never_clear_a_newer_generation` prevents an old completion from clearing new work; `shuttle_published_generation_wakes_a_waiting_participant` catches a lost publication wakeup; `shuttle_participant_lifecycle_balances_obligations_through_close` balances `pending()` across subscribe, request, participant drop, and close. |
 | Ingestor intake (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestor_quiesce.rs`) | `shuttle_broker_ingestor_observes_engagement_during_dispatch`, `shuttle_paced_ingestor_observes_engagement_during_dispatch`, and `shuttle_request_ingestor_observes_engagement_during_dispatch` exercise host-loop engagement for memory pressure, entity gate, handoff, and shutdown: after engagement returns, no further payload dispatches, and a change during dispatch is observed. `shuttle_an_open_control_answers_intake_without_waiting_on_retained_payloads` keeps the open decision independent of a retained-payload lock. `shuttle_a_new_quiesce_ends_a_delivery_waiting_for_a_data_path_permit` and `shuttle_a_shutdown_ends_a_delivery_waiting_for_a_data_path_permit` race the engagement or the stop against a retained payload's delivery waiting for a data-path permit that never frees: the waiter registers before it reads, so the delivery always ends, and its payload is back at the front of the buffer counted as it was. `shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_a_data_path_permit` and `shuttle_a_stop_ends_a_live_payload_waiting_for_a_data_path_permit` race a `BUFFER` engagement or the stop against a live payload waiting for such a permit: the wait always ends, a new decision becomes the one the payload is decided under next and its buffer retains it, counted with its bytes, and a stop leaves nothing retained. `shuttle_a_payload_racing_the_stop_of_a_paused_buffering_ingestor_is_retained_for_the_cut_or_dispatched` races a domain stop's intake engagement against a payload a paused `BUFFER` ingestor receives: a payload decided under the pause is retained and stays counted for the stop's teardown to discard and report, one decided once the stop holds dispatches and is never retained, nothing retained replays while the stop holds, polling ends and endpoint admission refuses, and a stop called off replays everything the pause retained. |
 | Broker ingestor confirmation (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_acknowledgement.rs`, `src/runtime_ack.rs`) | `shuttle_a_drain_waits_for_the_transport_to_confirm_a_resolved_batch` lets a drain read the domain's ownership-handoff count at any point while the graph resolves the two confirmed roots of one batch in either order and the ingestor's transport takes a round trip to confirm the batch. Whenever the drain reads no outstanding work, every batch whose roots resolved has been confirmed, and the count returns to zero once it is. The check fails under a batch acknowledgement that releases the last root before the loop drops it, and under a root released as it resolves. |
@@ -4486,9 +4564,12 @@ Reorderer route buffers and correlator pending sides stay exclusively owned by t
 channel, the bounded channel that already carries its checkpoint and stop commands.
 
 The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch
-key. The unit task answers a `SelectStateBranches` command from its own branch registry by cloning
-the selected live tasks' handles in canonical branch order, without waiting for any branch, so
-input dispatch is never held behind the branches' answers. While the unit task's restore is pending,
+key. The unit task answers a `SelectStateBranches` read, which reaches it on a channel of its own
+beside its commands, from its own branch registry by cloning the selected live tasks' handles in
+canonical branch order, without waiting for any branch, so input dispatch is never held behind the
+branches' answers and the read never waits behind a command or a step. A branch a step of the unit
+is changing is not selected, since its task is stopping for that step. While the unit task's restore
+is pending,
 the branches its lifecycle names are not installed yet and hold rows no branch task can copy, so it
 refuses the selection as unrestored, which the read reports as `not_ready`, rather than selecting
 fewer branches than the unit holds. The reader then sends each selected branch task one `Inspect`

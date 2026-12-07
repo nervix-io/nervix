@@ -378,7 +378,7 @@ impl EmitterConnector for ClientConsumerConnector {
             client_payloads.give_up_written(batches, &write.payloads, id)?;
         }
         client_payloads
-            .answers(batches, write.payloads, outcome)?
+            .answers(batches, write.payloads, outcome, context.lost_in_flight)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
             .await
     }

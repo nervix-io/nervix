@@ -655,7 +655,7 @@ impl BranchRules {
         definition_path(cx.tcx, adt.did()) == "core::result::Result"
             && matches!(arguments.type_at(1).kind(), ty::Adt(error, _)
                 if definition_path(cx.tcx, error.did()) ==
-                    "nervix_server::runtime::filter_map::BranchRowError")
+                    "nervix_server::runtime::filter_map::ParametrizationRowError")
     }
 
     fn record_payload(cx: &LateContext<'_>, value: Ty<'_>) -> bool {

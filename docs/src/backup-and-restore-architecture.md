@@ -187,10 +187,10 @@ execution reference, so no transaction, alteration or other command changes the 
 captured. A live cut and a configuration-only capture take no lease.
 
 A stopped cut reads what the domain's stop left on disk. That stop completes only once every
-deduplicator and window branch it ended has written what it published last, including a branch
-ended at its stop grace whose snapshot task was still writing, and every materialized relay has
-written what it held once the tasks that change it ended, however long that write outlasts their
-stop grace, as [Saving What The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
+deduplicator and window branch it ended has written what it published last, including a branch an
+enforced stop ended whose snapshot task was still writing, and every materialized relay has written
+what it held once the tasks that change it ended, however long that write takes, as [Saving What
+The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
 cut that begins as soon as `STOP` returns therefore holds the same keyspaces, windows and
 materialized generations a quiesced cut taken just before the stop held.
 
@@ -1309,7 +1309,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   public scenario observes eventual delivery after that boundary, because a loaded runner may delay
   the first post or the read beyond the deadline.
 - The stopped cut outline on one and three nodes makes the last write of every window branch
-  outlast its stop grace, takes a stopped backup as soon as `STOP` returns, and requires the same
+  take longer than the rest of the stop, takes a stopped backup as soon as `STOP` returns, and requires the same
   deduplicator and window sections a quiesced backup took before the stop. A difference names each
   section only one archive holds and the first differing byte of a shared one, never the bytes.
 - The stored-branch capture outline exercises a stopped domain and a stopped restore with a keyspace

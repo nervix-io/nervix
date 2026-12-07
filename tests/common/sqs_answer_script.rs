@@ -1,5 +1,5 @@
 //! A loopback HTTP/1.1 proxy a scenario stands in front of the SQS service, so the service answers
-//! what the scenario chose: every request naming an action as an access the client was denied, or
+//! what the scenario chose: a refusal for every request naming an action, or
 //! the message carrying a chosen text as a message the service refuses, whether it is sent alone or
 //! as one entry of a batch. Every other request reaches the service unchanged.
 //!
@@ -19,21 +19,20 @@
 //! The JSON protocol names the error of a refused request twice: by the `__type` of its body, and,
 //! for a service that stays compatible with the query protocol as AWS does, by the code and the
 //! fault in the `x-amzn-query-error` header, `<code>;Sender`, which an AWS client prefers. The
-//! script refuses in both forms, with status `400`, as AWS refuses a request the sender is at fault
-//! for.
+//! script can send both forms or the JSON type alone.
 //!
-//! A denied action is answered with AWS's access refusal: the code `AccessDenied` and the type
-//! `AccessDeniedException`. A refused message is answered with the code and the message the
+//! A refused action is answered with the status and error the scenario chose. A refused message
+//! is answered with the code and the message the
 //! scenario chose. A `SendMessage` request carrying it is refused whole and never reaches the
 //! service. A `SendMessageBatch` request reaches the service without the entries carrying it, and
 //! the service's answer comes back with each of them among its failed entries, by the sender's
 //! fault, as the service answers an entry it refuses. A batch every entry of which carries it is
 //! answered without reaching the service, which refuses a batch without entries.
 //!
-//! Everything the script keeps is bounded by the scenario: the actions it denies and the one text
+//! Everything the script keeps is bounded by the scenario: the actions it refuses and the one text
 //! it refuses, which the scenario names.
 
-use std::{collections::BTreeSet, convert::Infallible, io, net::SocketAddr};
+use std::{collections::BTreeMap, convert::Infallible, io, net::SocketAddr};
 
 use bytes::Bytes;
 use http::request::Parts;
@@ -67,10 +66,14 @@ const JSON_PROTOCOL_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 const SEND_MESSAGE: &str = "SendMessage";
 /// The action that sends up to ten messages as the entries of one request.
 const SEND_MESSAGE_BATCH: &str = "SendMessageBatch";
-/// The query-compatible code of an access AWS denies.
-const ACCESS_DENIED_CODE: &str = "AccessDenied";
-/// The JSON protocol's type of an access AWS denies.
-const ACCESS_DENIED_TYPE: &str = "com.amazon.coral.service#AccessDeniedException";
+
+/// How the script refuses a whole request for one SQS action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SqsRequestRefusal {
+    pub(crate) status: StatusCode,
+    pub(crate) error_type: String,
+    pub(crate) query_code: Option<String>,
+}
 
 /// What the service answers a refused message with: the code it names the refusal by, and its
 /// message.
@@ -90,8 +93,8 @@ struct RefusedMessage {
 /// Everything the scenario armed the script to refuse.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Refusals {
-    /// The actions every request of which the script answers as access denied.
-    denied_actions: BTreeSet<String>,
+    /// The refusal answered to every request of each named action.
+    refused_actions: BTreeMap<String, SqsRequestRefusal>,
     /// The message the script refuses, when the scenario chose one.
     refused_message: Option<RefusedMessage>,
 }
@@ -162,11 +165,10 @@ impl SqsAnswerScript {
         self.local_addr.port()
     }
 
-    /// From now on answers every request naming `action`, such as `SendMessage`, as an access the
-    /// service denies, beside the actions it already denies.
-    pub(crate) fn deny_access_to(&self, action: String) {
+    /// From now on answers every request naming `action` with `refusal`.
+    pub(crate) fn refuse_requests_for(&self, action: String, refusal: SqsRequestRefusal) {
         self.refusals.send_modify(|refusals| {
-            refusals.denied_actions.insert(action);
+            refusals.refused_actions.insert(action, refusal);
         });
     }
 
@@ -224,7 +226,7 @@ impl SqsAnswerScript {
 }
 
 impl ScriptService {
-    /// Answers one request: a denied action as an access refusal, a send carrying the refused
+    /// Answers one request: a refused action with its error, a send carrying the refused
     /// message with its refusal, and every other request as the service does.
     async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let (parts, body) = request.into_parts();
@@ -238,8 +240,13 @@ impl ScriptService {
         let Some(action) = Self::action(&parts.headers) else {
             return self.forward(parts, body).await;
         };
-        if refusals.denied_actions.contains(&action) {
-            return Self::access_denied(&action);
+        if let Some(refusal) = refusals.refused_actions.get(&action) {
+            return Self::request_refusal(
+                refusal.status,
+                &refusal.error_type,
+                &format!("the scenario's answer script refuses {action}"),
+                refusal.query_code.as_deref(),
+            );
         }
         let Some(refused) = refusals.refused_message else {
             return self.forward(parts, body).await;
@@ -372,26 +379,32 @@ impl ScriptService {
         Self::json_answer(StatusCode::OK, &body)
     }
 
-    /// The answer to a request for `action`, which the service denies the client access to.
-    fn access_denied(action: &str) -> Response<Full<Bytes>> {
+    /// The answer to a refused request, carrying the query-compatible header when requested.
+    fn request_refusal(
+        status: StatusCode,
+        error_type: &str,
+        message: &str,
+        query_code: Option<&str>,
+    ) -> Response<Full<Bytes>> {
         let body = json!({
-            "__type": ACCESS_DENIED_TYPE,
-            "message": format!("the scenario's answer script denies access to {action}"),
+            "__type": error_type,
+            "message": message,
         });
-        let mut answer = Self::json_answer(StatusCode::BAD_REQUEST, &body);
-        Self::name_query_error(&mut answer, ACCESS_DENIED_CODE);
+        let mut answer = Self::json_answer(status, &body);
+        if let Some(code) = query_code {
+            Self::name_query_error(&mut answer, code);
+        }
         answer
     }
 
     /// The answer to a request the service refuses with `refusal`.
     fn refusal(refusal: &SqsRefusal) -> Response<Full<Bytes>> {
-        let body = json!({
-            "__type": format!("com.amazonaws.sqs#{}", refusal.code),
-            "message": refusal.message,
-        });
-        let mut answer = Self::json_answer(StatusCode::BAD_REQUEST, &body);
-        Self::name_query_error(&mut answer, &refusal.code);
-        answer
+        Self::request_refusal(
+            StatusCode::BAD_REQUEST,
+            &format!("com.amazonaws.sqs#{}", refusal.code),
+            &refusal.message,
+            Some(&refusal.code),
+        )
     }
 
     /// Names `code`, by the sender's fault, in the query-compatible header of `answer`.

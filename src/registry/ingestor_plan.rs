@@ -1427,6 +1427,7 @@ mod tests {
             })),
             source_model: Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: named("upstream"),
                 mount: None,
                 config: Vec::new(),
@@ -2192,6 +2193,7 @@ mod tests {
     #[case::client(
         http_case(),
         Model::ClientHttp(CreateClientHttp { labels: Default::default(),
+            max_requests: None,
             name: named("different"),
             mount: None,
             config: Vec::new(),

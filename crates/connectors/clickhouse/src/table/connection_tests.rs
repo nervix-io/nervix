@@ -145,9 +145,11 @@ fn stand_in(listener: TcpListener) -> JoinHandle<String> {
 }
 
 async fn insert(client: &ClickHouseClient) -> error_stack::Result<(), ClickHouseWriteError> {
+    let table = ClickHouseTableName::parse("events").expect("valid table name");
+    let statement = ClickHouseTableEmitter::insert_statement(client, &table, &["id".to_string()]);
     ClickHouseTableEmitter::insert(
         client,
-        &ClickHouseTableName::parse("events").expect("valid table name"),
+        &statement,
         Bytes::from_static(b"{\"id\":1}\n"),
         GENEROUS_TIMEOUT,
     )
@@ -355,9 +357,11 @@ async fn insert_request_quotes_each_case_preserving_table_part() {
     let table =
         ClickHouseTableName::parse("Sales.Order-Items").expect("qualified table name is valid");
 
+    let client = fixture.client(&format!("http://127.0.0.1:{port}"));
+    let statement = ClickHouseTableEmitter::insert_statement(&client, &table, &["id".to_string()]);
     ClickHouseTableEmitter::insert(
-        &fixture.client(&format!("http://127.0.0.1:{port}")),
-        &table,
+        &client,
+        &statement,
         Bytes::from_static(b"{\"id\":1}\n"),
         GENEROUS_TIMEOUT,
     )
@@ -424,7 +428,8 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_insert_failure()
     assert_eq!(lookup.name(), SERVER);
     assert_eq!(lookup.failure(), DnsLookupFailure::NameNotFound);
     assert!(!error.current_context().is_record_error());
-    let report = ClickHouseWriteError::into_report(error);
+    assert!(!error.contains::<UnconfirmedInsert>());
+    let report = ClickHouseWriteError::into_report(error, &events());
     assert_eq!(
         report.current_context(),
         &EmitterWriteError::Publish {
@@ -466,7 +471,8 @@ async fn a_refused_connection_is_described_by_its_causes() {
         .expect_err("a closed port refuses the connection");
 
     assert!(error.current_context().lookup_failure().is_none());
-    let report = ClickHouseWriteError::into_report(error);
+    assert!(!error.contains::<UnconfirmedInsert>());
+    let report = ClickHouseWriteError::into_report(error, &events());
     assert!(report.contains::<ClickHouseWriteError>());
     assert!(report.downcast_ref::<DnsLookupError>().is_none());
     let message = report
@@ -539,6 +545,8 @@ async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
     )
     .await
     .expect("opening prepares the client without reaching the server");
+    // The host verified the table before this write; the stand-in answers inserts only.
+    emitter.verified = true;
     let batch = RecordBatch::try_new(
         StdArc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
         vec![StdArc::new(Int64Array::from(vec![1]))],
@@ -572,7 +580,7 @@ async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
     );
     assert!(
         !emitter.needs_resume(),
-        "the emitter keeps its client, so nothing has to be acquired again"
+        "the emitter keeps its client and its verified table, so nothing has to be acquired again"
     );
 
     let landed = emitter.publish(rows()).await.into_parts();
@@ -608,6 +616,11 @@ async fn a_client_without_tls_entries_speaks_plain_http_only() {
     assert_eq!(fixture.authority.total_questions(), 0);
 }
 
+/// The table the unit tests' inserts name.
+fn events() -> ClickHouseTableName {
+    ClickHouseTableName::parse("events").expect("valid table name")
+}
+
 fn message_of(report: &Report<EmitterWriteError>) -> Option<&str> {
     report
         .frames()
@@ -624,14 +637,14 @@ fn only_a_request_that_never_reached_clickhouse_is_described_by_its_causes() {
     assert!(rejected.current_context().transport_failure().is_none());
     assert!(!format!("{rejected:?}").contains("secret-row-value"));
     assert_eq!(
-        message_of(&ClickHouseWriteError::into_report(rejected)),
+        message_of(&ClickHouseWriteError::into_report(rejected, &events())),
         Some("ClickHouse insert request failed with CANNOT_PARSE_TEXT")
     );
 
     let timed_out = ClickHouseWriteError::report(ClickHouseError::TimedOut);
     assert!(timed_out.current_context().transport_failure().is_none());
     assert_eq!(
-        message_of(&ClickHouseWriteError::into_report(timed_out)),
+        message_of(&ClickHouseWriteError::into_report(timed_out, &events())),
         Some("ClickHouse insert request failed")
     );
 }

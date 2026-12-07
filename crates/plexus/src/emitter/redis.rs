@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], RedisPubSubPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(RedisPubSubPublishingMode)
+    unconfirmed_mode!(RedisPubSubPublishingMode, RedisPubSubEmitter)
 }
 
 pub(super) fn pubsub_body<'src>(

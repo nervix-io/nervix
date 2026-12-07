@@ -357,10 +357,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
   Omit it to leave the restored domain stopped. It precedes `ON EXISTING USER` and `DRY RUN`.
-  While the [licensing stop gate](node-settings.md#cluster-licensing) is closed, `RESUME` is
-  refused. A `RESUME` the gate closes under still completes: each domain it leaves stopped by
-  licensing is reported stopped, and the message reports `restored domains are stopped by
-  licensing: <reason>`, or names those domains when others already run.
+  A closed [licensing stop gate](licensing-architecture.md#grace-and-ephemeral-expiry) refuses a
+  new `RESTORE ... RESUME`. Omit `RESUME` to restore the domains stopped. A restore that began with
+  `RESUME` before the gate closed still completes. Its report says `restored domains are stopped
+  by licensing: <reason>`, or names the affected domains when other restored domains already run.
 - `WITHOUT STATE` restores the configuration and purges state for the target domain.
 - `WITHOUT SOURCE OFFSETS` restores WASM, branch lifecycle, materialized, deduplicator, window and
   inferencer state but starts ingestors without the archived Kafka positions.

@@ -3081,9 +3081,10 @@ topic into one parametrized relay. A deduplicator keyed on the event ID, paramet
 name, feeds a Kafka emitter with an idempotent producer. Its branch has no instance limit, and its
 relays have room to spare.
 
-**The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` makes the
-task stop grace, one fifteenth of the drain timeout, 100 ms. An image whose swap gives the whole
-handover only that grace cannot hand 6,000 branches over in time. Its swap fails, and the node
+**The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
+drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of
+the drain timeout (100 ms here), and whose swap gives the whole handover only that grace, cannot
+hand 6,000 branches over in time. Its swap fails, and the node
 rebuilds the domain without a drain: it logs `entity-level schedule apply failed; rebuilding domain`
 and aborts its ingestors' tasks, so the records in motion are cut. The acknowledged source reads one
 payload at a time and is still reading its burst, so the payload it holds ends with a negative
@@ -3091,7 +3092,7 @@ outcome: a `shutdown` acknowledgement and an unconfirmed stop position. The chan
 both sources' intake before the swap, so the source without acknowledgements usually holds nothing
 when its task is aborted; a record it reads during the swap itself is lost and shows as missing.
 The red run therefore expects `domain-rebuilt` and `negative-acknowledgements`. An image whose swap
-waits for every branch cuts nothing.
+waits for every branch, as every image without a stop grace does, cuts nothing.
 
 **The sequence.**
 
@@ -3122,8 +3123,9 @@ sources and adds two:
 | `domain-rebuilt` | A node logged `entity-level schedule apply failed; rebuilding domain`: a rebuild without a drain stood in for the failed swap |
 
 How many processor branch tasks the nodes aborted at their stop grace is recorded beside the verdict
-and judges nothing: an idle branch whose state the alteration purges loses nothing when it is
-aborted, and a branch that held records shows its loss in the strict verdict.
+and judges nothing: only an image that still has a stop grace logs such an abort, an idle branch
+whose state the alteration purges loses nothing when it is aborted, and a branch that held records
+shows its loss in the strict verdict.
 
 **Evidence.** `alteration-handover/` holds the backlog observation, the alteration's answer and
 timing, the settle observations, both counter snapshots, the observers' transcripts, the node logs,

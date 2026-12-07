@@ -647,8 +647,8 @@ async fn a_multi_row_insert_refused_for_its_rows_is_isolated_row_by_row_across_c
     );
 }
 
-/// A connection lost while the rows of a refused insert are inserted one by one fails the write
-/// there: the earlier rows keep what they got, and no later row is sent.
+/// A connection lost during row isolation reports just that insert's row. Earlier rows keep
+/// the answers ClickHouse gave them, and later rows remain available for a normal retry.
 #[nervix_primitives::test]
 async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_earlier_answers() {
     let lost = r#"{"id":3}"#;
@@ -678,6 +678,7 @@ async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_ear
         Rejection::all(&outcome),
         [Rejection::refused(at(0, 1), "CANNOT_PARSE_NUMBER")]
     );
+    assert_eq!(outcome.lost_in_flight, [at(1, 0)]);
     let failure = write_failure(&outcome);
     assert!(
         failure.frames().any(|frame| matches!(
@@ -693,6 +694,40 @@ async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_ear
             vec![r#"{"id":1}"#],
             vec![UNPARSABLE],
             vec![lost],
+        ]
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_connection_lost_reports_only_the_rows_in_the_interrupted_insert() {
+    let mut server = ScriptedClickHouse::start(|lines| {
+        if lines.iter().any(|row| row == r#"{"id":3}"#) {
+            Answer::HangUp
+        } else {
+            Answer::Stored
+        }
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    let first = ids(&[1, 2, 3]);
+    let second = ids(&[4, 5]);
+    let columns = id_column();
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &first, &[0, 1, 2]), carrier(1, &second, &[0, 1])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, [at(0, 0), at(0, 1)]);
+    assert!(outcome.rejected.is_empty());
+    assert_eq!(outcome.lost_in_flight, [at(0, 2), at(1, 0)]);
+    write_failure(&outcome);
+    assert_eq!(
+        server.inserts(),
+        [
+            vec![r#"{"id":1}"#, r#"{"id":2}"#],
+            vec![r#"{"id":3}"#, r#"{"id":4}"#],
         ]
     );
 }
@@ -797,9 +832,54 @@ async fn a_multi_row_insert_refused_for_no_row_fails_the_write_without_isolating
     assert!(
         failure.frames().any(|frame| matches!(
             frame.downcast_ref::<ClickHouseWriteError>(),
-            Some(ClickHouseWriteError::Response { refusal: None })
+            Some(ClickHouseWriteError::Response { answer: None })
         )),
         "the refusal that names no row stays beneath the publish: {failure:?}"
     );
     assert_eq!(server.inserts(), [vec![r#"{"id":1}"#, r#"{"id":3}"#]]);
+}
+
+/// ClickHouse answering an insert that its table does not exist fails the write as a
+/// misconfiguration that names the table, and the emitter verifies its table again before it writes
+/// more.
+#[nervix_primitives::test]
+async fn an_insert_answered_with_a_missing_table_fails_as_a_misconfiguration_and_reverifies() {
+    let mut server = ScriptedClickHouse::start(|_| Answer::Exception {
+        code: 60,
+        exception: "UNKNOWN_TABLE",
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    emitter.emitter.verified = true;
+    let batch = ids(&[1]);
+    let columns = id_column();
+
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &batch, &[0])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, []);
+    assert_eq!(Rejection::all(&outcome), []);
+    let failure = outcome
+        .infrastructure_error
+        .as_ref()
+        .expect("the write failed");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: CLICKHOUSE
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<MissingExternalEntity>(),
+        Some(&MissingExternalEntity {
+            kind: TABLE,
+            name: "events".to_string(),
+        })
+    );
+    assert!(emitter.emitter.needs_resume());
+    assert_eq!(server.inserts(), [vec![r#"{"id":1}"#]]);
 }

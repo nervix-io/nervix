@@ -364,6 +364,7 @@ fn an_entity_that_runs_once_refuses_instances_with_its_declared_reason() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("broker"),

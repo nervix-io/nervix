@@ -338,6 +338,10 @@ pub const REFUSED: &[Refusal] = &[
         diagnostic: "Nervix exceptions require a reason_bearing expect",
     },
     Refusal {
+        name: "tunables_ratio_rejected",
+        diagnostic: "nervix::hidden_tunable",
+    },
+    Refusal {
         name: "tunables_rejected",
         diagnostic: "nervix::hidden_tunable",
     },
@@ -448,4 +452,5 @@ pub const ALLOWED: &[&str] = &[
     "stable_contracts",
     "tunables_allowed",
     "tunables_expected",
+    "tunables_ratio_allowed",
 ];

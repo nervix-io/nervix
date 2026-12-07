@@ -1315,9 +1315,10 @@ impl HttpReceiver {
         self.state.script.lock().by_target.insert(target, response);
     }
 
-    /// Answers every request held until released, now and later, with `response`.
-    pub(crate) fn release_held_responses(&self, response: ReceiverResponse) {
-        self.state.release.send_replace(Some(response));
+    /// Answers held requests with `response`. Clear it after they have answered to hold the next
+    /// scripted group as well.
+    pub(crate) fn set_held_response(&self, response: Option<ReceiverResponse>) {
+        self.state.release.send_replace(response);
     }
 
     pub(crate) fn captured(&self) -> Vec<CapturedRequest> {

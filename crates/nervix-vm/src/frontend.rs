@@ -64,27 +64,27 @@ impl FrontendError {
 pub enum FrontendErrorKind {
     #[error("schema field '{field}' is not a valid inherited field name")]
     InvalidInheritedFieldName { field: String },
-    #[error("branch targets are valid only in branch construction")]
-    BranchTargetOutsideBranchConstruction,
+    #[error("branch targets are valid only in parametrization")]
+    BranchTargetOutsideParametrization,
     #[error("SET targets unknown output field '{field}'")]
     UnknownOutputSetTarget { field: FieldName },
-    #[error("branch SET target expected {expected}, found {found:?}")]
-    InvalidBranchSetTarget {
+    #[error("parametrization target expected {expected}, found {found:?}")]
+    InvalidParametrizationTarget {
         expected: AssignmentTargetSet,
         found: AssignmentTargetScope,
     },
-    #[error("SET targets unknown branch field '{field}'")]
-    UnknownBranchSetTarget { field: FieldName },
-    #[error("unknown branch field '{field}'")]
+    #[error("parametrization SET targets unknown branch field '{field}'")]
+    UnknownParametrizationTarget { field: FieldName },
+    #[error("parametrization reads unknown branch field '{field}'")]
     UnknownBranchField { field: FieldName },
-    #[error("branch field '{field}' is not initialized")]
+    #[error("parametrization reads branch field '{field}' before it is initialized")]
     UninitializedBranchField { field: FieldName },
     #[error("unknown finalized output field '{field}'")]
     UnknownFinalizedOutputField { field: FieldName },
     #[error("unknown input field '{field}'")]
     UnknownInputField { field: FieldName },
-    #[error("{found:?} is unavailable during branch construction")]
-    ScopeUnavailableDuringBranchConstruction { found: FieldScope },
+    #[error("{found:?} is unavailable during parametrization")]
+    ScopeUnavailableDuringParametrization { found: FieldScope },
     #[error("the node scope is available only in node selectors")]
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
@@ -131,7 +131,7 @@ pub enum FrontendErrorKind {
     BareSetTargetUnavailable,
     #[error("required output field '{field}' remains uninitialized")]
     RequiredOutputFieldUninitialized { field: String },
-    #[error("required branch field '{field}' remains uninitialized")]
+    #[error("required branch field '{field}' remains uninitialized in parametrization")]
     RequiredBranchFieldUninitialized { field: String },
     #[error("INHERIT ALL EXCEPT names unknown input field '{field}'")]
     UnknownInheritanceExclusion { field: FieldName },
@@ -441,7 +441,7 @@ pub fn lower_transforming_route(
         if assignment.target.scope == AssignmentTargetScope::Branch {
             return Err(FrontendError::report(
                 span,
-                FrontendErrorKind::BranchTargetOutsideBranchConstruction,
+                FrontendErrorKind::BranchTargetOutsideParametrization,
             ));
         }
         let field = assignment.target.field.as_str();
@@ -534,7 +534,7 @@ pub fn lower_transforming_route(
 ///
 /// Bare and `branch` reads refer only to fields initialized by an earlier assignment. `message`
 /// and `output` both refer to the finalized route output, while `input` remains the original row.
-pub fn lower_branch_construction(
+pub fn lower_parametrization(
     assignments: &[Assignment],
     branch_schema: &Schema,
     output_schema: &Schema,
@@ -550,7 +550,7 @@ pub fn lower_branch_construction(
         ) {
             return Err(FrontendError::report(
                 span,
-                FrontendErrorKind::InvalidBranchSetTarget {
+                FrontendErrorKind::InvalidParametrizationTarget {
                     expected: AssignmentTargetSet::BareOrBranch,
                     found: assignment.target.scope,
                 },
@@ -560,7 +560,7 @@ pub fn lower_branch_construction(
         branch_schema.field_with_name(field).map_err(|_| {
             FrontendError::report(
                 span,
-                FrontendErrorKind::UnknownBranchSetTarget {
+                FrontendErrorKind::UnknownParametrizationTarget {
                     field: assignment.target.field.clone(),
                 },
             )
@@ -623,7 +623,7 @@ pub fn lower_branch_construction(
                 | FieldScope::Node
                 | FieldScope::Error => Err(FrontendError::report(
                     span,
-                    FrontendErrorKind::ScopeUnavailableDuringBranchConstruction {
+                    FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
                     },
                 )),
@@ -2236,7 +2236,7 @@ mod tests {
         };
         assert_frontend_error(
             lower_transforming_route(&branch_target, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::BranchTargetOutsideBranchConstruction,
+            FrontendErrorKind::BranchTargetOutsideParametrization,
         );
 
         let inherited = construction("INHERIT ALL");
@@ -2314,30 +2314,30 @@ mod tests {
         let input = nullable_schema(&[("value", DataType::Int64)]);
 
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(AssignmentTargetScope::Output, "target", "1")],
                 &branch,
                 &output,
                 &input,
             ),
-            FrontendErrorKind::InvalidBranchSetTarget {
+            FrontendErrorKind::InvalidParametrizationTarget {
                 expected: AssignmentTargetSet::BareOrBranch,
                 found: AssignmentTargetScope::Output,
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(AssignmentTargetScope::Bare, "missing", "1")],
                 &branch,
                 &output,
                 &input,
             ),
-            FrontendErrorKind::UnknownBranchSetTarget {
+            FrontendErrorKind::UnknownParametrizationTarget {
                 field: field("missing"),
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2352,7 +2352,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2367,7 +2367,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2382,7 +2382,7 @@ mod tests {
             },
         );
         assert_frontend_error(
-            lower_branch_construction(
+            lower_parametrization(
                 &[assignment(
                     AssignmentTargetScope::Bare,
                     "target",
@@ -2392,7 +2392,7 @@ mod tests {
                 &output,
                 &input,
             ),
-            FrontendErrorKind::ScopeUnavailableDuringBranchConstruction {
+            FrontendErrorKind::ScopeUnavailableDuringParametrization {
                 found: FieldScope::Left,
             },
         );

@@ -877,6 +877,14 @@ test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
+# Run the processor unit owner tests: its supervisor loop and the heavy steps beside it, its branch
+# tasks and restores, its partition moves and its part in a WASM reset.
+test-processor-unit-owners filter="runtime::processor_" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Verify inference resource replacement without traversing unrelated features or build artifacts.
 test-inferencer-rebinding *args: build-deps
     #!/usr/bin/env bash
@@ -955,6 +963,8 @@ test-emitter-outcome-owners *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib metrics::connector {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_publishing::tests::interaction_metrics {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_record_writes {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_lost_in_flight {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_task::tests::emitter_outcomes {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::shared_clients::tests {{ quote(args) }}
 
@@ -1706,6 +1716,11 @@ test-subscription-rows: tests-deps
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --features benchmarks,testing --lib subscription_row:: -- --nocapture
+
+# The page coordination every state inspection shares on the node: what a read keeps between
+# pages, and its projection written within the session limit.
+test-inspection-pages filter="application::observation::inspection_pages" *args: build-deps
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
 # Focused production listener owners, without running the full server unit suite.
 test-listener-owners *args: build-deps
@@ -4065,8 +4080,9 @@ bench-smoke-bodies:
     just bench-state-inspection-bodies
 
 # Measure the data-plane work a node admits through its bounded executor, as the runtime submits it:
-# one parametrized input prepared into its branch batches, and an emitter batch encoded through a JAQ
-# transformation. Extra arguments are forwarded to Criterion.
+# one parametrized input prepared into its branch batches, an emitter batch encoded through a JAQ
+# transformation, and a JSON payload decoded through a JAQ codec's ON INGESTION program into ingest
+# groups. Extra arguments are forwarded to Criterion.
 bench-admitted-work *args: build-web-console
     cargo bench --package nervix-server --bench admitted_work --features benchmarks -- {{ args }}
 
