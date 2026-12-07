@@ -1,4 +1,4 @@
-@branch_repartition
+@parametrizer_repartition
 Feature: Changing a running parametrizer's partition count
   ALTER PARAMETRIZER SET PARTITIONS on a running domain begins a new partition epoch without pausing the
   domain. New partitions start at once, and a key that lands in another partition under the new

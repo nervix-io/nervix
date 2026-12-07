@@ -217,7 +217,6 @@ use crate::common::{
 };
 
 mod backup;
-mod branch_repartition;
 mod cli_outcomes;
 mod cli_reference_completion;
 mod cli_repl;
@@ -281,6 +280,7 @@ mod node_record;
 mod outward_tls_policy;
 mod paced_replication;
 mod paced_simulation;
+mod parametrizer_repartition;
 mod password_credentials;
 mod postgres_fixtures;
 mod postgres_rules;
