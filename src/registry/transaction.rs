@@ -840,7 +840,7 @@ impl Registry {
                 continue;
             }
 
-            ensure_branch_partitions_change_is_settled(
+            ensure_parametrizer_partitions_change_is_settled(
                 domain,
                 current_schedule.as_ref().map(|current| &current.schedule),
                 statement,
@@ -1144,7 +1144,7 @@ where
 /// or stopped domain alike. While keys placed under the epoch's previous count may still lie
 /// outside their partition, a change to yet another count is refused, so every key keeps exactly
 /// one unit that may hold it outside its partition: the unit its previous count placed it in.
-fn ensure_branch_partitions_change_is_settled(
+fn ensure_parametrizer_partitions_change_is_settled(
     domain: &DomainName,
     schedule: Option<&DomainSchedule>,
     statement: &Statement,

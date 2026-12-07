@@ -651,7 +651,7 @@ Feature: Ingestor instances are independent placement units
       | FAILOVER  |
       | EXCLUSIVE |
 
-  Scenario Outline: Transport-partition readers require one constructing branch contract
+  Scenario Outline: Transport-partition readers require one parametrizer partition structure
     Given a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -667,7 +667,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY plain_events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
-    When these Plexus statements fail with "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch"
+    When these Plexus statements fail with "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer"
       """
       CREATE KAFKA TOPIC INGESTOR bad_ingestor FROM broker TOPIC 'events'
         OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
@@ -745,7 +745,7 @@ Feature: Ingestor instances are independent placement units
       | 3     | MQTT TOPIC     | MQTT      | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                     | TOPIC 'events'                         | SESSION CLEAN QOS 0 | MODE NO ACK ON QUIESCE DROP                                                              |
 
   @ingestor_instance_lifecycle
-  Scenario Outline: Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes
+  Scenario Outline: Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes
     Given Pulsar is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured

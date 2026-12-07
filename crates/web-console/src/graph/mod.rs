@@ -126,7 +126,7 @@ pub fn relay_width(label: &str) -> i32 {
 
 pub fn graph_layout_item(node: &DataflowNode) -> LayoutItem<String, String> {
     let relay = node.role.is_relay();
-    let group = if node.role.constructs_branches() || node.role.collapses_branches() {
+    let group = if node.role.parametrizes_output() || node.role.collapses_branches() {
         None
     } else {
         node.parametrization

@@ -395,7 +395,7 @@ fn an_entity_that_runs_once_refuses_instances_with_its_declared_reason() {
 }
 
 #[test]
-fn per_partition_needs_partitioned_inputs_and_instances_need_one_shared_branch() {
+fn per_partition_needs_partitioned_inputs_and_instances_need_one_shared_parametrizer() {
     let unparametrized = refusal(
         vec![relay("events", "row")],
         sink(EmitterInstances::PerPartition, &["events"]),
@@ -416,7 +416,7 @@ fn per_partition_needs_partitioned_inputs_and_instances_need_one_shared_branch()
     );
     assert!(matches!(
         mixed.downcast_ref::<EmitterInstancingError>(),
-        Some(EmitterInstancingError::DifferentBranch { relay }) if relay.as_str() == "unparametrized"
+        Some(EmitterInstancingError::DifferentParametrizer { relay }) if relay.as_str() == "unparametrized"
     ));
 }
 

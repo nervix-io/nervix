@@ -31,8 +31,8 @@ use crate::Arbitrary;
 /// How many entries a generated collection of stored records holds at most.
 const RECORDS: usize = 3;
 
-/// The most partitions the branch of a generated scheduled node declares. A schedule holds one
-/// unit per partition, so a small bound keeps a generated schedule small while still covering a
+/// The most partitions the parametrizer of a generated scheduled node declares. A schedule holds
+/// one unit per partition, so a small bound keeps a generated schedule small while still covering a
 /// single partition and several.
 const SCHEDULED_PARTITIONS: u16 = 4;
 
@@ -1095,7 +1095,7 @@ impl Arbitrary<'_> {
     }
 
     /// The parametrization a scheduled node carries: none resolved yet, unparametrized, or parametrized
-    /// by a named branch with its complete key schema and its partition count.
+    /// by a named parametrizer with its complete key schema and its partition count.
     fn resolved_parametrization(&mut self) -> Option<ResolvedParametrization> {
         match self.entropy.byte() % 4 {
             0 => None,
@@ -1105,11 +1105,13 @@ impl Arbitrary<'_> {
                 self.create_schema(),
             )),
             _ => {
-                let branch = self.name();
+                let parametrizer = self.name();
                 let schema = self.create_schema();
                 let partitions = self.scheduled_parametrizer_partitions();
                 Some(ResolvedParametrization::parametrized(
-                    branch, schema, partitions,
+                    parametrizer,
+                    schema,
+                    partitions,
                 ))
             }
         }
@@ -1415,8 +1417,8 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// The partition epoch of one branch whose count changed since it was created: a later epoch,
-    /// settled or in a transition from the count before it.
+    /// The partition epoch of one parametrizer whose count changed since it was created: a later
+    /// epoch, settled or in a transition from the count before it.
     pub fn parametrizer_partition_epoch(&mut self) -> nervix_models::ParametrizerPartitionEpoch {
         let number = self.entropy.boundary_biased(1..=u64::MAX);
         let number = nervix_models::PartitionEpochNumber::new(

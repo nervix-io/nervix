@@ -211,8 +211,8 @@ pub(super) enum ProcessorNodeCommand {
     PartitionKey(HolderKeyRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
-    /// The partition transition of the unit's branch retired: every key lies in its partition, so
-    /// the unit stops claiming keys and runs the input it parked.
+    /// The partition transition of the unit's parametrizer retired: every key lies in its
+    /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
 }
 
@@ -275,8 +275,8 @@ pub(super) struct ProcessorNodeChannels {
     pub(super) commands: mpsc::Receiver<ProcessorNodeCommand>,
     /// The unit's reads, which it answers beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Receiver<ProcessorUnitRead>,
-    /// A sender into `commands` the supervisor hands its claim tasks, present while its branch's
-    /// keys move between units.
+    /// A sender into `commands` the supervisor hands its claim tasks, present while its
+    /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
 }
 
@@ -324,8 +324,8 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
-    // While its branch's keys move between units, the supervisor's claim tasks report through its
-    // own command channel. It stops on shutdown or handoff, never on its commands closing.
+    // While its parametrizer's keys move between units, the supervisor's claim tasks report through
+    // its own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
         Some(commands.clone())
     } else {
@@ -2089,7 +2089,7 @@ async fn deliver_processor_node_input(
         // receives its input from here on; input that still reaches this unit is refused, and
         // its source sends it again.
         for ack in batch.acks.iter() {
-            ack.no_ack("the key moved to the partition its branch's count places it in");
+            ack.no_ack("the key moved to the partition its parametrizer's count places it in");
         }
         drop(dequeued_work);
         return;

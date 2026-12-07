@@ -1,11 +1,11 @@
-//! The control-plane side of a parametrizer's partition transitions: answering a peer's claim, catalog
-//! and holdings requests, describing a branch's epoch, and retiring a transition once no unit holds
-//! a key outside its partition.
+//! The control-plane side of a parametrizer's partition transitions: answering a peer's claim,
+//! catalog and holdings requests, describing a parametrizer's epoch, and retiring a transition once
+//! no unit holds a key outside its partition.
 //!
 //! Layer: control plane.
 //!
 //! - **Owns.** The interconnect handler for partition-transition requests, the gathering of a
-//!   branch's holdings from every node owning a unit of its keyed entities, `DESCRIBE PARAMETRIZER`, and
+//!   parametrizer's holdings from every node owning a unit of its keyed entities, `DESCRIBE PARAMETRIZER`, and
 //!   the leader's retirement of a transition whose holdings are all empty.
 //! - **Depends on.** The committed schedule and its partition epochs, the interconnect, the
 //!   runtime's published holdings and claim answers, and consensus's automatic schedule commit.
@@ -40,7 +40,7 @@ use super::{
     session_service::SessionServiceImpl,
 };
 
-/// Why a branch's holdings could not be read completely.
+/// Why a parametrizer's holdings could not be read completely.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum TransitionHoldingsError {
     #[error("node '{node}' did not answer for the units of parametrizer '{parametrizer}' it owns")]
@@ -58,7 +58,7 @@ pub(in crate::application) enum TransitionHoldingsError {
     },
 }
 
-/// The holdings of every unit of a branch's keyed entities, summed.
+/// The holdings of every unit of a parametrizer's keyed entities, summed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::application) struct TransitionHoldings {
     pub(in crate::application) pending: u64,
@@ -85,8 +85,8 @@ impl SessionServiceImpl {
         units
     }
 
-    /// Reads the holdings of every unit of `branch`'s keyed entities in `scheduled`, from the node
-    /// owning each, and sums them. Every unit must answer for the sum to count.
+    /// Reads the holdings of every unit of `parametrizer`'s keyed entities in `scheduled`, from the
+    /// node owning each, and sums them. Every unit must answer for the sum to count.
     pub(in crate::application) async fn transition_holdings(
         &self,
         scheduled: &ScheduledDomain,
@@ -155,11 +155,11 @@ impl SessionServiceImpl {
             sum.pending = sum
                 .pending
                 .checked_add(holdings.pending)
-                .assured("a branch's units hold fewer than 2^64 keys in all");
+                .assured("a parametrizer's units hold fewer than 2^64 keys in all");
             sum.claimed = sum
                 .claimed
                 .checked_add(holdings.claimed)
-                .assured("a branch's units claim fewer than 2^64 keys in one epoch");
+                .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
         }
         if let Some(unit) = expected.into_iter().next() {
             return Err(Report::new(TransitionHoldingsError::Unpublished {
@@ -173,7 +173,7 @@ impl SessionServiceImpl {
 }
 
 impl SessionServiceImpl {
-    /// `DESCRIBE PARAMETRIZER`: the branch's declaration, the partition epoch it executes in and, while
+    /// `DESCRIBE PARAMETRIZER`: the parametrizer's declaration, the partition epoch it executes in and, while
     /// keys placed under its previous count may lie outside their partition, that count and how
     /// far moving them has come. Its last line holds the parametrizer's labels, as every Model
     /// description shows its entity's.
@@ -280,7 +280,7 @@ impl SessionServiceImpl {
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
     /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, and
-    /// the holdings of every unit of a branch this node owns.
+    /// the holdings of every unit of a parametrizer this node owns.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -305,7 +305,7 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Starts the task through which the leader retires each partition transition once no unit of
-    /// its branch holds or claims a key outside its partition. It checks at the node's state
+    /// its parametrizer holds or claims a key outside its partition. It checks at the node's state
     /// snapshot interval, the cadence at which a moved key's state settles where it moved.
     pub(super) fn register_partition_transition_retirement(
         &self,
@@ -350,20 +350,20 @@ impl SessionServiceImpl {
             if committing.contains(domain) || self.inner.runtime.domain_alter_is_active(domain) {
                 continue;
             }
-            for (branch, epoch) in &scheduled.schedule.partition_epochs {
+            for (parametrizer, epoch) in &scheduled.schedule.partition_epochs {
                 nervix_primitives::task::consume_budget().await;
                 if epoch.transition.is_none() {
                     continue;
                 }
                 let holdings = match self
-                    .transition_holdings(scheduled, branch, epoch.number)
+                    .transition_holdings(scheduled, parametrizer, epoch.number)
                     .await
                 {
                     Ok(holdings) => holdings,
                     Err(error) => {
                         debug!(
                             domain = domain.as_str(),
-                            branch = branch.as_str(),
+                            parametrizer = parametrizer.as_str(),
                             error = %format_args!("{error:#}"),
                             "a partition transition's holdings are not all known yet"
                         );
@@ -378,8 +378,8 @@ impl SessionServiceImpl {
                 };
                 // Every unit's owner answered that it holds no key outside its partition. Where the
                 // units are and which runs own them is part of that answer.
-                let answered = inputs.answered_by(Self::keyed_units(scheduled, branch));
-                let retired = scheduled.with_partition_transition_retired(branch);
+                let answered = inputs.answered_by(Self::keyed_units(scheduled, parametrizer));
+                let retired = scheduled.with_partition_transition_retired(parametrizer);
                 let planned = inputs.placement_change(Some(&retired));
                 let change = inputs.depending_on(planned, &answered);
                 match self
@@ -390,14 +390,14 @@ impl SessionServiceImpl {
                 {
                     Ok(()) => info!(
                         domain = domain.as_str(),
-                        branch = branch.as_str(),
+                        parametrizer = parametrizer.as_str(),
                         epoch = epoch.number.get(),
                         claimed = holdings.claimed,
                         "retired a partition transition: every key lies in its partition"
                     ),
                     Err(error) => warn!(
                         domain = domain.as_str(),
-                        branch = branch.as_str(),
+                        parametrizer = parametrizer.as_str(),
                         error = %format_args!("{error:#}"),
                         "failed to retire a partition transition; the next pass tries again"
                     ),

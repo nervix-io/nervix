@@ -658,7 +658,7 @@ it instead of applying a delta against the wrong predecessor.
 Schedule application prepares every changed local processor plan before publication. A preparation
 failure leaves the preceding routing revision observable. Publication swaps the complete typed
 routing snapshot with its installed execution revision. Unchanged processor specifications, schema
-fingerprints and resolved branch contracts keep their exact plan allocation, including prepared
+fingerprints and resolved parametrizations keep their exact plan allocation, including prepared
 programs and compiled WASM modules.
 
 ## Retained Task Dependencies
@@ -2071,12 +2071,12 @@ existing receiver whose `borrow` leaves a subsequent `changed` able to see an in
 ### Partition transitions and key claims
 
 A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
-activation is an entity-level swap of every entity the branch reaches: its relays, the processors
+activation is an entity-level swap of every entity the parametrizer reaches: its relays, the processors
 it divides into units, and every producer into and consumer of its relays. The swap's gate drains
 and force-flushes those entities first, so no unit holds pending work for a key when producers start
-placing keys by the new count. Each relay of the branch gets new boundary services for the new unit
-set; its fan-out, subscriptions and the unit audiences of the units both counts share are kept, and
-the owner task of a unit both counts share adopts the unit's branch presence instead of starting
+placing keys by the new count. Each relay of the parametrizer gets new boundary services for the new
+unit set; its fan-out, subscriptions and the unit audiences of the units both counts share are kept,
+and the owner task of a unit both counts share adopts the unit's branch presence instead of starting
 from an empty one. A processor's unit hands its branches over to the next supervisor of the same
 unit, so a key the new count places elsewhere stays where it was.
 
@@ -2162,17 +2162,17 @@ where it waits, withdraws its holdings and refuses later claim steps as not read
 unit, which holds nothing, ends with its placement tasks. A count change while a transition lasts
 is refused, so every key has exactly one unit that may hold it outside its partition.
 
-Inherited branches commit the observed external set, grouping, epoch and instance placement as one
-schedule. The leader captures the source configurations and its tenure before observing the broker;
-consensus refuses a publication whose captured inputs or tenure no longer apply. Unknown discovery
-starts no branch units. Count disagreement suspends the constructing readers and reports their
-general error. A successful topology change uses the entity swap and offset-transfer path rather
-than rebuilding the domain. Before publication the cluster entity gate suspends intake, drains
-admitted roots and demanded-key claims, and freezes each moved unit's native handoff cut. Captured
-inputs, placement eligibility and leader tenure are revalidated after preparation. The gate stays
-held through cluster-wide schedule installation and ownership activation; cancellation delegates
-release and preparation cleanup to the existing gate and handoff owners. Idle retained keys do not
-hold the drain. Kafka observation uses the leader's configured inspection cadence. The
+Inherited parametrizers commit the observed external set, grouping, epoch and instance placement as
+one schedule. The leader captures the source configurations and its tenure before observing the
+broker; consensus refuses a publication whose captured inputs or tenure no longer apply. Unknown
+discovery starts no partition units. Count disagreement suspends the constructing readers and
+reports their general error. A successful topology change uses the entity swap and offset-transfer
+path rather than rebuilding the domain. Before publication the cluster entity gate suspends intake,
+drains admitted roots and demanded-key claims, and freezes each moved unit's native handoff cut.
+Captured inputs, placement eligibility and leader tenure are revalidated after preparation. The gate
+stays held through cluster-wide schedule installation and ownership activation; cancellation
+delegates release and preparation cleanup to the existing gate and handoff owners. Idle retained
+keys do not hold the drain. Kafka observation uses the leader's configured inspection cadence. The
 production-owner check
 `shuttle_partition_observation_and_instance_assignment_publish_one_epoch` races two publishers and
 reads the resulting set, grouping, epoch and assignment together.
@@ -2186,13 +2186,13 @@ equal-epoch copy. Materialized reads bind those publications at installation. Re
 captured topology, epochs, holding units and intake units before discovery resumes, and checkpoint
 inspection and WASM lifetimes use the actual unit rather than hashing inherited fields.
 
-A Kafka consumer group may discover a new partition before the branch commits it. The inherited
-reader holds one unadmitted position, pauses that partition and restores its exact unread offset
-through the bounded control owner. It waits for the broker to confirm that offset before ending
-the reader, so a replacement using `START AT LATEST` cannot skip the retained record. The native
-mock-broker regression exercises both acknowledgement and driver-cadence policies. Domain-offset
-readers instead assign only the partitions in their committed set; regrouping transfers their
-authoritative next offsets before replacement readers consume.
+A Kafka consumer group may discover a new partition before the parametrizer commits it. The
+inherited reader holds one unadmitted position, pauses that partition and restores its exact unread
+offset through the bounded control owner. It waits for the broker to confirm that offset before
+ending the reader, so a replacement using `START AT LATEST` cannot skip the retained record. The
+native mock-broker regression exercises both acknowledgement and driver-cadence policies.
+Domain-offset readers instead assign only the partitions in their committed set; regrouping
+transfers their authoritative next offsets before replacement readers consume.
 
 The registered `scenario.inherited-*` and `stress.inherited-*` workload families cover Kafka and
 Pulsar reader lifecycles, growth, regrouping, shared readers, count agreement and topology restore

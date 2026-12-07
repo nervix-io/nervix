@@ -10,11 +10,11 @@
 //! - **Must not know.** How the order is rendered, stored or applied.
 //!
 //! The order follows the graph's configuration dependencies, which every reference a Model
-//! declares contributes: a relay's schema and branch, a processor's inputs, outputs, error routes
-//! and materialized state, a codec's schemas, a placement's members, a UDF's callers. The graph
-//! refuses a cycle among them, so the order always exists. A hash map named inside an expression is
-//! the one reference without an edge, so every kind that can hold an expression is ranked after the
-//! hash maps, and the rank breaks every remaining tie before the name does.
+//! declares contributes: a relay's schema and parametrizer, a processor's inputs, outputs, error
+//! routes and materialized state, a codec's schemas, a placement's members, a UDF's callers. The
+//! graph refuses a cycle among them, so the order always exists. A hash map named inside an
+//! expression is the one reference without an edge, so every kind that can hold an expression is
+//! ranked after the hash maps, and the rank breaks every remaining tie before the name does.
 
 #![cfg_attr(
     nervix_lint,

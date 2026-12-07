@@ -3,7 +3,7 @@
 //! Layer: decisions.
 //! - **Owns.** Capability, offset-mode and partition-structure validation, and the resulting unit
 //!   set and corresponding relay units.
-//! - **Depends on.** Semantic Models, shared branch resolution and registry errors.
+//! - **Depends on.** Semantic Models, shared parametrization resolution and registry errors.
 //! - **Must not know.** Tasks, locks, connector drivers or node-local execution.
 
 #![cfg_attr(

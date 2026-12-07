@@ -497,7 +497,7 @@ pub(in crate::registry) fn validate_processing_parametrizations(
     indices: &HashMap<NodeRef, NodeIndex>,
     graph: &DiGraph<ActiveNode, EdgeKind>,
 ) -> Result<(), Report<RegistryError>> {
-    // Normal processors preserve branch identity: they must run under an explicit
+    // Normal processors keep their input's parametrization: they must run under an explicit
     // relay parametrization. Only REINGESTOR may change parametrization and
     // only EMITTER may fan in across branches, so every processor source checked
     // here must already have an inferred parametrization.
@@ -1671,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_processor_crossing_same_schema_branch_names() {
+    fn apply_batch_rejects_processor_crossing_same_schema_parametrizer_names() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1693,7 +1693,7 @@ mod tests {
                     Model::Deduplicator(processor),
                 ],
             )
-            .expect_err("normal processors must not cross differently named branches");
+            .expect_err("normal processors must not cross differently named parametrizers");
 
         assert!(matches!(
             err.current_context(),
@@ -1710,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_generator_crossing_same_schema_branch_names() {
+    fn apply_batch_rejects_generator_crossing_same_schema_parametrizer_names() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1751,7 +1751,7 @@ mod tests {
                     }),
                 ],
             )
-            .expect_err("generators must not cross differently named branches");
+            .expect_err("generators must not cross differently named parametrizers");
 
         assert!(matches!(
             err.current_context(),

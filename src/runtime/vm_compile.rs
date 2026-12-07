@@ -466,8 +466,8 @@ pub(super) fn referenced_materialized_stream_bindings(
             continue;
         };
         // A program reads the materialized relay by its key's fields, which are the same under
-        // every partition count of the parametrizer; while a count change activates, the relay and its
-        // readers are rebound in turn and may name the branch with different counts.
+        // every partition count of the parametrizer; while a count change activates, the relay and
+        // its readers are rebound in turn and may name the branch with different counts.
         if !spec.parametrization.is_unparametrized()
             && !spec.parametrization.same_key_as(current_parametrization)
         {

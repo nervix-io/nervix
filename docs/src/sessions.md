@@ -90,7 +90,7 @@ subscription belongs to the session that created it and moves through one lifecy
   ended, or the reply did not fit the session limits, the subscription is abandoned before it
   delivers anything.
 - **Ended by the server.** When its relay is redefined, so that a field's name, position, type,
-  nullability, or sensitivity changes, the relay becomes parametrized or unparametrized, or its branch or
+  nullability, or sensitivity changes, the relay becomes parametrized or unparametrized, or its parametrizer or
   branch key schema changes, the subscription receives `SubscriptionEnded` with reason
   `RelayChanged`. When its relay or the relay's domain is removed, the reason is `RelayRemoved`.
   Either is the last frame about that generation, and no row of a redefined relay reaches a
@@ -313,8 +313,8 @@ A codec reference after `DECODE USING`, in an ingestor or a hash map, offers onl
 decode, and after `ENCODE USING` only codecs that encode. A relay reference offers the relays that
 agree with the relays its statement names before the cursor, by the rules the matching structured
 choices apply. Each additional processor input shares the first input's schema and exact
-parametrization. The message-error relays and the output relays of a branch-preserving processor
-share that parametrization. A materialized-state relay also needs materialized state. Each
+parametrization. The message-error relays and the output relays of a parametrization-preserving
+processor share that parametrization. A materialized-state relay also needs materialized state. Each
 additional relay on one side of a correlator shares that side's first relay's schema and
 parametrization. The first right relay and the timeout relays share the first left relay's
 parametrization, since a correlator's parametrization covers both sides, and validation then

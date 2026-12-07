@@ -1,10 +1,10 @@
-//! One ordered processor input list, its collection, and the node-wide branch contract.
+//! One ordered processor input list, its collection, and the node-wide parametrization.
 //!
 //! Layer: edges.
 //!
 //! - **Owns.** Browser editing of one input list's relay order, source predicates and collection,
 //!   a correlator's `RIGHT FROM` list included, and the node-wide parametrization the primary
-//!   list of a branch-preserving processor shows.
+//!   list of a parametrization-preserving processor shows.
 //! - **Depends on.** Shared processor drafts and typed choice controls.
 //! - **Must not know.** Runtime input collection or registry implementation.
 

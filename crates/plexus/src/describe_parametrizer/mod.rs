@@ -1,4 +1,4 @@
-//! `DESCRIBE PARAMETRIZER <branch>`: a branch's declaration and its partition epoch.
+//! `DESCRIBE PARAMETRIZER <name>`: a parametrizer's declaration and its partition epoch.
 
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;

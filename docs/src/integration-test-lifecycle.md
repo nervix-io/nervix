@@ -470,7 +470,7 @@ both B rows before returning to A. An endpoint's `NO ACK` response confirms inta
 independent ready relay queues can still interleave at the emitter. The owner regression queues
 B5/B6 before A4/A7 after receiving A3 and observes B5, A4, B6, A7. The packing regression requires
 separate payloads at each of those source boundaries. The public outline retains all seven rows,
-both named branches, source headers, both count and byte limits, one- and three-node clusters,
+both named parametrizers, source headers, both count and byte limits, one- and three-node clusters,
 the twenty-second flush and the forty-five-second exact-payload assertion. The receipt waits end
 when their condition holds and do not serialize other scenarios.
 

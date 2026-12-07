@@ -129,7 +129,7 @@ fn measure(
                 .partition_transition_of(parametrizer)
                 .map(|_| *partitions),
         ),
-        // An inherited branch whose external topology is not yet committed has its key fields
+        // An inherited parametrizer whose external topology is not yet committed has its key fields
         // but no partitions, so no partition of it is moving.
         Some(ResolvedParametrization::AwaitingTopology { schema, .. }) => {
             (schema.fields.as_slice(), None)

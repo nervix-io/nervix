@@ -15,7 +15,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 pub(crate) struct PartitionTopologyWire {
     pub domain: String,
     pub sources: Vec<PartitionSourceWire>,
-    pub branches: Vec<InheritedLayoutWire>,
+    pub parametrizers: Vec<InheritedLayoutWire>,
     pub suspended: Vec<String>,
     pub epochs: Vec<PartitionEpochWire>,
     pub holding: Vec<(String, Vec<UnitWire>)>,

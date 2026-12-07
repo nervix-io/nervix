@@ -2142,7 +2142,7 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
                 Model::Emitter(emitter),
             ],
         )
-        .expect("emitters may consume different named branches of one declared schema");
+        .expect("emitters may consume different named parametrizations of one declared schema");
 
     let dataflow = registry
         .active_graph(&domain)
@@ -2248,7 +2248,7 @@ fn emitter_materialized_state_must_match_every_input_branch() {
                 Model::Emitter(emitter),
             ],
         )
-        .expect_err("materialized state must match every emitter input branch");
+        .expect_err("materialized state must match every emitter input's parametrization");
 
     assert!(
         format!("{error:#}").contains(

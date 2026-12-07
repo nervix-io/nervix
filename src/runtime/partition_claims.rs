@@ -48,7 +48,7 @@ use crate::registry::ExecutionNode;
 mod shuttle_tests;
 
 /// The partition transition one unit of a branch-keyed processor executes in, as its plan carries
-/// it: present only while keys placed under the branch's previous count may lie outside their
+/// it: present only while keys placed under the parametrizer's previous count may lie outside their
 /// partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitPartitionTransition {
@@ -63,7 +63,7 @@ pub(super) struct UnitPartitionTransition {
 }
 
 impl UnitPartitionTransition {
-    /// The transition `unit` of `node` executes in, while its branch is in one.
+    /// The transition `unit` of `node` executes in, while its parametrizer is in one.
     pub(super) fn of(node: &ExecutionNode, unit: Unit) -> Option<Self> {
         let transition = node.partition_transition.as_ref()?;
         Some(Self {

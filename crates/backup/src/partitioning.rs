@@ -73,11 +73,11 @@ fn layout(
     }
 }
 
-/// Validates the independently captured source observations and their agreed branch grouping.
+/// Validates the independently captured source observations and their agreed parametrizer grouping.
 fn decode_topology(
     path: &str,
     sources: Vec<PartitionSourceWire>,
-    branches: Vec<InheritedLayoutWire>,
+    parametrizers: Vec<InheritedLayoutWire>,
     suspended: Vec<String>,
 ) -> Result<PartitionTopology, Report<ArchiveReadError>> {
     let mut topology = PartitionTopology::default();
@@ -111,10 +111,10 @@ fn decode_topology(
             return Err(invalid(path, "source observation"));
         }
     }
-    for branch in branches {
-        let name = ParametrizerName::parse(&branch.name)
+    for parametrizer in parametrizers {
+        let name = ParametrizerName::parse(&parametrizer.name)
             .map_err(|cause| cause.change_context(invalid_value(path, "parametrizer name")))?;
-        let grouping = match branch.layout {
+        let grouping = match parametrizer.layout {
             InheritedGroupingWire::Identity(count) => InheritedPartitionLayout::Identity(
                 NonZeroU16::new(count).ok_or_else(|| invalid(path, "partition count"))?,
             ),
@@ -128,7 +128,7 @@ fn decode_topology(
             },
         };
         if topology.parametrizers.insert(name, grouping).is_some() {
-            return Err(invalid(path, "branch grouping"));
+            return Err(invalid(path, "parametrizer grouping"));
         }
     }
     for suspended in suspended {
@@ -174,7 +174,7 @@ impl ArchiveRecord for PartitionTopologyRecord {
                     epoch: source.epoch,
                 })
                 .collect(),
-            branches: snapshot
+            parametrizers: snapshot
                 .topology
                 .parametrizers
                 .iter()
@@ -236,7 +236,7 @@ impl ArchiveRecord for PartitionTopologyRecord {
         let wire: PartitionTopologyWire = decode_record(path, Self::KIND, Self::VERSION, bytes)?;
         let domain = DomainName::parse(&wire.domain)
             .map_err(|cause| cause.change_context(invalid_value(path, "domain name")))?;
-        let topology = decode_topology(path, wire.sources, wire.branches, wire.suspended)?;
+        let topology = decode_topology(path, wire.sources, wire.parametrizers, wire.suspended)?;
         let mut epochs = BTreeMap::new();
         for epoch in wire.epochs {
             let name = ParametrizerName::parse(&epoch.name)
@@ -262,7 +262,7 @@ impl ArchiveRecord for PartitionTopologyRecord {
                 )
                 .is_some()
             {
-                return Err(invalid(path, "branch epoch"));
+                return Err(invalid(path, "parametrizer epoch"));
             }
         }
         for (parametrizer, grouping) in &topology.parametrizers {
@@ -278,7 +278,7 @@ impl ArchiveRecord for PartitionTopologyRecord {
             let name = ParametrizerName::parse(&parametrizer)
                 .map_err(|cause| cause.change_context(invalid_value(path, "parametrizer name")))?;
             let Some(epoch) = epochs.get(&name) else {
-                return Err(invalid(path, "holding branch"));
+                return Err(invalid(path, "holding parametrizer"));
             };
             if epoch.transition.is_none() {
                 return Err(invalid(path, "holding transition"));
@@ -291,7 +291,7 @@ impl ArchiveRecord for PartitionTopologyRecord {
                 }
             }
             if holding_units.insert(name, held).is_some() {
-                return Err(invalid(path, "holding branch"));
+                return Err(invalid(path, "holding parametrizer"));
             }
         }
         let mut intake_units = BTreeMap::new();

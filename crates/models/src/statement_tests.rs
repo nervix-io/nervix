@@ -43,7 +43,7 @@ fn http_endpoint_alteration(
 }
 
 #[test]
-fn branch_selection_displays_its_named_or_unparametrized_declaration() {
+fn parametrization_displays_its_named_or_unparametrized_declaration() {
     let name = crate::ParametrizerName::parse("by_tenant")
         .assured("by_tenant is a valid branch identifier");
     assert_eq!(

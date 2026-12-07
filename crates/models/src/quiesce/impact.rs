@@ -1945,7 +1945,7 @@ mod impact_report_tests {
         );
         let largest = crate::ResolvedParametrizerPartitions::Direct(std::num::NonZeroU16::MAX);
         let crate::UnitKind::Partition(partition) = largest.unit_of(seed).kind() else {
-            panic!("a branch of many partitions places a key in one of them");
+            panic!("a parametrizer of many partitions places a key in one of them");
         };
         assert!(partition < u32::from(u16::MAX));
     }

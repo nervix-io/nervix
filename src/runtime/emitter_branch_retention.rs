@@ -150,7 +150,7 @@ impl EmitterBranchRetention {
             let ttl = input
                 .retention
                 .branch_ttl
-                .verified("the activation plan resolves a TTL for every declared source branch");
+                .verified("the activation plan resolves a TTL for every parametrized source");
             sources.insert(
                 input.relay.clone(),
                 EmitterSourceBranches {

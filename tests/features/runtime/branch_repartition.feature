@@ -362,7 +362,7 @@ Feature: Changing a running parametrizer's partition count
       | 1            |
       | 3            |
 
-  Scenario Outline: Shrinking a running branch claims every moved key from the partitions it drops and then removes them
+  Scenario Outline: Shrinking a running parametrizer claims every moved key from the partitions it drops and then removes them
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

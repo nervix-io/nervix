@@ -1325,7 +1325,8 @@ impl Arbitrary<'_> {
     }
 
     /// An operation every processor `ALTER` shares. `parametrization` says whether the processor
-    /// declares its parametrization node-wide, which a reingestor, parametrization per route, does not.
+    /// declares its parametrization node-wide, which a reingestor, parametrization per route, does
+    /// not.
     fn alter_processor_operation(
         &mut self,
         shape: RouteShape,

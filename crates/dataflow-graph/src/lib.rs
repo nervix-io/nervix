@@ -445,9 +445,9 @@ impl DataflowNodeRole {
         matches!(self, Self::Relay)
     }
 
-    /// Whether this node constructs outgoing branches, and therefore bounds the upstream side of
+    /// Whether this node parametrizes its output, and therefore bounds the upstream side of
     /// a parametrizer group.
-    pub const fn constructs_branches(&self) -> bool {
+    pub const fn parametrizes_output(&self) -> bool {
         match self {
             Self::Ingestor { .. } => true,
             Self::Processor { processor } => processor.is_reingestor(),
@@ -656,10 +656,10 @@ mod tests {
             processor: DataflowProcessorKind::Junction,
         };
 
-        assert!(ingestor.constructs_branches() && !ingestor.collapses_branches());
-        assert!(reingestor.constructs_branches() && reingestor.collapses_branches());
-        assert!(emitter.collapses_branches() && !emitter.constructs_branches());
-        assert!(!junction.constructs_branches() && !junction.collapses_branches());
+        assert!(ingestor.parametrizes_output() && !ingestor.collapses_branches());
+        assert!(reingestor.parametrizes_output() && reingestor.collapses_branches());
+        assert!(emitter.collapses_branches() && !emitter.parametrizes_output());
+        assert!(!junction.parametrizes_output() && !junction.collapses_branches());
     }
 
     #[test]

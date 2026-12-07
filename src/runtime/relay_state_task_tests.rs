@@ -49,7 +49,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     install_unpaced_test_domain(&runtime, &domain);
     let relay = named::<RelayName>("profiles");
     let unit = Unit::partition(5);
-    // Unit 5 of a branch growing from four partitions to eight: four placed `beta` in unit 1.
+    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = UnitPartitionTransition {
         parametrizer: named("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),

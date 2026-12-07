@@ -276,7 +276,7 @@ impl ParametrizedProcessorSpec {
     }
 }
 
-/// Every branch one set of validated Models declares, keyed by its name.
+/// Every parametrizer one set of validated Models declares, keyed by its name.
 fn parametrizer_declarations<'a>(
     models: impl Iterator<Item = &'a Model>,
 ) -> HashMap<ParametrizerName, CreateParametrizer> {

@@ -103,7 +103,7 @@ impl UnitLayout {
             && let Some(partitions) = node
                 .resolved_parametrization
                 .as_ref()
-                .and_then(|branch| branch.partitions())
+                .and_then(|parametrization| parametrization.partitions())
             && partitions.count().get() > 1
         {
             return Self::Partitions(partitions.count());

@@ -744,7 +744,7 @@ table ResourceBindingImpact {
 /// The one unit of a node that is divided into neither partitions nor instances.
 table SingleUnit {}
 
-/// One partition of a relay whose branch declares several partitions.
+/// One partition of a relay whose parametrizer declares several partitions.
 table PartitionUnit {
   partition: uint;
 }

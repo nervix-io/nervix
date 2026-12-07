@@ -281,8 +281,8 @@ fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParamet
     )
 }
 
-/// The partition epochs of up to two branches: each in a later epoch, settled or in a transition
-/// from another count.
+/// The partition epochs of up to two parametrizers: each in a later epoch, settled or in a
+/// transition from another count.
 fn generated_partition_epochs(
     arbitrary: &mut Arbitrary<'_>,
 ) -> std::collections::BTreeMap<crate::ParametrizerName, crate::ParametrizerPartitionEpoch> {

@@ -3,9 +3,10 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Resolving a structured control's question about one domain's configuration — its
-//!   schemas, branches, relays, source references, codecs, and record fields — into ordered typed
-//!   choices, their presentation, and the digest of the definitions a page cursor binds. Which codecs
-//!   and relays a question accepts is the vocabulary's rule, which text completion applies too.
+//!   schemas, parametrizers, relays, source references, codecs, and record fields — into ordered
+//!   typed choices, their presentation, and the digest of the definitions a page cursor binds.
+//!   Which codecs and relays a question accepts is the vocabulary's rule, which text completion
+//!   applies too.
 //! - **Depends on.** Vocabulary Models, names, and node references, and the session choice
 //!   contract.
 //! - **Must not know.** How the configuration snapshot was read or queued, sessions, transports,
@@ -114,7 +115,7 @@ impl<'a> ConfiguredQuery<'a> {
                 ConfiguredQuestion::DirectedCodecs(CodecDirection::Decoding)
             }
             ChoiceTarget::IngestUnparametrizedRelay => {
-                ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnBranch(None))
+                ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnParametrization(None))
             }
             ChoiceTarget::IngestParametrizedRelay => {
                 return Self::ingest_parametrized_relays(request.dependencies());
@@ -127,7 +128,7 @@ impl<'a> ConfiguredQuery<'a> {
             }
             ChoiceTarget::ProcessorInputParametrizationRelay => {
                 return Self::processor_relays(request.dependencies(), |source| {
-                    RelayQuestion::ProcessorBranch { source }
+                    RelayQuestion::ProcessorParametrization { source }
                 });
             }
             ChoiceTarget::ProcessorMaterializedRelay => {
@@ -271,7 +272,7 @@ impl<'a> ConfiguredQuery<'a> {
         }
         Some(Self {
             domain,
-            question: ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnBranch(Some(
+            question: ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnParametrization(Some(
                 ParametrizerName::from(&branch.identifier),
             ))),
         })
@@ -309,7 +310,7 @@ impl<'a> ConfiguredQuery<'a> {
             ] => Some(Self {
                 domain,
                 question: ConfiguredQuestion::CompatibleRelays(
-                    RelayQuestion::MaterializedOnBranch(None),
+                    RelayQuestion::MaterializedOnParametrization(None),
                 ),
             }),
             [
@@ -322,7 +323,7 @@ impl<'a> ConfiguredQuery<'a> {
             ] if branch.kind == ModelKind::Parametrizer => Some(Self {
                 domain,
                 question: ConfiguredQuestion::CompatibleRelays(
-                    RelayQuestion::MaterializedOnBranch(Some(ParametrizerName::from(
+                    RelayQuestion::MaterializedOnParametrization(Some(ParametrizerName::from(
                         &branch.identifier,
                     ))),
                 ),
@@ -1153,7 +1154,7 @@ mod tests {
         }
         assert_eq!(
             labels(
-                &ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnBranch(None)),
+                &ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnParametrization(None)),
                 ""
             ),
             ["audit", "dangling"]
@@ -1161,7 +1162,7 @@ mod tests {
         let parametrizer = ParametrizerName::parse("by_tenant").assured("valid branch");
         assert_eq!(
             labels(
-                &ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnBranch(Some(
+                &ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnParametrization(Some(
                     parametrizer.clone()
                 ))),
                 ""
@@ -1191,7 +1192,7 @@ mod tests {
         assert_eq!(
             ConfiguredQuery::of(&parametrized).map(|query| query.question),
             Some(ConfiguredQuestion::CompatibleRelays(
-                RelayQuestion::OnBranch(Some(parametrizer))
+                RelayQuestion::OnParametrization(Some(parametrizer))
             )),
         );
         let key_fields = ChoiceLookupRequest::new(
@@ -1272,7 +1273,7 @@ mod tests {
             ),
             (
                 ChoiceTarget::ProcessorInputParametrizationRelay,
-                ConfiguredQuestion::CompatibleRelays(RelayQuestion::ProcessorBranch {
+                ConfiguredQuestion::CompatibleRelays(RelayQuestion::ProcessorParametrization {
                     source: relay_name("input"),
                 }),
                 vec!["input", "other_schema", "same_contract", "state"],
@@ -1382,7 +1383,7 @@ mod tests {
                     value: ChoiceValue::Domain(domain()),
                 }],
                 question: ConfiguredQuestion::CompatibleRelays(
-                    RelayQuestion::MaterializedOnBranch(None),
+                    RelayQuestion::MaterializedOnParametrization(None),
                 ),
                 relays: vec!["flat_state"],
             },
@@ -1396,7 +1397,7 @@ mod tests {
                     },
                 ],
                 question: ConfiguredQuestion::CompatibleRelays(
-                    RelayQuestion::MaterializedOnBranch(Some(tenant.clone())),
+                    RelayQuestion::MaterializedOnParametrization(Some(tenant.clone())),
                 ),
                 relays: vec!["tenant_state"],
             },
@@ -1608,7 +1609,7 @@ mod tests {
         assert_eq!(
             labels(&ConfiguredQuestion::PlacementMembers, ""),
             ["audit", "dangling", "orders"],
-            "relays are runtime nodes, while schemas and branches are not"
+            "relays are runtime nodes, while schemas and parametrizers are not"
         );
         assert_eq!(
             labels(&ConfiguredQuestion::PlacementMembers, "ORD"),

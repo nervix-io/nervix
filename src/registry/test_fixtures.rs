@@ -207,7 +207,7 @@ pub(in crate::registry) fn with_processor_parametrization(mut model: Model) -> M
             processor.parametrized_by =
                 NodeParametrization::parametrized_by(parametrizer_name_for_relay(input.as_str()));
         }
-        _ => panic!("model is not a branch-preserving processor"),
+        _ => panic!("model is not a parametrization-preserving processor"),
     }
     model
 }

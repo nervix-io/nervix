@@ -214,8 +214,8 @@ impl RestoredParametrizations {
     }
 
     /// The typed key `archived` names, when it is a key one of these declarations admits: absent
-    /// where the entity runs unparametrized, or holding exactly the fields of one of its branches,
-    /// each with a value of the field's declared type.
+    /// where the entity runs unparametrized, or holding exactly the fields of one of its
+    /// parametrizers, each with a value of the field's declared type.
     pub(in crate::application) fn admit(
         &self,
         archived: &nervix_models::BranchKeyFields<StateField>,
@@ -409,8 +409,9 @@ impl VerifiedArchive {
             let Some(PlacedNode { node, placement }) = scheduled.node(&entity) else {
                 continue;
             };
-            // A parametrizer's partitions place an archived key in the unit the restored count gives it,
-            // whichever unit archived it, so every archived unit of such an entity is restored.
+            // A parametrizer's partitions place an archived key in the unit the restored count
+            // gives it, whichever unit archived it, so every archived unit of such an entity is
+            // restored.
             if node.schema_fingerprint != schema
                 || (placement.unit(unit).is_none() && node.partition_parametrizer().is_none())
             {

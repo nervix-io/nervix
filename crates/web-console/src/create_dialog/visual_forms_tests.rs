@@ -258,7 +258,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             "create-processor-route-parametrization",
             "create-processor-route-parametrizer",
             "create-processor-branch-fields",
-            "create-processor-branch-assignments",
+            "create-processor-key-assignments",
             "create-processor-route-list",
         ] {
             assert!(reingestor.contains(control), "{control} must render");

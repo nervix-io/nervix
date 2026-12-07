@@ -451,7 +451,7 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
             missing(signals, ChoiceControl::InferencerInputField),
             "Choose an input relay before its fields"
         );
-        // Its input relays are offered by the node-wide branch, which comes first.
+        // Its input relays are offered by the node-wide parametrization, which comes first.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
             "Choose the inferencer’s parametrization before its input relays"

@@ -82,7 +82,7 @@ publishes to the ingestor `NERVIX_PROBE_INGESTOR` names, consumes the emitter
 against a one- and a three-node cluster. The harness waits for every node to agree on the leader,
 chooses another node when one exists, and logs the leader and the probe's starting node. The
 one-node example is a direct-connection control. Every runtime repeats the typed-row scenario with
-an unpartitioned branch and with four partitions: the existing `acme` and `beta` keys select
+an unpartitioned parametrizer and with four partitions: the existing `acme` and `beta` keys select
 partitions three and one. Both declarations use the same complete report
 oracle, so partition ownership changes neither the public branch identity nor any typed value.
 The report compares row lines independently of their order across branches while keeping
@@ -170,8 +170,8 @@ they are checked rather than printed.
 `A <runtime> client publishes typed batches through a client ingestor and acknowledges their output
 through a client emitter` runs every binding host, the C ABI in process, C, C++, Python, Java and
 Ruby, against a one- and a three-node cluster, through a TCP forwarder in front of `node-1`. The
-client ingestor parametrizes its rows by tenant, and the client emitter inherits every field, adds an
-`echo` of the identifier and leaks the sensitive one, under a sequential window of one attempt.
+client ingestor parametrizes its rows by tenant, and the client emitter inherits every field, adds
+an `echo` of the identifier and leaks the sensitive one, under a sequential window of one attempt.
 Every probe prints the same report:
 
 - The opens: a producer and a consumer whose expected fields differ from the endpoint's only in one

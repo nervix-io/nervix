@@ -531,7 +531,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
             true,
         )
         .await
-        .expect("standalone branch-preserving processors must build");
+        .expect("standalone parametrization-preserving processors must build");
     runtime
         .rebuild_domain_from_schedule(
             &ClusterNodeName::parse("node-1").expect("valid name"),

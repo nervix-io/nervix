@@ -136,7 +136,7 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
-  Scenario Outline: An HTTP producer cannot construct an inherited branch
+  Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

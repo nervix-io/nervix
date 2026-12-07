@@ -71,7 +71,7 @@ deterministic checks of their projections without introducing a second report sh
 | ID | Package and invariant | Domain | Ordinary cases | Input limit |
 | --- | --- | --- | ---: | ---: |
 | `vm-list-arithmetic` | `nervix-vm` complete result shape, validity, float bits and first typed message error against independent scalar arithmetic at every integer and float width | fixed/ragged and mixed lists, nested fixed arrays, empty/null/sliced rows, shared and per-row scalars, v2 | 128 | 512 bytes |
-| `backup-partition-topology` | `nervix-backup` complete captured inherited control state through primitive record framing and validation | pending and active sources, automatic and grouped layouts, source and branch epochs, suspended producers, retained units and installed intake counts, v3 | 128 | 512 bytes |
+| `backup-partition-topology` | `nervix-backup` complete captured inherited control state through primitive record framing and validation | pending and active sources, automatic and grouped layouts, source and partition epochs, suspended producers, retained units and installed intake counts, v3 | 128 | 512 bytes |
 | `tls-algorithm-selections` | `nervix-crypto-policy` complete member and order equality through canonical names, JSON and rkyv | bounded current selections, including complete catalogs and approved defaults, v2 | 256 | 64 bytes |
 | `tls-algorithm-unknown-names` | `nervix-crypto-policy` exact typed kind and offending-name refusal without a panic | bounded unknown names with Unicode and binary-derived text, v1 | 256 | 64 bytes |
 | `licensing-protocol-json-roundtrip` | `nervix-licensing-protocol` Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values. | bounded current values and boundary/Unicode inputs, v7 | 128 | 256 bytes |
@@ -267,7 +267,7 @@ deterministic checks of their projections without introducing a second report sh
 | `jaq-native-numbers` | `nervix-jaq` number equality through the identity program and each numeric native format's writer and reader: float bits, integer value and signedness | finite floats of any bit pattern, boundary floats and 64-bit integers, `TOML` within its signed range, v1 | 256 | 256 bytes |
 | `jaq-piece-value-boundaries` | `nervix-jaq` piece reading against jaq's own slice reader over the whole payload: the same values in order, none read as malformed | JSON of jaq's whole dialect and CBOR sequences cut at arbitrary points, every piece starting where the one before it stopped, v1 | 256 | 512 bytes |
 | `jaq-piece-malformed-bytes` | `nervix-jaq` piece reading of arbitrary bytes against jaq's own slice reader over the whole bytes: the same values before the first failure, and the failure exactly when it fails | arbitrary bytes as JSON or CBOR cut at arbitrary points, v1 | 256 | 256 bytes |
-| `remote-relay-rows` | `nervix-server` routed relay batch equality from the sender's payload to the receiver's rows, branch key bits, partition seed and unit, and watermarks | every field type, concrete and absent branches of relays of one through four partitions, common and scoped consumers, original message positions and per-row registrations, v36 | 128 | 2048 bytes |
+| `remote-relay-rows` | `nervix-server` routed relay batch equality from the sender's payload to the receiver's rows, branch key bits, partition seed and unit, and watermarks | every field type, present and absent branch keys of relays of one through four partitions, common and scoped consumers, original message positions and per-row registrations, v36 | 128 | 2048 bytes |
 | `remote-relay-rows-malformed` | `nervix-server` the first payload defect in the receiver's check order | routed payloads with original message positions and foreign bodies, miscounted watermarks and registrations or invalid branch keys from the common/scoped consumer domain, v36 | 128 | 2048 bytes |
 | `relay-wire-messages` | `nervix-interconnect` relay grant, reply, admission, acknowledgement and connection binding equality through the bounded codec | every message variant, the relay unit a payload names, branch key values with any float bits, original routed message positions, per-row metadata, captured acknowledgement timing and typed unopened-channel refusal, v41 | 256 | 2048 bytes |
 | `bulk-request-envelope-wire` | `nervix-interconnect` complete Bulk stream request envelope equality and input/output charge lifetimes through the production encoder and wire decoder | bounded opaque payload bytes, including empty input and writer growth, v18 | 64 | 4096 bytes |
@@ -600,12 +600,12 @@ forms, and calls to built-in functions and UDFs. Every form is written in every 
 embeds an expression, including a call to a built-in named like a keyword that begins the next
 clause, such as `max`, `right` or `replace`, and a field in the `output` or `right` scope. Routes
 are generated in every shape a node family allows: transforming and set-only construction,
-`INHERIT`, ordered `SET`, `FLUSH EACH` and `FLUSH IMMEDIATE`, and parametrizations declared per route
-or node-wide. Each generated per-route parametrization has at least one key assignment. A name of any
-kind may spell any Plexus keyword, statement and expression keywords alike,
-and a field, UDF or function name inside an expression or a route construction may also hold a `-`,
-`~` or `.`, or begin with a digit, which canonical Plexus writes between backticks. Names reach both
-length limits, and counts reach the largest value their field holds.
+`INHERIT`, ordered `SET`, `FLUSH EACH` and `FLUSH IMMEDIATE`, and parametrizations declared per
+route or node-wide. Each generated per-route parametrization has at least one key assignment. A name
+of any kind may spell any Plexus keyword, statement and expression keywords alike, and a field, UDF
+or function name inside an expression or a route construction may also hold a `-`, `~` or `.`, or
+begin with a digit, which canonical Plexus writes between backticks. Names reach both length limits,
+and counts reach the largest value their field holds.
 Changing the shared keyword pool advances the registered domain version of every name generator
 and composite consumer, including valid values later mutated for rejection checks. Raw-byte,
 scalar-only and independent-alphabet domains keep their versions when their generators do not

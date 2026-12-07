@@ -6794,7 +6794,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "scenario.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -6804,7 +6804,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "stress.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "stress-scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]

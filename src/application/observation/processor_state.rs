@@ -180,8 +180,8 @@ fn section_fields(
     Ok(fields)
 }
 
-/// Whether evaluating `expression` reads a field that `payload` or the branch declares sensitive.
-/// A key derived from sensitive input is redacted exactly as that input is.
+/// Whether evaluating `expression` reads a field that `payload` or the branch schema declares
+/// sensitive. A key derived from sensitive input is redacted exactly as that input is.
 fn reads_sensitive_field(
     expression: &Expression,
     payload: &[SchemaField],

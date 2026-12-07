@@ -3,8 +3,8 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Validating every error arm a model declares: that an error can reach it, the scopes
-//!   its condition and records read, the relays it sends to, the branch such a relay must carry,
-//!   and the schema an error record is constructed against.
+//!   its condition and records read, the relays it sends to, the parametrization such a relay must
+//!   carry, and the schema an error record is constructed against.
 //! - **Depends on.** The schema rules and the graph's edges.
 //! - **Must not know.** How an error is handled or a record is emitted at runtime.
 
@@ -471,7 +471,7 @@ fn validate_error_condition(
     )
 }
 
-/// Refuses a `SEND TO` whose relay cannot take the records of its branch, or whose `SET` constructs
+/// Refuses a `SEND TO` whose relay lacks the expected parametrization, or whose `SET` constructs
 /// none: one that leaves a required field unset, or that the arm's scopes cannot run.
 fn validate_error_record(
     site: ErrorArmSite<'_>,

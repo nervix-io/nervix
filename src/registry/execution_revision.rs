@@ -214,8 +214,8 @@ impl ExecutionNode {
         }
     }
 
-    /// Whether this node is scheduled as `unit` only for the keys its branch's previous partition
-    /// count placed there.
+    /// Whether this node is scheduled as `unit` only for the keys its parametrizer's previous
+    /// partition count placed there.
     pub(crate) fn is_holding_unit(&self, unit: Unit) -> bool {
         match &self.partition_transition {
             Some(transition) => transition.is_holding(unit),
@@ -346,8 +346,8 @@ pub(crate) struct ExecutionRevision {
     pub(crate) processors: ParametrizedNodeSpecs,
     pub(crate) message_errors: ErrorArmsSpecs,
     owned_models: OwnedModels,
-    /// The partition epoch of every branch whose count changed since it was created; a branch
-    /// absent here is in its first epoch, with every key in its partition.
+    /// The partition epoch of every parametrizer whose count changed since it was created; a
+    /// parametrizer absent here is in its first epoch, with every key in its partition.
     pub(crate) partition_epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
     pub(crate) partition_topology: nervix_models::PartitionTopology,
 }
@@ -702,7 +702,7 @@ pub(crate) enum DynamicExecutionUpdate {
         policy: FlushPolicy,
     },
     VhostTlsVersion,
-    /// The partition transition of the branch dividing `node` retired: the node's units stop
+    /// The partition transition of the parametrizer dividing `node` retired: the node's units stop
     /// claiming keys in place, and the units that held only the previous count's keys end.
     PartitionTransitionRetired {
         node: NodeRef,
@@ -1208,7 +1208,7 @@ mod tests {
                 let Model::Parametrizer(mut parametrizer) =
                     crate::registry::test_fixtures::parametrizer("by_value", "event")
                 else {
-                    unreachable!("the branch fixture constructs a branch");
+                    unreachable!("the parametrizer fixture constructs a parametrizer");
                 };
                 parametrizer.partitions =
                     nervix_models::ParametrizerPartitions::Direct(partitions.count());

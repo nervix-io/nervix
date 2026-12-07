@@ -718,7 +718,7 @@ impl SessionServiceImpl {
         let epoch = placed
             .node
             .partition_parametrizer()
-            .and_then(|branch| domain_schedule.schedule.partition_epochs.get(branch));
+            .and_then(|parametrizer| domain_schedule.schedule.partition_epochs.get(parametrizer));
         let inherited = placed.node.has_inherited_partition_state(epoch);
         let processor = ModelName::from(&request.processor);
         let mut checkpoints = Vec::new();

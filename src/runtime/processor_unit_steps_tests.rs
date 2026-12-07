@@ -559,9 +559,9 @@ async fn an_eviction_counts_and_stops_no_branch_a_step_holds() {
 /// The answer a claimant waits for from a holding unit.
 type HolderAnswer = Result<PartitionClaimOutcome, RemoteOperationFailure>;
 
-/// Unit 5 of a tenant junction whose branch grows from four partitions to eight, holding keys for
-/// claimants in its transition's first epoch after the initial one, with the runtime and the clock
-/// of its domain.
+/// Unit 5 of a tenant junction whose parametrizer grows from four partitions to eight, holding keys
+/// for claimants in its transition's first epoch after the initial one, with the runtime and the
+/// clock of its domain.
 struct Holder {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,

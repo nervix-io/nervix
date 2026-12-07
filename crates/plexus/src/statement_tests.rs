@@ -290,7 +290,7 @@ fn ingestor_bare_by_is_rejected() {
                  1MiB RESPOND IMMEDIATE DECODE USING sch TO s BY u_branch FLUSH EACH 100ms MAX \
                  BATCH SIZE 1MiB ON GENERAL ERROR LOG;";
 
-    let error = parse_statement(input).expect_err("bare BY is not a branch selection mode");
+    let error = parse_statement(input).expect_err("bare BY is not a parametrization mode");
     assert!(!error.current_context().diagnostics().is_empty());
 }
 

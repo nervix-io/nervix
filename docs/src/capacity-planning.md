@@ -263,7 +263,7 @@ The claim does not itself resize executor pools or memory budgets.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
   branches per partition.
-- Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
+- Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or

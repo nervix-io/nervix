@@ -1910,7 +1910,7 @@ scenarios = [
 capability = "INSTANCES PER TRANSPORT PARTITION"
 entity = "PULSAR TOPIC INGESTOR"
 scenarios = [
-  { feature = "tests/features/runtime/ingestor_instances.feature", scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes" },
+  { feature = "tests/features/runtime/ingestor_instances.feature", scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes" },
 ]
 
 [[capability]]

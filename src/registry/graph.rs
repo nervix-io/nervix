@@ -696,8 +696,8 @@ impl ActiveNode {
             .collect()
     }
 
-    /// The branch whose partition count divides this node into units: none for a node whose kind
-    /// a parametrizer's partitions do not divide, or that is unparametrized.
+    /// The parametrizer whose partition count divides this node into units: none for a node whose
+    /// kind a parametrizer's partitions do not divide, or that is unparametrized.
     pub(in crate::registry) fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
         if !super::unit_placement::UnitLayout::divides_by_partitions(self.kind) {
             return None;
@@ -990,8 +990,8 @@ impl ActiveNode {
         }
     }
 
-    /// The branch this node runs under, named as declared. Nodes that run once, outside any
-    /// branch, resolve to no branch at all.
+    /// The parametrization this node runs under, named as declared. Nodes that run once, outside
+    /// any parametrization, resolve to none at all.
     fn dataflow_parametrization(&self) -> Option<DataflowParametrization> {
         let parametrization = self.resolved_parametrization.as_ref()?;
         let name = parametrization.parametrizer()?;

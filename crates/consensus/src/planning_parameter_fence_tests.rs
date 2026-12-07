@@ -287,12 +287,12 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                 epoch: u64::from(count.get()),
             },
         );
-        schedule
-            .partition_topology
-            .parametrizers
-            .insert(branch.clone(), InheritedPartitionLayout::Identity(count));
+        schedule.partition_topology.parametrizers.insert(
+            parametrizer.clone(),
+            InheritedPartitionLayout::Identity(count),
+        );
         schedule.partition_epochs.insert(
-            branch,
+            parametrizer,
             nervix_models::ParametrizerPartitionEpoch {
                 number: PartitionEpochNumber::new(
                     NonZeroU64::new(u64::from(count.get())).assured("positive fixture epoch"),

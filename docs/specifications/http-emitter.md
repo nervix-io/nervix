@@ -348,8 +348,8 @@ upstream acknowledgement. Effective recovery also depends on the source's redeli
 ## Errors, lifecycle, and observability
 
 Configuration validation checks the client kind, destination, explicit timeout, required clauses,
-codec direction, exact expression types, scopes, branch contracts, and sensitivity. An invalid
-literal method, target, or header is rejected during validation when its value is statically
+codec direction, exact expression types, scopes, parametrization contracts, and sensitivity. An
+invalid literal method, target, or header is rejected during validation when its value is statically
 known; record-dependent violations are message errors before sending. Validation of a complete
 candidate graph remains atomic.
 

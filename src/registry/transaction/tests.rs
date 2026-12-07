@@ -138,7 +138,7 @@ fn schedule_moving_by_tenant_from_four_to_eight() -> ScheduledDomain {
 fn a_partition_count_change_is_planned_while_no_previous_count_is_moving() {
     let operation = TransactionOperationNumber::from_index(0).assured("the first index fits");
     let domain = named("default");
-    ensure_branch_partitions_change_is_settled(
+    ensure_parametrizer_partitions_change_is_settled(
         &domain,
         None,
         &set_partitions(nonzero!(2u16)),
@@ -146,19 +146,19 @@ fn a_partition_count_change_is_planned_while_no_previous_count_is_moving() {
     )
     .expect("a domain without a schedule accepts a partition count change");
     let settled = ScheduledDomain::new(named("default"), Vec::new(), Vec::new());
-    ensure_branch_partitions_change_is_settled(
+    ensure_parametrizer_partitions_change_is_settled(
         &domain,
         Some(&settled.schedule),
         &set_partitions(nonzero!(2u16)),
         operation,
     )
-    .expect("a branch in its first epoch accepts a partition count change");
+    .expect("a parametrizer in its first epoch accepts a partition count change");
     let retired_schedule = schedule_moving_by_tenant_from_four_to_eight();
     let mut retired = retired_schedule.schedule.clone();
     for epoch in retired.partition_epochs.values_mut() {
         *epoch = epoch.retired();
     }
-    ensure_branch_partitions_change_is_settled(
+    ensure_parametrizer_partitions_change_is_settled(
         &domain,
         Some(&retired),
         &set_partitions(nonzero!(16u16)),
@@ -172,7 +172,7 @@ fn a_partition_count_change_is_refused_while_the_previous_count_still_moves_keys
     let operation = TransactionOperationNumber::from_index(0).assured("the first index fits");
     let domain = named("default");
     let moving = schedule_moving_by_tenant_from_four_to_eight().schedule;
-    let error = ensure_branch_partitions_change_is_settled(
+    let error = ensure_parametrizer_partitions_change_is_settled(
         &domain,
         Some(&moving),
         &set_partitions(nonzero!(16u16)),
@@ -199,7 +199,7 @@ fn a_partition_count_change_is_refused_while_the_previous_count_still_moves_keys
         ),
         "{error:#}"
     );
-    ensure_branch_partitions_change_is_settled(
+    ensure_parametrizer_partitions_change_is_settled(
         &domain,
         Some(&moving),
         &set_partitions(nonzero!(8u16)),

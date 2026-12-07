@@ -25,7 +25,7 @@ use super::{
 #[derive(Clone, Copy)]
 enum AssignmentArea {
     Output,
-    Branch,
+    Key,
 }
 
 fn indices(len: usize) -> Vec<usize> {
@@ -54,7 +54,7 @@ impl AssignmentArea {
         };
         match self {
             Self::Output => route.assignments.clone(),
-            Self::Branch => match &route.parametrization {
+            Self::Key => match &route.parametrization {
                 RouteParametrizationDraft::Parametrized { assignments, .. } => assignments.clone(),
                 _ => Vec::new(),
             },
@@ -68,7 +68,7 @@ impl AssignmentArea {
             };
             match self {
                 Self::Output => action(&mut route.assignments),
-                Self::Branch => {
+                Self::Key => {
                     if let RouteParametrizationDraft::Parametrized { assignments, .. } =
                         &mut route.parametrization
                     {
@@ -316,7 +316,7 @@ pub(super) fn IngestorRouteEditor(
     .into_any()
 }
 
-/// The active route's output branch and its branch key assignments.
+/// The active route's output parametrization and its branch key assignments.
 #[component]
 fn IngestorRouteParametrizeditor(
     signals: CreateSignals,
@@ -337,10 +337,10 @@ fn IngestorRouteParametrizeditor(
         <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. })) fallback=|| ()>
             <ChoiceGroup class_name="create-ingestor-parametrizer" label="Parametrizer"
                 control=ChoiceControl::IngestRouteParametrizer signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-            <div class="create-ingestor-branch-assignments">
+            <div class="create-ingestor-key-assignments">
                 <ChoiceGroup class_name="create-ingestor-branch-fields" label="Add branch key assignment"
                     control=ChoiceControl::IngestBranchField signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-                <AssignmentRows signals=signals area=AssignmentArea::Branch />
+                <AssignmentRows signals=signals area=AssignmentArea::Key />
             </div>
         </Show>
     }
@@ -522,17 +522,17 @@ mod tests {
                 route.inherit.add_field(field("message"));
             });
             assert_eq!(inherited_field_name(signals, 0), "message");
-            for area in [AssignmentArea::Branch, AssignmentArea::Output] {
+            for area in [AssignmentArea::Key, AssignmentArea::Output] {
                 assert_eq!(area.rows(signals).len(), 1);
             }
 
-            AssignmentArea::Branch
+            AssignmentArea::Key
                 .with_rows(signals, |rows| rows[0].expression = "message.tenant".into());
             AssignmentArea::Output.with_rows(signals, |rows| {
                 rows[0].expression = "message.message".into()
             });
             assert_eq!(
-                AssignmentArea::Branch.rows(signals)[0].expression,
+                AssignmentArea::Key.rows(signals)[0].expression,
                 "message.tenant"
             );
             assert_eq!(
@@ -540,10 +540,10 @@ mod tests {
                 "message.message"
             );
 
-            AssignmentArea::Branch.with_rows(signals, |rows| {
+            AssignmentArea::Key.with_rows(signals, |rows| {
                 rows.remove(0);
             });
-            assert!(AssignmentArea::Branch.rows(signals).is_empty());
+            assert!(AssignmentArea::Key.rows(signals).is_empty());
             assert_eq!(AssignmentArea::Output.rows(signals).len(), 1);
             signals.ingestor.update(|draft| {
                 let route = draft.active_route_mut().assured("first route exists");

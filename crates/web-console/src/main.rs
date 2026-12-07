@@ -8350,11 +8350,11 @@ impl GraphViewNode {
         self.role.detail_label()
     }
 
-    /// The parametrizer group this node is drawn inside. A node that constructs or collapses branches
-    /// stands on the group's border rather than within it, which is the same rule the layout
-    /// applies when it decides which items a group's bands contain.
+    /// The parametrizer group this node is drawn inside. A node that constructs or collapses
+    /// branches stands on the group's border rather than within it, which is the same rule the
+    /// layout applies when it decides which items a group's bands contain.
     fn group_parametrizer(&self) -> Option<&str> {
-        if self.role.constructs_branches() || self.role.collapses_branches() {
+        if self.role.parametrizes_output() || self.role.collapses_branches() {
             return None;
         }
         self.parametrization
@@ -13101,7 +13101,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_group_states_the_declared_branch_key_without_parsing_names() {
+    fn parametrizer_group_states_the_declared_branch_key_without_parsing_names() {
         let graph = GraphView::from_dataflow_graph(DataflowGraph {
             domain: "iot_demo".to_string(),
             statistics: DataflowStatistics::default(),
@@ -13183,7 +13183,7 @@ mod tests {
         let group = GraphParametrizerGroup::new(&region, &nodes, &relays, &edges);
 
         // The members and the edge between them contribute iad-1, sfo-1, ams-1 and cdg-1. The
-        // ingestor constructs the branch, so it stands on the group's border and lhr-1, which
+        // ingestor applies the parametrization, so it stands on the group's border and lhr-1, which
         // only it reports, is not counted.
         assert_eq!(group.active_branches, 4);
         assert_eq!(group.subtitle(), "(site) · 4 br");

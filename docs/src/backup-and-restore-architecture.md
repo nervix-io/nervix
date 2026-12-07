@@ -754,11 +754,12 @@ A backup cut while the branch's keys moved between units can hold a claimed key 
 count current at the cut places it in, where its claim installed it, and in the unit that released
 it and had not forgotten it yet. The restore keeps the copy in the key's own unit, since the
 released copy stopped changing when it was released; a lifecycle entry archived in neither keeps the
-one last active. A direct branch begins its first partition epoch with every key in its partition.
-An inherited branch's `partitions.rkyv` restores the captured external observations, branch epochs,
-holding units and installed intake counts before discovery. Copy selection retains the newest
-admitted origin; equal-authority ambiguity is refused. A retained direct key during an inherited
-transition stays in the actual holding unit the capture records until a later input claims it.
+one last active. A direct parametrizer begins its first partition epoch with every key in its
+partition. An inherited parametrizer's `partitions.rkyv` restores the captured external
+observations, partition epochs, holding units and installed intake counts before discovery. Copy
+selection retains the newest admitted origin; equal-authority ambiguity is refused. A retained
+direct key during an inherited transition stays in the actual holding unit the capture records until
+a later input claims it.
 
 Running generators enumerate only their own source partition and keep remote source views only in
 their task-local read cache. They describe
@@ -1023,10 +1024,10 @@ generation its schedule assigns. Inferencer placements additionally carry the de
 pinned model fingerprint; the archive descriptor retains that identity and the branch incarnation.
 The archive descriptors and section paths retain the unit, so
 two units of one entity stage and install separate checkpoints. Restore stages state of an entity a
-parametrizer's partitions divide, inferencer state included, in the unit the restored count places each
-key in, as [State Installation](#state-installation) describes; any other state section is accepted
-only when its unit exists in the restored schedule. Each staged checkpoint is sent to its unit's
-assigned nodes.
+parametrizer's partitions divide, inferencer state included, in the unit the restored count places
+each key in, as [State Installation](#state-installation) describes; any other state section is
+accepted only when its unit exists in the restored schedule. Each staged checkpoint is sent to its
+unit's assigned nodes.
 
 Kafka offset checkpoints and their archive records also retain the exact optional generation of an
 already applied explicit start. Restore installs it beside the next offsets, so resuming an archived

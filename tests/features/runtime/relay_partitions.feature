@@ -202,7 +202,7 @@ Feature: Relay partitions
       | 1            |
       | 3            |
 
-  Scenario Outline: A branch's relay partitions are scheduled as units spread over the cluster and DESCRIBE RELAY lists each owner
+  Scenario Outline: A parametrizer's relay partitions are scheduled as units spread over the cluster and DESCRIBE RELAY lists each owner
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

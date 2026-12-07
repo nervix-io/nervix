@@ -644,9 +644,9 @@ impl ActiveGraph {
     /// [`Self::schedule_for_domain_with_mode`] so a scenario can pick the mode, which leaves this
     /// entry point compiled for production builds and for this crate's own tests.
     ///
-    /// `existing` is the schedule in force, which decides every parametrizer's partition epoch: a branch
-    /// whose count changed begins its next epoch, and its nodes keep the units its previous count
-    /// placed keys in scheduled while they may still hold them.
+    /// `existing` is the schedule in force, which decides every parametrizer's partition epoch: a
+    /// parametrizer whose count changed begins its next epoch, and its nodes keep the units its
+    /// previous count placed keys in scheduled while they may still hold them.
     #[cfg(any(not(feature = "testing"), test))]
     pub(crate) fn schedule_for_domain(
         &self,
@@ -1533,7 +1533,7 @@ mod tests {
         models.push(Model::Junction(junction));
         registry
             .apply_batch(&domain, models)
-            .assured("the graph uses one exact schema and named branch");
+            .assured("the graph uses one exact schema and named parametrizer");
         let graph = registry
             .active_graph(&domain)
             .assured("the batch installed the graph");

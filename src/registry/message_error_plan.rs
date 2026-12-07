@@ -242,7 +242,7 @@ impl MessageErrorPlanContext<'_> {
         Ok(self.relay(node, relay)?.schema.clone())
     }
 
-    fn branch_from(
+    fn parametrization_from(
         &self,
         node: &NodeRef,
         relay: Option<&RelayName>,
@@ -413,60 +413,60 @@ impl ErrorArmsSpecs {
                 Model::Reingestor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Junction(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Deduplicator(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Reorderer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WindowProcessor(model) => {
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Generator(model) => {
                     schemas.current_parametrization =
-                        context.branch_from(node, Some(&model.materialized_relay))?;
+                        context.parametrization_from(node, Some(&model.materialized_relay))?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Inferencer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WasmProcessor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Correlator(model) => {
                     schemas.left = Some(context.input(node, model.left.first(), "left")?);
                     schemas.right = Some(context.input(node, model.right.first(), "right")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.left.first())?;
+                        context.parametrization_from(node, model.left.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Emitter(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     schemas.partial_output = context.emitter_partial_output_schema(node, model)?;
                     context.add_arms(
                         PlannedArms {

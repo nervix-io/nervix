@@ -603,11 +603,12 @@ async fn inherited_row_owners(
     Ok(Some(Arc::new(owners)))
 }
 
-/// The native sealed checkpoint of `unit` of the materialized relay `node`, a node a branch's
-/// partitions divide: every row archived in any of `archived` whose key the restored count places
-/// in `unit`. `archived` lists the archived unit that is `unit` first, so a key archived in two
-/// units keeps the row of its own unit, where its claim installed it. None when no archived row
-/// lands in `unit`. Every kept row's key is admitted under `declarations` before it is staged.
+/// The native sealed checkpoint of `unit` of the materialized relay `node`, a node a
+/// parametrizer's partitions divide: every row archived in any of `archived` whose key the restored
+/// count places in `unit`. `archived` lists the archived unit that is `unit` first, so a key
+/// archived in two units keeps the row of its own unit, where its claim installed it. None when no
+/// archived row lands in `unit`. Every kept row's key is admitted under `declarations` before it is
+/// staged.
 pub(super) async fn regroup_materialized_checkpoint(
     runtime: &Runtime,
     archive: &VerifiedArchive,

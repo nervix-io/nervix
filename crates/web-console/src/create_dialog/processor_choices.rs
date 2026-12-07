@@ -76,8 +76,8 @@ impl CreateSignals {
     }
 
     /// The question for the first input relay: any relay for a reingestor, and relays with exactly
-    /// the node-wide branch for the families that declare one. A correlator asks it for the first
-    /// relay of each side.
+    /// the node-wide parametrizer for the families that declare one. A correlator asks it for the
+    /// first relay of each side.
     fn processor_first_input_question(
         self,
         draft: &ProcessorDraft,

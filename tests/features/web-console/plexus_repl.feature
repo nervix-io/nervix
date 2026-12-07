@@ -2245,9 +2245,9 @@ Feature: Web console Plexus REPL
       """
     Then selector ".graph-parametrizer-label" contains "2 br"
     When selector ".graph-parametrizer-label" is clicked
-    Then selector ".branch-dialog" contains "site_branch"
-    And selector ".branch-dialog" contains "active branches"
-    And selector ".branch-dialog" contains "2"
+    Then selector ".parametrizer-dialog" contains "site_branch"
+    And selector ".parametrizer-dialog" contains "active branches"
+    And selector ".parametrizer-dialog" contains "2"
 
   Scenario: Web console renders a deduplicator between two relays
     Given a 3 node nervix cluster is started

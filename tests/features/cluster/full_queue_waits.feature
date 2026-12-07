@@ -606,7 +606,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # Growing the branch moves beta from partition 1 to partition 5. The first record that reaches
+  # Growing the parametrizer moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
   # reopens that window on its node's bulk workers. With every bulk place taken, the reopen waits
   # for a place instead of being refused and the claim tried again, while the unit keeps beta's

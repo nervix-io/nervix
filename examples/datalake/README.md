@@ -1,7 +1,7 @@
 # Datalake Geo/Iceberg Example
 
 This example streams source-specific activity from three systems into a
-branch-preserving DAG:
+parametrization-preserving DAG:
 
 - IoT devices publish CBOR activity over MQTT.
 - Edge servers publish protobuf activity over NATS.

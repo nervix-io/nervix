@@ -801,13 +801,13 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
   unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
   or reserved user identifier.
-- Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
-  named parametrization distinct from every input relay's. Equal key schemas or values still
-  require the route to evaluate the destination's key assignments.
+- Ingestors parametrize their output route by route.
+- Reingestors are parametrization-boundary nodes. Each route becomes unparametrized or constructs a
+  key for a named parametrization distinct from every input relay's. Equal key schemas or values
+  still require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
-  and generators preserve branch identity. Their parametrizer is declared node-wide, and every input
-  and output uses that exact parametrizer.
+  and generators preserve the parametrization. Their parametrizer is declared node-wide, and every
+  input and output uses that exact parametrizer.
 - Emitters collapse branch identity only at the successful external boundary. Their envelope and
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
@@ -850,7 +850,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   partition removes a branch, its materialized records and suspended or buffered work follow that
   decision.
 - Ingestors cannot access materialized state. Reingestors resolve state in the incoming branch,
-  never a partially constructed outgoing branch.
+  never in an outgoing branch whose key is still being constructed.
 - A generator declares exactly one materialized relay in the simplified dependency form. The
   parametrizer partition's branch creation starts the generator task for that branch, and its
   removal ends the task and drops its buffered output. Generators may have multiple routes, all

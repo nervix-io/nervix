@@ -337,8 +337,8 @@ impl SessionServiceImpl {
                 lifecycles.push(lifecycle);
             }
         }
-        // A parametrizer's partitions divide some entities: their archived state is restored in the unit
-        // the restored count places each key in, whichever unit archived it.
+        // A parametrizer's partitions divide some entities: their archived state is restored in the
+        // unit the restored count places each key in, whichever unit archived it.
         let partitions = scheduled
             .map(|scheduled| RestoredPartitions::of(scheduled, archive.states_for(&domain.source)))
             .transpose()
@@ -795,8 +795,8 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Installs, for every entity a parametrizer's partitions divide, one branch lifecycle per unit of
-    /// the restored count: every archived entry whose key that unit owns, from whichever unit
+    /// Installs, for every entity a parametrizer's partitions divide, one branch lifecycle per unit
+    /// of the restored count: every archived entry whose key that unit owns, from whichever unit
     /// archived it.
     async fn install_regrouped_lifecycles(
         &self,
@@ -881,9 +881,9 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Installs, for every materialized relay a parametrizer's partitions divide, one checkpoint per
-    /// unit of the restored count: every archived row whose key that unit owns, from whichever unit
-    /// archived it.
+    /// Installs, for every materialized relay a parametrizer's partitions divide, one checkpoint
+    /// per unit of the restored count: every archived row whose key that unit owns, from whichever
+    /// unit archived it.
     async fn install_regrouped_materialized(
         &self,
         regrouped: &RegroupedState<'_>,

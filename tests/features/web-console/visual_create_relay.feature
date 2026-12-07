@@ -1,7 +1,7 @@
 Feature: Web console visual relay and subscription creation
 
   @visual_relay_create
-  Scenario Outline: Ordinary and materialized relays created visually keep their schema and branch identity
+  Scenario Outline: Ordinary and materialized relays created visually keep their schema and parametrization
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node

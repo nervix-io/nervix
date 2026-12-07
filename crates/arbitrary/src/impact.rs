@@ -363,13 +363,14 @@ impl Arbitrary<'_> {
                 parametrizer: self.name(),
             },
             _ => {
-                let branch = self.name();
+                let parametrizer = self.name();
                 let count = self.some_items();
                 let mut keys = Vec::with_capacity(count);
                 for _ in 0..count {
                     keys.push(BranchKeyFingerprint::new(self.digest()));
                 }
-                BranchCoverage::selected(branch, keys).assured("at least one key was drawn above")
+                BranchCoverage::selected(parametrizer, keys)
+                    .assured("at least one key was drawn above")
             }
         }
     }

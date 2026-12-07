@@ -1,5 +1,6 @@
-//! The requests through which the units of a branch-keyed entity move the keys a branch's previous
-//! partition count placed elsewhere, and through which a node reports how far that move is.
+//! The requests through which the units of a branch-keyed entity move the keys a parametrizer's
+//! previous partition count placed elsewhere, and through which a node reports how far that move
+//! is.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -143,7 +144,7 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
-    /// The keys every unit of the branch's entities this node owns still holds outside their
+    /// The keys every unit of the parametrizer's entities this node owns still holds outside their
     /// partition, and the keys each claimed in the epoch.
     Holdings {
         domain: DomainName,

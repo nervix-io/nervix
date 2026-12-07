@@ -32,7 +32,7 @@
 # the destination comes back and the publish can run to its outcome.
 #
 # The graph keeps out every kind a stop still cuts by design: no reorderer, correlator, window or
-# REQUIRED WAIT, a branch with no instance limit, relays with room to spare, and a destination that
+# REQUIRED WAIT, a parametrizer with no instance limit, relays with room to spare, and a destination that
 # comes back. The verdict is therefore strict (verify-graceful-stop.sh over
 # verify-strict-delivery.sh): every record delivered exactly once, no duplicate of any kind, no
 # missing record, no increase of a negative-outcome counter, no error event, and a STOP answer that

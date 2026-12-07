@@ -44,14 +44,15 @@ pub enum RouteFlush {
 /// Where a route's parametrization comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParametrizationScope {
-    /// Each route constructs its own outgoing branch, or declares itself unparametrized.
+    /// Each route names its own outgoing parametrization, or declares itself unparametrized.
     PerRoute,
     /// The node declares one parametrization for every route, so no route names one.
     NodeWide,
 }
 
 impl Arbitrary<'_> {
-    /// Between one and three routes of the given shape, flush rule and parametrization scope, in order.
+    /// Between one and three routes of the given shape, flush rule and parametrization scope, in
+    /// order.
     pub fn processor_outputs(
         &mut self,
         shape: RouteShape,

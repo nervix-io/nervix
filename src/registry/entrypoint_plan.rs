@@ -353,7 +353,8 @@ pub(crate) struct RouteBranchRetention {
 }
 
 impl RouteBranchRetention {
-    /// How `relay`, which is parametrized by `branch`, retains the branches of that declaration.
+    /// How `relay`, which is parametrized by `parametrizer`, retains the branches of that
+    /// declaration.
     fn of(relay: &PlannedRelay, parametrizer: &ParametrizerName) -> Self {
         let ttl = relay.retention.branch_ttl.assured(
             "the activation plan retains the branches of every parametrized relay for a TTL",

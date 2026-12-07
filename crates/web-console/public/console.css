@@ -3363,7 +3363,7 @@ button {
 .create-ingestor-routes,
 .create-ingestor-route,
 .create-ingestor-invocations,
-.create-ingestor-branch-assignments,
+.create-ingestor-key-assignments,
 .create-ingestor-output-assignments {
   display: grid;
   gap: 10px;
@@ -3546,7 +3546,7 @@ button {
 .create-processor-invocations,
 .create-processor-state-default,
 .create-processor-output-assignments,
-.create-processor-branch-assignments {
+.create-processor-key-assignments {
   display: grid;
   gap: 10px;
   min-width: 0;

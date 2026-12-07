@@ -369,7 +369,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       | 3            |
 
   @visual_generator_validation
-  Scenario: A generator draft requires its branch, materialized relay, cadence and SET routes, and keeps itself through a refused input scope
+  Scenario: A generator draft requires its parametrization, materialized relay, cadence and SET routes, and keeps itself through a refused input scope
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -438,7 +438,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
 
   @visual_generator_transaction
-  Scenario: A generator offers the materialized relays staged in its transaction on exactly its branch and is queued with them
+  Scenario: A generator offers the materialized relays staged in its transaction on exactly its parametrization and is queued with them
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node

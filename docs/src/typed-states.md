@@ -561,10 +561,10 @@ fails with `BranchKeyError::RemoteFieldValue`; both name the field. A concrete k
 branch schema when it holds exactly the schema's fields, each with a value of exactly its declared
 type; a missing or undeclared field and a value of another type are distinct
 `BranchKeyShapeError` states naming the field, never a value converted to fit. The subscription
-Row encoder holds each key to its relay's parametrization with that one check, and a restore holds every
-archived key it installs to the parametrization its restored entity declares before staging it; see
-[Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads use the
-incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
+Row encoder holds each key to its relay's parametrization with that one check, and a restore holds
+every archived key it installs to the parametrization its restored entity declares before staging
+it; see [Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads
+use the incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
 identity until the display boundary. The structural ASCII graph projection is domain-free; a
 serialized graph retains its real typed domain.
 
@@ -1129,11 +1129,12 @@ local output destination remains a client download concern. Recovery may change 
 while the server continues to validate the original semantic request and execution reference.
 
 The registry rejects unresolved or contradictory contracts before a graph becomes active. It
-resolves parametrizer names, schemas, fields, and sensitivity as one parametrization state. Scheduling supplies
-the required runtime-state identity. Runtime owners enforce transitions that depend on concurrent
-execution or recovery. Connectors and the session edge validate external representations when
-they decode or publish them. A caller does not compensate for a failed lookup, absent required
-field, type mismatch, or conversion by supplying a default zero, empty value, or null.
+resolves parametrizer names, schemas, fields, and sensitivity as one parametrization state.
+Scheduling supplies the required runtime-state identity. Runtime owners enforce transitions that
+depend on concurrent execution or recovery. Connectors and the session edge validate external
+representations when they decode or publish them. A caller does not compensate for a failed lookup,
+absent required field, type mismatch, or conversion by supplying a default zero, empty value, or
+null.
 
 NATS stream metadata crosses that boundary with nonzero stream sequence and delivery counts and
 a typed publication timestamp. Requested fields are decoded from the opaque acknowledgement during
@@ -1257,8 +1258,8 @@ A second in-memory decision, the domain's entrypoint plans, resolves every inges
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a
 route's records get their branch key as one of three states: unparametrized, keeping the incoming key,
 or constructing a new key with a lowered program. The two parametrized states carry the branch and the
-retention of the relay the route writes, so the branch a route declares and the branch its
-entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
+retention of the relay the route writes, so the parametrizer a route declares and the parametrizer
+its entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
 planning. An ingestor's transport class is read from the one entity it declares rather than stored
 beside it. A Kafka ingestor's offsets are either a consumer group or domain offsets together with
 their placement. The planner lowers every filter, route construction and parametrization before a

@@ -15,7 +15,7 @@ Choose by ownership and update path:
 | Live state is keyed by the current branch | `USING MATERIALIZED STATE` with `relay_state.<relay>.<field>` | Branch-local state persisted and snapshot-replicated with the runtime node |
 | Live data is keyed differently from the current branch | Re-key through a `REINGESTOR` into the branch that owns the data, or join outside Nervix in an external store | Reingestion adds a graph stage and creates branches under the new key; an external join leaves storage and query cost outside Nervix |
 
-Materialized dependencies require the exact compatible branch. See
+Materialized dependencies require the node's exact parametrization. See
 [Materialized relay state](processors.md#materialized-relay-state) for the linked `REQUIRED WAIT`,
 `REQUIRED SKIP`, and `DEFAULT` semantics. Do not use a materialized relay as a cross-branch index.
 

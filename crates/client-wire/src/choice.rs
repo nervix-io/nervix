@@ -100,8 +100,8 @@ pub enum ChoiceTarget {
     EmitterMaterializedRelay,
     EmitterErrorRelay,
     SchemaField,
-    /// Relays with materialized state under exactly a generator's parametrization, asked with the domain
-    /// alone for an unparametrized generator, or with the domain and then its named branch.
+    /// Relays with materialized state under exactly a generator's parametrization, asked with the
+    /// domain alone for an unparametrized generator, or with the domain and then its parametrizer.
     GeneratorMaterializedRelay,
     /// The runtime nodes of a domain a placement rule may name as a `FROM` or `TO` member: the
     /// placement-eligible kinds, except ingestors that execute on every cluster node and names

@@ -137,10 +137,10 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
-- `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the physical
-  node
-- `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have to move
-  while their parametrizer changes its partition count
+- `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
+  physical node
+- `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
+  to move while their parametrizer changes its partition count
 - `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
@@ -1053,9 +1053,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
   the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
-- `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
-  parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
-  each committed change.
+- `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
+  the parametrizer executes in on that physical node: `1` until its first partition count change,
+  then one more for each committed change.
 - `nervix_parametrizer_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
   keys the physical node's units of the parametrizer's deduplicators, window and WASM processors,
   inferencers that declare state and materialized relays still have to move while the parametrizer

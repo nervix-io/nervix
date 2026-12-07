@@ -25,7 +25,7 @@ use super::{
     processor_draft::{NodeParametrizationDraft, ProcessorFamily},
 };
 
-/// The branch's key fields, for a route of a processor declaring a named branch.
+/// The branch's key fields, for a route of a processor parametrized by a named parametrizer.
 #[component]
 fn BranchKeyReferences(
     family: ProcessorFamily,

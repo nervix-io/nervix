@@ -1,5 +1,5 @@
 Feature: Generator node
-  Scenario Outline: Generators cannot cross named branch boundaries
+  Scenario Outline: Generators cannot cross parametrizer boundaries
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
