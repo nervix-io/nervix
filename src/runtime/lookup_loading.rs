@@ -887,9 +887,57 @@ impl LookupFileReading<'_> {
         let Some(offset) = self.value_offset(values, position).await? else {
             return Ok(None);
         };
-        line_at_first_text(self.path, offset, self.chunk_bytes)
+        self.line_at_first_text(offset)
             .await
             .map_err(|error| self.read_failed(error))
+    }
+
+    /// The line, numbered from one, of the first byte of the file at or after `offset` that is not
+    /// blank, or none when only blank bytes follow it.
+    async fn line_at_first_text(&self, offset: u64) -> io::Result<Option<usize>> {
+        let mut file = File::open(self.path).await?;
+        let mut buffer = vec![0_u8; self.chunk_bytes];
+        let mut buffer_offset = 0_u64;
+        let mut line_ends = 0_usize;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let read = file.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(None);
+            }
+            let bytes = buffer
+                .get(..read)
+                .verified("a read fills at most the buffer");
+            let read_bytes: u64 = read.arch_into();
+            let before_offset = match offset.checked_sub(buffer_offset) {
+                Some(before) => usize::try_from(before.min(read_bytes))
+                    .assured("a count no larger than one read fits usize"),
+                None => 0,
+            };
+            let (before, after) = bytes.split_at(before_offset);
+            line_ends = line_ends
+                .checked_add(count_line_ends(before))
+                .assured("a file holds fewer lines than it has bytes");
+            if let Some(text) = after.iter().position(|byte| !byte.is_ascii_whitespace()) {
+                let blank = after
+                    .get(..text)
+                    .verified("the first text byte lies within the bytes searched");
+                line_ends = line_ends
+                    .checked_add(count_line_ends(blank))
+                    .assured("a file holds fewer lines than it has bytes");
+                return Ok(Some(
+                    line_ends
+                        .checked_add(1)
+                        .assured("a file holds fewer lines than it has bytes"),
+                ));
+            }
+            line_ends = line_ends
+                .checked_add(count_line_ends(after))
+                .assured("a file holds fewer lines than it has bytes");
+            buffer_offset = buffer_offset
+                .checked_add(read_bytes)
+                .assured("the bytes read lie within the file");
+        }
     }
 
     /// Where reading the value at `position` starts: the start of the job that read it, or, for a
@@ -1047,58 +1095,6 @@ impl EntryOrigins {
             Self::Lines(lines) => lines.len(),
             Self::Values { positions, .. } => positions.len(),
         }
-    }
-}
-
-/// The line, numbered from one, of the first byte of the file at `path` at or after `offset`
-/// that is not blank, or none when only blank bytes follow it.
-async fn line_at_first_text(
-    path: &Path,
-    offset: u64,
-    chunk_bytes: usize,
-) -> io::Result<Option<usize>> {
-    let mut file = File::open(path).await?;
-    let mut buffer = vec![0_u8; chunk_bytes];
-    let mut buffer_offset = 0_u64;
-    let mut line_ends = 0_usize;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        let bytes = buffer
-            .get(..read)
-            .verified("a read fills at most the buffer");
-        let read_bytes: u64 = read.arch_into();
-        let before_offset = match offset.checked_sub(buffer_offset) {
-            Some(before) => usize::try_from(before.min(read_bytes))
-                .assured("a count no larger than one read fits usize"),
-            None => 0,
-        };
-        let (before, after) = bytes.split_at(before_offset);
-        line_ends = line_ends
-            .checked_add(count_line_ends(before))
-            .assured("a file holds fewer lines than it has bytes");
-        if let Some(text) = after.iter().position(|byte| !byte.is_ascii_whitespace()) {
-            let blank = after
-                .get(..text)
-                .verified("the first text byte lies within the bytes searched");
-            line_ends = line_ends
-                .checked_add(count_line_ends(blank))
-                .assured("a file holds fewer lines than it has bytes");
-            return Ok(Some(
-                line_ends
-                    .checked_add(1)
-                    .assured("a file holds fewer lines than it has bytes"),
-            ));
-        }
-        line_ends = line_ends
-            .checked_add(count_line_ends(after))
-            .assured("a file holds fewer lines than it has bytes");
-        buffer_offset = buffer_offset
-            .checked_add(read_bytes)
-            .assured("the bytes read lie within the file");
     }
 }
 
