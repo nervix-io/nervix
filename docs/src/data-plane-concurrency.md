@@ -979,6 +979,13 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   step holds waits for that step, and the loop takes no further command until that one has started.
   A claim's report and a retired transition install branches and hand input to them, so they wait
   for a running checkpoint or reset.
+- It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
+  deadline whose work waits for a step would keep the unit from taking any input until that step
+  ended. A WASM reset offers and confirms the branch lifecycle it changes itself, so from its
+  preparation until it is complete the unit's lifecycle snapshot sets no wake, and the reset's end
+  wakes the unit to take the snapshot it skipped. The owner test
+  `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
+  reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
 A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
 takes no input until it ends. An eviction to the branch limit holds the unit's input until the
