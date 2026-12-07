@@ -1065,8 +1065,8 @@ protocol an endpoint still binds or a hash map an expression still reads.
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the
 relays' other consumers keep their pace, then destroys it at once with everything it holds: records
-an emitter buffered, retried or staged, rows a reorderer or a window holds, records a correlator
-holds for a partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay
+an emitter buffered, retried or staged, rows a reorderer holds, records a correlator holds for a
+partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay
 or a processor took in and had not passed on. The entity's share of each such message is released
 as done, as it is for a message that arrives after the drop: a source whose message the relay's
 other consumers delivered hears it acknowledged, and no error record is written. Its stored state
@@ -1082,7 +1082,9 @@ then destroyed as above.
 
 The answer reports, for every dropped entity that runs on nodes, what the nodes discarded, summed
 by kind, and that its state was removed, such as `emitter 'published' discarded undelivered
-records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. A node
+records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. A
+window confirmed its rows as it admitted them, so its rows are state and a dropped window reports
+`window_processor 'latency_windows' discarded nothing, state removed`. A node
 that did not report in time, has left, or restarted after the drop is named as not reporting. The
 command's outcome carries the same facts as a typed [drop
 report](client-session-protocol.md#drop-and-stop-reports), so a program reads what was discarded

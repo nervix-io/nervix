@@ -292,8 +292,6 @@ pub enum StopCutKind {
     EmitterRecordsInMotion,
     /// Publish attempts of an emitter that were on the wire.
     PublishOnTheWire,
-    /// The acknowledgements still pending for rows resting in a window.
-    WindowAcknowledgements,
     /// Rows a reorderer holds until their release time.
     ReordererRows,
     /// Records a correlator holds until their partner arrives.
@@ -328,8 +326,7 @@ impl StopCutKind {
             | Self::EmitterRecordsInMotion
             | Self::PublishOnTheWire => StopCutReason::Enforcement,
             Self::IngestorPauseBuffer => StopCutReason::SessionEnded,
-            Self::WindowAcknowledgements
-            | Self::ReordererRows
+            Self::ReordererRows
             | Self::CorrelatorRecords
             | Self::RequiredWaitMessages
             | Self::EmitterUndelivered
@@ -347,7 +344,6 @@ impl StopCutKind {
             Self::RelayAdmitting => "a relay admitting a batch",
             Self::EmitterRecordsInMotion => "records still to publish",
             Self::PublishOnTheWire => "publishes on the wire",
-            Self::WindowAcknowledgements => "acknowledgements pending for rows resting in a window",
             Self::ReordererRows => "rows a reorderer holds",
             Self::CorrelatorRecords => "records a correlator holds",
             Self::RequiredWaitMessages => "messages a REQUIRED WAIT retains",
@@ -982,7 +978,6 @@ mod tests {
             );
         }
         for kind in [
-            StopCutKind::WindowAcknowledgements,
             StopCutKind::ReordererRows,
             StopCutKind::CorrelatorRecords,
             StopCutKind::RequiredWaitMessages,

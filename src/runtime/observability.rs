@@ -206,6 +206,16 @@ impl Runtime {
             reason = "one branch lifetime registers its metric identity"
         )
     )]
+    /// Count a restore of `window` in which branches continued from running copies.
+    pub(super) fn observe_window_state_recovery(&self, domain: &DomainName, window: &ModelName) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_window_state_recovery(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+        );
+    }
+
     pub(super) fn observe_branch_created(
         &self,
         domain: &DomainName,

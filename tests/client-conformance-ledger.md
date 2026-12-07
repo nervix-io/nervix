@@ -323,12 +323,12 @@ for 32 cases with 8-byte inputs; deterministic vocabulary checks name every cano
 
 ## Drop and stop reports
 
-Every host suite's cluster tier drops a window processor that holds two rows and reads
-`WINDOW_ROWS` with the count two from the typed drop report, drops a relay that held nothing, and
-reads no report from a command that dropped nothing. It then stops a domain of its own with two rows
-resting in a window and reads the completed ending, every node's cuts and the two pending window
-acknowledgements from the typed stop report, and enforces a second stop, whose report names the
-enforcing command's own execution reference. The tests are
+Every host suite's cluster tier drops a reorderer that holds two rows back and reads `HELD_ROWS`
+with the count two from the typed drop report, drops a relay that held nothing, and reads no report
+from a command that dropped nothing. It then stops a domain of its own with two rows a reorderer
+holds and reads the completed ending, every node's cuts and the two cut reorderer rows from the
+typed stop report, and enforces a second stop, whose report names the enforcing command's own
+execution reference. The tests are
 `test_a_drop_report_says_what_the_dropped_entity_discarded` and
 `test_a_stop_report_says_how_the_stop_ended_and_what_it_cut` (pytest and minitest),
 `aDropReportSaysWhatTheDroppedEntityDiscarded` and `aStopReportSaysHowTheStopEndedAndWhatItCut`

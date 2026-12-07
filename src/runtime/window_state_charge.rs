@@ -19,10 +19,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::Arc;
 
 use super::{
-    RelayMessage, WindowAccumulatorPlan, WindowArgumentColumns, WindowProcessorError,
-    window_processor::message_timestamp,
+    BranchKey, WindowAccumulatorPlan, WindowArgumentColumns, WindowProcessorError,
+    window_processor::record_timestamp,
 };
-use crate::runtime_schema::RuntimeRecordBatch;
+use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRow};
 
 /// One admission's complete accounting cut, sharing each Arrow allocation's charge once.
 pub(super) struct WindowStateCharge<'plan> {
@@ -44,11 +44,18 @@ impl<'plan> WindowStateCharge<'plan> {
         }
     }
 
-    pub(super) fn admit(&mut self, message: &RelayMessage, arguments: &Arc<WindowArgumentColumns>) {
+    /// Charges `record` of the branch `key` with its `arguments`.
+    pub(super) fn admit(
+        &mut self,
+        key: &Option<BranchKey>,
+        record: &RuntimeRow,
+        arguments: &Arc<WindowArgumentColumns>,
+    ) {
         self.required = self
             .required
             .checked_add(Self::admission_bytes(
-                message,
+                key,
+                record,
                 arguments,
                 &mut self.charged_arguments,
                 &mut self.charged_batches,
@@ -56,7 +63,7 @@ impl<'plan> WindowStateCharge<'plan> {
             .assured("addressable retained or incoming allocations fit u128");
         if let Some(layout) = self.plan.sketch_layout {
             self.panes
-                .insert(layout.pane_of(message_timestamp(message).unix_nanos()));
+                .insert(layout.pane_of(record_timestamp(record).unix_nanos()));
         }
     }
 
@@ -105,14 +112,15 @@ impl<'plan> WindowStateCharge<'plan> {
                                    immutable retained batch; no callback executes operator code")
     )]
     fn admission_bytes(
-        message: &RelayMessage,
+        key: &Option<BranchKey>,
+        record: &RuntimeRow,
         arguments: &Arc<WindowArgumentColumns>,
         charged_arguments: &mut HashSet<*const WindowArgumentColumns>,
         charged_batches: &mut HashSet<*const RuntimeRecordBatch>,
     ) -> u128 {
         // A restored snapshot may hold each retained input row in its own one-row Arrow batch.
         // Reserve array and batch headers per row so an admitted branch also fits after handoff.
-        let record_columns = u128::try_from(message.record.batch().batch().num_columns())
+        let record_columns = u128::try_from(record.batch().batch().num_columns())
             .assured("an addressable Arrow schema has fewer than 2^128 fields");
         let row_handles = record_columns
             .checked_add(1)
@@ -126,7 +134,7 @@ impl<'plan> WindowStateCharge<'plan> {
                 .checked_add(arguments.allocated_bytes())
                 .assured("addressable Arrow argument allocations fit u128");
         }
-        let batch = message.record.batch();
+        let batch = record.batch();
         if charged_batches.insert(Arc::as_ptr(batch)) {
             let mut actual = 0_u128;
             let mut logical = 0_u128;
@@ -170,8 +178,8 @@ impl<'plan> WindowStateCharge<'plan> {
                 .checked_add(batch_bytes)
                 .assured("addressable Arrow record allocations fit u128");
         }
-        let key_bytes = u128::try_from(format!("{:?}", message.key).len())
-            .assured("an addressable branch key fits u128");
+        let key_bytes =
+            u128::try_from(format!("{key:?}").len()).assured("an addressable branch key fits u128");
         bytes
             .checked_add(key_bytes)
             .assured("addressable branch state fits u128")

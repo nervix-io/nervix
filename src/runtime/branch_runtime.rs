@@ -638,6 +638,26 @@ impl BranchRuntime {
         result
     }
 
+    /// Publish `processor_id`'s live state as the last state before this branch stops.
+    pub(super) fn publish_final_processor_state(
+        &mut self,
+        processor_id: &ModelName,
+    ) -> error_stack::Result<(), ProcessorLiveStateError> {
+        let Some(mut processor) = self.processors.remove(processor_id) else {
+            return Ok(());
+        };
+        let result = processor.publish_final_live_state(self);
+        self.processors.insert(processor_id.clone(), processor);
+        result
+    }
+
+    /// When `processor_id` is a window that continued from a running copy as this branch was
+    /// built, the domain time the copy was published at, taken once.
+    pub(super) fn take_window_recovery(&mut self, processor_id: &ModelName) -> Option<Timestamp> {
+        let processor = self.processors.get_mut(processor_id)?;
+        processor.take_window_recovery()
+    }
+
     pub(super) async fn checkpoint_processor_live_state(
         &mut self,
         processor_id: &ModelName,

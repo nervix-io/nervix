@@ -26,18 +26,18 @@ fn completed() -> CommandOutcome {
     )
 }
 
-/// The outcome of a drop of a window that held rows and of a relay that held nothing, which one
+/// The outcome of a drop of a reorderer that held rows and of a relay that held nothing, which one
 /// node did not report.
 fn dropped() -> Outcome {
-    let window = NodeRef::new(ModelKind::WindowProcessor, name::<ModelName>("counted"));
+    let reorderer = NodeRef::new(ModelKind::Reorderer, name::<ModelName>("counted"));
     let relay = NodeRef::new(ModelKind::Relay, name::<ModelName>("summaries"));
     let mut outcome = completed();
     outcome.drop_report = Some(Box::new(nervix_models::DropReport {
         entities: BTreeMap::from([
             (
-                window,
+                reorderer,
                 BTreeMap::from([
-                    (nervix_models::DiscardedWorkKind::WindowRows, 4),
+                    (nervix_models::DiscardedWorkKind::HeldRows, 4),
                     (
                         nervix_models::DiscardedWorkKind::UnprocessedMessages,
                         u64::MAX,
@@ -65,11 +65,8 @@ fn stopped(ending: nervix_models::StopEnding) -> Outcome {
                         items: 7,
                     },
                     StopCut {
-                        entity: NodeRef::new(
-                            ModelKind::WindowProcessor,
-                            name::<ModelName>("counted"),
-                        ),
-                        kind: nervix_models::StopCutKind::WindowAcknowledgements,
+                        entity: NodeRef::new(ModelKind::Reorderer, name::<ModelName>("counted")),
+                        kind: nervix_models::StopCutKind::ReordererRows,
                         items: u64::MAX,
                     },
                 ]
@@ -111,12 +108,11 @@ fn every_report_enum_has_its_header_value() {
     for (kind, value) in [
         (nervix_models::DiscardedWorkKind::UndeliveredRecords, 1),
         (nervix_models::DiscardedWorkKind::HeldRows, 2),
-        (nervix_models::DiscardedWorkKind::WindowRows, 3),
-        (nervix_models::DiscardedWorkKind::WaitingRecords, 4),
-        (nervix_models::DiscardedWorkKind::WaitingMessages, 5),
-        (nervix_models::DiscardedWorkKind::RetainedPayloads, 6),
-        (nervix_models::DiscardedWorkKind::RelayMessages, 7),
-        (nervix_models::DiscardedWorkKind::UnprocessedMessages, 8),
+        (nervix_models::DiscardedWorkKind::WaitingRecords, 3),
+        (nervix_models::DiscardedWorkKind::WaitingMessages, 4),
+        (nervix_models::DiscardedWorkKind::RetainedPayloads, 5),
+        (nervix_models::DiscardedWorkKind::RelayMessages, 6),
+        (nervix_models::DiscardedWorkKind::UnprocessedMessages, 7),
     ] {
         assert_eq!(header_value(DiscardedWorkKind::from(kind)), value);
     }
@@ -126,15 +122,14 @@ fn every_report_enum_has_its_header_value() {
         (nervix_models::StopCutKind::RelayAdmitting, 3),
         (nervix_models::StopCutKind::EmitterRecordsInMotion, 4),
         (nervix_models::StopCutKind::PublishOnTheWire, 5),
-        (nervix_models::StopCutKind::WindowAcknowledgements, 6),
-        (nervix_models::StopCutKind::ReordererRows, 7),
-        (nervix_models::StopCutKind::CorrelatorRecords, 8),
-        (nervix_models::StopCutKind::RequiredWaitMessages, 9),
-        (nervix_models::StopCutKind::EmitterUndelivered, 10),
-        (nervix_models::StopCutKind::BranchLimitEntry, 11),
-        (nervix_models::StopCutKind::RelayBatches, 12),
-        (nervix_models::StopCutKind::NodeBatches, 13),
-        (nervix_models::StopCutKind::IngestorPauseBuffer, 14),
+        (nervix_models::StopCutKind::ReordererRows, 6),
+        (nervix_models::StopCutKind::CorrelatorRecords, 7),
+        (nervix_models::StopCutKind::RequiredWaitMessages, 8),
+        (nervix_models::StopCutKind::EmitterUndelivered, 9),
+        (nervix_models::StopCutKind::BranchLimitEntry, 10),
+        (nervix_models::StopCutKind::RelayBatches, 11),
+        (nervix_models::StopCutKind::NodeBatches, 12),
+        (nervix_models::StopCutKind::IngestorPauseBuffer, 13),
     ] {
         assert_eq!(header_value(StopCutKind::from(kind)), value);
     }
@@ -196,13 +191,13 @@ fn a_drop_report_lists_every_entity_kind_count_and_node_after_its_outcome_is_fre
             &mut entity_len,
             &mut discarded,
         ));
-        assert_eq!(borrowed(kind, kind_len), b"WINDOW PROCESSOR");
+        assert_eq!(borrowed(kind, kind_len), b"REORDERER");
         assert_eq!(borrowed(entity, entity_len), b"counted");
         assert_eq!(discarded, 2);
         assert!(nx_drop_report_discarded(
             report, 1, 0, &mut work, &mut items
         ));
-        assert_eq!((work, items), (DiscardedWorkKind::WindowRows, 4));
+        assert_eq!((work, items), (DiscardedWorkKind::HeldRows, 4));
         assert!(nx_drop_report_discarded(
             report, 1, 1, &mut work, &mut items
         ));
@@ -345,11 +340,11 @@ fn a_stop_report_names_its_ending_and_every_cut_after_its_outcome_is_freed() {
             &mut reason,
             &mut items,
         ));
-        assert_eq!(borrowed(entity_kind, entity_kind_len), b"WINDOW PROCESSOR");
+        assert_eq!(borrowed(entity_kind, entity_kind_len), b"REORDERER");
         assert_eq!(
             (kind, reason, items),
             (
-                StopCutKind::WindowAcknowledgements,
+                StopCutKind::ReordererRows,
                 StopCutReason::NotSavedYet,
                 u64::MAX
             )

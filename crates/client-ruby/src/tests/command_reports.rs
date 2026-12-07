@@ -54,18 +54,17 @@ fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> 
     })
 }
 
-/// A drop of a relay that held nothing and of a window that held work of every kind, which two
+/// A drop of a relay that held nothing and of a reorderer that held work of every kind, which two
 /// nodes did not report.
 fn dropped() -> crate::command_reports::DropReport {
     let mut held = BTreeMap::new();
     for (items, kind) in [
         (1, DiscardedWorkKind::UndeliveredRecords),
         (2, DiscardedWorkKind::HeldRows),
-        (3, DiscardedWorkKind::WindowRows),
-        (4, DiscardedWorkKind::WaitingRecords),
-        (5, DiscardedWorkKind::WaitingMessages),
-        (6, DiscardedWorkKind::RetainedPayloads),
-        (7, DiscardedWorkKind::RelayMessages),
+        (3, DiscardedWorkKind::WaitingRecords),
+        (4, DiscardedWorkKind::WaitingMessages),
+        (5, DiscardedWorkKind::RetainedPayloads),
+        (6, DiscardedWorkKind::RelayMessages),
         (u64::MAX, DiscardedWorkKind::UnprocessedMessages),
     ] {
         held.insert(kind, items);
@@ -73,7 +72,7 @@ fn dropped() -> crate::command_reports::DropReport {
     let report = DropReport {
         entities: BTreeMap::from([
             (entity(ModelKind::Relay, "summaries"), BTreeMap::new()),
-            (entity(ModelKind::WindowProcessor, "counted"), held),
+            (entity(ModelKind::Reorderer, "counted"), held),
         ]),
         unreported: BTreeSet::from([node("node-2"), node("node-3")]),
     };
@@ -93,14 +92,13 @@ fn stopped(ending: StopEnding) -> crate::command_reports::StopReport {
         (3, StopCutKind::RelayAdmitting),
         (4, StopCutKind::EmitterRecordsInMotion),
         (5, StopCutKind::PublishOnTheWire),
-        (6, StopCutKind::WindowAcknowledgements),
-        (7, StopCutKind::ReordererRows),
-        (8, StopCutKind::CorrelatorRecords),
-        (9, StopCutKind::RequiredWaitMessages),
-        (10, StopCutKind::EmitterUndelivered),
-        (11, StopCutKind::BranchLimitEntry),
-        (12, StopCutKind::RelayBatches),
-        (13, StopCutKind::NodeBatches),
+        (6, StopCutKind::ReordererRows),
+        (7, StopCutKind::CorrelatorRecords),
+        (8, StopCutKind::RequiredWaitMessages),
+        (9, StopCutKind::EmitterUndelivered),
+        (10, StopCutKind::BranchLimitEntry),
+        (11, StopCutKind::RelayBatches),
+        (12, StopCutKind::NodeBatches),
         (u64::MAX, StopCutKind::IngestorPauseBuffer),
     ] {
         cuts.add(entity(ModelKind::Emitter, "published"), kind, items);
@@ -156,17 +154,17 @@ pub(super) fn check(ruby: &Ruby) -> Result<(), Error> {
 nx = Nervix::Client
 dropped = RubyCommandReportFixture.dropped
 raise 'unreported nodes' unless dropped.unreported == %w[node-2 node-3]
-relay, window = dropped.entities
+relay, reorderer = dropped.entities
 raise 'every entity' unless dropped.entities.length == 2
 raise 'an entity that held nothing' unless [relay.kind, relay.name, relay.discarded] == ['RELAY', 'summaries', {}]
-raise 'entity identity' unless [window.kind, window.name] == ['WINDOW PROCESSOR', 'counted']
+raise 'entity identity' unless [reorderer.kind, reorderer.name] == ['REORDERER', 'counted']
 kinds = nx::DiscardedWorkKind
 expected = {
-  kinds::UNDELIVERED_RECORDS => 1, kinds::HELD_ROWS => 2, kinds::WINDOW_ROWS => 3, kinds::WAITING_RECORDS => 4,
-  kinds::WAITING_MESSAGES => 5, kinds::RETAINED_PAYLOADS => 6, kinds::RELAY_MESSAGES => 7,
+  kinds::UNDELIVERED_RECORDS => 1, kinds::HELD_ROWS => 2, kinds::WAITING_RECORDS => 3,
+  kinds::WAITING_MESSAGES => 4, kinds::RETAINED_PAYLOADS => 5, kinds::RELAY_MESSAGES => 6,
   kinds::UNPROCESSED_MESSAGES => 2**64 - 1
 }
-raise 'every kind and count' unless window.discarded == expected
+raise 'every kind and count' unless reorderer.discarded == expected
 endings = nx::StopEnding
 {
   RubyCommandReportFixture.completed => [endings::COMPLETED, nil],
@@ -184,17 +182,17 @@ endings = nx::StopEnding
   expected = [
     [cuts::NODE_WORK_IN_MOTION, reasons::ENFORCEMENT, 1], [cuts::RELAY_BATCHES_IN_MOTION, reasons::ENFORCEMENT, 2],
     [cuts::RELAY_ADMITTING, reasons::ENFORCEMENT, 3], [cuts::EMITTER_RECORDS_IN_MOTION, reasons::ENFORCEMENT, 4],
-    [cuts::PUBLISH_ON_THE_WIRE, reasons::ENFORCEMENT, 5], [cuts::WINDOW_ACKNOWLEDGEMENTS, reasons::NOT_SAVED_YET, 6],
-    [cuts::REORDERER_ROWS, reasons::NOT_SAVED_YET, 7], [cuts::CORRELATOR_RECORDS, reasons::NOT_SAVED_YET, 8],
-    [cuts::REQUIRED_WAIT_MESSAGES, reasons::NOT_SAVED_YET, 9], [cuts::EMITTER_UNDELIVERED, reasons::NOT_SAVED_YET, 10],
-    [cuts::BRANCH_LIMIT_ENTRY, reasons::NOT_SAVED_YET, 11], [cuts::RELAY_BATCHES, reasons::NOT_SAVED_YET, 12],
-    [cuts::NODE_BATCHES, reasons::NOT_SAVED_YET, 13], [cuts::INGESTOR_PAUSE_BUFFER, reasons::SESSION_ENDED, 2**64 - 1]
+    [cuts::PUBLISH_ON_THE_WIRE, reasons::ENFORCEMENT, 5], [cuts::REORDERER_ROWS, reasons::NOT_SAVED_YET, 6],
+    [cuts::CORRELATOR_RECORDS, reasons::NOT_SAVED_YET, 7], [cuts::REQUIRED_WAIT_MESSAGES, reasons::NOT_SAVED_YET, 8],
+    [cuts::EMITTER_UNDELIVERED, reasons::NOT_SAVED_YET, 9], [cuts::BRANCH_LIMIT_ENTRY, reasons::NOT_SAVED_YET, 10],
+    [cuts::RELAY_BATCHES, reasons::NOT_SAVED_YET, 11], [cuts::NODE_BATCHES, reasons::NOT_SAVED_YET, 12],
+    [cuts::INGESTOR_PAUSE_BUFFER, reasons::SESSION_ENDED, 2**64 - 1]
   ]
   raise 'every cut' unless first.cuts.map { |cut| [cut.kind, cut.reason, cut.items] } == expected
   raise 'every cut entity' unless first.cuts.all? { |cut| [cut.entity_kind, cut.entity] == %w[EMITTER published] }
 end
 GC.start
-raise 'a view outlives its report' unless window.discarded.length == 8
+raise 'a view outlives its report' unless reorderer.discarded.length == 7
 "#,
     )?;
     Ok(())

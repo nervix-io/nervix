@@ -1052,6 +1052,7 @@ fn unsupported_deduplicator_and_window_descriptors_skip_their_groups_together() 
         }],
         groups: 1,
         accumulators: vec![crate::WindowAccumulatorRecord::Retained],
+        copy: crate::WindowCopyRecord::Final,
     };
     let mut keyspace_bytes = keyspace.encode().assured("the descriptor encodes");
     keyspace_bytes[10..12].copy_from_slice(&999_u16.to_le_bytes());

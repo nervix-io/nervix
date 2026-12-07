@@ -534,16 +534,15 @@ typedef enum nx_discarded_work_kind {
     NX_DISCARDED_UNDELIVERED_RECORDS = 1,
     /* Rows a reorderer held until their release time. */
     NX_DISCARDED_HELD_ROWS = 2,
-    NX_DISCARDED_WINDOW_ROWS = 3,
     /* Records a correlator held until their partner arrived. */
-    NX_DISCARDED_WAITING_RECORDS = 4,
+    NX_DISCARDED_WAITING_RECORDS = 3,
     /* Messages a REQUIRED WAIT retained until their materialized state was present. */
-    NX_DISCARDED_WAITING_MESSAGES = 5,
+    NX_DISCARDED_WAITING_MESSAGES = 4,
     /* Payloads an ingestor retained without admitting them. */
-    NX_DISCARDED_RETAINED_PAYLOADS = 6,
-    NX_DISCARDED_RELAY_MESSAGES = 7,
+    NX_DISCARDED_RETAINED_PAYLOADS = 5,
+    NX_DISCARDED_RELAY_MESSAGES = 6,
     /* Messages a node had taken in and not passed on. */
-    NX_DISCARDED_UNPROCESSED_MESSAGES = 8
+    NX_DISCARDED_UNPROCESSED_MESSAGES = 7
 } nx_discarded_work_kind;
 
 /* How a stop ended. */
@@ -570,15 +569,14 @@ typedef enum nx_stop_cut_kind {
     NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION = 4,
     /* Publish attempts of an emitter that were on the wire. */
     NX_STOP_CUT_PUBLISH_ON_THE_WIRE = 5,
-    NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS = 6,
-    NX_STOP_CUT_REORDERER_ROWS = 7,
-    NX_STOP_CUT_CORRELATOR_RECORDS = 8,
-    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 9,
-    NX_STOP_CUT_EMITTER_UNDELIVERED = 10,
-    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 11,
-    NX_STOP_CUT_RELAY_BATCHES = 12,
-    NX_STOP_CUT_NODE_BATCHES = 13,
-    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 14
+    NX_STOP_CUT_REORDERER_ROWS = 6,
+    NX_STOP_CUT_CORRELATOR_RECORDS = 7,
+    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 8,
+    NX_STOP_CUT_EMITTER_UNDELIVERED = 9,
+    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 10,
+    NX_STOP_CUT_RELAY_BATCHES = 11,
+    NX_STOP_CUT_NODE_BATCHES = 12,
+    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 13
 } nx_stop_cut_kind;
 
 /* Why a stop's teardown cut what an entity held. */

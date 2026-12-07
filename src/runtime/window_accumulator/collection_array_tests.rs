@@ -118,7 +118,10 @@ async fn fixed_collection_shares_arguments_and_restores_ordered_sliced_batches()
 
     let saved = window
         .state
-        .to_snapshot()
+        .to_snapshot(
+            crate::runtime::WindowCopy::Final,
+            crate::runtime::WindowSavePace::Interval,
+        )
         .assured("the retained argument schema is valid");
     window.state = WindowProcessorState::from_snapshot(&window.plan, &window.input_schema, &saved)
         .assured("the same count-window plan restores its retained columns");

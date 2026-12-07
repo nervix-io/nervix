@@ -1593,12 +1593,11 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
             .await
             .expect("snapshot task should ask the branch task to publish")
             .expect("snapshot request channel should remain open");
-        let published =
-            snapshot_state
-                .replace_state(&live_state)
-                .change_context(ProcessorLiveStateError {
-                    branch: BranchScope::from(&snapshot_branch),
-                });
+        let published = snapshot_state
+            .replace_state(&live_state, WindowCopy::Final, WindowSavePace::Interval)
+            .change_context(ProcessorLiveStateError {
+                branch: BranchScope::from(&snapshot_branch),
+            });
         response
             .send(published)
             .expect("the snapshot task waits for the publication it asked for");
@@ -1643,12 +1642,12 @@ fn a_window_state_publication_proceeds_while_a_snapshot_reads_the_previous_one()
         1,
     );
     state
-        .replace_state(&live_state)
+        .replace_state(&live_state, WindowCopy::Final, WindowSavePace::Interval)
         .expect("the first window state should publish");
     let snapshot_read = state.generations.load();
 
     state
-        .replace_state(&live_state)
+        .replace_state(&live_state, WindowCopy::Final, WindowSavePace::Interval)
         .expect("a later window state should publish while the first one is read");
 
     let latest = state.generations.load();
@@ -1681,22 +1680,26 @@ async fn a_recreated_window_branch_refuses_the_previous_lifetime_checkpoint() {
     let input_schema = test_schema(&[("latency", ParseAsType::I64)]);
     let state = ReplicatedWindowProcessorState::new(placement, None);
     state
-        .replace_state(&WindowProcessorState::new(&plan, 7))
+        .replace_state(
+            &WindowProcessorState::new(&plan, 7),
+            WindowCopy::Final,
+            WindowSavePace::Interval,
+        )
         .expect("the first lifetime should publish");
 
     let resumed = state
         .restore_state(&plan, &input_schema, 7, &Executor::default())
         .await
         .expect("the matching lifetime should restore");
-    assert_eq!(resumed.incarnation, 7);
+    assert_eq!(resumed.state.incarnation, 7);
     assert!(!state.generations.is_live_dirty());
 
     let recreated = state
         .restore_state(&plan, &input_schema, 8, &Executor::default())
         .await
         .expect("a new lifetime should start empty");
-    assert_eq!(recreated.incarnation, 8);
-    assert!(recreated.entries.is_empty());
+    assert_eq!(recreated.state.incarnation, 8);
+    assert!(recreated.state.entries.is_empty());
     assert!(state.generations.is_live_dirty());
 }
 
@@ -2246,7 +2249,9 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
                 &[("count", ParseAsType::I64)],
             );
             let window = WindowProcessorState::new(&plan, 1);
-            state.replace_state(&window).expect("the window publishes");
+            state
+                .replace_state(&window, WindowCopy::Final, WindowSavePace::Interval)
+                .expect("the window publishes");
             state.generations.load().revision
         }
     };

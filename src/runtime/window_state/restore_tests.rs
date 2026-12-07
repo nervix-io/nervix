@@ -101,6 +101,8 @@ impl StoredWindow {
                 WindowAccumulatorSnapshot::Retained,
                 WindowAccumulatorSnapshot::Retained,
             ],
+            copy: crate::runtime::WindowCopy::Final,
+            pace: crate::runtime::window_state::WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 3, &executor)
@@ -191,7 +193,7 @@ impl StoredWindow {
             .state()
             .restore_state(&self.plan, &self.input, INCARNATION, executor)
             .await?;
-        Ok(restored.entries.len())
+        Ok(restored.state.entries.len())
     }
 }
 

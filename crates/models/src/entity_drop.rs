@@ -44,8 +44,6 @@ pub enum DiscardedWorkKind {
     UndeliveredRecords,
     /// Rows a reorderer held until their release time.
     HeldRows,
-    /// Rows resting in a window, whose acknowledgements waited for the window to fill.
-    WindowRows,
     /// Records a correlator held until their partner arrived.
     WaitingRecords,
     /// Messages a `REQUIRED WAIT` retained until their materialized state was present.
@@ -70,7 +68,6 @@ impl DiscardedWorkKind {
         match self {
             Self::UndeliveredRecords => "undelivered records",
             Self::HeldRows => "held rows",
-            Self::WindowRows => "rows resting in a window",
             Self::WaitingRecords => "waiting records",
             Self::WaitingMessages => "waiting messages",
             Self::RetainedPayloads => "retained payloads",
@@ -170,10 +167,9 @@ mod tests {
     use super::{DiscardedWork, DiscardedWorkKind, DropReport};
     use crate::{ClusterNodeName, ModelKind, ModelName, NodeRef};
 
-    const KINDS: [DiscardedWorkKind; 8] = [
+    const KINDS: [DiscardedWorkKind; 7] = [
         DiscardedWorkKind::UndeliveredRecords,
         DiscardedWorkKind::HeldRows,
-        DiscardedWorkKind::WindowRows,
         DiscardedWorkKind::WaitingRecords,
         DiscardedWorkKind::WaitingMessages,
         DiscardedWorkKind::RetainedPayloads,
@@ -197,10 +193,7 @@ mod tests {
             DiscardedWorkKind::UndeliveredRecords.as_str(),
             "undelivered_records"
         );
-        assert_eq!(
-            DiscardedWorkKind::WindowRows.describe(),
-            "rows resting in a window"
-        );
+        assert_eq!(DiscardedWorkKind::HeldRows.describe(), "held rows");
     }
 
     fn named(name: &str) -> ModelName {

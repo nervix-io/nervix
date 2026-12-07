@@ -32,12 +32,11 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
 host_enum! { DiscardedWorkKind from DiscardedWorkKind {
     UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
     HeldRows = 2 as "HELD_ROWS",
-    WindowRows = 3 as "WINDOW_ROWS",
-    WaitingRecords = 4 as "WAITING_RECORDS",
-    WaitingMessages = 5 as "WAITING_MESSAGES",
-    RetainedPayloads = 6 as "RETAINED_PAYLOADS",
-    RelayMessages = 7 as "RELAY_MESSAGES",
-    UnprocessedMessages = 8 as "UNPROCESSED_MESSAGES",
+    WaitingRecords = 3 as "WAITING_RECORDS",
+    WaitingMessages = 4 as "WAITING_MESSAGES",
+    RetainedPayloads = 5 as "RETAINED_PAYLOADS",
+    RelayMessages = 6 as "RELAY_MESSAGES",
+    UnprocessedMessages = 7 as "UNPROCESSED_MESSAGES",
 } }
 
 host_enum! { StopEnding from StopEnding {
@@ -52,15 +51,14 @@ host_enum! { StopCutKind from StopCutKind {
     RelayAdmitting = 3 as "RELAY_ADMITTING",
     EmitterRecordsInMotion = 4 as "EMITTER_RECORDS_IN_MOTION",
     PublishOnTheWire = 5 as "PUBLISH_ON_THE_WIRE",
-    WindowAcknowledgements = 6 as "WINDOW_ACKNOWLEDGEMENTS",
-    ReordererRows = 7 as "REORDERER_ROWS",
-    CorrelatorRecords = 8 as "CORRELATOR_RECORDS",
-    RequiredWaitMessages = 9 as "REQUIRED_WAIT_MESSAGES",
-    EmitterUndelivered = 10 as "EMITTER_UNDELIVERED",
-    BranchLimitEntry = 11 as "BRANCH_LIMIT_ENTRY",
-    RelayBatches = 12 as "RELAY_BATCHES",
-    NodeBatches = 13 as "NODE_BATCHES",
-    IngestorPauseBuffer = 14 as "INGESTOR_PAUSE_BUFFER",
+    ReordererRows = 6 as "REORDERER_ROWS",
+    CorrelatorRecords = 7 as "CORRELATOR_RECORDS",
+    RequiredWaitMessages = 8 as "REQUIRED_WAIT_MESSAGES",
+    EmitterUndelivered = 9 as "EMITTER_UNDELIVERED",
+    BranchLimitEntry = 10 as "BRANCH_LIMIT_ENTRY",
+    RelayBatches = 11 as "RELAY_BATCHES",
+    NodeBatches = 12 as "NODE_BATCHES",
+    IngestorPauseBuffer = 13 as "INGESTOR_PAUSE_BUFFER",
 } }
 
 host_enum! { StopCutReason from StopCutReason {

@@ -31,7 +31,6 @@ use crate::{
 wire_enum!(ALL_DISCARDED_WORK_KINDS: DiscardedWorkKind => wire::DiscardedWorkKind {
     UndeliveredRecords,
     HeldRows,
-    WindowRows,
     WaitingRecords,
     WaitingMessages,
     RetainedPayloads,
@@ -45,7 +44,6 @@ wire_enum!(ALL_STOP_CUT_KINDS: StopCutKind => wire::StopCutKind {
     RelayAdmitting,
     EmitterRecordsInMotion,
     PublishOnTheWire,
-    WindowAcknowledgements,
     ReordererRows,
     CorrelatorRecords,
     RequiredWaitMessages,

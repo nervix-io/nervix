@@ -102,6 +102,7 @@ const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 /// A domain's placement gauges carry only the domain: no label names a node, a rule or a tag.
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
+const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
 const BRANCH_PARTITION_EPOCH: &str = "branch_partition_epoch";
 const BRANCH_PARTITION_KEYS_PENDING: &str = "branch_partition_keys_pending";
 const BRANCH_PARTITION_KEYS_CLAIMED_TOTAL: &str = "branch_partition_keys_claimed_total";
@@ -197,6 +198,7 @@ const PROMETHEUS_LABELS: &[&str] = &[
     "instance",
 ];
 const BRANCH_PROMETHEUS_LABELS: &[&str] = &["domain", "parametrizer", "physical_node_id"];
+const WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
 const BRANCH_EVICTION_PROMETHEUS_LABELS: &[&str] =
     &["domain", "parametrizer", "physical_node_id", "reason"];
 const INGESTOR_QUIESCE_PROMETHEUS_LABELS: &[&str] = &[
@@ -1910,6 +1912,7 @@ struct PrometheusMetrics {
     placement_violating_units: IntGaugeVec,
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
+    window_state_recoveries_total: IntCounterVec,
     branch_partition_epoch: IntGaugeVec,
     branch_partition_keys_pending: IntGaugeVec,
     branch_partition_keys_claimed_total: IntCounterVec,
@@ -2160,6 +2163,20 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
+        let window_state_recoveries_total = IntCounterVec::new(
+            Opts::new(
+                WINDOW_STATE_RECOVERIES_TOTAL,
+                "Total restores of a window processor on this node in which branches continued \
+                 from a copy published while they ran, losing the rows the window confirmed after \
+                 it.",
+            )
+            .namespace("nervix"),
+            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
         let branch_evictions_total = IntCounterVec::new(
             Opts::new(
                 BRANCH_EVICTIONS_TOTAL,
@@ -2403,6 +2420,12 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(branch_evictions_total.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
+        registry
+            .register(Box::new(window_state_recoveries_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2721,6 +2744,7 @@ impl PrometheusMetrics {
             placement_violating_units,
             placement_waiting_units,
             branch_evictions_total,
+            window_state_recoveries_total,
             branch_partition_epoch,
             branch_partition_keys_pending,
             branch_partition_keys_claimed_total,
@@ -4340,6 +4364,25 @@ impl RuntimeMetrics {
                 kind.entity_keyword(),
             ]);
         nervix_connector::IngestorReadAheadOverflow::new(move || dropped.inc())
+    }
+
+    /// Counts one restore of `window` on `physical_node_id` in which branches continued from
+    /// running copies.
+    pub(crate) fn record_window_state_recovery(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        physical_node_id: Option<&ClusterNodeName>,
+    ) {
+        self.series
+            .prometheus
+            .window_state_recoveries_total
+            .with_label_values(&[
+                domain.as_str(),
+                window.as_str(),
+                physical_node_label(physical_node_id),
+            ])
+            .inc();
     }
 
     pub(crate) fn register_branch(

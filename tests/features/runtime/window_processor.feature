@@ -1678,3 +1678,83 @@ Feature: Window processor runtime behavior
       key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
       key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
       """
+
+  # A quiesced backup cuts the domain once its work rests, so the window it archives holds every row
+  # the window confirmed, and the archived source positions follow those rows.
+  Scenario Outline: A Kafka-fed window counts every row once through a quiesced backup and restore on <cluster_size> nodes
+    Given Kafka is running
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "window_backup_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA metric ( tenant STRING, latency I64 );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR kafka_metrics
+        FROM kafka_main TOPIC 'window_backup_{{test_id}}'
+        OFFSET BY DOMAIN
+        MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR archived_window FROM metrics
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO metric_summaries
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
+      CREATE SUBSCRIPTION input_subscription TO metrics;
+      START;
+      """
+    When these Kafka messages are rapidly published to topic "window_backup_{{test_id}}"
+      """
+      {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
+      {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "latency":10
+      key={"tenant":"globex"} | "latency":100
+      key={"tenant":"acme"} | "latency":20
+      key={"tenant":"globex"} | "latency":200
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "window.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored-"
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "window.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 11 models
+    Given the active domain is "{{domain}}_copy"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
+      START;
+      """
+    And these Kafka messages are rapidly published to topic "window_backup_{{test_id}}"
+      """
+      {"tenant":"acme","latency":30}
+      {"tenant":"globex","latency":300}
+      """
+    # A row the source sent again after the restore would fill its window early and appear in it
+    # twice.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

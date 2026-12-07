@@ -49,7 +49,7 @@ mod wire;
 
 pub use branch_state::{
     BRANCH_STATE_GROUP_BYTES, DEDUPLICATOR_SEEN_AT_COLUMN, DeduplicatorStateDescriptor,
-    DelayedHistogramRemoval, WindowAccumulatorRecord, WindowStateDescriptor,
+    DelayedHistogramRemoval, WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
     deduplicator_key_column,
 };
 pub use describe::{

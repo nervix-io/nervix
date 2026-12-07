@@ -36,13 +36,12 @@ const WAIT_KINDS: [StopWaitKind; 12] = [
     StopWaitKind::ProcessorHeld,
 ];
 
-const CUT_KINDS: [StopCutKind; 14] = [
+const CUT_KINDS: [StopCutKind; 13] = [
     StopCutKind::NodeWorkInMotion,
     StopCutKind::RelayBatchesInMotion,
     StopCutKind::RelayAdmitting,
     StopCutKind::EmitterRecordsInMotion,
     StopCutKind::PublishOnTheWire,
-    StopCutKind::WindowAcknowledgements,
     StopCutKind::ReordererRows,
     StopCutKind::CorrelatorRecords,
     StopCutKind::RequiredWaitMessages,

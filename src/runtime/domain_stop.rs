@@ -175,7 +175,6 @@ impl StopTeardown {
             StopWaitKind::ProcessorHeld => match entity.kind {
                 nervix_models::ModelKind::Reorderer => StopCutKind::ReordererRows,
                 nervix_models::ModelKind::Correlator => StopCutKind::CorrelatorRecords,
-                nervix_models::ModelKind::WindowProcessor => StopCutKind::WindowAcknowledgements,
                 _ => StopCutKind::NodeBatches,
             },
         };

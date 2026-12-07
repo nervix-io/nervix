@@ -55,6 +55,11 @@ pub(super) enum WindowProcessorError {
     #[error("window processor '{}' failed to snapshot branch state", .processor.as_str())]
     Snapshot { processor: ModelName },
     #[error(
+        "window processor '{}' could not read its domain time to publish its window",
+        .processor.as_str()
+    )]
+    PublicationTime { processor: ModelName },
+    #[error(
         "window snapshot accumulator count {accumulators} does not match aggregate demand count \
          {demands}"
     )]
@@ -149,35 +154,37 @@ pub(super) enum WindowProcessorError {
     OutputBatch { relay: RelayName },
 }
 
-/// One row the window retains, with the message it arrived in.
+/// One row the window retains: its place in the window and the record it arrived as, under its
+/// branch. The window answered the row's acknowledgement when it took the row in, so the row holds
+/// none: it is state, as a deduplicator's key is.
 #[derive(Debug)]
 pub(super) struct WindowEntry {
     pub(super) row: WindowRow,
-    pub(super) message: RelayMessage,
-    /// The message's acknowledgement shares, parked while the window retains the row: only
-    /// further input releases them, so neither a drain nor a backup cut waits for them.
-    parked: AckParkGuard,
+    pub(super) key: Option<BranchKey>,
+    pub(super) record: RuntimeRow,
 }
 
-impl WindowEntry {
-    /// Retains `row` of `message`, parking the message's acknowledgement shares.
-    pub(super) fn retained(row: WindowRow, message: RelayMessage) -> Self {
-        let parked = AckParkGuard::new([&message.acks]);
-        Self {
-            row,
-            message,
-            parked,
-        }
+/// Where a window branch's results start their acknowledgement roots: the domain's root tracker,
+/// which the branch resolves once, when it is created, and never per result.
+///
+/// A result is a new row. It carries no share of the rows it was computed from, whose
+/// acknowledgements the window answered as it took them in. Its root counts on the domain's
+/// tracker while the result is in motion, so a drain waits for it, and nobody waits for its
+/// outcome, as nobody waits for a generator's row.
+#[derive(Debug, Clone)]
+pub(super) struct WindowResultRoots {
+    tracker: Arc<AckRootTracker>,
+}
+
+impl WindowResultRoots {
+    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
+        Self { tracker }
     }
 
-    /// Releases a row the window stepped past: its shares become active again before they are
-    /// acknowledged, so the acknowledgement removes the share this row owns.
-    fn acknowledge(self) {
-        let Self {
-            message, parked, ..
-        } = self;
-        drop(parked);
-        message.acks.ack_success();
+    /// The acknowledgement set of one new result row.
+    pub(super) fn start(&self) -> AckSet {
+        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        acks
     }
 }
 
@@ -195,52 +202,40 @@ pub(super) struct WindowProcessorState {
     pub(super) next_sequence: u64,
     pub(super) incarnation: u64,
     pub(super) accumulators: Vec<WindowAccumulator>,
-    /// How many of `entries` hold acknowledgement shares, counted as rows enter and leave the
-    /// window so a branch's gauge reads it without walking the window.
-    rows_with_pending_acknowledgements: usize,
+    /// The copy this window lifetime published last, or the one it was restored from.
+    pub(super) last_copy: LastWindowCopy,
 }
 
-impl WindowProcessorState {
-    /// The rows the window retains whose message still holds acknowledgement shares, parked
-    /// until further input fills the window: no drain waits for them, and a stop's teardown ends
-    /// them unresolved, so their source hears "not processed" while the rows stay in the
-    /// window's checkpoint.
-    pub(super) fn rows_with_pending_acknowledgements(&self) -> usize {
-        self.rows_with_pending_acknowledgements
-    }
+/// The copy a window lifetime published last, which decides whether a final publication must
+/// publish again and how soon a running copy must be persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastWindowCopy {
+    /// The lifetime has published no copy, and none was restored.
+    Unpublished,
+    /// The last copy holds every row the window confirmed before it.
+    Final,
+    /// The last copy was published while the branch kept running.
+    Running,
+}
 
-    /// Releases as done every row the window retains, as the drop that destroys the window
-    /// processor does, and answers how many of them still held acknowledgement shares. The window
-    /// keeps no row afterwards.
-    pub(super) fn release_retained_as_done(&mut self) -> u64 {
-        let released: u64 = self.rows_with_pending_acknowledgements.arch_into();
-        for entry in std::mem::take(&mut self.entries) {
-            entry.acknowledge();
-        }
-        self.rows_with_pending_acknowledgements = 0;
-        released
-    }
+/// What one publication of a window is.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WindowPublication {
+    /// The branch stops or hands over after this copy, so it confirms nothing after it.
+    Final,
+    /// The branch keeps running after this copy, published at `now` in its domain's time.
+    Running { now: Timestamp },
+}
 
-    /// Counts a row entering the window.
-    fn count_entered(&mut self, entry: &WindowEntry) {
-        if entry.message.acks.is_empty() {
-            return;
+impl WindowPublication {
+    /// Whether a window whose last copy is `last` and that changed since it (`changed`) must
+    /// publish this copy. A final copy is published again over a running one even when nothing
+    /// changed, so the copy a restore reads says the window confirmed nothing after it.
+    pub(super) fn is_due(self, last: LastWindowCopy, changed: bool) -> bool {
+        match self {
+            Self::Running { .. } => changed,
+            Self::Final => changed || last == LastWindowCopy::Running,
         }
-        self.rows_with_pending_acknowledgements = self
-            .rows_with_pending_acknowledgements
-            .checked_add(1)
-            .assured("rows a window retains in memory are fewer than usize::MAX");
-    }
-
-    /// Counts a row leaving the window.
-    fn count_left(&mut self, entry: &WindowEntry) {
-        if entry.message.acks.is_empty() {
-            return;
-        }
-        self.rows_with_pending_acknowledgements = self
-            .rows_with_pending_acknowledgements
-            .checked_sub(1)
-            .verified("a row holding acknowledgement shares was counted as it entered");
     }
 }
 
@@ -258,7 +253,12 @@ impl RetainedWindowRows for VecDeque<WindowEntry> {
 }
 
 pub(super) fn message_timestamp(message: &RelayMessage) -> Timestamp {
-    message.record.metadata().ingested_at_low_watermark()
+    record_timestamp(&message.record)
+}
+
+/// The watermark a window orders and measures `record` by.
+pub(super) fn record_timestamp(record: &RuntimeRow) -> Timestamp {
+    record.metadata().ingested_at_low_watermark()
 }
 
 pub(super) fn window_output_metadata(
@@ -292,33 +292,36 @@ pub(super) async fn flush_ready_window_processor(
         branch,
         output_routes,
         materialized_state,
+        result_roots,
         execution_now,
     } = context;
+    // A window with no route emits nothing; its rows were confirmed as it took them in.
     if output_routes.routes.is_empty() {
         state.clear(plan);
         return true;
     }
+    // The rows were confirmed as the window took them in, so a window that cannot compute its
+    // results keeps them, reports the failure, and tries again at its next emission.
     if output_routes.routes.len() != compiled_aggregates.len() {
         branch.runtime.handle_internal_processor_error_for_acks(
             &branch.domain,
             node_kind,
             processor,
             general_error_policy,
-            state.entries.iter().map(|entry| &entry.message.acks),
+            [],
             &Report::new(WindowProcessorError::AggregateProgramCount {
                 routes: output_routes.routes.len(),
                 aggregates: compiled_aggregates.len(),
             }),
         );
-        state.clear(plan);
-        return true;
+        return false;
     }
     let mut changed = state.purge_timeouts(now);
     while window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
         let Some(first_entry) = state.entries.front() else {
             break;
         };
-        let key = &first_entry.message.key;
+        let key = &first_entry.key;
         let output_metadata = window_output_metadata(state, execution_now)
             .verified("a window with a first row has an ingestion watermark");
         for (output_index, compiled_aggregate) in compiled_aggregates.iter().enumerate() {
@@ -341,6 +344,7 @@ pub(super) async fn flush_ready_window_processor(
                 compiled_aggregate,
                 key,
                 &output_metadata,
+                result_roots,
             )
             .await
             {
@@ -375,16 +379,123 @@ pub(super) async fn flush_ready_window_processor(
     changed
 }
 
-pub(super) fn snapshot_window_processor_live_state(
+/// Publish the branch's live window as `publication`, for everything outside the branch task to
+/// read.
+///
+/// The first running copy after a final copy, or the first copy of a lifetime, is persisted at the
+/// snapshot task's next poll rather than its next interval: until it is, a crash would leave a
+/// restore reading a copy that claims rows the window confirmed since, or no copy at all, and the
+/// loss would go unreported.
+pub(super) fn publish_window_processor_live_state(
     processor: &ModelName,
     replicated_state: &ReplicatedWindowProcessorState,
-    state: &WindowProcessorState,
+    state: &mut WindowProcessorState,
+    publication: WindowPublication,
 ) -> error_stack::Result<(), WindowProcessorError> {
+    let (copy, pace, last_copy) = match publication {
+        WindowPublication::Final => (
+            WindowCopy::Final,
+            WindowSavePace::Interval,
+            LastWindowCopy::Final,
+        ),
+        WindowPublication::Running { now } => {
+            let pace = match state.last_copy {
+                LastWindowCopy::Running => WindowSavePace::Interval,
+                LastWindowCopy::Unpublished | LastWindowCopy::Final => WindowSavePace::Prompt,
+            };
+            let copy = WindowCopy::Running { published_at: now };
+            (copy, pace, LastWindowCopy::Running)
+        }
+    };
     replicated_state
-        .replace_state(state)
+        .replace_state(state, copy, pace)
         .change_context_lazy(|| WindowProcessorError::Snapshot {
             processor: processor.clone(),
-        })
+        })?;
+    state.last_copy = last_copy;
+    Ok(())
+}
+
+/// The branches one restore of a window processor continued from running copies, which the
+/// restore reports once, with the oldest copy's age.
+///
+/// It counts and keeps the oldest instant only, never a branch: a running copy lacks the rows the
+/// window confirmed after it, and those rows are lost, since no source sends them again.
+#[derive(Debug, Default)]
+pub(super) struct WindowRecoveries {
+    branches: u64,
+    oldest: Option<Timestamp>,
+}
+
+impl WindowRecoveries {
+    /// Count one branch that continued from a running copy published at `published_at`.
+    pub(super) fn observe(&mut self, published_at: Timestamp) {
+        self.branches = self
+            .branches
+            .checked_add(1)
+            .verified("a restore builds far fewer branches than u64::MAX");
+        self.oldest = match self.oldest {
+            Some(oldest) => Some(oldest.min(published_at)),
+            None => Some(published_at),
+        };
+    }
+
+    /// Report the restore of `window` in `domain` at `info`, and count it, when any branch
+    /// continued from a running copy. The oldest copy's age is measured in the domain's time, and
+    /// left out when the domain's clock cannot be read or stands before the copy.
+    pub(super) fn report(self, runtime: &Runtime, domain: &DomainName, window: &ModelName) {
+        let Some(oldest) = self.oldest else {
+            return;
+        };
+        let age = Self::age_of(runtime, domain, oldest);
+        runtime.observe_window_state_recovery(domain, window);
+        match age {
+            Some(age) => info!(
+                domain = domain.as_str(),
+                window = window.as_str(),
+                branches = self.branches,
+                oldest_copy_published_at = %oldest,
+                oldest_copy_age = ?age,
+                "window branches continued from running copies; rows the window confirmed after \
+                 a copy are lost"
+            ),
+            None => info!(
+                domain = domain.as_str(),
+                window = window.as_str(),
+                branches = self.branches,
+                oldest_copy_published_at = %oldest,
+                "window branches continued from running copies; rows the window confirmed after \
+                 a copy are lost"
+            ),
+        }
+    }
+
+    /// How long before the domain's current time `published_at` was, when that can be told.
+    fn age_of(runtime: &Runtime, domain: &DomainName, published_at: Timestamp) -> Option<Duration> {
+        let clock = match runtime.bind_domain_clock(domain) {
+            Ok(clock) => clock,
+            Err(error) => {
+                debug!(
+                    domain = domain.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "a window recovery could not bind its domain clock to age its copies"
+                );
+                return None;
+            }
+        };
+        let snapshot = match clock.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                debug!(
+                    domain = domain.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "a window recovery could not read its domain clock to age its copies"
+                );
+                return None;
+            }
+        };
+        snapshot.now().duration_since(published_at)
+    }
 }
 
 impl WindowProcessorState {
@@ -394,12 +505,15 @@ impl WindowProcessorState {
             next_sequence: 0,
             incarnation,
             accumulators: plan.empty_accumulators(),
-            rows_with_pending_acknowledgements: 0,
+            last_copy: LastWindowCopy::Unpublished,
         }
     }
 
+    /// The window as a copy of kind `copy`, which the snapshot task persists at `pace`.
     pub(super) fn to_snapshot(
         &self,
+        copy: WindowCopy,
+        pace: WindowSavePace,
     ) -> error_stack::Result<WindowProcessorStateSnapshot, WindowProcessorError> {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut argument_batches: HashMap<*const WindowArgumentColumns, Arc<RuntimeRecordBatch>> =
@@ -416,14 +530,14 @@ impl WindowProcessorState {
             let arguments = RuntimeRow::new(
                 argument_batch,
                 entry.row.row,
-                entry.message.record.metadata().clone(),
+                entry.record.metadata().clone(),
             )
             .change_context(WindowProcessorError::EncodeSnapshotEntry)?;
             entries.push(WindowEntrySnapshot {
                 sequence: entry.row.sequence,
                 timestamp: entry.row.timestamp,
-                key: entry.message.key.clone(),
-                record: entry.message.record.clone(),
+                key: entry.key.clone(),
+                record: entry.record.clone(),
                 arguments,
             });
         }
@@ -436,6 +550,8 @@ impl WindowProcessorState {
                 .iter()
                 .map(WindowAccumulator::to_snapshot)
                 .collect(),
+            copy,
+            pace,
         })
     }
 
@@ -480,19 +596,16 @@ impl WindowProcessorState {
                 argument_batches.insert(source, arguments.clone());
                 arguments
             };
-            entries.push_back(WindowEntry::retained(
-                WindowRow {
+            entries.push_back(WindowEntry {
+                row: WindowRow {
                     sequence: entry.sequence,
                     timestamp: entry.timestamp,
                     arguments,
                     row: entry.arguments.row_index(),
                 },
-                RelayMessage {
-                    key: entry.key.clone(),
-                    record: entry.record.clone(),
-                    acks: AckSet::empty(),
-                },
-            ));
+                key: entry.key.clone(),
+                record: entry.record.clone(),
+            });
         }
         if let Some(last) = previous_sequence
             && last >= snapshot.next_sequence
@@ -517,8 +630,6 @@ impl WindowProcessorState {
                 plan.sketch_layout,
             )?);
         }
-        // A restored row's acknowledgements were answered before the snapshot was published, so
-        // it holds none.
         let state = Self {
             entries,
             next_sequence: snapshot.next_sequence,
@@ -526,7 +637,10 @@ impl WindowProcessorState {
                 "the restore caller checked this snapshot against the branch incarnation",
             ),
             accumulators,
-            rows_with_pending_acknowledgements: 0,
+            last_copy: match snapshot.copy {
+                WindowCopy::Final => LastWindowCopy::Final,
+                WindowCopy::Running { .. } => LastWindowCopy::Running,
+            },
         };
         state.check_admission(plan, None, &[])?;
         Ok(state)
@@ -546,12 +660,12 @@ impl WindowProcessorState {
         };
         let mut charge = super::window_state_charge::WindowStateCharge::new(plan);
         for entry in &self.entries {
-            charge.admit(&entry.message, &entry.row.arguments);
+            charge.admit(&entry.key, &entry.record, &entry.row.arguments);
         }
         for admission in incoming {
             let arguments = arguments
                 .verified("incoming admissions are evaluated together with their argument columns");
-            charge.admit(&admission.message, arguments);
+            charge.admit(&admission.message.key, &admission.message.record, arguments);
         }
         let required = charge.finish()?;
         if required > u128::from(limit.get()) {
@@ -564,7 +678,11 @@ impl WindowProcessorState {
     }
 
     /// Admit `run`, consecutive rows of one evaluated batch in arrival order, into the window and
-    /// every accumulator.
+    /// every accumulator, and answer each row's acknowledgement: the window has taken the row into
+    /// its state, which every planned operation carries, so its source never sends it again.
+    ///
+    /// The branch task that owns the window publishes it only between two of its steps, so a
+    /// publication made after this call holds every row it acknowledged.
     pub(super) fn admit(
         &mut self,
         arguments: &Arc<WindowArgumentColumns>,
@@ -572,23 +690,25 @@ impl WindowProcessorState {
     ) {
         let start = self.entries.len();
         let mut latest: Option<Timestamp> = None;
+        let mut accepted = Vec::with_capacity(run.len());
         for admission in run {
-            let timestamp = message_timestamp(&admission.message);
+            let RelayMessage { key, record, acks } = admission.message;
+            let timestamp = record_timestamp(&record);
             latest = match latest {
                 Some(latest) => Some(latest.max(timestamp)),
                 None => Some(timestamp),
             };
-            let entry = WindowEntry::retained(
-                WindowRow {
+            self.entries.push_back(WindowEntry {
+                row: WindowRow {
                     sequence: self.next_sequence,
                     timestamp,
                     arguments: arguments.clone(),
                     row: admission.row,
                 },
-                admission.message,
-            );
-            self.count_entered(&entry);
-            self.entries.push_back(entry);
+                key,
+                record,
+            });
+            accepted.push(acks);
             self.next_sequence = self
                 .next_sequence
                 .checked_add(1)
@@ -600,6 +720,9 @@ impl WindowProcessorState {
         let end = self.entries.len();
         for (demand, accumulator) in self.accumulators.iter_mut().enumerate() {
             accumulator.admit(demand, &self.entries, start..end, admitted_at);
+        }
+        for acks in accepted {
+            acks.ack_success();
         }
     }
 
@@ -633,7 +756,6 @@ impl WindowProcessorState {
 
     pub(super) fn clear(&mut self, plan: &WindowAccumulatorPlan) {
         self.entries.clear();
-        self.rows_with_pending_acknowledgements = 0;
         self.accumulators = plan.empty_accumulators();
     }
 
@@ -663,11 +785,7 @@ impl WindowProcessorState {
         for (demand, accumulator) in self.accumulators.iter_mut().enumerate() {
             accumulator.retract_oldest(demand, &self.entries, count, removed_at);
         }
-        let removed = self.entries.drain(..count).collect::<Vec<_>>();
-        for entry in &removed {
-            self.count_left(entry);
-        }
-        removed
+        self.entries.drain(..count).collect()
     }
 }
 
@@ -915,7 +1033,8 @@ pub(super) fn timestamp_elapsed(start: Timestamp, end: Timestamp) -> Duration {
 }
 
 /// Step the window: first by `step_messages` rows, then past every row older than `step_duration`
-/// after the new first row. Stepped rows are acknowledged.
+/// after the new first row. The window confirmed every row as it took it in, so a stepped row
+/// leaves the window's state and answers nothing.
 pub(super) fn advance_window(
     state: &mut WindowProcessorState,
     step_messages: Option<usize>,
@@ -923,9 +1042,7 @@ pub(super) fn advance_window(
     removed_at: Timestamp,
 ) {
     let by_messages = step_messages.unwrap_or(0);
-    for entry in state.retract_oldest(by_messages, removed_at) {
-        entry.acknowledge();
-    }
+    state.retract_oldest(by_messages, removed_at);
     let Some(step_duration) = step_duration else {
         return;
     };
@@ -938,9 +1055,7 @@ pub(super) fn advance_window(
         .iter()
         .take_while(|entry| entry.row.timestamp < cutoff)
         .count();
-    for entry in state.retract_oldest(by_duration, removed_at) {
-        entry.acknowledge();
-    }
+    state.retract_oldest(by_duration, removed_at);
 }
 
 /// The results of one emission's aggregate invocations, which the route's output programs read.
@@ -1424,7 +1539,7 @@ mod tests {
                 .expect("one row stays in the window");
             assert_eq!(window.state.entries.len(), 1);
             assert_eq!(
-                row_value(&kept.message.record, "value"),
+                row_value(&kept.record, "value"),
                 value.map(RuntimeValue::I64)
             );
             previous = Some(value);
@@ -1472,7 +1587,7 @@ mod tests {
 
         let snapshot = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, WindowSavePace::Interval)
             .assured("the admitted test window has valid snapshot state");
         window.state = WindowProcessorState::from_snapshot(
             &window.plan,
@@ -1640,7 +1755,7 @@ mod tests {
         );
         let snapshot = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, WindowSavePace::Interval)
             .assured("the admitted test window has valid snapshot state");
         let restored = WindowProcessorState::from_snapshot(
             &tight_plan,
@@ -2159,7 +2274,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn retained_rows_park_their_acknowledgements_until_the_window_steps_past_them() {
+    async fn a_window_confirms_each_row_as_it_takes_it_in_and_keeps_the_row_as_state() {
         let mut window = TestWindow::new(
             "SET total = SUM(input.latency)",
             &[field("latency", ParseAsType::I64)],
@@ -2177,33 +2292,53 @@ mod tests {
             .await;
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!(
-            tracker.outstanding(),
-            2,
-            "a retained row is not acknowledged yet"
-        );
-        assert_eq!(
-            tracker.outstanding_for_ownership_handoff(),
-            0,
-            "a retained row parks its share, so neither a drain nor a handoff waits for it"
-        );
-
-        advance_window(&mut window.state, Some(1), None, at(3));
-        assert_eq!(
             first_outcome.wait().await,
             AckOutcome::Ack,
-            "stepping past a row acknowledges it"
+            "the window confirms a row as it takes it in"
         );
-        assert_eq!(tracker.outstanding(), 1);
-        assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
-
-        // A branch that ends drops the rows it still retains without acknowledging them.
-        window.state = WindowProcessorState::new(&window.plan, 1);
+        assert_eq!(second_outcome.wait().await, AckOutcome::Ack);
         assert_eq!(
-            second_outcome.wait().await,
-            AckOutcome::NoAck("ack completion sender dropped".to_string())
+            tracker.outstanding(),
+            0,
+            "a retained row holds no acknowledgement, so nothing waits for the window to step"
         );
+        assert_eq!(
+            window.state.entries.len(),
+            2,
+            "the confirmed rows stay in the window"
+        );
+        assert_eq!(
+            batch_value(&window.emitted().await, "total"),
+            Some(RuntimeValue::I64(3)),
+            "the window computes over the rows it confirmed"
+        );
+
+        // Stepping past a row, or ending the branch, answers nothing: the rows were answered.
+        advance_window(&mut window.state, Some(1), None, at(3));
+        assert_eq!(window.state.entries.len(), 1);
+        window.state = WindowProcessorState::new(&window.plan, 1);
         assert_eq!(tracker.outstanding(), 0);
-        assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_window_result_starts_its_own_root_that_the_domain_counts_until_it_resolves() {
+        let tracker = Arc::new(AckRootTracker::default());
+        let roots = WindowResultRoots::new(Arc::clone(&tracker));
+        let result = roots.start();
+        assert_eq!(
+            tracker.outstanding(),
+            1,
+            "a result in motion is counted, so a drain waits for it"
+        );
+        result.no_ack("a downstream failure");
+        assert_eq!(
+            tracker.outstanding(),
+            0,
+            "a failed result is counted no longer and reaches no row the window confirmed"
+        );
+        let delivered = roots.start();
+        delivered.ack_success();
+        assert_eq!(tracker.outstanding(), 0);
     }
 
     #[nervix_primitives::test]
@@ -2243,7 +2378,7 @@ mod tests {
 
         let snapshot = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, WindowSavePace::Interval)
             .expect("the window should publish");
         let restored = WindowProcessorState::from_snapshot(
             &window.plan,
@@ -2439,7 +2574,7 @@ mod tests {
 
         let published = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, WindowSavePace::Interval)
             .assured("the admitted histogram has valid snapshot state");
         let executor = Executor::default();
         let sealed =
@@ -2817,7 +2952,7 @@ mod tests {
             .await;
         let snapshot = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, WindowSavePace::Interval)
             .expect("the window should publish");
         let wider = TestWindow::new(
             "SET count = COUNT(input.latency), total = SUM(input.latency)",
