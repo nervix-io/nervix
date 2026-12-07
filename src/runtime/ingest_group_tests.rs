@@ -1715,6 +1715,76 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
         .expect("relay owner should stop");
 }
 
+/// A checkpoint of the branch record waits for every hand-over the entry point accepted before the
+/// request, however long the relay keeps it waiting, and for nothing accepted after it: input that
+/// keeps arriving behind a full relay never holds the answer back.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
+    let mut entrypoint = UnreadEntrypoint::start();
+    let before = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let parametrized = entrypoint.parametrized.clone();
+    let checkpoint =
+        nervix_primitives::task::spawn(async move { parametrized.checkpoint().await.is_ok() });
+    // Every task is idle before the paused clock advances, so the supervisor has taken the
+    // request before the rows below reach it.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    let after = entrypoint
+        .send(ROWS_PAST_THE_RELAY_BUFFERS + 1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .await;
+
+    nervix_primitives::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !checkpoint.is_finished(),
+        "the checkpoint waits for the hand-overs accepted before it while the relay is full"
+    );
+
+    let mut delivered = entrypoint.receive(before.len()).await;
+    timeout(Duration::from_secs(60), checkpoint)
+        .await
+        .expect(
+            "the checkpoint is answered once the hand-overs before it are in, while later ones \
+             still wait",
+        )
+        .expect("the checkpoint requester does not panic");
+
+    delivered.extend(entrypoint.receive(after.len()).await);
+    let expected = (1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .map(RuntimeValue::U32)
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    for completion in before.into_iter().chain(after) {
+        assert_eq!(
+            timeout(Duration::from_secs(60), completion.wait())
+                .await
+                .expect("each acknowledgement resolves"),
+            AckOutcome::Ack
+        );
+    }
+    // Nothing is in hand or queued any more, so the next request is answered at once. The fixture
+    // places no runtime state, so the answer is the capture's placement refusal.
+    let answer = timeout(Duration::from_secs(1), entrypoint.parametrized.checkpoint())
+        .await
+        .expect("a checkpoint with nothing admitted before it is answered at once");
+    match answer {
+        Err(error) => assert!(
+            matches!(
+                error.current_context(),
+                OwnershipHandoffError::StatePlacement { .. }
+            ),
+            "the answer is the capture's own outcome, got {error:#}"
+        ),
+        Ok(_) => panic!("the fixture places no runtime state for the branch record"),
+    }
+    entrypoint.parametrized.stop(RouteStop::Finish).await;
+    entrypoint
+        .owner_task
+        .stop(TaskStopWait::Teardown {
+            grace: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
 /// flush and what it had not taken yet, and none of it reaches the relay.
 #[nervix_primitives::test(start_paused = true)]
