@@ -7770,6 +7770,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -8456,6 +8457,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-roto",
  "nervix-simd-kernels",
+ "nervix-storage-keys",
  "nervix-test-environment",
  "nervix-tls",
  "nervix-vm",
@@ -8532,6 +8534,26 @@ dependencies = [
  "nervix-primitives",
  "simdutf8",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nervix-storage-keys"
+version = "0.1.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "bolero",
+ "error-stack",
+ "meticulous",
+ "nervix-crypto",
+ "nervix-model-harness",
+ "nervix-primitives",
+ "serde",
+ "serde_json",
+ "strum 0.26.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
