@@ -719,7 +719,7 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 2 MODE ACK PARALLEL MAX 8 \
          ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "NATS STREAM EMITTER emit FROM p99 TO broker STREAM 'orders' SUBJECT 'events' MODE ACK \
          SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "REDIS PUBSUB EMITTER emit FROM p99 TO broker CHANNEL 'events' MODE NO ACK RETRY POLICY \
@@ -2490,7 +2490,8 @@ fn parses_create_emitter_nats() {
             FROM p99
             ATTACHED
             TO nats_main SUBJECT 'notifications' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ON LOST IN FLIGHT RESEND ENCODE USING my_codec
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
     "#;
 
     let tokens = to_tokens(input);
@@ -2768,7 +2769,7 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 1 MODE ACK SEQUENTIAL ACK \
          TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "ZEROMQ PUSH EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms MAX \
          30s",
         "SYSLOG COLLECTOR EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms \

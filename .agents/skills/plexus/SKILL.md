@@ -66,11 +66,13 @@ published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream 
 pull consumer an operator provisioned, which acknowledges each delivery. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
 keys, the consumer checks, redelivery and what a stream keeps.
-For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` for Core NATS, or
-`NATS STREAM EMITTER` with a provisioned `STREAM`, a literal `SUBJECT` captured by that stream,
-and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a JetStream PubAck. The stream
-emitter may set `MESSAGE ID <expression>`, which JetStream deduplicates across retries within the
-stream's duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
+For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
+`ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
+`ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
+`SUBJECT` captured by that stream, and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a
+JetStream PubAck. The stream emitter refuses `ON LOST IN FLIGHT` and may set
+`MESSAGE ID <expression>`, which JetStream deduplicates across retries within the stream's
+duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
 entities' complete clause order, failure outcomes and retry boundary.
 
 For RabbitMQ consumption, read [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq)

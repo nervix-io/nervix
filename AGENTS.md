@@ -980,6 +980,11 @@ in the same change.
 - **One total.** A node accounts for everything its graphs hold in one total. It includes work in
   motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
   a limit on that total. The embedded database stays outside it.
+- **Streaming and allocation.** Stream data wherever possible. When an operation needs a buffer,
+  identify which bytes must coexist and derive the bound from the operation's contract or set it
+  through an explicit operator control. Charge and allocate bytes only as arriving or running work
+  needs them. A declared capacity bounds growth. Memory requests and possible branch populations
+  serve placement planning.
 - **Four extras.** The Data Completion Extra lets accepted work finish. The Transfer Extra covers
   transfer bytes on both nodes, including copies of state. The Emitting Extra supports sends to
   external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
@@ -996,7 +1001,8 @@ in the same change.
 - **At the limit.** Work waits for room. An ingestor stops reading and an endpoint's request
   waits. Each transport determines what happens to input it cannot hold while Nervix stops
   reading. Nervix never drops, rejects or fails work because memory is short. A wait for memory
-  has no time limit and engages no `ON QUIESCE` mode.
+  has no time limit and engages no `ON QUIESCE` mode. A unit keeps its accepted work and resumes
+  when room returns, even when the scheduler has nowhere to move it.
 - **A point of rest.** Work holding memory may wait for more only before it makes an effect
   visible, where it can withdraw its request and be put down. A planned move carries that input
   with the unit and a stop saves it as unprocessed input.
@@ -1008,9 +1014,16 @@ in the same change.
   Database write buffers keep their database bounds. Operator bulk work streams in bounded
   chunks and reserves in Data for memory that grows with the state or archive.
 - **Deliveries between nodes.** The sender names the size in the stream head. The receiver
-  reserves room in Data before reading the body. The transport holds the sender back on that
-  stream while other streams, including messages that free memory, can progress. The node sets
-  no limit of its own on the largest delivery.
+  reserves room in Data for that delivery before reading its body. The transport holds the sender
+  back on that stream while other streams, including messages that free memory, can progress. The
+  node sets no limit of its own on the largest delivery.
+- **First placement.** The scheduler applies the placement rules to choose a physical server,
+  even before runtime measurements exist. Multiply each declared per-instance request by the
+  parametrizer's `MAX BRANCHES` for the partition being placed. Unparametrized work contributes
+  one instance, and a shared allocation counts once on its physical target. An omitted optional
+  request stays unspecified. The calculation is for placement only. Report the planning request
+  with the branch maximum used, alongside the live branch count and measured memory. If the known
+  requirements fit and the request alone exceeds available memory, report a request-shortfall warning.
 - **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
   runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
   `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control

@@ -5167,7 +5167,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
-                            lost_in_flight: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("nats_main"),

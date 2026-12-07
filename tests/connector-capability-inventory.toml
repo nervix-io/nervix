@@ -725,6 +725,27 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "NATS SUBJECT EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/nats_lost_in_flight.feature", scenario = "A NATS SUBJECT write applies ON LOST IN FLIGHT <action> to its handed-over records" },
+]
+
+[[capability]]
 capability = "STALLED PEER timeout_ms"
 entity = "NATS SUBJECT EMITTER"
 scenarios = [

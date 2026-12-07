@@ -953,7 +953,7 @@ Feature: Stalled peers
       };
       CREATE NATS SUBJECT EMITTER nats_out FROM notifications
         TO nats_main SUBJECT 'stalled_{{test_id}}'
-        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING notification_codec
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
