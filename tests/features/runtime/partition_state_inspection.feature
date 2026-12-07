@@ -89,7 +89,7 @@ Feature: A moving processor key has one inspection partition
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge inspect-wait-{{test_id}}.example.com;

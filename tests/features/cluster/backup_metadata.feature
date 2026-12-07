@@ -51,7 +51,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -210,7 +210,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {

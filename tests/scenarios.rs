@@ -7989,7 +7989,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor

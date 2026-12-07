@@ -18,11 +18,11 @@ Feature: Generator node
 
       CREATE PARAMETRIZER input_branch
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE PARAMETRIZER output_branch
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -83,7 +83,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER tenant_branch
         SCHEMA tenant_branch_schema
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_notifications
         SCHEMA notification
@@ -250,7 +250,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER generator_tenant_branch
         SCHEMA generator_tenant_branch_schema
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY generator_metrics
         SCHEMA generator_metric
@@ -497,7 +497,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER tenant_branch
         SCHEMA tenant_branch_schema
-        TTL 2d;
+        TTL 2d MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification PARAMETRIZED BY tenant_branch

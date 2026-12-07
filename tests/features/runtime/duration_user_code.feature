@@ -26,7 +26,7 @@ Feature: DURATION values in user code
       CREATE SCHEMA timed_metric (value I32, tenant STRING, wait DURATION);
       CREATE SCHEMA timed_total (value I32, tenant STRING, wait DURATION, total_wait DURATION);
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY timed_metrics SCHEMA timed_metric PARAMETRIZED BY by_tenant;
       CREATE RELAY wait_totals SCHEMA timed_total PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -177,7 +177,7 @@ Feature: DURATION values in user code
       );
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
       CREATE RELAY job_waits SCHEMA job_wait PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-udf-{{test_id}}.example.com;

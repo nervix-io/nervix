@@ -50,7 +50,7 @@ async fn queue_configuration(
         "CREATE SCHEMA reading ( id I64, value STRING );",
         "CREATE SCHEMA label ( id I64, name STRING );",
         "CREATE SCHEMA reading_key ( id I64 );",
-        "CREATE PARAMETRIZER by_reading SCHEMA reading_key TTL 1h;",
+        "CREATE PARAMETRIZER by_reading SCHEMA reading_key TTL 1h MAX BRANCHES 1024 EVICT LRU;",
         "CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;",
         "CREATE RELAY more_readings SCHEMA reading UNPARAMETRIZED;",
         "CREATE RELAY labels SCHEMA label UNPARAMETRIZED;",

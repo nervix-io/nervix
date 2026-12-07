@@ -13,7 +13,7 @@ Feature: Archived branch keys checked against the restored parametrizations
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, shard integer, order_id string, amount integer );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
       CREATE SCHEMA tenant_shard ( tenant STRING, shard I32 );
-      CREATE PARAMETRIZER by_tenant_shard SCHEMA tenant_shard TTL 30m;
+      CREATE PARAMETRIZER by_tenant_shard SCHEMA tenant_shard TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant_shard WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY unique_orders SCHEMA order_event PARAMETRIZED BY by_tenant_shard;
       CREATE VHOST edge backup-branch-keys-{{test_id}}.example.com;
