@@ -77,7 +77,7 @@ fn jaq_codec(format: CodecJaqFormat, optional_zip: bool) -> Arc<CompiledCodec> {
 }
 
 /// A WIRE JSON codec of the entry, which reads each line whole.
-fn wire_json_codec() -> Arc<CompiledCodec> {
+fn wire_json_codec(optional_zip: bool) -> Arc<CompiledCodec> {
     let wire = CreateWireSchema {
         labels: Default::default(),
         name: named("zip_code_wire"),
@@ -86,7 +86,7 @@ fn wire_json_codec() -> Arc<CompiledCodec> {
             WireSchemaField {
                 name: named("zip"),
                 ty: JsonType::String,
-                optional: false,
+                optional: optional_zip,
             },
             WireSchemaField {
                 name: named("city"),
@@ -110,7 +110,7 @@ fn wire_json_codec() -> Arc<CompiledCodec> {
             schema: named("zip_code_entry"),
             encoding_rules: Vec::new(),
         },
-        entry_schema(false),
+        entry_schema(optional_zip),
         ResolvedCodecWireFormat::Json((&wire).into()),
     )
     .expect("the WIRE JSON codec compiles over the entry schema")
@@ -284,35 +284,39 @@ const MALFORMED_THIRD_VALUE: &str = "{\"zip\": \"60601\", \"city\": \"Chicago\"}
 async fn a_malformed_value_names_its_position_and_the_line_it_starts_on() {
     let file = lookup_file(MALFORMED_THIRD_VALUE.as_bytes());
     let codec = jaq_codec(CodecJaqFormat::Json, false);
-    let executor = executor(
-        ByteUnit::Kibibyte(64),
-        ByteUnit::Kibibyte(4),
+
+    // Read buffers smaller than a line find the line a value starts on across several reads.
+    for chunk in [
         ByteUnit::Kibibyte(1),
-    );
+        ByteUnit::Byte(1),
+        ByteUnit::Byte(3),
+        ByteUnit::Byte(8),
+    ] {
+        let executor = executor(ByteUnit::Kibibyte(64), ByteUnit::Kibibyte(4), chunk);
+        for set_messages in [1, 1024] {
+            let failed = load(&executor, &codec, &file, set_messages)
+                .await
+                .expect_err("a malformed value fails the load");
 
-    for set_messages in [1, 1024] {
-        let failed = load(&executor, &codec, &file, set_messages)
-            .await
-            .expect_err("a malformed value fails the load");
-
-        assert!(
-            matches!(failed.current_context(), LookupRuntimeError::Decode { .. }),
-            "{failed:?}"
-        );
-        assert_eq!(
-            failed_place(&failed),
-            LookupFilePlace::Value {
-                position: 2,
-                line: Some(7),
-            },
-            "jobs of {set_messages} messages"
-        );
-        assert!(
-            format!("{failed:#}").starts_with(
-                "failed to decode lookup 'zip_codes_by_zip' value 2 starting on line 7: "
-            ),
-            "{failed:#}"
-        );
+            assert!(
+                matches!(failed.current_context(), LookupRuntimeError::Decode { .. }),
+                "{failed:?}"
+            );
+            assert_eq!(
+                failed_place(&failed),
+                LookupFilePlace::Value {
+                    position: 2,
+                    line: Some(7),
+                },
+                "jobs of {set_messages} messages, read buffers of {chunk}"
+            );
+            assert!(
+                format!("{failed:#}").starts_with(
+                    "failed to decode lookup 'zip_codes_by_zip' value 2 starting on line 7: "
+                ),
+                "{failed:#}"
+            );
+        }
     }
 }
 
@@ -398,6 +402,10 @@ async fn a_malformed_cbor_item_names_its_position_only() {
             line: None,
         }
     );
+    assert!(
+        format!("{failed:#}").starts_with("failed to decode lookup 'zip_codes_by_zip' value 1: "),
+        "{failed:#}"
+    );
 }
 
 #[nervix_primitives::test]
@@ -406,7 +414,7 @@ async fn lines_end_at_line_feeds_and_blank_lines_hold_no_entry() {
                     \t\r\n\n{\"zip\":\"10001\",\"city\":\"New \
                     York\"}\n{\"zip\":\"94105\",\"city\":\"San Francisco\"}";
     let file = lookup_file(contents.as_bytes());
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(64),
         ByteUnit::Kibibyte(4),
@@ -431,7 +439,7 @@ async fn lines_end_at_line_feeds_and_blank_lines_hold_no_entry() {
 async fn a_line_that_fails_to_decode_names_its_line() {
     let contents = "{\"zip\":\"60601\",\"city\":\"Chicago\"}\n\n{not-json}\n";
     let file = lookup_file(contents.as_bytes());
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(64),
         ByteUnit::Kibibyte(4),
@@ -450,11 +458,41 @@ async fn a_line_that_fails_to_decode_names_its_line() {
 }
 
 #[nervix_primitives::test]
+async fn an_entry_without_its_key_names_its_line() {
+    let contents = "{\"zip\":\"60601\",\"city\":\"Chicago\"}\n\n{\"city\":\"Nowhere\"}\n";
+    let file = lookup_file(contents.as_bytes());
+    let codec = wire_json_codec(true);
+    let executor = executor(
+        ByteUnit::Kibibyte(64),
+        ByteUnit::Kibibyte(4),
+        ByteUnit::Kibibyte(1),
+    );
+
+    let failed = load(&executor, &codec, &file, 1024)
+        .await
+        .expect_err("an entry without its key fails the load");
+
+    assert!(
+        matches!(
+            failed.current_context(),
+            LookupRuntimeError::MissingKey { .. }
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(failed_place(&failed), LookupFilePlace::Line(3));
+    assert!(
+        format!("{failed:#}")
+            .starts_with("lookup 'zip_codes_by_zip' line 3 is missing key field 'zip'"),
+        "{failed:#}"
+    );
+}
+
+#[nervix_primitives::test]
 async fn a_line_that_is_not_utf8_is_named() {
     let mut contents = b"{\"zip\":\"60601\",\"city\":\"Chicago\"}\n".to_vec();
     contents.extend_from_slice(b"{\"zip\":\"\xff\",\"city\":\"Nowhere\"}\n");
     let file = lookup_file(&contents);
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(64),
         ByteUnit::Kibibyte(4),
@@ -488,7 +526,7 @@ async fn a_line_longer_than_the_read_buffer_is_read_whole_and_counted() {
     contents.push_str("{\"zip\":\"10001\",\"city\":\"New York\"}\n");
     contents.push_str(&padded_line("94105", "San Francisco", 4 * 1024));
     let file = lookup_file(contents.as_bytes());
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(64),
         ByteUnit::Kibibyte(4),
@@ -543,11 +581,72 @@ async fn a_long_line_of_a_codec_that_unfolds_it_is_read_again_from_the_file() {
 }
 
 #[nervix_primitives::test]
+async fn a_blank_line_longer_than_the_read_buffer_holds_no_entry() {
+    let mut contents = String::from("{\"zip\":\"60601\",\"city\":\"Chicago\"}\n");
+    contents.push_str(&" \t".repeat(1024));
+    contents.push_str("\r\n{\"zip\":\"10001\",\"city\":\"New York\"}\n");
+    let file = lookup_file(contents.as_bytes());
+    let executor = executor(
+        ByteUnit::Kibibyte(64),
+        ByteUnit::Kibibyte(4),
+        ByteUnit::Byte(256),
+    );
+
+    for codec in [
+        wire_json_codec(false),
+        jaq_codec(CodecJaqFormat::Yaml, false),
+    ] {
+        let loaded = load(&executor, &codec, &file, 1024)
+            .await
+            .expect("a long blank line is skipped like any blank line");
+
+        assert_eq!(
+            loaded,
+            cities(&[("10001", "New York"), ("60601", "Chicago")])
+        );
+    }
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+}
+
+#[nervix_primitives::test]
+async fn a_long_line_that_fails_to_decode_names_its_line() {
+    let mut contents = String::from("{\"zip\":\"60601\",\"city\":\"Chicago\"}\n\n");
+    // The mapping is never closed, so the line is malformed in JSON and in YAML.
+    contents.push_str(&format!(
+        "{{\"zip\":\"10001\",\"city\":\"New York\",\"note\":\"{}\"\n",
+        "x".repeat(2 * 1024)
+    ));
+    let file = lookup_file(contents.as_bytes());
+    let executor = executor(
+        ByteUnit::Kibibyte(64),
+        ByteUnit::Kibibyte(4),
+        ByteUnit::Byte(256),
+    );
+
+    for codec in [
+        wire_json_codec(false),
+        jaq_codec(CodecJaqFormat::Yaml, false),
+    ] {
+        let failed = load(&executor, &codec, &file, 1024)
+            .await
+            .expect_err("a malformed long line fails the load");
+
+        assert_eq!(failed_place(&failed), LookupFilePlace::Line(3));
+        assert!(
+            format!("{failed:#}")
+                .starts_with("failed to decode lookup 'zip_codes_by_zip' line 3: "),
+            "{failed:#}"
+        );
+    }
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+}
+
+#[nervix_primitives::test]
 async fn a_line_its_memory_class_could_never_hold_is_refused_at_once() {
     let mut contents = String::from("{\"zip\":\"10001\",\"city\":\"New York\"}\n");
     contents.push_str(&padded_line("60601", "Chicago", 32 * 1024));
     let file = lookup_file(contents.as_bytes());
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(16),
         ByteUnit::Kibibyte(2),
@@ -582,7 +681,7 @@ async fn a_long_line_waits_for_room_while_it_holds_none_of_the_class() {
     let mut contents = padded_line("60601", "Chicago", 8 * 1024);
     contents.push_str("{\"zip\":\"10001\",\"city\":\"New York\"}\n");
     let file = lookup_file(contents.as_bytes());
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let executor = executor(
         ByteUnit::Kibibyte(64),
         ByteUnit::Kibibyte(4),
@@ -634,7 +733,7 @@ async fn a_long_line_waits_for_room_while_it_holds_none_of_the_class() {
 /// through its counted path, and answers the lines' bytes without their line ends.
 async fn read_raw_lines(executor: &Executor, file: &LookupFile) -> Vec<Vec<u8>> {
     let lookup = lookup_name();
-    let codec = wire_json_codec();
+    let codec = wire_json_codec(false);
     let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
     let reading = LookupFileReading {
         executor,
