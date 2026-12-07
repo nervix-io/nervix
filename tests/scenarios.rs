@@ -1562,38 +1562,58 @@ async fn given_stallable_mqtt_endpoint(world: &mut ScenarioWorld) {
 /// `{{nats_controlled_addr}}`.
 #[given("a NATS endpoint the scenario controls is configured")]
 async fn given_controlled_nats_endpoint(world: &mut ScenarioWorld) {
-    let endpoint = world
-        .dependencies
-        .endpoints()
-        .get(NATS_ADDR)
-        .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
-    let mut endpoint_url = url::Url::parse(endpoint)
-        .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
-    // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
-    let server_ip = match endpoint_url.host() {
-        Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
-        Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
-        Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
-            panic!("NATS endpoint '{endpoint}' does not name the server by its IP address: {error}")
-        }),
-        None => panic!("NATS endpoint '{endpoint}' has no host"),
-    };
-    let server_port = endpoint_url
-        .port()
-        .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
-    let controlled = NatsEndpoint::start(std::net::SocketAddr::new(server_ip, server_port))
+    world.configure_controlled_nats_endpoint(None).await;
+}
+
+/// The receive window is small enough that the padded burst cannot finish its local write while
+/// the endpoint holds a publish. This is used only by the connection-loss scenario.
+#[given("a NATS endpoint with a 16KiB receive window the scenario controls is configured")]
+async fn given_bounded_controlled_nats_endpoint(world: &mut ScenarioWorld) {
+    world
+        .configure_controlled_nats_endpoint(Some(16 * 1024))
+        .await;
+}
+
+impl ScenarioWorld {
+    async fn configure_controlled_nats_endpoint(&mut self, receive_window: Option<u32>) {
+        let endpoint = self
+            .dependencies
+            .endpoints()
+            .get(NATS_ADDR)
+            .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
+        let mut endpoint_url = url::Url::parse(endpoint)
+            .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
+        // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
+        let server_ip = match endpoint_url.host() {
+            Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
+            Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
+            Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
+                panic!(
+                    "NATS endpoint '{endpoint}' does not name the server by its IP address: \
+                     {error}"
+                )
+            }),
+            None => panic!("NATS endpoint '{endpoint}' has no host"),
+        };
+        let server_port = endpoint_url
+            .port()
+            .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
+        let controlled = NatsEndpoint::start(
+            std::net::SocketAddr::new(server_ip, server_port),
+            receive_window,
+        )
         .await
         .unwrap_or_else(|error| panic!("failed to start the controlled NATS endpoint: {error}"));
-    endpoint_url
-        .set_host(Some("127.0.0.1"))
-        .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
-    endpoint_url
-        .set_port(Some(controlled.local_port()))
-        .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
-    world
-        .placeholders
-        .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
-    world.nats_endpoint = Some(controlled);
+        endpoint_url
+            .set_host(Some("127.0.0.1"))
+            .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
+        endpoint_url
+            .set_port(Some(controlled.local_port()))
+            .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
+        self.placeholders
+            .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
+        self.nats_endpoint = Some(controlled);
+    }
 }
 
 fn controlled_nats_endpoint(world: &ScenarioWorld) -> &NatsEndpoint {

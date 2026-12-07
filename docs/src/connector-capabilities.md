@@ -681,7 +681,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | REPLY TO reply_queue |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |  |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |  |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |  |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |  |

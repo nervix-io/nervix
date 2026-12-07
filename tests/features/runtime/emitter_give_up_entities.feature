@@ -125,7 +125,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE NATS SUBJECT EMITTER nats_subject_stranded FROM events
         TO nats_down SUBJECT 'stranded_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
-          ENCODE USING event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation

@@ -21,7 +21,7 @@ use std::{future::Future, io, net::SocketAddr, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_primitives::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{CancellationToken, watch},
     task::JoinHandle,
     time::{Instant, sleep},
@@ -34,6 +34,9 @@ use tokio::io::{
 /// The longest operation line a client sends in these scenarios, which bounds what one frame's line
 /// may take: a `CONNECT` with its options is the longest, at a few hundred bytes.
 const MAX_OPERATION_LINE: u64 = 64 * 1024;
+
+/// A controlled endpoint serves at most the scenario's few NATS clients at once.
+const CONTROLLED_LISTEN_BACKLOG: u32 = 128;
 
 /// What the endpoint does with the connections clients open through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +80,19 @@ pub(crate) struct NatsEndpoint {
 
 impl NatsEndpoint {
     /// Listens on a loopback port and forwards every connection it accepts to `server`.
-    pub(crate) async fn start(server: SocketAddr) -> io::Result<Self> {
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    /// A bounded receive window makes a held publish backpressure the client's socket before the
+    /// scenario replaces its connection. Other scenarios keep the ordinary listener.
+    pub(crate) async fn start(server: SocketAddr, receive_window: Option<u32>) -> io::Result<Self> {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = match receive_window {
+            Some(bytes) => {
+                let socket = TcpSocket::new_v4()?;
+                socket.set_recv_buffer_size(bytes)?;
+                socket.bind(address)?;
+                socket.listen(CONTROLLED_LISTEN_BACKLOG)?
+            }
+            None => TcpListener::bind(address).await?,
+        };
         let local_addr = listener.local_addr()?;
         let (mode, observed) = watch::channel(NatsEndpointMode::Forwarding);
         let (refused, _) = watch::channel(0_u64);
