@@ -500,7 +500,7 @@ Feature: MongoDB emission
       """
     And the last relay subscription payload contains
       """
-      "error_message":"MongoDB VALUES field 'mongodb_user_id' holds an unsigned integer above the BSON signed 64-bit range","error_operation":"values"
+      "error_message":"MONGODB VALUES key 'mongodb_user_id' holds a U64 above the signed 64-bit maximum, which the store does not hold","error_operation":"values"
       """
     And the last relay subscription payload does not contain "18446744073709551615"
     And the relay subscription does not receive a payload within "1s"
