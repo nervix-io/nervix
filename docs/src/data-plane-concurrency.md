@@ -1026,14 +1026,9 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. Two other owners still serve both planes
-from one task, each with the task that splits it:
-
-- a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
-  ([its task](https://app.clickup.com/t/86bd8azya));
-- a branched entry point's lifecycle task, which answers a checkpoint request only once its
-  dispatches have ended and builds a new key's branch inline
-  ([its task](https://app.clickup.com/t/86bd8azyw)).
+removes it once every branch reads its own relay channel. One other owner still serves both planes
+from one task: a processor branch's task, whose inspections, checkpoints and stop wait behind the
+batch it runs ([its task](https://app.clickup.com/t/86bd8azya)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for

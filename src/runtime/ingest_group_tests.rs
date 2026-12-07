@@ -1841,8 +1841,8 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
     entrypoint.parametrized.stop(RouteStop::Finish).await;
     entrypoint
         .owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
