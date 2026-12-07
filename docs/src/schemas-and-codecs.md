@@ -787,7 +787,9 @@ never refuses a payload for its size. Only a value that, with the part of the pa
 from and the messages it unfolds into, needs more than the whole relay class is refused, as a decode
 rejection that names the class, after the messages of the values before it. A payload larger than
 the class is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
-more than the whole class is refused at its first value.
+more than the whole class is refused at its first value. A hash map reads its resource file the
+same way: value by value through a `JAQ JSON` or `JAQ CBOR` codec, and one payload per line through
+every other codec ([Lookups](lookups.md)).
 
 The messages of a `JSON` or `CBOR` payload join the open [ingest group](ingestors.md), and once the
 group is full the rest of the payload goes on into the next one, so the messages of one large

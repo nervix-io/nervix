@@ -11642,6 +11642,89 @@ async fn given_node_has_resource_directory_containing(
         .insert(placeholder, resource_dir.display().to_string());
 }
 
+/// An empty fixture directory under `node_id`'s base directory, named by `placeholder`, which the
+/// scenario's commands read as `{{placeholder}}`.
+fn fresh_resource_directory(
+    world: &mut ScenarioWorld,
+    node_id: &str,
+    placeholder: &str,
+) -> PathBuf {
+    let base_dir = world
+        .cluster()
+        .node_base_dir(node_id)
+        .expect("node base dir should exist");
+    let resource_dir = base_dir.join("fixtures").join(placeholder);
+    if resource_dir.exists() {
+        std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
+    }
+    std::fs::create_dir_all(&resource_dir).expect("fixture directory should be created");
+    world
+        .placeholders
+        .insert(placeholder.to_string(), resource_dir.display().to_string());
+    resource_dir
+}
+
+/// Writes one file of values in `format`: the docstring as it is for `JSON`, so a value may span
+/// lines, and for `CBOR` each JSON value of the docstring encoded as one item of a CBOR sequence.
+#[given(
+    expr = "node {string} has resource directory {string} with {word} file {string} holding these \
+            values"
+)]
+async fn given_node_has_resource_file_of_values(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    format: String,
+    file: String,
+    #[step] step: &Step,
+) {
+    // The docstring starts after the line of its opening delimiter, whose line end it keeps.
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let contents = match format.as_str() {
+        "JSON" => text.as_bytes().to_vec(),
+        "CBOR" => {
+            let mut encoded = Vec::new();
+            for value in serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>() {
+                let value = value.expect("fixture values must be JSON");
+                ciborium::into_writer(&value, &mut encoded)
+                    .expect("every JSON fixture value encodes as a CBOR item");
+            }
+            encoded
+        }
+        other => panic!("a lookup fixture is written as JSON or CBOR, not {other}"),
+    };
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
+}
+
+/// Writes the docstring's lines to one file, with every `marker` written as `kibibytes` KiB of
+/// padding, for a line longer than a reader's buffer.
+#[given(
+    expr = "node {string} has resource directory {string} with file {string} holding these lines, \
+            {string} written as {int} KiB of padding"
+)]
+async fn given_node_has_resource_file_with_padded_lines(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    file: String,
+    marker: String,
+    kibibytes: usize,
+    #[step] step: &Step,
+) {
+    let padding_bytes = kibibytes
+        .checked_mul(1024)
+        .expect("the padding fits the target pointer width");
+    let padding = "x".repeat(padding_bytes);
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let mut contents = text.replace(&marker, &padding);
+    contents.push('\n');
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
+}
+
 #[given(expr = "resource directory {string} additionally contains")]
 async fn given_resource_directory_additionally_contains(
     world: &mut ScenarioWorld,
