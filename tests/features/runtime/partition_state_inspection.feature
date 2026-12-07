@@ -1,5 +1,8 @@
 @partition_state_inspection
 Feature: A moving processor key has one inspection partition
+  A key that moves to its new partition is read under exactly one partition, and DESCRIBE
+  PARAMETRIZER reports how far each unit has come with the move, by counts and never by key.
+
   Scenario Outline: A <kind> lists the holder before installation and the claimant before forget as <before> partitions become <after> on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -46,10 +49,24 @@ Feature: A moving processor key has one inspection partition
       {"tenant":"beta","seq":2}
       """
     Then the <kind> key claim reaches the install pause
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      keys pending: 2
+      keys claimed: 0
+      <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
+      <model> remembered partition <claimant>: held=0 claiming=1 waiting=1 claimed=0
+      """
     And within "30s" client "reader" sees <kind> "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition <holder>
     When the <kind> key claim's install pause is released
     Then the <kind> key claim reaches the forget pause
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      keys pending: 1
+      keys claimed: 1
+      <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
+      <model> remembered partition <claimant>: held=0 claiming=0 waiting=0 claimed=1
+      """
     And within "30s" client "reader" sees <kind> "remembered" hold 3 rows
     And the last processor state lists the moving branch under partition <claimant>
     And the last processor state preserves both tenants' input values
@@ -60,15 +77,15 @@ Feature: A moving processor key has one inspection partition
     And the last processor state preserves both tenants' input values
 
     Examples:
-      | cluster_size | kind         | before | after | holder | claimant | definition                                                                                                                                                                                                        |
-      | 1            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 1            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
-      | 3            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
-      | 1            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 1            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
-      | 3            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | cluster_size | kind         | model            | before | after | holder | claimant | definition                                                                                                                                                                                                        |
+      | 1            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 3            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 3            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 1            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 3            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 3            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
 
   Scenario Outline: A read of a moving window waits for <memory> memory while it holds no bulk memory on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
