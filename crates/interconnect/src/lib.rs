@@ -1455,6 +1455,8 @@ pub enum TransportError {
     },
     #[error("interconnect connection capacity is exhausted")]
     PoolExhausted,
+    #[error("peer selected slot {slot} outside its {class:?} connection pool")]
+    InvalidConnectionSlot { class: PoolClass, slot: usize },
     #[error("connection setup with {peer} timed out after {timeout:?}")]
     ConnectionSetupTimeout {
         peer: NodeEndpoint,
@@ -1627,6 +1629,7 @@ impl TransportError {
             | Self::PayloadTooLarge { .. }
             | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
+            | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)
             | Self::ShuttingDown
             | Self::RefusedByPeer { .. }

@@ -59,10 +59,11 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
-use tracing::{debug, warn};
+use tracing::{Instrument as _, debug, warn};
 
 pub(crate) use self::control::PeerProcessFence;
 use self::{
+    inbound_slots::{InboundConnectionRegistration, InboundSlot, InboundSlotKey},
     join::InboundBindingAnswer,
     published_tls::{ActiveTls, PublishedTls},
     stream_releases::StreamReleases,
@@ -94,6 +95,7 @@ mod control;
 mod dial;
 mod duplex;
 mod inbound_control;
+mod inbound_slots;
 mod join;
 mod published_tls;
 mod receive_window;
@@ -241,12 +243,6 @@ struct ConnectionSlotKey {
     endpoint: NodeEndpoint,
     class: PoolClass,
     slot: usize,
-}
-
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct InboundPoolKey {
-    node_id: ClusterNodeName,
-    class: PoolClass,
 }
 
 #[derive(Clone)]
@@ -518,11 +514,6 @@ struct PeerConnections {
     count: usize,
 }
 
-struct InboundConnectionRegistration {
-    state: TransportState,
-    key: InboundPoolKey,
-}
-
 struct InboundBinding {
     peer_addr: SocketAddr,
     peer_identity: CertificateIdentity,
@@ -533,13 +524,6 @@ struct InboundBinding {
 struct BoundInboundConnection {
     peer: InboundPeer,
     _registration: InboundConnectionRegistration,
-}
-
-impl Drop for InboundConnectionRegistration {
-    fn drop(&mut self) {
-        self.state.decrement_inbound_pool(&self.key);
-        self.state.decrement_peer(&self.key.node_id);
-    }
 }
 
 struct RelayGrant {
@@ -997,7 +981,7 @@ pub(crate) struct TransportStateInner {
     kept_targets: ArcSwap<BTreeSet<ClusterNodeName>>,
     connections: DashMap<ConnectionSlotKey, StdArc<ClientConnection>, RandomState>,
     peer_connections: DashMap<ClusterNodeName, PeerConnections, RandomState>,
-    inbound_pool_connections: DashMap<InboundPoolKey, usize, RandomState>,
+    inbound_slots: DashMap<InboundSlotKey, InboundSlot, RandomState>,
     next_connection: AtomicUsize,
     connection_changed: Notify,
     handshake_permits: StdArc<Semaphore>,
@@ -1098,7 +1082,7 @@ impl TransportState {
                 kept_targets: ArcSwap::from_pointee(BTreeSet::new()),
                 connections: DashMap::default(),
                 peer_connections: DashMap::default(),
-                inbound_pool_connections: DashMap::default(),
+                inbound_slots: DashMap::default(),
                 next_connection: AtomicUsize::new(0),
                 connection_changed: Notify::new(),
                 handshake_permits: StdArc::new(Semaphore::new(options.max_concurrent_handshakes)),
@@ -1207,10 +1191,12 @@ impl TransportState {
             );
         }
         let inbound = ConnectionDirection::Inbound.index();
-        for entry in self.inbound_pool_connections.iter() {
+        for entry in self.inbound_slots.iter() {
             let class = entry.key().class;
-            connections[inbound][class.index()] =
-                increment(connections[inbound][class.index()], *entry.value());
+            connections[inbound][class.index()] = increment(
+                connections[inbound][class.index()],
+                entry.value().connection_count(),
+            );
         }
 
         let mut oldest_unresolved_outcome = Duration::ZERO;
@@ -1565,9 +1551,16 @@ impl TransportState {
         if connection.closed.is_cancelled() {
             return;
         }
-        let drained = connection.stream_slots.drain();
+        let drain_span = tracing::debug_span!(
+            "interconnect_connection_drain",
+            node = %connection.key.node_id,
+            class = ?connection.key.class,
+            slot = connection.key.slot,
+        );
+        let drained = connection.stream_slots.drain().instrument(drain_span);
         nervix_primitives::select! {
             _ = self.force_close.cancelled() => {}
+            _ = connection.closed.cancelled() => {}
             _ = drained => {}
         }
     }
@@ -1662,6 +1655,8 @@ impl TransportState {
             let local_prerequisites = self.prerequisites_with(&tls);
             let hello = ConnectionHello {
                 class: key.class,
+                slot: key.slot,
+                binding_sequence,
                 process_epoch: self.process_epoch,
                 node_id: self.node_id.clone(),
                 advertised_host: self.advertised_host.clone(),
@@ -2233,9 +2228,8 @@ impl TransportState {
                     .refuse_binding(respond, &peer_identity.node_id, mismatch)
                     .await;
             }
+            let registration = self.register_inbound_slot(&hello)?;
             drop(handshake_permit);
-            let registration =
-                self.register_inbound_pool(peer_identity.node_id.clone(), hello.class)?;
             let accepted = ConnectionAnswer::Accepted(ConnectionAccepted {
                 process_epoch: self.process_epoch,
                 node_id: self.node_id.clone(),
@@ -2575,48 +2569,6 @@ impl TransportState {
             }
         }
         self.connection_changed.notify_waiters();
-    }
-
-    fn register_inbound_pool(
-        &self,
-        node_id: ClusterNodeName,
-        class: PoolClass,
-    ) -> Result<InboundConnectionRegistration, Report<TransportError>> {
-        let key = InboundPoolKey { node_id, class };
-        match self.inbound_pool_connections.entry(key.clone()) {
-            Entry::Occupied(mut entry) => {
-                if *entry.get() >= class.connections_per_peer() {
-                    return Err(Report::new(TransportError::PoolExhausted));
-                }
-                *entry.get_mut() = entry
-                    .get()
-                    .checked_add(1)
-                    .assured("an inbound class pool is capped by its declared slot count");
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(1);
-            }
-        }
-        self.increment_peer(&key.node_id);
-        Ok(InboundConnectionRegistration {
-            state: self.clone(),
-            key,
-        })
-    }
-
-    /// Counts one connection of `key`'s pool fewer. The count and its removal change under one
-    /// entry, so a connection registering meanwhile is never dropped from the pool's count.
-    fn decrement_inbound_pool(&self, key: &InboundPoolKey) {
-        if let Entry::Occupied(mut entry) = self.inbound_pool_connections.entry(key.clone()) {
-            if *entry.get() <= 1 {
-                entry.remove();
-            } else {
-                *entry.get_mut() = entry
-                    .get()
-                    .checked_sub(1)
-                    .verified("the branch above handled the final inbound class connection");
-            }
-        }
     }
 
     /// Counts one connection of `node_id` fewer. The count and its removal change under one entry,
