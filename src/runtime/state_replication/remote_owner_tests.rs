@@ -150,7 +150,8 @@ async fn observed_remote_owner(
 
 #[nervix_primitives::test]
 async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement, _directory) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) =
+        remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let checkpoint = owner
         .checkpoint_after(&placement, Some(6))
         .await
@@ -316,7 +317,8 @@ async fn a_checkpoint_receive_waits_for_its_chunk_before_it_opens_its_stream() {
 
 #[nervix_primitives::test]
 async fn checkpoint_stream_with_a_different_digest_never_becomes_installable() {
-    let (owner, placement, _directory) = remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
     let failure = owner
         .checkpoint_after(&placement, Some(6))
         .await
@@ -384,7 +386,8 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
 
 #[nervix_primitives::test]
 async fn catalog_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement, _directory) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) =
+        remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let listing = owner
         .checkpoint_listing(&placement, None)
         .await

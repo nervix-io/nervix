@@ -104,7 +104,7 @@ impl Replacement {
                 let checkpoints = [(
                     placement.clone(),
                     store
-                        .held_copy_of(&placement, &snapshot)
+                        .held_copy_of(placement, &snapshot)
                         .assured("the prepared copy is written"),
                 )];
                 store
@@ -130,7 +130,7 @@ impl Replacement {
                         &[(
                             placement.clone(),
                             store
-                                .held_copy_of(&placement, &snapshot)
+                                .held_copy_of(placement, &snapshot)
                                 .assured("the prepared copy is written"),
                         )],
                     )

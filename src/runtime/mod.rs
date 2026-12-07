@@ -718,13 +718,12 @@ use state_replication::{
     RestorableBranchLifecycle,
 };
 pub(in crate::runtime) use state_store::{
-    copies::HeldCopy, generation::CheckpointMetadata,
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
     StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue,
+    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;

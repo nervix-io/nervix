@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap as Lookup, BTreeSet};
 
-use nervix_lint_fixtures::{BranchIncarnation, BranchKey, BranchSnapshot, BranchTask, PayloadRow};
+use nervix_lint_fixtures::{
+    BranchIncarnation, BranchKey, BranchSnapshot, BranchTask, PayloadRow, StoredPayload,
+};
 
 pub struct BranchKeyWrapper(pub BranchKey);
 
@@ -17,6 +19,7 @@ pub struct Processor {
     pub timers: Lookup<Option<BranchKeyWrapper>, u32>,
     pub tasks: Vec<BranchTask>,
     pub tasks_with_data: Vec<(BranchTask, PayloadRow)>,
+    pub tasks_with_stored_data: Vec<(BranchTask, StoredPayload)>,
     pub deadlines: Lookup<BranchIncarnation, u32>,
     pub directory: BranchDirectory,
 }

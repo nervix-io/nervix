@@ -407,23 +407,22 @@ mod tests {
 
     #[test]
     fn explicit_snapshot_quotas_above_the_volume_are_refused_without_reduction() {
-        for overrides in [DataPlaneSettingOverrides {
+        let overrides = DataPlaneSettingOverrides {
             snapshot_staging_bytes: Some(2048),
             ..Default::default()
-        }] {
-            let settings =
-                DataPlaneSettings::resolve(overrides).assured("the configured group is ordered");
-            assert!(matches!(
-                settings
-                    .for_temporary_volume(1024)
-                    .expect_err("the explicit quota exceeds disk")
-                    .current_context(),
-                DataPlaneSettingsError::SnapshotVolume {
-                    quota: 2048,
-                    capacity: 1024,
-                    ..
-                }
-            ));
-        }
+        };
+        let settings =
+            DataPlaneSettings::resolve(overrides).assured("the configured group is ordered");
+        assert!(matches!(
+            settings
+                .for_temporary_volume(1024)
+                .expect_err("the explicit quota exceeds disk")
+                .current_context(),
+            DataPlaneSettingsError::SnapshotVolume {
+                quota: 2048,
+                capacity: 1024,
+                ..
+            }
+        ));
     }
 }

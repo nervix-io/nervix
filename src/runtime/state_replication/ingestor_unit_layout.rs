@@ -170,7 +170,9 @@ impl Runtime {
                     )
                     .await?;
                 let store = self.inner.state_store.as_ref().ok_or_else(|| {
-                    OwnershipHandoffError::participant("this node has no state store to project into")
+                    OwnershipHandoffError::participant(
+                        "this node has no state store to project into",
+                    )
                 })?;
                 let mut projected = Vec::with_capacity(snapshots.len());
                 for (placement, snapshot) in snapshots {
@@ -188,7 +190,9 @@ impl Runtime {
                         .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
                     let snapshot =
                         crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata());
-                    self.inner.projected_ingestor_unit_copies.insert(slice, copy);
+                    self.inner
+                        .projected_ingestor_unit_copies
+                        .insert(slice, copy);
                     projected.push(OwnershipHandoffCheckpoint {
                         placement: placement.to_remote(),
                         snapshot,
@@ -202,6 +206,17 @@ impl Runtime {
 
     /// The projected slice of `placement` for `selection` at revision `lsm` this node described,
     /// held in its store.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "each fetch of a projected slice resolves its stored copy once; its stream \
+                      chunks read that copy",
+            key = "one projected unit state and selection",
+            bound = "one shard read to clone the held copy; no guard across await; entries \
+                     bounded by the units a layout change projects"
+        )
+    )]
     pub(in crate::runtime) fn projected_ingestor_unit_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -355,8 +370,9 @@ impl Runtime {
             unit,
             source,
         } = target;
+        let count = checkpoints.len();
         let mut lifecycle_checkpoint = None;
-        let mut branch_checkpoints = Vec::with_capacity(checkpoints.len());
+        let mut branch_checkpoints = Vec::with_capacity(count);
         for checkpoint in checkpoints {
             nervix_primitives::task::consume_budget().await;
             let placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
@@ -375,25 +391,27 @@ impl Runtime {
                 ));
             }
             self.refuse_unrestorable_copy(&placement, checkpoint.snapshot.length)?;
-            if placement.state.kind() == RuntimeStateKind::BranchLru && lifecycle_checkpoint.is_none()
+            if placement.state.kind() == RuntimeStateKind::BranchLru
+                && lifecycle_checkpoint.is_none()
             {
                 lifecycle_checkpoint = Some((placement, checkpoint.snapshot));
             } else {
                 branch_checkpoints.push((placement, checkpoint.snapshot));
             }
         }
-        let mut received = Vec::with_capacity(branch_checkpoints.len() + 1);
+        let mut received = Vec::with_capacity(count);
+        // The lifecycle read back keeps its charge until it has named the placements.
         let lifecycle = match lifecycle_checkpoint {
             Some((placement, snapshot)) => {
                 let copy = self
                     .receive_handoff_checkpoint(domain, source, &placement, &snapshot)
                     .await?;
-                let (lifecycle, _charge) = self
+                let read = self
                     .read_prepared_copy(&placement, &copy)
                     .await
                     .change_context(OwnershipHandoffError::Persistence)?;
                 received.push((placement, copy));
-                Some(lifecycle)
+                Some(read)
             }
             None => None,
         };
@@ -402,8 +420,10 @@ impl Runtime {
             domain,
             &scheduled,
             unit,
-            lifecycle.as_ref(),
+            lifecycle.as_ref().map(|(entry, _charge)| entry),
         )?;
+        // Nothing holds the lifecycle in memory while the other checkpoints arrive.
+        drop(lifecycle);
         for (placement, _) in &received {
             if !unnamed.remove(placement) {
                 return Err(refuse(IngestorUnitLayoutError::CheckpointInventory));
@@ -579,7 +599,9 @@ impl Runtime {
                 // The merged checkpoints are this node's prepared copies: they go to its store
                 // before the move is confirmed, and the merge's memory is released after.
                 let store = self.inner.state_store.as_ref().ok_or_else(|| {
-                    OwnershipHandoffError::participant("this node has no state store to prepare into")
+                    OwnershipHandoffError::participant(
+                        "this node has no state store to prepare into",
+                    )
                 })?;
                 let mut held = Vec::with_capacity(merged.len());
                 for (placement, snapshot) in merged {

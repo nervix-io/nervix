@@ -1219,9 +1219,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
             Some(snapshot.clone())
         );
         assert!(
-            store
-                .select_latest_snapshot(&placement, limit - 1)
-                .is_err(),
+            store.select_latest_snapshot(&placement, limit - 1).is_err(),
             "a stored value above the section bound is refused before decoding"
         );
         let view = store.db.snapshot();

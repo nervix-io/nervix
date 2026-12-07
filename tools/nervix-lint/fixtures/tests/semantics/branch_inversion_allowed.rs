@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap as Lookup;
 
-use nervix_lint_fixtures::{BranchKey as ActualBranchKey, PayloadRow};
+use nervix_lint_fixtures::{BranchKey as ActualBranchKey, PayloadRow, StoredPayload};
 
 pub struct BranchKey(pub u32);
 pub struct BranchTask(pub u32);
@@ -28,6 +28,7 @@ pub struct Processor {
     pub key: ActualBranchKey,
     pub received: Vec<ReceivedRow>,
     pub payload: Vec<(ActualBranchKey, PayloadRow)>,
+    pub stored: Vec<(ActualBranchKey, StoredPayload)>,
 }
 
 pub enum Report {

@@ -188,6 +188,17 @@ impl EmptyRelayHandoffFixture {
     }
 }
 
+/// `prepared`, written to `store` as the held copy of `placement` a stored preparation references.
+fn held(
+    store: &RuntimeStateStore,
+    placement: &RuntimeStatePlacement,
+    prepared: &PersistedRuntimeStateEntry,
+) -> HeldCopy {
+    store
+        .held_copy_of(placement, prepared)
+        .expect("the prepared copy should be written")
+}
+
 #[nervix_primitives::test]
 async fn restarted_destination_reclaims_an_uncommitted_handoff_preparation() {
     let dir = tempdir().expect("temporary runtime state directory should open");
@@ -711,12 +722,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         store
             .persist_forced_recovery_preparation(
                 &recovery,
-                &[(
-                    placement.clone(),
-                    store
-                        .held_copy_of(&placement, &prepared)
-                        .expect("the prepared copy should be written"),
-                )],
+                &[(placement.clone(), held(store, &placement, &prepared))],
             )
             .expect("forced recovery preparation should persist");
         runtime
@@ -1086,9 +1092,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &kafka_recovery,
                 &[(
                     kafka_placement.clone(),
-                    store
-                        .held_copy_of(&kafka_placement, &kafka_prepared)
-                        .expect("the prepared copy should be written"),
+                    held(&store, &kafka_placement, &kafka_prepared),
                 )],
             )
             .expect("Kafka recovery preparation should persist");
@@ -1098,15 +1102,11 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &[
                     (
                         deduplicator_placement.clone(),
-                        store
-                            .held_copy_of(&deduplicator_placement, &deduplicator_prepared)
-                            .expect("the prepared copy should be written"),
+                        held(&store, &deduplicator_placement, &deduplicator_prepared),
                     ),
                     (
                         sibling_branch_placement.clone(),
-                        store
-                            .held_copy_of(&sibling_branch_placement, &deduplicator_prepared)
-                            .expect("the prepared copy should be written"),
+                        held(&store, &sibling_branch_placement, &deduplicator_prepared),
                     ),
                 ],
             )
@@ -1170,9 +1170,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &replayed_kafka_recovery,
                 &[(
                     kafka_placement.clone(),
-                    store
-                        .held_copy_of(&kafka_placement, &kafka_prepared)
-                        .expect("the prepared copy should be written"),
+                    held(&store, &kafka_placement, &kafka_prepared),
                 )],
             )
             .expect("completed Kafka recovery should accept a repeated preparation request");
@@ -1181,9 +1179,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &replayed_deduplicator_recovery,
                 &[(
                     deduplicator_placement.clone(),
-                    store
-                        .held_copy_of(&deduplicator_placement, &deduplicator_prepared)
-                        .expect("the prepared copy should be written"),
+                    held(&store, &deduplicator_placement, &deduplicator_prepared),
                 )],
             )
             .expect("completed branch recovery should accept a repeated preparation request");

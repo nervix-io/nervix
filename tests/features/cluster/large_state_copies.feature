@@ -30,18 +30,18 @@ Feature: State copies larger than a node's restore pool
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY accepted SCHEMA accepted_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
-        MAX TIME 30m BRANCHED BY by_tenant
+        MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       CREATE SUBSCRIPTION observed TO accepted;
       """
@@ -109,18 +109,18 @@ Feature: State copies larger than a node's restore pool
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY accepted SCHEMA accepted_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
-        MAX TIME 30m BRANCHED BY by_tenant
+        MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-2 IGNORE PREFERENCES;
       """
@@ -211,18 +211,18 @@ Feature: State copies larger than a node's restore pool
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY accepted SCHEMA accepted_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
-        MAX TIME 30m BRANCHED BY by_tenant
+        MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-2 IGNORE PREFERENCES;
       CREATE SUBSCRIPTION observed TO accepted;
@@ -300,18 +300,18 @@ Feature: State copies larger than a node's restore pool
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY accepted SCHEMA accepted_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
-        MAX TIME 30m BRANCHED BY by_tenant
+        MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-2 IGNORE PREFERENCES;
       CREATE SUBSCRIPTION observed TO accepted;
@@ -345,7 +345,12 @@ Feature: State copies larger than a node's restore pool
       RELOCATE DEDUPLICATOR unique_events ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then within "60s" node "node-1" eventually reports scheduled "deduplicator" "unique_events" owner "node-2"
-    When http payload is acknowledged within "60s" by node "node-1" with host "large-state-{{test_id}}.example.com" path "/events"
+    # The refused command ended the session that held the subscription.
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION after_refusal TO accepted;
+      """
+    And http payload is acknowledged within "60s" by node "node-1" with host "large-state-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"acme","seq":4,"note":"{{large_note}}"}
       """

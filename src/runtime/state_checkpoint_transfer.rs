@@ -343,11 +343,12 @@ impl Runtime {
         // The description stored the revision it described, so a fetch of it reads the store
         // without encoding the live state again; the receiver still checks the digest.
         if let Some(store) = self.inner.state_store.as_ref()
-            && let Some(copy) = store
-                .selected_copy(&placement)
-                .change_context(StateReplicationError::Capture {
-                    placement: placement.clone(),
-                })?
+            && let Some(copy) =
+                store
+                    .selected_copy(&placement)
+                    .change_context(StateReplicationError::Capture {
+                        placement: placement.clone(),
+                    })?
             && copy.metadata.lsm == lsm
         {
             return Ok(Some(CheckpointSource::stored(copy)));
@@ -397,7 +398,10 @@ impl Runtime {
                 match read {
                     Ok((chunk, source)) => Some((
                         Ok(chunk),
-                        Some((source, offset.checked_add(size).assured("chunks end within u64"))),
+                        Some((
+                            source,
+                            offset.checked_add(size).assured("chunks end within u64"),
+                        )),
                     )),
                     Err(error) => Some((Err(StreamHandlerError::with_cause(error)), None)),
                 }
@@ -601,24 +605,27 @@ impl Runtime {
             }
             receiver
         };
-        let received = receiver.finish().await.map_err(|error| {
-            let transfer = match error.current_context() {
-                CopyReceiveError::Truncated { received } => CheckpointTransferError::Truncated {
-                    lsm: descriptor.lsm,
-                    described: descriptor.length,
-                    received: *received,
-                },
-                CopyReceiveError::DigestMismatch => CheckpointTransferError::DigestMismatch {
-                    lsm: descriptor.lsm,
-                },
-                CopyReceiveError::Storage => CheckpointTransferError::Read {
-                    lsm: descriptor.lsm,
-                },
-            };
-            error.change_context(transfer).change_context(failure())
-        })?;
-        tracing::debug!(%placement, target = %target, lsm = descriptor.lsm, length = descriptor.length, "received runtime checkpoint into the state store");
-        Ok(received)
+        let error = match receiver.finish().await {
+            Ok(received) => {
+                tracing::debug!(%placement, target = %target, lsm = descriptor.lsm, length = descriptor.length, "received runtime checkpoint into the state store");
+                return Ok(received);
+            }
+            Err(error) => error,
+        };
+        let transfer = match error.current_context() {
+            CopyReceiveError::Truncated { received } => CheckpointTransferError::Truncated {
+                lsm: descriptor.lsm,
+                described: descriptor.length,
+                received: *received,
+            },
+            CopyReceiveError::DigestMismatch => CheckpointTransferError::DigestMismatch {
+                lsm: descriptor.lsm,
+            },
+            CopyReceiveError::Storage => CheckpointTransferError::Read {
+                lsm: descriptor.lsm,
+            },
+        };
+        Err(error.change_context(transfer).change_context(failure()))
     }
 
     /// Copy `source`, a copy this node holds, into `store` as a copy of `into` that `metadata`
@@ -633,7 +640,13 @@ impl Runtime {
         metadata: CheckpointMetadata,
     ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
         let length = source.length();
-        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
+        let chunk_bytes = self
+            .inner
+            .executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .max(1);
         let read_bytes = length.min(chunk_bytes).max(1);
         let receiver_bytes = CopyReceiver::chunk_charge(&metadata);
         let charge = self
@@ -719,7 +732,13 @@ impl Runtime {
         let mut source = source;
         let mut payload = Vec::new();
         let mut offset = 0_u64;
-        let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
+        let chunk_bytes = self
+            .inner
+            .executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .max(1);
         while offset < length {
             let size = length
                 .checked_sub(offset)
@@ -739,7 +758,9 @@ impl Runtime {
         }
         Ok((
             PersistedRuntimeStateEntry { lsm, payload },
-            self.inner.executor.charge_nothing(MemoryClass::RestoreMetadata),
+            self.inner
+                .executor
+                .charge_nothing(MemoryClass::RestoreMetadata),
         ))
     }
 
@@ -785,14 +806,19 @@ impl Runtime {
             .change_context_lazy(failure)?;
         let mut payload = Vec::with_capacity(capacity);
         let mut hasher = blake3::Hasher::new();
-        if target == dispatcher.local_node_id() && !matches!(read, StateCheckpointRead::Published)
-        {
+        if target == dispatcher.local_node_id() && !matches!(read, StateCheckpointRead::Published) {
             let mut source = self
                 .local_checkpoint_source(executor, placement, descriptor, read)
                 .await?;
             // The admission above covers the whole payload, so each chunk is read straight into
             // it.
-            let chunk_bytes = self.inner.executor.limits().bulk_chunk_bytes.as_u64().max(1);
+            let chunk_bytes = self
+                .inner
+                .executor
+                .limits()
+                .bulk_chunk_bytes
+                .as_u64()
+                .max(1);
             let mut offset = 0_u64;
             while offset < descriptor.length {
                 nervix_primitives::task::consume_budget().await;

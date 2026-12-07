@@ -267,7 +267,6 @@ impl WasmGuestState {
             bytes: &self.bytes,
         })
     }
-
 }
 
 #[cfg(test)]
@@ -509,8 +508,6 @@ impl ReplicatedWasmProcessorState {
         self.committed.load_full()
     }
 
-
-
     /// The committed guest save when its revision is `lsm`, shared rather than copied.
     pub(super) fn committed_save_at(&self, lsm: u64) -> Option<StdArc<WasmGuestState>> {
         let committed = self.committed.load_full();
@@ -532,7 +529,6 @@ impl ReplicatedWasmProcessorState {
         }
         Some(published)
     }
-
 
     /// This branch's replication: what each replica reported holding, and the offer of its newest
     /// checkpoint to the replicas that lack it.
@@ -723,7 +719,9 @@ mod tests {
         assert_eq!(state.committed_revision(), 1);
         assert_eq!(state.restore_guest_state().bytes(), [1_u8].as_slice());
         assert_eq!(
-            state.published_save_after(Some(1)).map(|save| save.revision()),
+            state
+                .published_save_after(Some(1))
+                .map(|save| save.revision()),
             Some(2),
             "a replica keeps being offered the newest checkpoint on this node's storage"
         );

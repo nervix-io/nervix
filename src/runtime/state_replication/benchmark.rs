@@ -385,9 +385,9 @@ impl ReplicaCatchUpBenchmark {
             .install_replica_branch_lru_snapshot(&branch_lru, &lifecycle, lifecycle_snapshot)
             .assured("the benchmark branch lifecycle installs");
         Self {
-            replica,
+            replica: replica.clone(),
             owner: InProcessStateOwner {
-                replica: replica.clone(),
+                replica,
                 runtime: owner,
                 node: owner_node,
                 requests: AtomicUsize::new(0),

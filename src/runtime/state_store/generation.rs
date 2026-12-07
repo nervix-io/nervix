@@ -101,12 +101,13 @@ const MAX_STORAGE_KEY_BYTES: usize = (1_usize << u16::BITS) - 1;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "stored chunk coordinates contain the revision, the BLAKE3 digest and the offset, \
-                  each after a separator"
+        reason = "stored chunk coordinates contain the revision, the BLAKE3 digest and the \
+                  offset, each after a separator"
     )
 )]
 pub(super) const CHUNK_COORDINATE_BYTES: usize =
     2 * std::mem::size_of::<u64>() + CHECKPOINT_DIGEST_BYTES + 3;
+/// Non-security BLAKE3: the length of the digest that names and checks a node-owned chunk set.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(fixed, reason = "a BLAKE3 digest is thirty-two bytes")
@@ -459,11 +460,8 @@ pub(super) fn visit_chunks(
     checkpoint: &StoredCheckpoint,
     mut consume: impl FnMut(&[u8]) -> error_stack::Result<(), RuntimePersistenceError>,
 ) -> error_stack::Result<(), RuntimePersistenceError> {
-    let StoredCheckpoint::Segmented(
-        metadata @ CheckpointMetadata {
-            length, digest, ..
-        },
-    ) = checkpoint
+    let StoredCheckpoint::Segmented(metadata @ CheckpointMetadata { length, digest, .. }) =
+        checkpoint
     else {
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     };

@@ -663,10 +663,16 @@ impl BranchRules {
             return false;
         };
         match definition_path(cx.tcx, adt.did()).as_str() {
+            // A record's payload, or the reference to one a store holds: a held copy, the
+            // metadata its header records and the description another node sends of it.
             "nervix_models::remote::RemoteRuntimeRecordMetadata"
             | "nervix_server::runtime_schema::RuntimeRow"
             | "nervix_server::runtime::state_store::PersistedRuntimeStateEntry"
-            | "nervix_lint_fixtures::PayloadRow" => true,
+            | "nervix_server::runtime::state_store::copies::HeldCopy"
+            | "nervix_server::runtime::state_store::generation::CheckpointMetadata"
+            | "nervix_interconnect::runtime_state::StateSnapshotEnvelope"
+            | "nervix_lint_fixtures::PayloadRow"
+            | "nervix_lint_fixtures::StoredPayload" => true,
             "alloc::vec::Vec" => matches!(arguments.type_at(0).kind(), ty::Adt(row, _)
                 if definition_path(cx.tcx, row.did()) ==
                     "nervix_server::runtime::relay_batch::RelayMessage"),

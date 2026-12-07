@@ -29,6 +29,18 @@ use super::{generation::*, *};
 /// set that a registration it raced with is about to write. Releasing a hold needs only this map:
 /// it lets a later removal take the set.
 #[derive(Debug, Default)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a receive, a preparation, an offered copy or a projected slice registers and \
+                  releases one chunk set's hold, and a header switch or a sweep reads it before \
+                  it removes that set",
+        key = "one chunk set's prefix",
+        bound = "one shard guard for one count change or read; no guard across await or a storage \
+                 call; entries bounded by the copies held at once"
+    )
+)]
 pub(in crate::runtime) struct CopyHolds {
     held: DashMap<Vec<u8>, NonZeroUsize>,
 }
@@ -316,6 +328,9 @@ impl RuntimeStateStore {
 
     /// [`Self::receive_copy`] under `charge`, which its caller took for the receiver's chunk,
     /// [`CopyReceiver::chunk_charge`] bytes, together with whatever else its operation holds.
+    ///
+    /// Non-security BLAKE3: checks the received copy against the description its owner sent over
+    /// the authenticated interconnect; peer and placement admission are separate.
     pub(in crate::runtime) async fn receive_copy_within(
         store: &Arc<Self>,
         placement: &RuntimeStatePlacement,
@@ -339,7 +354,6 @@ impl RuntimeStateStore {
             prefix,
             pending: Vec::new(),
             written: 0,
-            // Non-security BLAKE3: checks the received copy against its description.
             hasher: Box::new(blake3::Hasher::new()),
             _charge: charge,
         })
@@ -348,6 +362,8 @@ impl RuntimeStateStore {
     /// Write `entry`, a copy of `placement` this node offers another node or keeps for a
     /// preparation, in chunks it holds until the returned copy's last clone is dropped, and return
     /// once it is on stable storage. The caller's charge covers `entry` until it is written.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     pub(in crate::runtime) async fn write_held_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -357,21 +373,17 @@ impl RuntimeStateStore {
         let metadata = CheckpointMetadata {
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            // Non-security BLAKE3: names and checks node-owned checkpoint chunks.
             digest: *blake3::hash(&entry.payload).as_bytes(),
         };
         let writer = self.latest_snapshot_writer();
         let owned = placement.clone();
         let held = self
             .executor
-            .run_blocking(
-                charge,
-                move |_charge, _cancellation| {
-                    let (held, prefix) = writer.hold_copy(&owned, metadata)?;
-                    write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
-                    Ok::<_, Report<RuntimePersistenceError>>(held)
-                },
-            )
+            .run_blocking(charge, move |_charge, _cancellation| {
+                let (held, prefix) = writer.hold_copy(&owned, metadata)?;
+                write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
+                Ok::<_, Report<RuntimePersistenceError>>(held)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         self.synchronize().await?;
@@ -379,6 +391,8 @@ impl RuntimeStateStore {
     }
 
     /// [`Self::write_held_copy`] on the calling thread, for owner tests that build preparations.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     #[cfg(test)]
     pub(in crate::runtime) fn held_copy_of(
         &self,
@@ -388,7 +402,6 @@ impl RuntimeStateStore {
         let metadata = CheckpointMetadata {
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            // Non-security BLAKE3: names and checks node-owned checkpoint chunks.
             digest: *blake3::hash(&entry.payload).as_bytes(),
         };
         let writer = self.latest_snapshot_writer();
@@ -427,21 +440,18 @@ impl RuntimeStateStore {
             .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
         let lsm = copy.lsm();
         self.executor
-            .run_blocking(
-                charge,
-                move |charge, _cancellation| {
-                    let mut payload = Vec::new();
-                    payload.try_reserve_exact(capacity).map_err(|cause| {
-                        Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-                    })?;
-                    std::io::Read::read_to_end(&mut reader, &mut payload)
-                        .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
-                    Ok::<_, Report<RuntimePersistenceError>>((
-                        PersistedRuntimeStateEntry { lsm, payload },
-                        charge,
-                    ))
-                },
-            )
+            .run_blocking(charge, move |charge, _cancellation| {
+                let mut payload = Vec::new();
+                payload.try_reserve_exact(capacity).map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
+                std::io::Read::read_to_end(&mut reader, &mut payload)
+                    .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
+                Ok::<_, Report<RuntimePersistenceError>>((
+                    PersistedRuntimeStateEntry { lsm, payload },
+                    charge,
+                ))
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
@@ -483,6 +493,7 @@ pub(in crate::runtime) struct CopyReceiver {
     /// What arrived after the last written chunk, less than one chunk.
     pending: Vec<u8>,
     written: u64,
+    /// Non-security BLAKE3: checks the received bytes against the copy's description.
     hasher: Box<blake3::Hasher>,
     /// Covers `pending`.
     _charge: Reservation,
@@ -714,7 +725,9 @@ impl ReceivedCopy {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_models::{DomainName, ModelKind, ModelName, SchemaFingerprint, SettingDefinition as _};
+    use nervix_models::{
+        DomainName, ModelKind, ModelName, SchemaFingerprint, SettingDefinition as _,
+    };
 
     use super::*;
     use crate::runtime::RestoreStagingMaxBytes;
@@ -776,10 +789,9 @@ mod tests {
         let store = store(directory.path());
         let placement = placement();
         let bytes = payload(3, 513);
-        let mut receiver =
-            RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
-                .await
-                .assured("the receive begins");
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
+            .await
+            .assured("the receive begins");
         for piece in bytes.chunks(10_007) {
             receiver.write(piece).await.assured("a piece is received");
             assert!(receiver.pending.len() < RESTORE_STATE_CHUNK_BYTES);
@@ -789,10 +801,16 @@ mod tests {
                 "a receive charges one chunk, not the copy"
             );
         }
-        let received = receiver.finish().await.assured("the complete copy verifies");
+        let received = receiver
+            .finish()
+            .await
+            .assured("the complete copy verifies");
         assert_eq!(chunk_keys(&store), 4, "every chunk of the copy is written");
         assert_eq!(
-            received.install_if_newer().await.assured("the copy installs"),
+            received
+                .install_if_newer()
+                .await
+                .assured("the copy installs"),
             Some(4)
         );
         assert_eq!(
@@ -853,10 +871,9 @@ mod tests {
             .persist_latest_snapshot(&placement, 1, b"previous")
             .assured("the previous checkpoint persists");
         let bytes = payload(4, 0);
-        let mut receiver =
-            RuntimeStateStore::receive_copy(&store, &placement, metadata(2, &bytes))
-                .await
-                .assured("the receive begins");
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, metadata(2, &bytes))
+            .await
+            .assured("the receive begins");
         receiver
             .write(&bytes[..2 * RESTORE_STATE_CHUNK_BYTES])
             .await
@@ -865,8 +882,15 @@ mod tests {
         store
             .reclaim_restore_staging(|_, _| false, || Ok(()))
             .assured("a sweep runs");
-        assert_eq!(chunk_keys(&store), 2, "a sweep keeps the chunks of a live receive");
-        let cut = receiver.finish().await.expect_err("a cut copy is incomplete");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "a sweep keeps the chunks of a live receive"
+        );
+        let cut = receiver
+            .finish()
+            .await
+            .expect_err("a cut copy is incomplete");
         assert!(matches!(
             cut.current_context(),
             CopyReceiveError::Truncated { .. }
@@ -874,7 +898,11 @@ mod tests {
         store
             .reclaim_restore_staging(|_, _| false, || Ok(()))
             .assured("a sweep runs");
-        assert_eq!(chunk_keys(&store), 0, "the ended receive's chunks are reclaimed");
+        assert_eq!(
+            chunk_keys(&store),
+            0,
+            "the ended receive's chunks are reclaimed"
+        );
         assert_eq!(
             store
                 .latest_snapshot(&placement)
@@ -920,7 +948,11 @@ mod tests {
         store
             .reclaim_restore_staging(|_, _| false, || Ok(()))
             .assured("a sweep runs");
-        assert_eq!(chunk_keys(&store), 2, "only the selected checkpoint's chunks remain");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "only the selected checkpoint's chunks remain"
+        );
         assert_eq!(
             store
                 .latest_snapshot(&placement)

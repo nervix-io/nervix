@@ -17,6 +17,7 @@ use nervix_arbitrary::{Arbitrary, Domain};
 
 use super::{
     key_properties::{generated_placement, generated_unit},
+    preparation_records::StoredHandoffPreparation,
     *,
 };
 
@@ -55,7 +56,10 @@ fn namespace(arbitrary: &mut Arbitrary<'_>) -> StateNamespace {
 
 /// Asserts that `stored` carries exactly the placements and references of `checkpoints`, in order.
 fn assert_same_checkpoints(
-    stored: &[(nervix_interconnect::StatePlacementEnvelope, CheckpointMetadata)],
+    stored: &[(
+        nervix_interconnect::StatePlacementEnvelope,
+        CheckpointMetadata,
+    )],
     checkpoints: &[(RuntimeStatePlacement, CheckpointMetadata)],
 ) {
     assert_eq!(stored.len(), checkpoints.len());

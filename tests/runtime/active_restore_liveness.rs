@@ -199,13 +199,13 @@ pub(in super::super) fn selected_segmented_revisions_are_retained_while_other_ch
         .key(&checkpoint)
         .assured("placement fits");
     let mut stale_chunk = chunk_prefix(
-                &key,
-                &CheckpointMetadata {
-                    lsm: 2,
-                    length: 0,
-                    digest: [0; 32],
-                },
-            );
+        &key,
+        &CheckpointMetadata {
+            lsm: 2,
+            length: 0,
+            digest: [0; 32],
+        },
+    );
     stale_chunk.extend_from_slice(&0_u64.to_be_bytes());
     store
         .checkpoint_chunks

@@ -880,7 +880,10 @@ impl Runtime {
                         // store too, so the state it holds never lives only in memory.
                         if let Some(store) = runtime.inner.state_store.as_ref()
                             && let Err(error) = store
-                                .persist_replica_snapshot_if_newer(&state.placement, snapshot.clone())
+                                .persist_replica_snapshot_if_newer(
+                                    &state.placement,
+                                    snapshot.clone(),
+                                )
                                 .await
                         {
                             warn!(

@@ -10,7 +10,11 @@
     nervix::layer(engine, reason = "owns the infrastructure boundary declared above")
 )]
 
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
@@ -40,6 +44,7 @@ mod durability;
 pub(super) mod generation;
 mod key_segments;
 mod maintenance;
+mod preparation_records;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -72,8 +77,8 @@ mod store_properties;
 )]
 mod wasm_properties;
 
-use durability::DurabilityBarrier;
 use copies::HeldCopy;
+use durability::DurabilityBarrier;
 use generation::{
     CheckpointMetadata, RESTORE_STATE_CHUNK_BYTES, StateNamespace, StoredCheckpoint, chunk_prefix,
     index_key, physical_placement, read_checkpoint,
@@ -830,8 +835,8 @@ pub(crate) enum RuntimePersistenceError {
     #[error("prepared ownership handoff state is unavailable")]
     MissingHandoffPreparation,
     #[error(
-        "prepared checkpoint copies belong to a namespace their domain no longer selects; a restore \
-         replaced the domain's state since they were prepared"
+        "prepared checkpoint copies belong to a namespace their domain no longer selects; a \
+         restore replaced the domain's state since they were prepared"
     )]
     StalePreparedCopies,
     #[error("prepared ownership handoff state does not match the acknowledged checkpoint")]
@@ -1118,6 +1123,8 @@ impl LatestSnapshotWriter {
     /// Select `entry` as the checkpoint of `placement_key` in place of `current`: stored whole
     /// when it fits one chunk, otherwise as chunks that its header selects only once they are
     /// written. Runs under the installation barrier.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     fn select_payload(
         &self,
         placement_key: &[u8],
@@ -1137,7 +1144,6 @@ impl LatestSnapshotWriter {
         let metadata = CheckpointMetadata {
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            // Non-security BLAKE3: names and checks node-owned checkpoint chunks.
             digest: *blake3::hash(&entry.payload).as_bytes(),
         };
         copies::write_chunks(
@@ -1232,7 +1238,6 @@ impl LatestSnapshotWriter {
             .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::WriteValue))
     }
 
-
     /// Replace the stored snapshot of `placement` with `snapshot` unless the stored one is as new,
     /// and hand back the snapshot it installed.
     fn install_replica_if_newer(
@@ -1246,60 +1251,13 @@ impl LatestSnapshotWriter {
     }
 }
 
-/// One checkpoint a preparation keeps: a reference to the copy this store holds in pieces, never
-/// its payload.
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredHandoffCheckpoint {
-    placement: nervix_interconnect::StatePlacementEnvelope,
-    copy: CheckpointMetadata,
-}
-
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredHandoffPreparation {
-    coordination: CoordinationIdentity,
-    operation_id: String,
-    source: ClusterNodeName,
-    destination: ClusterNodeName,
-    source_incarnation: ClusterNodeIncarnation,
-    destination_incarnation: ClusterNodeIncarnation,
-    domain: DomainName,
-    kind: ModelKind,
-    identifier: ModelName,
+/// The copies one preparation selects for an entity unit, each under the placement it was prepared
+/// for in `namespace` and the placement it is published under.
+struct UnitCopies<'a> {
+    entity: &'a DomainNodeRef,
     unit: Unit,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
-    /// The restore generation of the namespace its copies' chunks are written in, or `None` for
-    /// the initial namespace.
-    namespace: Option<u64>,
-    checkpoints: Vec<StoredHandoffCheckpoint>,
-}
-
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredForcedRecoveryPreparation {
-    recovery: ForcedRuntimeStateRecoveryIdentity,
-    destination_incarnation: ClusterNodeIncarnation,
-    target_schedule_fingerprint: [u8; 32],
-    /// The restore generation of the namespace its copies' chunks are written in, or `None` for
-    /// the initial namespace.
-    namespace: Option<u64>,
-    checkpoints: Vec<StoredHandoffCheckpoint>,
-}
-
-#[derive(Debug)]
-struct PersistedForcedRecoveryPreparation {
-    recovery: ForcedRuntimeStateRecoveryIdentity,
-    destination_incarnation: ClusterNodeIncarnation,
-    target_schedule_fingerprint: [u8; 32],
     namespace: StateNamespace,
-    checkpoints: Vec<(RuntimeStatePlacement, CheckpointMetadata)>,
-}
-
-impl PersistedForcedRecoveryPreparation {
-    fn accepts(&self, transition: &ForcedRuntimeStateRecoveryTransition<'_>) -> bool {
-        self.recovery.matches(transition)
-            && self.destination_incarnation == transition.destination_incarnation
-            && self.target_schedule_fingerprint == transition.target_schedule_fingerprint
-    }
+    copies: &'a [(RuntimePlacementPair, CheckpointMetadata)],
 }
 
 /// The durable identity of one forced ownership recovery. Process incarnation and the fingerprint of
@@ -1575,13 +1533,17 @@ impl RuntimeStateStore {
         // across restarts too.
         let copy_holds = copies::CopyHolds::default();
         for item in handoff_preparations.iter() {
-            let raw = item.value().change_context(RuntimePersistenceError::ReadValue)?;
+            let raw = item
+                .value()
+                .change_context(RuntimePersistenceError::ReadValue)?;
             for address in Self::handoff_record_addresses(&raw)? {
                 copy_holds.add(address);
             }
         }
         for item in forced_recovery_preparations.iter() {
-            let raw = item.value().change_context(RuntimePersistenceError::ReadValue)?;
+            let raw = item
+                .value()
+                .change_context(RuntimePersistenceError::ReadValue)?;
             for address in Self::forced_recovery_record_addresses(&raw)? {
                 copy_holds.add(address);
             }
@@ -1617,305 +1579,6 @@ impl RuntimeStateStore {
             replica_installs: self.replica_installs.clone(),
             copy_holds: self.copy_holds.clone(),
         }
-    }
-
-    fn handoff_preparation_key(
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-    ) -> Vec<u8> {
-        let mut key = coordination.coordinator().as_str().as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(&coordination.process_epoch().to_be_bytes());
-        key.extend_from_slice(&coordination.sequence().to_be_bytes());
-        key.push(0);
-        key.extend_from_slice(operation_id.as_bytes());
-        key.push(0);
-        key.extend_from_slice(domain.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(kind.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(identifier.as_str().as_bytes());
-        append_unit_key(&mut key, unit);
-        key
-    }
-
-    fn forced_recovery_key(
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-    ) -> Vec<u8> {
-        let mut key = domain.as_str().as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(kind.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(identifier.as_str().as_bytes());
-        append_unit_key(&mut key, unit);
-        key
-    }
-
-    /// The namespace `copies` are written in: they all belong to one domain's selected namespace
-    /// when they were prepared. An empty preparation names the initial one.
-    fn prepared_namespace<'a>(copies: impl IntoIterator<Item = &'a HeldCopy>) -> StateNamespace {
-        copies
-            .into_iter()
-            .next()
-            .map_or(StateNamespace::Initial, HeldCopy::namespace)
-    }
-
-    fn stored_namespace(namespace: StateNamespace) -> Option<u64> {
-        match namespace {
-            StateNamespace::Initial => None,
-            StateNamespace::Restored(generation) => Some(generation),
-        }
-    }
-
-    fn namespace_of(stored: Option<u64>) -> StateNamespace {
-        stored.map_or(StateNamespace::Initial, StateNamespace::Restored)
-    }
-
-    fn encode_handoff_preparation(
-        transition: &RuntimeStateHandoffTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        Self::encode_handoff_record(
-            transition,
-            Self::prepared_namespace(checkpoints.iter().map(|(_, copy)| copy)),
-            &checkpoints
-                .iter()
-                .map(|(placement, copy)| (placement.clone(), copy.metadata()))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    /// The stored record of a handoff preparation whose copies `checkpoints` reference in
-    /// `namespace`.
-    fn encode_handoff_record(
-        transition: &RuntimeStateHandoffTransition<'_>,
-        namespace: StateNamespace,
-        checkpoints: &[(RuntimeStatePlacement, CheckpointMetadata)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        let stored = StoredHandoffPreparation {
-            coordination: transition.coordination.clone(),
-            operation_id: transition.operation_id.to_string(),
-            source: transition.source.clone(),
-            destination: transition.destination.clone(),
-            source_incarnation: transition.source_incarnation,
-            destination_incarnation: transition.destination_incarnation,
-            domain: transition.entity.domain.clone(),
-            kind: transition.entity.kind(),
-            identifier: transition.entity.identifier().clone(),
-            unit: transition.unit,
-            base_schedule_fingerprint: transition.base_schedule_fingerprint,
-            target_schedule_fingerprint: transition.target_schedule_fingerprint,
-            namespace: Self::stored_namespace(namespace),
-            checkpoints: checkpoints
-                .iter()
-                .map(|(placement, copy)| StoredHandoffCheckpoint {
-                    placement: placement.to_remote(),
-                    copy: *copy,
-                })
-                .collect(),
-        };
-        rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_handoff_preparation(
-        raw: &[u8],
-    ) -> Result<PersistedRuntimeStateHandoffPreparation, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        let stored = rkyv::from_bytes::<StoredHandoffPreparation, rkyv::rancor::Error>(&aligned)
-            .change_context(RuntimePersistenceError::DecodeState)?;
-        Ok(PersistedRuntimeStateHandoffPreparation {
-            coordination: stored.coordination,
-            operation_id: stored.operation_id,
-            source: stored.source,
-            destination: stored.destination,
-            source_incarnation: stored.source_incarnation,
-            destination_incarnation: stored.destination_incarnation,
-            domain: stored.domain,
-            kind: stored.kind,
-            identifier: stored.identifier,
-            unit: stored.unit,
-            base_schedule_fingerprint: stored.base_schedule_fingerprint,
-            target_schedule_fingerprint: stored.target_schedule_fingerprint,
-            namespace: Self::namespace_of(stored.namespace),
-            checkpoints: stored
-                .checkpoints
-                .into_iter()
-                .map(|checkpoint| (checkpoint.placement, checkpoint.copy))
-                .collect(),
-        })
-    }
-
-    pub(in crate::runtime) fn encode_forced_recovery_preparation(
-        transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        Self::encode_forced_recovery_record(
-            transition,
-            Self::prepared_namespace(checkpoints.iter().map(|(_, copy)| copy)),
-            &checkpoints
-                .iter()
-                .map(|(placement, copy)| (placement.clone(), copy.metadata()))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    /// The stored record of a forced recovery preparation whose copies `checkpoints` reference
-    /// in `namespace`.
-    fn encode_forced_recovery_record(
-        transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-        namespace: StateNamespace,
-        checkpoints: &[(RuntimeStatePlacement, CheckpointMetadata)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        let stored = StoredForcedRecoveryPreparation {
-            recovery: transition.identity(),
-            destination_incarnation: transition.destination_incarnation,
-            target_schedule_fingerprint: transition.target_schedule_fingerprint,
-            namespace: Self::stored_namespace(namespace),
-            checkpoints: checkpoints
-                .iter()
-                .map(|(placement, copy)| StoredHandoffCheckpoint {
-                    placement: placement.to_remote(),
-                    copy: *copy,
-                })
-                .collect(),
-        };
-        rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_forced_recovery_preparation(
-        raw: &[u8],
-    ) -> Result<PersistedForcedRecoveryPreparation, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        let stored =
-            rkyv::from_bytes::<StoredForcedRecoveryPreparation, rkyv::rancor::Error>(&aligned)
-                .change_context(RuntimePersistenceError::DecodeState)?;
-        let checkpoints = stored
-            .checkpoints
-            .into_iter()
-            .map(|checkpoint| {
-                RuntimeStatePlacement::from_remote(checkpoint.placement)
-                    .map(|placement| (placement, checkpoint.copy))
-                    .change_context(RuntimePersistenceError::DecodeState)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(PersistedForcedRecoveryPreparation {
-            recovery: stored.recovery,
-            destination_incarnation: stored.destination_incarnation,
-            target_schedule_fingerprint: stored.target_schedule_fingerprint,
-            namespace: Self::namespace_of(stored.namespace),
-            checkpoints,
-        })
-    }
-
-    /// The chunk sets the references of a stored preparation name, in `namespace`.
-    fn preparation_addresses<'a>(
-        namespace: StateNamespace,
-        checkpoints: impl IntoIterator<Item = (&'a RuntimeStatePlacement, &'a CheckpointMetadata)>,
-    ) -> Result<Vec<Vec<u8>>, Report<RuntimePersistenceError>> {
-        checkpoints
-            .into_iter()
-            .map(|(placement, copy)| Ok(chunk_prefix(&namespace.key(placement)?, copy)))
-            .collect()
-    }
-
-    /// The chunk sets the stored handoff preparation `raw` names.
-    fn handoff_record_addresses(
-        raw: &[u8],
-    ) -> Result<Vec<Vec<u8>>, Report<RuntimePersistenceError>> {
-        let prepared = Self::decode_handoff_preparation(raw)?;
-        let checkpoints = prepared
-            .checkpoints
-            .into_iter()
-            .map(|(placement, copy)| {
-                RuntimeStatePlacement::from_remote(placement)
-                    .map(|placement| (placement, copy))
-                    .change_context(RuntimePersistenceError::DecodeState)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::preparation_addresses(
-            prepared.namespace,
-            checkpoints.iter().map(|(placement, copy)| (placement, copy)),
-        )
-    }
-
-    /// The chunk sets the stored forced recovery preparation `raw` names.
-    fn forced_recovery_record_addresses(
-        raw: &[u8],
-    ) -> Result<Vec<Vec<u8>>, Report<RuntimePersistenceError>> {
-        let prepared = Self::decode_forced_recovery_preparation(raw)?;
-        Self::preparation_addresses(
-            prepared.namespace,
-            prepared
-                .checkpoints
-                .iter()
-                .map(|(placement, copy)| (placement, copy)),
-        )
-    }
-
-    /// Hold the chunk sets a stored preparation names for as long as its record exists. Runs under
-    /// the installation barrier.
-    fn hold_record(&self, addresses: Vec<Vec<u8>>) {
-        for address in addresses {
-            self.copy_holds.add(address);
-        }
-    }
-
-    /// Release what [`Self::hold_record`] held for a record that is gone.
-    fn release_record(&self, addresses: &[Vec<u8>]) {
-        for address in addresses {
-            self.copy_holds.release(address);
-        }
-    }
-
-    /// Hold `copies`, the references a stored handoff preparation keeps, as the runtime's own
-    /// copies of them while it keeps the preparation in memory.
-    pub(in crate::runtime) fn hold_prepared_copies(
-        &self,
-        prepared: &PersistedRuntimeStateHandoffPreparation,
-    ) -> Result<Vec<(RuntimeStatePlacement, HeldCopy)>, Report<RuntimePersistenceError>> {
-        let writer = self.latest_snapshot_writer();
-        writer.with_installation(|| {
-            prepared
-                .checkpoints
-                .iter()
-                .map(|(placement, copy)| {
-                    let placement = RuntimeStatePlacement::from_remote(placement.clone())
-                        .change_context(RuntimePersistenceError::DecodeState)?;
-                    let held = writer.hold_in(prepared.namespace, &placement, *copy)?;
-                    Ok((placement, held))
-                })
-                .collect()
-        })
-    }
-
-    fn encode_forced_recovery_completion(
-        transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        rkyv::to_bytes::<rkyv::rancor::Error>(&transition.identity())
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_forced_recovery_completion(
-        raw: &[u8],
-    ) -> Result<ForcedRuntimeStateRecoveryIdentity, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        rkyv::from_bytes::<ForcedRuntimeStateRecoveryIdentity, rkyv::rancor::Error>(&aligned)
-            .change_context(RuntimePersistenceError::DecodeState)
     }
 
     pub(in crate::runtime) fn persist_handoff_preparation(
@@ -2094,7 +1757,7 @@ impl RuntimeStateStore {
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
             aligned.extend_from_slice(&raw);
             let prepared = rkyv::access::<
-                ArchivedStoredForcedRecoveryPreparation,
+                preparation_records::ArchivedStoredForcedRecoveryPreparation,
                 rkyv::rancor::Error,
             >(&aligned)
             .change_context(RuntimePersistenceError::DecodeState)?;
@@ -2141,8 +1804,10 @@ impl RuntimeStateStore {
         transition: &ForcedRuntimeStateRecoveryTransition<'_>,
         authorization: ForcedRuntimeStateRecoveryAuthorization,
         generations: Option<&WasmStateGenerations>,
-    ) -> Result<Option<Vec<(RuntimeStatePlacement, CheckpointMetadata)>>, Report<RuntimePersistenceError>>
-    {
+    ) -> Result<
+        Option<Vec<(RuntimeStatePlacement, CheckpointMetadata)>>,
+        Report<RuntimePersistenceError>,
+    > {
         let key = Self::forced_recovery_key(
             &transition.entity.domain,
             transition.entity.kind(),
@@ -2198,14 +1863,12 @@ impl RuntimeStateStore {
                 ((placement, published), copy)
             })
             .collect::<Vec<_>>();
-        self.replace_entity_copies(
-            &transition.entity.domain,
-            transition.entity.kind(),
-            transition.entity.identifier(),
-            transition.unit,
+        self.replace_entity_copies(UnitCopies {
+            entity: transition.entity,
+            unit: transition.unit,
             namespace,
-            &checkpoints,
-        )?;
+            copies: &checkpoints,
+        })?;
         let encoded = Self::encode_forced_recovery_completion(transition)?;
         let mut batch = self.db.batch();
         batch.remove(&self.forced_recovery_preparations, key.clone());
@@ -2342,22 +2005,20 @@ impl RuntimeStateStore {
             .iter()
             .map(|(placement, copy)| ((placement.clone(), placement.clone()), copy.metadata()))
             .collect::<Vec<_>>();
-        self.replace_unit_copies(
-            &transition.entity.domain,
-            transition.entity.kind(),
-            transition.entity.identifier(),
-            transition.unit,
-            Self::prepared_namespace(checkpoints.iter().map(|(_, copy)| copy)),
-            &copies,
-            |batch| {
-                batch.remove(&self.handoff_preparations, preparation_key.clone());
-                batch.insert(
-                    &self.handoff_activations,
-                    preparation_key.clone(),
-                    expected.clone(),
-                );
-            },
-        )?;
+        let unit_copies = UnitCopies {
+            entity: transition.entity,
+            unit: transition.unit,
+            namespace: Self::prepared_namespace(checkpoints.iter().map(|(_, copy)| copy)),
+            copies: &copies,
+        };
+        self.replace_unit_copies(unit_copies, |batch| {
+            batch.remove(&self.handoff_preparations, preparation_key.clone());
+            batch.insert(
+                &self.handoff_activations,
+                preparation_key.clone(),
+                expected.clone(),
+            );
+        })?;
         self.release_record(&addresses);
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
@@ -2487,34 +2148,33 @@ impl RuntimeStateStore {
     )]
     fn replace_entity_copies(
         &self,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-        namespace: StateNamespace,
-        copies: &[(RuntimePlacementPair, CheckpointMetadata)],
+        unit_copies: UnitCopies<'_>,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let _installation = self.replica_installs.lock();
-        self.replace_unit_copies(domain, kind, identifier, unit, namespace, copies, |_| {})
+        self.replace_unit_copies(unit_copies, |_| {})
     }
 
-    /// Select `copies` as the only checkpoints of one entity unit, in place of everything the
-    /// unit's placements selected before, in one batch with `finish`'s writes. Each copy, written
-    /// under the placement it was prepared for in `namespace`, is selected under the placement it
-    /// is published under; when the two differ, as a WASM branch's generation does at a forced
+    /// Select the copies of `unit_copies` as the only checkpoints of its entity unit, in place of
+    /// everything the unit's placements selected before, in one batch with `finish`'s writes. Each
+    /// copy, written under the placement it was prepared for, is selected under the placement it is
+    /// published under; when the two differ, as a WASM branch's generation does at a forced
     /// recovery, its chunks are copied there first, one at a time. The chunk sets the replaced
     /// headers selected are removed unless something holds them. Runs under the installation
     /// barrier.
     fn replace_unit_copies(
         &self,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-        namespace: StateNamespace,
-        copies: &[(RuntimePlacementPair, CheckpointMetadata)],
+        unit_copies: UnitCopies<'_>,
         finish: impl FnOnce(&mut fjall::OwnedWriteBatch),
     ) -> Result<(), Report<RuntimePersistenceError>> {
+        let UnitCopies {
+            entity,
+            unit,
+            namespace,
+            copies,
+        } = unit_copies;
+        let domain = &entity.domain;
+        let kind = entity.kind();
+        let identifier = entity.identifier();
         let writer = self.latest_snapshot_writer();
         let view = self.db.snapshot();
         let active = backup::active_namespace(&view, &self.restore_publications, domain)?;
@@ -2535,14 +2195,14 @@ impl RuntimeStateStore {
                 replaced.push((key, selected));
             }
         }
-        let mut selected = Vec::with_capacity(copies.len());
+        let mut selected = BTreeMap::new();
         for ((prepared, published), copy) in copies {
             let from = namespace.key(prepared)?;
             let to = active.key(published)?;
             if from != to {
                 copies::copy_chunks(&view, &self.checkpoint_chunks, &from, &to, copy)?;
             }
-            selected.push((to, *copy));
+            selected.insert(to, *copy);
         }
         let mut batch = self.db.batch();
         for (key, previous) in &replaced {
@@ -2563,12 +2223,12 @@ impl RuntimeStateStore {
         batch
             .commit()
             .change_context(RuntimePersistenceError::WriteValue)?;
+        // A header that already selected the very copy it is switched to keeps its chunks.
         for (key, previous) in replaced {
-            if let Some(chunks) = previous.chunks
-                && !selected
-                    .iter()
-                    .any(|(selected_key, copy)| *selected_key == key && *copy == chunks)
-            {
+            let Some(chunks) = previous.chunks else {
+                continue;
+            };
+            if selected.get(&key) != Some(&chunks) {
                 writer.release_chunks(&key, &chunks)?;
             }
         }

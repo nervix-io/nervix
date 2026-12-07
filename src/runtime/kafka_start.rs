@@ -824,11 +824,10 @@ impl Runtime {
         let id = coordination.next_offer_id().change_context_lazy(failure)?;
         // The candidate goes to this node's store before it is offered, and is read from there
         // when the coordinator fetches it.
-        let store = self
-            .inner
-            .state_store
-            .as_ref()
-            .ok_or_else(|| Report::new(KafkaStartError::OfferEnded).change_context(failure()))?;
+        let store =
+            self.inner.state_store.as_ref().ok_or_else(|| {
+                Report::new(KafkaStartError::OfferEnded).change_context(failure())
+            })?;
         let copy = store
             .write_held_copy(
                 state.placement(),
@@ -932,6 +931,17 @@ impl Runtime {
     /// store the first time it is described and read from there by every fetch until the unit
     /// acknowledges it. A seed captured here is captured through `executor`, which may draw from
     /// its caller's allowance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a pending seed is written once per start generation and selection, and each \
+                      fetch of it resolves it once; its stream chunks read the stored copy",
+            key = "one ingestor instance's selection and start generation",
+            bound = "one shard read before the capture and one write after the copy is stored; no \
+                     guard across await; entries bounded by the source's instances"
+        )
+    )]
     pub(super) async fn kafka_start_seed_copy(
         &self,
         executor: &nervix_execution::Executor,

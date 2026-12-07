@@ -903,7 +903,10 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
         .passive_checkpoint(&current)
         .assured("the current generation remains held");
     assert_eq!(held, 1);
-    assert_eq!(retained, 9, "the revision read before cleanup stays what it was");
+    assert_eq!(
+        retained, 9,
+        "the revision read before cleanup stays what it was"
+    );
 }
 
 #[nervix_primitives::test]
