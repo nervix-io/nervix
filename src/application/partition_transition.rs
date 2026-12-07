@@ -122,23 +122,17 @@ impl BranchTransitionMoves {
     /// The lines `DESCRIBE PARAMETRIZER` reports how far the transition has come with: the totals,
     /// then one line for each unit with its owner and its counts. Counts only, never a key.
     fn describe_lines(&self) -> Vec<String> {
-        let mut lines = Vec::with_capacity(
-            self.units
-                .len()
-                .checked_add(2)
-                .assured("a branch has far fewer units than usize::MAX"),
-        );
-        match self.totals() {
-            Ok(totals) => {
-                lines.push(format!("keys pending: {}", totals.pending));
-                lines.push(format!("keys claimed: {}", totals.claimed));
-            }
-            Err(reason) => {
-                lines.push(format!("keys pending: unavailable ({})", reason.as_ref()));
-                lines.push(format!("keys claimed: unavailable ({})", reason.as_ref()));
-            }
-        }
-        for unit in &self.units {
+        let totals = match self.totals() {
+            Ok(totals) => [
+                format!("keys pending: {}", totals.pending),
+                format!("keys claimed: {}", totals.claimed),
+            ],
+            Err(reason) => [
+                format!("keys pending: unavailable ({})", reason.as_ref()),
+                format!("keys claimed: unavailable ({})", reason.as_ref()),
+            ],
+        };
+        let units = self.units.iter().map(|unit| {
             let owner = super::describe_output::placement_owner(unit.owner.as_ref());
             let label = format!(
                 "{} {}{}: owner={owner}",
@@ -147,14 +141,14 @@ impl BranchTransitionMoves {
                 unit.unit.unit.label_suffix(),
             );
             match unit.counts {
-                Ok(counts) => lines.push(format!(
+                Ok(counts) => format!(
                     "{label} held={} claiming={} waiting={} claimed={}",
                     counts.held, counts.claiming, counts.waiting, counts.claimed
-                )),
-                Err(reason) => lines.push(format!("{label} unavailable ({})", reason.as_ref())),
+                ),
+                Err(reason) => format!("{label} unavailable ({})", reason.as_ref()),
             }
-        }
-        lines
+        });
+        totals.into_iter().chain(units).collect()
     }
 }
 
