@@ -15,6 +15,13 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a lookup reads its resource file while its domain's execution is built"
+    )
+)]
 
 use std::{
     fmt,

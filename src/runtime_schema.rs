@@ -1046,9 +1046,8 @@ impl CompiledCodec {
     pub(crate) fn piece_format(&self) -> Option<JaqStreamingFormat> {
         match &self.wire_schema {
             CompiledWireSchema::JaqNative(native) => {
-                if native.transformations.on_ingestion.is_none() {
-                    return None;
-                }
+                // Only a codec with an ON INGESTION program reads a payload at all.
+                native.transformations.on_ingestion.as_ref()?;
                 native.format.streaming()
             }
             CompiledWireSchema::Json(_)
