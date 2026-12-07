@@ -1,7 +1,7 @@
 //! `nx_schema`: the schema a subscription's rows, or an endpoint's batches, follow.
 //!
-//! - **Owns.** Reading a schema's fields, the levels of a field's type and its branch through the
-//!   C ABI, and freeing it.
+//! - **Owns.** Reading a schema's fields, the levels of a field's type and its parametrization
+//!   through the C ABI, and freeing it.
 //! - **Depends on.** The shared schema and the C ABI boundary.
 //! - **Must not know.** Where the schema came from.
 

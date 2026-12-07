@@ -221,7 +221,7 @@ fn orders_schema() -> RowSchema {
             field("name", ParseAsType::String),
             field("id", ParseAsType::U64),
         ],
-        branch: None,
+        parametrization: None,
     }
 }
 

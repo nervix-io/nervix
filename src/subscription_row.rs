@@ -633,7 +633,7 @@ pub mod benchmark {
                 .assured("the benchmark wrapper receives its exact Arrow schema");
 
             let tenant: FieldName = named("tenant");
-            let branch = RowParametrization::new(
+            let parametrization = RowParametrization::new(
                 named("by_tenant"),
                 vec![SchemaField {
                     name: tenant.clone(),
@@ -642,10 +642,10 @@ pub mod benchmark {
                     sensitive: false,
                 }],
             )
-            .assured("the benchmark branch has one field");
+            .assured("the benchmark parametrization has one field");
             let schema = RowSchema {
                 fields: payload_fields,
-                branch: Some(branch),
+                parametrization: Some(parametrization),
             };
             let acme = BranchKey::from_fields([(
                 tenant.clone(),

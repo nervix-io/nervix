@@ -34,7 +34,7 @@ fn restoring_a_tab_carries_the_schema_its_acknowledged_generation_announced() {
                         sensitive: false,
                     }],
                 )
-                .assured("the branch declares a nonempty key"),
+                .assured("the parametrization declares a nonempty key"),
             ),
         };
         let schema = stream.schema.clone();

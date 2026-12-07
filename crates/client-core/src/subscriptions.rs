@@ -967,7 +967,7 @@ mod shuttle_tests {
             subscription_type: SubscriptionType::Row,
             schema: RowSchema {
                 fields: Vec::new(),
-                branch: None,
+                parametrization: None,
             },
         }
     }
