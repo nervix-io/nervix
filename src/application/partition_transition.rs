@@ -132,7 +132,9 @@ impl BranchTransitionMoves {
                 format!("keys claimed: unavailable ({})", reason.as_ref()),
             ],
         };
-        let units = self.units.iter().map(|unit| {
+        let mut lines = Vec::from(totals);
+        lines.reserve(self.units.len());
+        for unit in &self.units {
             let owner = super::describe_output::placement_owner(unit.owner.as_ref());
             let label = format!(
                 "{} {}{}: owner={owner}",
@@ -140,15 +142,16 @@ impl BranchTransitionMoves {
                 unit.unit.node.identifier.as_str(),
                 unit.unit.unit.label_suffix(),
             );
-            match unit.counts {
+            let line = match unit.counts {
                 Ok(counts) => format!(
                     "{label} held={} claiming={} waiting={} claimed={}",
                     counts.held, counts.claiming, counts.waiting, counts.claimed
                 ),
                 Err(reason) => format!("{label} unavailable ({})", reason.as_ref()),
-            }
-        });
-        totals.into_iter().chain(units).collect()
+            };
+            lines.push(line);
+        }
+        lines
     }
 }
 
