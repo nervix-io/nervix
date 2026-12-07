@@ -1033,14 +1033,9 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. Two other owners still serve both planes
-from one task, each with the task that splits it:
-
-- a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
-  ([its task](https://app.clickup.com/t/86bd8azya));
-- a branched entry point's lifecycle task, which answers a checkpoint request only once its
-  dispatches have ended and builds a new key's branch inline
-  ([its task](https://app.clickup.com/t/86bd8azyw)).
+removes it once every branch reads its own relay channel. One other owner still serves both planes
+from one task: a processor branch's task, whose inspections, checkpoints and stop wait behind the
+batch it runs ([its task](https://app.clickup.com/t/86bd8azya)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -1053,6 +1048,32 @@ message once after the batch was split among its routes, as the route buffers co
 comes while the task still waits for its domain's routing releases what the task's relay delivered
 to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
 stream.
+
+A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
+commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
+of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
+supervisor keeps answering the checkpoints of its branch record, which a planned move's capture
+and a quiesced backup ask for. A new key's branch build waits for nothing there: the entry point's
+branch has no processors, and a relay part opens its materialized state on the dispatch task at
+its first batch. So the supervisor builds inline, and holds no heavy work of its own.
+
+A checkpoint is answered once every hand-over the entry point accepted before the request has been
+handed on, the dispatches in hand and the batches queued behind them alike. Hand-overs accepted
+after the request do not delay the answer, so input that keeps arriving behind a full relay never
+holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
+stop the entry point's input before they ask, and they treat the answer as the point where
+everything it accepted has been handed on. A planned move's drain sees an acknowledged hand-over
+through its acknowledgement root, but not an unacknowledged one (`MODE NO ACK` input, an endpoint
+request that waits for no reply), whose batch carries no root once the supervisor has it. For that
+input the checkpoint's wait is what keeps the move from capturing, and the successor from
+starting, while the old owner still holds an accepted batch, so a key's batches never reach its
+relay out of order. A planned move therefore still waits behind a slow consumer, as backpressure,
+until a batch waiting for room in a relay can be carried with the move.
+
+The supervisor holds one checkpoint request at a time. It marks the request's place in the order
+of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
+its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
+supervisor's own; no other task reads it.
 
 ## Mutable Execution State
 
