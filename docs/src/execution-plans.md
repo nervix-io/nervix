@@ -309,8 +309,8 @@ turn, and the section then runs in a task of the admission's own that holds the 
 section ends. The caller only waits for the outcome. Several kinds of caller begin installations:
 the background supervisor, a command, and a handler answering another node's request. A caller that
 goes away stops waiting and cuts nothing short. That includes a handler the interconnect server
-drops when its requester's deadline passes and the requester resets the request, and a task that
-shutdown ends at its grace. The next installation waits for the turn, so installations stay in
+drops when its requester's deadline passes and the requester resets the request, and a task an
+enforced stop ends at once. The next installation waits for the turn, so installations stay in
 order. Before it stops the runtime, terminal teardown takes the turn and keeps it, so the runtime
 never stops in the middle of an installation and none begins afterwards, even for a caller that
 checked the shutdown just before drain support ended. A stopped domain's teardown, once an
@@ -470,7 +470,10 @@ contract, not a loss.
 An entity swap that fails on a node never rebuilds the domain there. The swap records each part of
 the running execution it stops, replaces or starts, before the operation that can fail after it.
 When a later step fails, a hold that cannot be fenced included, it puts the previous execution
-back, last change first, while the entities stay gated, and only then opens every hold it engaged:
+back, last change first, while the entities stay gated, and only then opens every hold it engaged.
+Before any task restarts, the node makes the last published routing its binding view. A restarted
+source therefore binds the previous relay's services, not the replacement services whose owner
+queues the rollback stops:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
   branches it handed over; a replacement that already took them hands them back first;
@@ -485,8 +488,8 @@ back, last change first, while the entities stay gated, and only then opens ever
   when another part of the change fails;
 - a relay gets back its previous partition count's services and owner tasks, and a rebound or
   materialized node its previous placement and state tasks;
-- every consumer registration a previous task had is restored, and the routing, state identities
-  and relay capacities the swap staged are discarded, so the domain keeps what it last published.
+- every consumer registration a previous task had is restored, and the state identities and relay
+  capacities the swap staged are discarded, so the domain keeps what it last published.
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can
@@ -517,8 +520,8 @@ application reports them. Their next change is planned from that schedule: a ret
 revision changes nothing there, and a later revision reaches them in place, by the change between
 the revision they run and the one it installs, without replacing their execution or cutting the
 work it holds. A processor swap waits until the previous task has handed every
-branch over: each branch stops under its own task stop grace, and no limit covers a whole
-handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
+branch over: each branch is waited for until it has handed its state over, with no limit of its
+own, and no limit covers a whole handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
 rather than reconstructing one from live tasks.
 
 The swap sequence fences delivery before stopping an owner, prepares new local placement and

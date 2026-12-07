@@ -297,8 +297,8 @@ it would save is the state the reset discards.
    ownership has moved on is refused here, before anything is saved, persisted, or replicated.
 2. **Captured.** The guest saves with `nervix_dump_state`, and the bytes are stamped with the next
    revision. The owner shares the buffer with persistence and replication rather than copying it.
-3. **Locally durable.** The state store writes the checkpoint on its storage workers, never on the
-   worker running the guest, and returns once a synchronization of the node's storage covers the
+3. **Locally durable.** The state store writes the checkpoint in an ordinary blocking call, never on
+   the worker running the guest, and returns once a synchronization of the node's storage covers the
    write. The owner then announces the revision to its replicas.
 4. **Replica confirmed.** Every replica in the boundary has the revision on its own stable storage.
 5. **Committed.** The checkpoint becomes the committed checkpoint, and the acknowledgements the
@@ -738,10 +738,11 @@ PROCESSOR` never presents a reset of the previous binding as a reset of the new 
 ## Shutdown And Restart
 
 A node's save at shutdown waits for a WASM branch's callback until its checkpoint reaches its
-boundary, as work in motion, for as long as its replicas take to confirm it. Runtime teardown gives each processor
-task one fifteenth of the domain drain budget to stop, and gives each branch task the same grace
-inside that; both are two seconds at the 30-second default. A branch task never outlives its processor task: one still in its checkpoint is ended with it,
-its unreleased acknowledgements are negatively acknowledged, and a restart finds whatever that
+boundary, as work in motion, for as long as its replicas take to confirm it. Runtime teardown waits
+for each processor task, and each processor task for each of its branch tasks, until it has finished
+the work in its hands, with no limit of its own. A branch task never outlives its processor task:
+one still in its checkpoint when an enforced stop or a forced exit ends its processor is ended with
+it, its unreleased acknowledgements are negatively acknowledged, and a restart finds whatever that
 checkpoint had already written. See [Saving What The Node Holds](./shutdown.md#saving-what-the-node-holds).
 
 A restarted node reopens each branch at the newest checkpoint on its own storage under the identity

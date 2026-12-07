@@ -249,7 +249,7 @@ impl SessionServiceImpl {
                 Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
             },
         };
-        rendered_inspection(state, show.format)
+        rendered_inspection(state, show.format, &self.inner.session_limits)
     }
 
     /// A materialized relay's description, streamed: what needs no owner at once, then each

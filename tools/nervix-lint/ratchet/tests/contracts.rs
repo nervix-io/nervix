@@ -197,6 +197,26 @@ fn fixed_contract_diagnostics_keep_cardinality_and_primary_lines() {
 }
 
 #[test]
+fn duration_ratios_are_diagnosed_once_at_their_outermost_operation() {
+    assert_eq!(
+        Case::new("tunables_ratio_rejected").snippets("nervix::hidden_tunable"),
+        [
+            "*",
+            "*",
+            "/",
+            "/",
+            "/",
+            "/=",
+            "checked_div",
+            "checked_mul",
+            "div_f32",
+            "mul_f64",
+            "saturating_mul"
+        ]
+    );
+}
+
+#[test]
 fn hidden_tunables_are_diagnosed_once_at_the_constant_name_or_the_policy_call() {
     assert_eq!(
         Case::new("tunables_rejected").snippets("nervix::hidden_tunable"),

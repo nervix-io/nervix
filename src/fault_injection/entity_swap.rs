@@ -18,7 +18,7 @@
 )]
 
 use ahash::RandomState;
-use nervix_models::{ClusterNodeName, DomainName, ModelKind, NodeRef};
+use nervix_models::{ClusterNodeName, DomainName, ModelKind, NodeRef, RelayName};
 use nervix_primitives::{collections::DashMap, sync::Arc};
 
 use super::{FaultInjection, TestPause};
@@ -89,6 +89,45 @@ impl EntitySwapPauses {
 }
 
 impl FaultInjection {
+    /// Replaces `window` when this node applies a capacity change to `relay`. A scenario can
+    /// exercise the window's local swap and retry without changing any persisted state identity.
+    pub fn swap_window_on_relay_capacity_change(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+        relay: RelayName,
+        window: NodeRef,
+    ) {
+        assert_eq!(window.kind, ModelKind::WindowProcessor);
+        self.inner
+            .window_swaps_on_relay_capacity
+            .insert(EntitySwapFaultKey::new(node, domain), (relay, window));
+    }
+
+    pub(crate) fn window_swap_for_relay_capacity_change(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+        relay: &RelayName,
+    ) -> Option<NodeRef> {
+        let swap = self
+            .inner
+            .window_swaps_on_relay_capacity
+            .get(&EntitySwapFaultKey::new(node, domain))?;
+        let (target, window) = swap.value();
+        (target == relay).then(|| window.clone())
+    }
+
+    pub(crate) fn complete_window_swap_for_relay_capacity_change(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+    ) {
+        self.inner
+            .window_swaps_on_relay_capacity
+            .remove(&EntitySwapFaultKey::new(node, domain));
+    }
+
     /// Makes every entity swap of `domain` on `node` fail while it replaces `entity`, until
     /// [`Self::clear_entity_swap_failures_on`].
     ///

@@ -16,75 +16,85 @@
     )
 )]
 
-use nervix_models::SHORTEST_POSITIVE_DURATION;
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 
-/// A task receives one fifteenth of its domain's drain budget to finish teardown. This keeps
-/// the default two-second grace while scaling the grace with the configured drain contract.
-/// Positive drain budgets always give teardown at least one monotonic nanosecond.
-pub(crate) const fn task_stop_grace(drain: Duration) -> Duration {
-    let grace = match drain.checked_div(15) {
-        Some(grace) => grace,
-        None => unreachable!(),
-    };
-    if grace.is_zero() {
-        SHORTEST_POSITIVE_DURATION
-    } else {
-        grace
-    }
-}
-
-/// How long the owner of a task it stops waits for that task.
+/// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
+/// the operation that stops it has one, set by whoever started that operation, and the operation
+/// decides how the task ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum TaskStopWait {
-    /// A planned operation, such as a move, a swap, an eviction, a reset or an alteration, waits
-    /// for the task to finish the work it holds, however long that takes: the stop costs latency,
-    /// never the work. A task still stopping after `report_after` is reported at `warn`, as a
+    /// A graceful stop, such as a move, a swap, an eviction, a reset, an alteration, a drop or a
+    /// completed domain stop, waits for the task to finish the work in its hands, however long
+    /// that takes: the stop costs latency, never the work. A task still stopping after
+    /// `report_after`, the node's `--runtime-stop-report-after`, is reported at `warn` once, as a
     /// stop that never ends is a defect to surface, and waited for further.
-    UntilStopped { report_after: Duration },
-    /// Terminal teardown of a domain's execution, or the cleanup of a task that already stopped
-    /// taking its input, gives the task `grace` to finish and aborts it afterwards.
-    Teardown { grace: Duration },
+    Finish { report_after: Duration },
+    /// A graceful stop inside an operation whose own time limit is `limit`, such as a node's
+    /// terminal teardown, which the node's shutdown timeout bounds: the task is waited for as a
+    /// graceful stop waits for it until `limit` passes, and ended at once then, with what it holds,
+    /// which the operation's limit cuts.
+    FinishWithin {
+        report_after: Duration,
+        limit: nervix_primitives::time::Instant,
+    },
+    /// An enforced stop ends the task at once with what it holds, which the operation reports as
+    /// cut.
+    Now,
+}
+
+/// How a stop that waited for a task as [`TaskStopWait`] asks came out.
+#[derive(Debug)]
+pub(in crate::runtime) enum TaskStopOutcome<T> {
+    /// The task finished the work in its hands and ended, with its output.
+    Finished(T),
+    /// An enforced stop ends the task at once, with what it holds. Its caller ends the task now,
+    /// and the enforced operation reports what it cut.
+    Enforced,
+    /// The limit of the whole operation passed while the task was still finishing the work in its
+    /// hands. Its caller ends the task now, with what it holds, and reports that it did.
+    LimitPassed,
 }
 
 impl TaskStopWait {
-    /// Waits for `stopping` under this bound: its output once it ends, or the grace that passed
-    /// first under [`Self::Teardown`]. `on_slow` reports a planned stop that takes longer than its
-    /// report threshold, once.
+    /// Waits for `stopping` as this stop asks. A graceful stop answers its output once it ends,
+    /// and reports through `on_slow`, once, a stop that takes longer than its report threshold; one
+    /// within a limit answers [`TaskStopOutcome::LimitPassed`] once the limit passes first. An
+    /// enforced stop waits for nothing and answers [`TaskStopOutcome::Enforced`].
     pub(in crate::runtime) async fn wait<F: std::future::Future>(
         self,
         stopping: F,
         on_slow: impl FnOnce(Duration),
-    ) -> Result<F::Output, Duration> {
-        match self {
-            Self::UntilStopped { report_after } => {
-                tokio::pin!(stopping);
-                if let Ok(output) =
-                    nervix_primitives::time::timeout(report_after, &mut stopping).await
-                {
-                    return Ok(output);
-                }
-                on_slow(report_after);
-                Ok(stopping.await)
+    ) -> TaskStopOutcome<F::Output> {
+        let (report_after, limit) = match self {
+            Self::Finish { report_after } => (report_after, None),
+            Self::FinishWithin {
+                report_after,
+                limit,
+            } => (report_after, Some(limit)),
+            Self::Now => return TaskStopOutcome::Enforced,
+        };
+        tokio::pin!(stopping);
+        let limit_passes = async move {
+            match limit {
+                Some(limit) => nervix_primitives::time::sleep_until(limit).await,
+                None => std::future::pending::<()>().await,
             }
-            Self::Teardown { grace } => nervix_primitives::time::timeout(grace, stopping)
-                .await
-                .map_err(|_| grace),
+        };
+        tokio::pin!(limit_passes);
+        nervix_primitives::select! {
+            biased;
+            output = &mut stopping => return TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => return TaskStopOutcome::LimitPassed,
+            () = nervix_primitives::time::sleep(report_after) => on_slow(report_after),
+        }
+        nervix_primitives::select! {
+            biased;
+            output = &mut stopping => TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => TaskStopOutcome::LimitPassed,
         }
     }
-}
-
-/// Includes the grace a branch task receives after its configured drain deadline.
-pub const fn branch_task_stop_timeout(domain_drain_timeout: Duration) -> Duration {
-    // Saturation is the meaning: a drain timeout configured near `Duration::MAX` already asks to
-    // wait for as long as the process runs, and no grace can extend that further.
-    nervix_primitives::expect_lint!(
-        nervix::clamped_arithmetic,
-        "a drain already at Duration MAX cannot be extended by task grace",
-        domain_drain_timeout.saturating_add(task_stop_grace(domain_drain_timeout))
-    )
 }
 
 /// The complete logical scope one coordination operation fenced. A retry must name this exact
@@ -1071,13 +1081,6 @@ impl Drop for DomainAlterGuard {
 }
 
 impl Runtime {
-    /// How long a task whose branch ownership is frozen for a handoff waits before it looks at
-    /// the freeze again: one twelve-hundredth of the entity gate deadline, 25 milliseconds at the
-    /// default, and never less than [`SHORTEST_POSITIVE_DURATION`].
-    pub(in crate::runtime) fn ownership_freeze_recheck(&self) -> Duration {
-        (self.entity_gate_deadline() / 1200).max(SHORTEST_POSITIVE_DURATION)
-    }
-
     pub(crate) fn entity_pause_relays(
         &self,
         domain: &DomainName,

@@ -392,7 +392,11 @@ impl SessionServiceImpl {
             entity: entity.into(),
             result: StateInspectionResult::Rejected(reason),
         };
-        let mut result = rendered_inspection(state.clone(), InspectionFormat::Text);
+        let mut result = rendered_inspection(
+            state.clone(),
+            InspectionFormat::Text,
+            &self.inner.session_limits,
+        );
         if show.format == WasmStateInspectionFormat::Jsonl {
             result.message = serde_json::to_string(&state)
                 .assured("a typed refusal serializes as one JSON line");

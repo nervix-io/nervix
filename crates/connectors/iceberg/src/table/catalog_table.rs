@@ -38,7 +38,7 @@ use meticulous::ResultExt as _;
 use nervix_connector::{EntityVerificationError, MissingExternalEntity};
 use nervix_models::{ConnectorOutcome, IcebergNamespace, IcebergTableName};
 
-use super::outcomes;
+use super::{IcebergEmitterError, outcomes};
 
 /// The table an Iceberg emitter writes, as its statement names it.
 pub(super) struct IcebergCatalogTable {
@@ -145,7 +145,9 @@ fn lookup_failure(
     } else {
         EntityVerificationError::Unavailable { kind, name }
     };
-    report.change_context(context)
+    report
+        .change_context(IcebergEmitterError::LookupCatalog)
+        .change_context(context)
 }
 
 #[derive(Debug, thiserror::Error)]

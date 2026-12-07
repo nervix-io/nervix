@@ -20,6 +20,7 @@ use crate::{RowSchema, StateRowFrame};
 mod codec;
 mod describe;
 mod presentation;
+pub use presentation::BoundedRendering;
 mod stream;
 mod wasm;
 pub use describe::{DescribeRecord, DescribeUnitResult};

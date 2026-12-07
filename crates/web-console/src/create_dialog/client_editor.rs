@@ -86,6 +86,16 @@ fn ClientTransportEditor(signals: CreateSignals) -> impl IntoView {
                 </label>
             </div>
         </Show>
+        <Show when=move || signals.client.get().transport.is_some_and(ClientTransport::supports_request_limit) fallback=|| ()>
+            <label class="create-field"><span>"Maximum requests per node · optional"</span>
+                <input class="create-client-max-requests" type="number" min="1" step="1"
+                    prop:value=move || signals.client.get().max_requests disabled=pending
+                    on:input=move |event| {
+                        signals.client.update(|draft| draft.max_requests = event_target_value(&event));
+                        signals.edit();
+                    } />
+            </label>
+        </Show>
     }
     .into_any()
 }

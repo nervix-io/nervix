@@ -215,6 +215,7 @@ fn bolero_clickhouse_table_emitter_plan() {
             let table = generator.clickhouse_table_name();
             let batch = generator.batch_policy();
             let opened = ClickHouseTableEmitterPlan {
+                max_requests: None,
                 client: EmitterClientSpec {
                     name: named("warehouse"),
                     config: ResolvedClientConfig {
@@ -431,6 +432,7 @@ fn bolero_mysql_conflict_plan() {
                 };
                 let MySqlTableEmitterConfig {
                     table,
+                    columns,
                     conflict_action,
                     batch,
                 } = plan.connector_config();
@@ -440,6 +442,7 @@ fn bolero_mysql_conflict_plan() {
                     MySqlAction::DoUpdate => Declared::DoUpdate,
                 };
                 assert_eq!(table, plan.table);
+                assert_eq!(columns, plan.mapping.columns);
                 assert_eq!(batch, plan.batch);
                 assert_eq!(read_back, plan.conflict_action);
             }

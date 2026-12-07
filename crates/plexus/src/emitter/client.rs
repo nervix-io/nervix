@@ -15,7 +15,11 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], ClientConsumerPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    consumer_mode!(ClientConsumerPublishingMode)
+    consumer_mode!(
+        ClientConsumerPublishingMode,
+        ClientConsumerEmitter,
+        ClientAck
+    )
 }
 
 pub(super) fn consumer_body<'src>(
