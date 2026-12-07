@@ -1420,7 +1420,7 @@ mod tests {
                 .collect();
             assert_eq!(actual, case.relays);
         }
-        // A relay reference is no generator branch.
+        // A relay reference is no generator parametrization.
         let relay_dependency = ChoiceLookupRequest::new(
             ChoiceTarget::GeneratorMaterializedRelay,
             vec![
