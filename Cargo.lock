@@ -8272,6 +8272,7 @@ dependencies = [
  "clap",
  "cucumber",
  "error-stack",
+ "faster-hex",
  "fjall",
  "flatbuffers",
  "flate2",
@@ -10750,7 +10751,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#229ee2f87b7982a77bd418b7f034482b43638196"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10767,7 +10768,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#229ee2f87b7982a77bd418b7f034482b43638196"
 dependencies = [
  "aws-lc-sys",
  "cmake",
