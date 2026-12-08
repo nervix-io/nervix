@@ -152,8 +152,8 @@
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_presences",
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_wasm",
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_windows",
-    "nervix_server::runtime::state_replication::{impl#1}::checkpoint_entrypoint_branch_lifecycle::entries",
-    "nervix_server::runtime::state_replication::{impl#1}::expected_ownership_handoff_placements::expected",
+    "nervix_server::runtime::state_replication::{impl#2}::checkpoint_entrypoint_branch_lifecycle::entries",
+    "nervix_server::runtime::state_replication::{impl#2}::expected_ownership_handoff_placements::expected",
     "nervix_server::runtime::wasm_guest_state_reset::PendingGuestWasmStateResets::requests",
     "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
   ]
