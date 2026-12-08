@@ -80,7 +80,7 @@ pub use ingestor::{
     MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage, MqttTopicIngestorPlan,
     MqttTopicIngestorPosition, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
 };
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 #[cfg(test)]
 use nervix_connector::EmitterConnector as _;
 use nervix_connector::{
@@ -681,6 +681,9 @@ impl MqttTopicEmitter {
             }
         };
         client.options_mut().set_session_mode(session);
+        let incoming = u32::try_from(nervix_models::MQTT_EMITTER_INCOMING_PACKET_BYTES)
+            .assured("the vocabulary's emitter packet bound fits MQTT's Four Byte Integer");
+        client.options_mut().set_max_packet_size(Some(incoming));
         let request_capacity = match mode {
             MqttPublishingMode::Qos0 => NonZeroUsize::MIN,
             MqttPublishingMode::Qos1(confirmation) | MqttPublishingMode::Qos2(confirmation) => {
@@ -960,7 +963,6 @@ impl RecordEmitter for MqttTopicEmitter {
 )]
 mod tests {
     use error_stack::{AttachmentKind, FrameKind};
-    use meticulous::ResultExt as _;
     use nervix_connector::{ConfirmationWindowError, HostServiceError, PerRecordOutcomeParts};
     use nervix_connector_fake::FakeEmitterHost;
     use nervix_models::{DomainName, EmitterName, MQTT_MAXIMUM_PACKET_BYTES, RejectedErrorClass};
