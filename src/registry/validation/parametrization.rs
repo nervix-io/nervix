@@ -1191,7 +1191,7 @@ mod tests {
             schema: named("binary_branch_schema"),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         };
         let models = ModelIndex::from_iter([branch_schema_with_types(
             "binary_branch_schema",

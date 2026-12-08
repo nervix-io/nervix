@@ -73,7 +73,7 @@ Feature: Ingestor parametrization
         TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA bucket_branch (bucket I64);
-      CREATE PARAMETRIZER by_bucket SCHEMA bucket_branch TTL 5m;
+      CREATE PARAMETRIZER by_bucket SCHEMA bucket_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_bucket;
       CREATE RELAY branch_failures SCHEMA branch_failure UNPARAMETRIZED;
       CREATE VHOST edge ingestor-branch-error-{{test_id}}.example.com;

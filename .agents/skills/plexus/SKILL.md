@@ -245,8 +245,9 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unparametrized or a branch key, the parametrizer's branch TTL, optional branch
-  limit, and partition count when one relay owner per branch would funnel too much traffic (see
+- Isolation: unparametrized or a branch key, the parametrizer's branch TTL and required positive
+  `MAX BRANCHES <n> EVICT LRU` per partition, and partition count when one relay owner would
+  funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
   Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
@@ -622,6 +623,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   consequence of changing the module, and it cannot select a branch.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
+- Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
+  a value its store does not hold exactly refuses its row (for example a `DATETIME` finer than a
+  MongoDB millisecond), so write the conversion, such as `date_trunc('millisecond', input.at)`, and
+  route the store's `validation` errors with the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
@@ -966,6 +971,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   be supplied together, and the connection presents them to a broker that requires a client
   certificate. Read
   [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq).
+- For `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` emitters in `MODE NO ACK`, ask what to do when the
+  broker's answer is lost and write the chosen `ON LOST IN FLIGHT` action after the retry policy.
+  When changing an emitter to `NO ACK`, include the choice in that `ALTER` statement. Follow the
+  [RabbitMQ publishing contract](../../../docs/src/emitters.md#unroutable-messages-and-publishing-outcomes).
 - Treat every route as a newly constructed output. Add `INHERIT` only where that node permits it,
   and initialize every required output field on set-only routes.
 - Write the route's error arms for the failures the user wants handled, most specific first. Add the

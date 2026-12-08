@@ -147,16 +147,15 @@ impl EmitterBranchRetention {
             let Some(partitions) = input.partitions else {
                 continue;
             };
-            let ttl = input
-                .retention
-                .branch_ttl
-                .verified("the activation plan resolves a TTL for every declared source branch");
+            let retention = input.retention.verified(
+                "the activation plan supplies retention for every parametrized input relay",
+            );
             sources.insert(
                 input.relay.clone(),
                 EmitterSourceBranches {
                     partitioning: RelayPartitioning::of_partitions(partitions),
-                    ttl,
-                    capacity: input.retention.branch_capacity,
+                    ttl: retention.ttl,
+                    capacity: Some(retention.max_branches),
                     units: BTreeMap::new(),
                 },
             );
@@ -582,10 +581,10 @@ mod tests {
             relay: named(relay),
             from_where: None,
             partitions,
-            retention: PlannedRelayRetention {
-                branch_ttl: partitions.map(|_| Duration::from_nanos(10)),
-                branch_capacity: partitions.map(|_| NonZeroUsize::MIN),
-            },
+            retention: partitions.map(|_| PlannedRelayRetention {
+                ttl: Duration::from_nanos(10),
+                max_branches: NonZeroUsize::MIN,
+            }),
         }
     }
 

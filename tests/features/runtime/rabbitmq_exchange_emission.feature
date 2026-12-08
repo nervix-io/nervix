@@ -39,7 +39,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
@@ -65,13 +65,13 @@ Feature: RabbitMQ exchange emission and unroutable messages
     # binding pattern matches, and a fanout exchange every message whatever its key. An empty cell
     # is a payload the queue does not receive.
     Examples:
-      | cluster_size | exchange_type | binding       | mode                               | first                                | second                             | third                             |
-      | 1            | direct        | order.created | NO ACK                             | {"seq":1,"category":"order.created"} |                                    |                                   |
-      | 3            | direct        | order.created | ACK SEQUENTIAL ACK TIMEOUT 30s     | {"seq":1,"category":"order.created"} |                                    |                                   |
-      | 1            | topic         | order.*       | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | {"seq":1,"category":"order.created"} |                                    | {"seq":3,"category":"order.paid"} |
-      | 3            | topic         | order.*       | NO ACK                             | {"seq":1,"category":"order.created"} |                                    | {"seq":3,"category":"order.paid"} |
-      | 1            | fanout        | ignored       | ACK SEQUENTIAL ACK TIMEOUT 30s     | {"seq":1,"category":"order.created"} | {"seq":2,"category":"audit.login"} | {"seq":3,"category":"order.paid"} |
-      | 3            | fanout        | ignored       | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | {"seq":1,"category":"order.created"} | {"seq":2,"category":"audit.login"} | {"seq":3,"category":"order.paid"} |
+      | cluster_size | exchange_type | binding       | mode                               | first                                | second                             | third                             | lost_in_flight           |
+      | 1            | direct        | order.created | NO ACK                             | {"seq":1,"category":"order.created"} |                                    |                                   | ON LOST IN FLIGHT RESEND |
+      | 3            | direct        | order.created | ACK SEQUENTIAL ACK TIMEOUT 30s     | {"seq":1,"category":"order.created"} |                                    |                                   |                          |
+      | 1            | topic         | order.*       | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | {"seq":1,"category":"order.created"} |                                    | {"seq":3,"category":"order.paid"} |                          |
+      | 3            | topic         | order.*       | NO ACK                             | {"seq":1,"category":"order.created"} |                                    | {"seq":3,"category":"order.paid"} | ON LOST IN FLIGHT RESEND |
+      | 1            | fanout        | ignored       | ACK SEQUENTIAL ACK TIMEOUT 30s     | {"seq":1,"category":"order.created"} | {"seq":2,"category":"audit.login"} | {"seq":3,"category":"order.paid"} |                          |
+      | 3            | fanout        | ignored       | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | {"seq":1,"category":"order.created"} | {"seq":2,"category":"audit.login"} | {"seq":3,"category":"order.paid"} |                          |
 
   Scenario Outline: A RabbitMQ exchange batch message carries the routing key its members share
     Given RabbitMQ is running
@@ -105,7 +105,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
@@ -125,9 +125,9 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
 
     Examples:
-      | cluster_size | mode                               |
-      | 1            | NO ACK                             |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
+      | cluster_size | mode                               | lost_in_flight           |
+      | 1            | NO ACK                             | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                          |
 
   @rabbitmq_exchange_lifecycle @deloxide_stress
   Scenario Outline: A RabbitMQ exchange emitter opens once its missing exchange is declared
@@ -159,7 +159,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'provisioned_{{test_id}}' ROUTING KEY input.category
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
@@ -183,9 +183,9 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
 
     Examples:
-      | cluster_size | mode                           |
-      | 1            | NO ACK                         |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+      | cluster_size | mode                           | lost_in_flight           |
+      | 1            | NO ACK                         | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |                          |
 
   # The broker answers a publish to an exchange it no longer has by closing the channel with
   # NOT_FOUND, and takes none of it. The user's write access is withdrawn while the exchange is
@@ -219,7 +219,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'deleted_{{test_id}}' ROUTING KEY input.category
-          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -259,9 +259,9 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
 
     Examples:
-      | cluster_size | mode                           |
-      | 1            | NO ACK                         |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+      | cluster_size | mode                           | lost_in_flight           |
+      | 1            | NO ACK                         | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |                          |
 
   Scenario Outline: MANDATORY rejects a record its exchange cannot route in every mode
     Given RabbitMQ is running
@@ -303,7 +303,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
           MANDATORY
         INHERIT ALL
@@ -336,13 +336,13 @@ Feature: RabbitMQ exchange emission and unroutable messages
     # Records whose keys differ never share a batch message, so where the emitter batches, each
     # record leaves in a message of its own and the unroutable one is rejected alone.
     Examples:
-      | cluster_size | mode                               | batch                               | first                                  | third                                  |
-      | 1            | NO ACK                             |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |
-      | 3            | NO ACK                             | BATCH MAX MESSAGES 3 MAX SIZE 64KiB | [{"seq":1,"category":"order.created"}] | [{"seq":3,"category":"order.created"}] |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |
-      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | BATCH MAX MESSAGES 3 MAX SIZE 64KiB | [{"seq":1,"category":"order.created"}] | [{"seq":3,"category":"order.created"}] |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |
+      | cluster_size | mode                               | batch                               | first                                  | third                                  | lost_in_flight           |
+      | 1            | NO ACK                             |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   | ON LOST IN FLIGHT RESEND |
+      | 3            | NO ACK                             | BATCH MAX MESSAGES 3 MAX SIZE 64KiB | [{"seq":1,"category":"order.created"}] | [{"seq":3,"category":"order.created"}] | ON LOST IN FLIGHT RESEND |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |                          |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |                          |
+      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | BATCH MAX MESSAGES 3 MAX SIZE 64KiB | [{"seq":1,"category":"order.created"}] | [{"seq":3,"category":"order.created"}] |                          |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                                     | {"seq":1,"category":"order.created"}   | {"seq":3,"category":"order.created"}   |                          |
 
   Scenario Outline: MANDATORY attributes a returned message across reordered publisher confirmations
     Given RabbitMQ is running
@@ -457,7 +457,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'deleted_{{test_id}}'
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
           MANDATORY
         INHERIT ALL
@@ -491,11 +491,11 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
 
     Examples:
-      | cluster_size | mode                               |
-      | 1            | NO ACK                             |
-      | 3            | NO ACK                             |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
+      | cluster_size | mode                               | lost_in_flight           |
+      | 1            | NO ACK                             | ON LOST IN FLIGHT RESEND |
+      | 3            | NO ACK                             | ON LOST IN FLIGHT RESEND |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                          |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                          |
 
   Scenario Outline: Without MANDATORY the broker drops a message its deleted queue can no longer receive
     Given RabbitMQ is running
@@ -527,7 +527,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'dropped_{{test_id}}'
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
@@ -569,8 +569,8 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
 
     Examples:
-      | cluster_size | mode                               |
-      | 1            | NO ACK                             |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
+      | cluster_size | mode                               | lost_in_flight           |
+      | 1            | NO ACK                             | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s     |                          |
+      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                          |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                          |

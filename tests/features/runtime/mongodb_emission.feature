@@ -24,7 +24,7 @@ Feature: MongoDB emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -106,7 +106,7 @@ Feature: MongoDB emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -500,7 +500,7 @@ Feature: MongoDB emission
       """
     And the last relay subscription payload contains
       """
-      "error_message":"MongoDB VALUES field 'mongodb_user_id' holds an unsigned integer above the BSON signed 64-bit range","error_operation":"values"
+      "error_message":"MONGODB VALUES key 'mongodb_user_id' holds a U64 above the signed 64-bit maximum, which the store does not hold","error_operation":"values"
       """
     And the last relay subscription payload does not contain "18446744073709551615"
     And the relay subscription does not receive a payload within "1s"
