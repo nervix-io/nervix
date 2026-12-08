@@ -1202,12 +1202,23 @@ is declared as it behaves, and a buffer that nothing bounds yet is declared unbo
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
 bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
 the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
-again. The HTTP polling request's method, literal or client-secret header declarations and captured
-committed header caps are carried by the typed ingestor plan. After the host resolves client
-configuration, the connector checks the complete header values and count before opening the
-request and retains sensitivity on secret values. Admission and parameter transitions check every
-known value and name; a templated secret's full value is checked at open. Its client supplies the
-required total `timeout_ms` and TLS settings. The polling client follows
+again. An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
+layer reads from the codec into the ingestor's plan, bounds each value by `MAX BODY SIZE` instead:
+the poll answers once the final response head arrived, with the body still arriving
+(`IngestorPollAnswer::Arriving`), and the host reads the body only as its decoding needs bytes. It
+holds a value that has not ended and the bytes the transport delivered with its last part, and a
+value larger than the bound ends the payload there as a decode rejection (`RejectValue`), with the
+messages before it already sent on. The HTTP polling request's method, literal or client-secret
+header declarations and captured committed header caps are carried by the typed ingestor plan.
+After the host resolves client configuration, the connector checks the complete header values and
+count before opening the request and retains sensitivity on secret values. Admission and parameter
+transitions check every known value and name; a templated secret's full value is checked at open.
+Its client supplies the required `timeout_ms` and TLS settings: `timeout_ms` bounds the whole
+exchange of a body read whole, and the exchange up to the final response head of a body read value
+by value, whose client the connector builds without the transport's whole-exchange deadline. Such
+a body's client also supplies `idle_timeout_ms`, which the ingestor then requires and which bounds
+each wait for the body's next bytes; a wait the host stops awaiting counts its time, and time the
+host spends between waits, while its graph applies backpressure, does not. The polling client follows
 redirects and uses a proxy only as [HTTP client transport](#http-client-transport) describes. An
 HTTP response carries its status and scheduled poll instant into the same metadata group as its
 response headers, including when quiescence buffers the poll.

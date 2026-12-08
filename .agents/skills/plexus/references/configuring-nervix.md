@@ -665,7 +665,10 @@ current connection, retry and deadline limits.
   read through `CLIENT SECRET`, never in a `HEADERS` literal. A status outside `2xx`, a redirect the
   client does not follow, or a body above `MAX BODY SIZE` (`16MiB` when left out) fails the poll as
   the ingestor's transient error, and the failed instant is not polled again; `204` delivers
-  nothing. A `gzip`, `deflate` or `br` response arrives decompressed and without its
+  nothing. A `JAQ JSON` or `JAQ CBOR` codec with an `ON INGESTION` program reads each answer value
+  by value as it arrives instead: `MAX BODY SIZE` then limits one value, a larger one is a decode
+  rejection, the client must set `idle_timeout_ms` for the answer's silences, and `payload.bytes`
+  is refused. A `gzip`, `deflate` or `br` response arrives decompressed and without its
   `content-encoding` and `content-length` headers. Read `Ingestors` → `HTTP REQUEST` for the
   request, responses, failures and the shared client keys, and `Emitters` → `HTTP client transport`
   for redirects, proxies and the common TLS trust policy used by polling and emitting.

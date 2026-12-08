@@ -284,7 +284,7 @@ def readers_text(surface, client):
     for readers, names in restricted.items():
         if not names:
             continue
-        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["connector"] == client["kind"]]
+        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["client"] == client["kind"]]
         if not entities:
             raise ValueError(f"{client['kind']} client: {names[0]} is read only by {readers}, "
                              f"but no {client['kind']} {readers[:-1]} references the client")

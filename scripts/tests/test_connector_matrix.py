@@ -16,7 +16,7 @@ def declarations():
     return {
         "ingest": [{
             "events": [],
-            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "instancing": "per_partition",
+            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "client": "KAFKA", "instancing": "per_partition",
             "locator": "TOPIC 'orders' (kafka_topic)", "options": [],
             "modes": ["NO ACK", "ACK SEQUENTIAL ACK TIMEOUT 5s"],
             "quiesce": ["SUSPEND"], "metadata": ["metadata.offset: I64 OPTIONAL"],
@@ -45,7 +45,7 @@ def declarations():
         }],
         "emit": [{
             "events": [],
-            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client",
+            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "client": "KAFKA",
             "locator": "TOPIC orders (topic)", "options": [],
             "modes": ["NO_ACK RETRY POLICY BACKOFF 1s MAX 30s"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
@@ -243,18 +243,23 @@ class ConnectorMatrixTests(unittest.TestCase):
             {**key, "name": "retries", "readers": "emitters"},
             {**key, "name": "timeout_ms", "readers": "emitters"},
         ]
-        text = matrix.render_matrix(surface, reasons())
+        # An entity of the same connector that references an endpoint reads none of the client's keys.
+        surface["ingest"].append({**surface["ingest"][0], "entity": "KAFKA LISTENER",
+                                  "reference": "Kafka endpoint", "client": None})
+        notes = {**reasons(), "KAFKA LISTENER": {"mirror": reasons()["KAFKA TOPIC"]["mirror"]}}
+        text = matrix.render_matrix(surface, notes)
         self.assertIn("Only its `KAFKA TOPIC` ingestors read `max_message_size`. "
                       "Only its `KAFKA TOPIC` emitters read `framing`, `retries` and `timeout_ms`. "
                       "Every entity that references the client reads its other keys.", text)
         self.assertNotIn("`protocol`.", text)
+        self.assertNotIn("`KAFKA LISTENER` ingestors", text)
 
         surface["clients"][0]["keys"] = [{**key, "readers": "every"}]
-        self.assertNotIn("Only its", matrix.render_matrix(surface, reasons()))
+        self.assertNotIn("Only its", matrix.render_matrix(surface, notes))
 
     def test_a_key_for_a_side_without_entities_is_refused(self):
         surface = declarations()
-        surface["emit"][0]["connector"] = "PULSAR"
+        surface["emit"][0]["client"] = None
         surface["clients"][0]["keys"][0]["readers"] = "emitters"
         with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` is read only by emitters, "
                                                 "but no KAFKA emitter references the client"):

@@ -579,7 +579,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   is not polled again. `read_header` retains non-ASCII UTF-8 values; invalid UTF-8 header values
   are omitted and counted in `nervix_ingestor_header_values_dropped_total`. A `gzip`, `deflate` or
   `br` response arrives decompressed, without its `content-encoding` and `content-length`
-  headers, and `MAX BODY SIZE` counts the decompressed body. Read the
+  headers, and `MAX BODY SIZE` counts the decompressed body. With a `JAQ JSON` or `JAQ CBOR` codec
+  that has an `ON INGESTION` program, an answer is decoded value by value as it arrives, its
+  messages move on before it ends, `MAX BODY SIZE` limits each value rather than the answer, and a
+  larger or malformed value is a decode rejection at its position. Such an ingestor's client must
+  set `idle_timeout_ms`, which bounds each silence of the answer while `timeout_ms` ends at its
+  head, and its programs cannot read `payload.bytes`. Read the
   [HTTP REQUEST ingestor contract](../../../docs/src/ingestors.md#http-request) for its
   declaration, header model and failures.
 - For RABBITMQ QUEUE, `metadata.timestamp` reads the AMQP timestamp as whole seconds. A publisher
@@ -865,7 +870,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
   bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
   handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
-  idle connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
+  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms` exactly when an
+  `HTTP REQUEST` ingestor reads its answers value by value. Put each key only on a client whose direction performs the
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.

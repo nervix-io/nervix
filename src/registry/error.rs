@@ -16,9 +16,9 @@ use std::fmt;
 
 use error_stack::{Context, Report};
 use nervix_models::{
-    ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName, EndpointType,
-    ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName,
-    NodeParametrization, ParametrizerName, ReingestorName, RelayName,
+    ClientName, CodecName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
+    EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind,
+    ModelName, NodeParametrization, ParametrizerName, ReingestorName, RelayName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
@@ -471,6 +471,20 @@ pub(crate) enum RegistryError {
         kind: IngestorEntityKind,
         site: IngestorPayloadReadSite,
     },
+    /// An ingestor reads a payload fact its codec withholds: the codec decodes each payload value
+    /// by value as it arrives, so the payload's size is not known while its messages flow.
+    #[error(
+        "ingestor '{ingestor}' in domain '{domain}' reads payload.{field} in {site}, but codec \
+         '{codec}' reads each payload value by value as it arrives, so its size is not known \
+         while its messages flow"
+    )]
+    WithheldIngestorPayload {
+        domain: DomainName,
+        ingestor: ModelName,
+        field: FieldName,
+        codec: CodecName,
+        site: IngestorPayloadReadSite,
+    },
     /// An ingestor's route reads a metadata field the entity of its input does not declare.
     #[error(
         "ingestor '{ingestor}' in domain '{domain}' reads metadata.{field} in its route to \
@@ -577,6 +591,12 @@ pub(crate) enum RegistryError {
     },
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot use its HEADERS")]
     InvalidHttpRequestHeaders {
+        domain: DomainName,
+        ingestor: ModelName,
+    },
+    /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
+    #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]
+    InvalidHttpRequestAnswers {
         domain: DomainName,
         ingestor: ModelName,
     },

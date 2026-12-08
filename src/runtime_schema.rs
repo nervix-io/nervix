@@ -116,11 +116,11 @@ pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
-pub use payload_decoding::UnfoldPosition;
 pub(crate) use payload_decoding::{
     Appended, ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
     SetLimit, SourcedStop, UnfoldedSet,
 };
+pub use payload_decoding::{UnfoldPosition, ValueLimit};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledSchema {
@@ -582,6 +582,10 @@ pub enum CodecError {
     /// grant. The admission refusal beneath names the class and both sizes.
     #[error("codec '{codec}' cannot hold one value of its payload in memory")]
     ValueExceedsMemory { codec: String },
+    /// One value of a payload read value by value is larger than the most bytes one value may
+    /// take, which the statement that reads the payload declares.
+    #[error("codec '{codec}' read a value larger than {limit}")]
+    ValueExceedsLimit { codec: String, limit: ValueLimit },
     #[error("codec '{codec}' missing field '{field}'")]
     MissingField { codec: String, field: String },
     #[error("codec '{codec}' has unexpected field '{field}'")]
@@ -625,7 +629,8 @@ impl CodecError {
             | Self::JaqTransform { .. }
             | Self::JaqIngestionEvaluation { .. }
             | Self::Unfold { .. }
-            | Self::ValueExceedsMemory { .. } => None,
+            | Self::ValueExceedsMemory { .. }
+            | Self::ValueExceedsLimit { .. } => None,
         }
     }
 }
@@ -671,6 +676,9 @@ pub(crate) enum CodecContractError {
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
     DecodedValueByValue,
+    /// Only a codec that reads its payloads value by value reads one as it arrives.
+    #[error("a codec that reads a payload whole cannot read one as it arrives")]
+    ArrivingReadWhole,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
     #[error("SYSLOG schema field '{field}' is outside the fixed field contract")]

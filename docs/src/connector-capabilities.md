@@ -55,16 +55,16 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST |  |
 | RATE LIMIT | Refused: the entity reads on its `EVERY` cadence. |  |
 | Metadata | metadata.status: U16 OPTIONAL<br>metadata.polled_at: DATETIME OPTIONAL |  |
-| Payload facts | payload.bytes: U64 |  |
+| Payload facts | payload.bytes: U64; refused with a codec that reads the payload value by value |  |
 | Every live node | no; scheduled owner |  |
 | How the host runs it | the host polls once for each occurrence of the domain cadence `EVERY` names<br>the first poll is due as soon as the cadence binds<br>a poll answers at most one message<br>input taken in while paused passes through the ingestor's quiesce control |  |
 | Node resolver | required; the connector resolves every host it dials through it |  |
 | Position class | none |  |
 | Acknowledgement confirmation | none |  |
-| Buffers | the response body: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again |  |
-| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response: `timeout_ms`; required |  |
+| Buffers | the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |  |
+| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required |  |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |  |
-| Stalled-peer checks | `STALLED PEER timeout_ms` |  |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |  |
 
 ### HTTP ENDPOINT ingest
 
@@ -1053,6 +1053,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | --- | --- | --- | --- | --- | --- |
 | `endpoint` | required | URL (http or https) | Nervix; strict | no | none |
 | `follow_redirects` | optional | boolean | Nervix; strict | no | none |
+| `idle_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `proxy` | optional | URL (http or https) | Nervix; strict | no | none |
 | `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
@@ -1062,6 +1063,8 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 Delegated property namespaces: none. Reserved keys: none.
 
 Secret keys an operator names: `secret.*`, each a confidential string a statement reads by its whole key. Nervix owns them; no driver reads them, and every other key must be declared.
+
+Only its `HTTP REQUEST` ingestors read `idle_timeout_ms`. Every entity that references the client reads its other keys.
 
 ### WEBSOCKETS client
 
