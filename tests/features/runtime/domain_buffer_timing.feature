@@ -23,8 +23,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
@@ -110,8 +110,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
@@ -195,7 +195,7 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY immediate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge immediate-buffering-{{test_id}}.example.com;
@@ -269,8 +269,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY collect_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge collect-buffering-{{test_id}}.example.com;
@@ -344,7 +344,7 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY held_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY gate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-buffering-{{test_id}}.example.com;

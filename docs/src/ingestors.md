@@ -8,7 +8,7 @@ A typical ingestor:
 
 ```plexus
 CREATE PARAMETRIZER by_user
-  SCHEMA user_branch TTL 5m;
+  SCHEMA user_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE IF NOT EXISTS KAFKA TOPIC INGESTOR kafka_notifications
   FROM kafka_main
@@ -737,13 +737,14 @@ and finishes.
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL, and
-optional LRU eviction policy:
+constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL and
+maximum branch count.
 
-- `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration>` declares the branch key schema and lifetime
+- `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
+  declares the key schema, lifetime and positive limit per partition. A full partition evicts its
+  least recently used branch.
 - `PARAMETRIZED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
-- `MAX BRANCHES <n> EVICT LRU` may be added to cap active branches and evict the least recently used branch when capacity is reached
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
@@ -765,7 +766,7 @@ Ingestors may declare an optional arrival filter and per-route construction clau
 
 ```plexus
 CREATE PARAMETRIZER by_tenant
-  SCHEMA tenant_branch TTL 5m;
+  SCHEMA tenant_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE IF NOT EXISTS HTTP ENDPOINT INGESTOR notifications_in
   FROM ingress MODE NO ACK
@@ -1101,7 +1102,7 @@ CREATE SCHEMA order_in (
   region STRING, order_id STRING, amount I64, card STRING SENSITIVE
 );
 CREATE SCHEMA region_key (region STRING);
-CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE CLIENT PRODUCER INGESTOR orders_in
   FROM SCHEMA order_in

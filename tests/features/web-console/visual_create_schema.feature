@@ -28,12 +28,13 @@ Feature: Web console visual schema and branch creation
     Then selector ".create-schema-ref [data-value='visual_branch_key']" exists
     When selector ".create-schema-ref [data-value='visual_branch_key']" is clicked
     And selector ".create-ttl" is filled with "5m"
+    And selector ".create-max-branches" is filled with "1024"
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
     And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER visual_by_tenant;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_branch_key TTL 5m;" exactly 2 times
+    Then selector ".terminal" contains "CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_branch_key TTL 5m MAX BRANCHES 1024 EVICT LRU;" exactly 2 times
     When selector ".prompt-row input" is filled with "CREATE RELAY visual_relay SCHEMA visual_branch_key PARAMETRIZED BY visual_by_tenant;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE RELAY visual_relay SCHEMA visual_branch_key PARAMETRIZED BY visual_by_tenant;"
@@ -190,6 +191,7 @@ Feature: Web console visual schema and branch creation
     Then selector ".create-schema-ref [data-value='staged_key']" exists
     When selector ".create-schema-ref [data-value='staged_key']" is clicked
     And selector ".create-ttl" is filled with "5m"
+    And selector ".create-max-branches" is filled with "1024"
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     And selector ".create-status" contains "position 2"
@@ -203,7 +205,7 @@ Feature: Web console visual schema and branch creation
     Then selector ".transaction-indicator" eventually disappears
     When selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER staged_branch;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE PARAMETRIZER staged_branch SCHEMA staged_key TTL 5m;" exactly 2 times
+    Then selector ".terminal" contains "CREATE PARAMETRIZER staged_branch SCHEMA staged_key TTL 5m MAX BRANCHES 1024 EVICT LRU;" exactly 2 times
 
   Scenario: Duplicate fields remain editable and invalid branch keys report the registry reason
     Given a 1 node nervix cluster is started
@@ -236,6 +238,7 @@ Feature: Web console visual schema and branch creation
     Then selector ".create-schema-ref [data-value='byte_key']" exists
     When selector ".create-schema-ref [data-value='byte_key']" is clicked
     And selector ".create-ttl" is filled with "5m"
+    And selector ".create-max-branches" is filled with "1024"
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "BYTES"
@@ -278,9 +281,12 @@ Feature: Web console visual schema and branch creation
     When selector ".create-schema-ref [data-value='tenant_key']" is clicked
     And selector ".create-ttl" is filled with "5m"
     Then selector ".create-partitions" has value "1"
-    And selector ".create-preview" contains "CREATE PARAMETRIZER bounded_tenants SCHEMA tenant_key TTL 5m;"
+    When selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Maximum branches must be a positive integer"
+    When selector ".create-max-branches" is filled with "0"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Maximum branches must be a positive integer"
     When selector ".create-partitions" is filled with "4"
-    And selector ".create-limit-branches" is clicked
     And selector ".create-max-branches" is filled with "3"
     Then selector ".create-preview" contains "TTL 5m PARTITIONS 4 MAX BRANCHES 3 EVICT LRU"
     When selector ".create-submit" is clicked
@@ -344,6 +350,7 @@ Feature: Web console visual schema and branch creation
     Then selector ".create-schema-ref [data-value='reconnect_key']" exists
     When selector ".create-schema-ref [data-value='reconnect_key']" is clicked
     And selector ".create-ttl" is filled with "5m"
+    And selector ".create-max-branches" is filled with "1024"
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -353,4 +360,4 @@ Feature: Web console visual schema and branch creation
     When selector ".create-close" is clicked
     And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER reconnected_branch;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE PARAMETRIZER reconnected_branch SCHEMA reconnect_key TTL 5m;" exactly 2 times
+    Then selector ".terminal" contains "CREATE PARAMETRIZER reconnected_branch SCHEMA reconnect_key TTL 5m MAX BRANCHES 1024 EVICT LRU;" exactly 2 times
