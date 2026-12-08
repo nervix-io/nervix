@@ -127,11 +127,10 @@ Feature: The parametrization vocabulary on one revision
       "channel":"audit" | "tenant":"beta" | "sequence":4
       """
     And the relay subscription does not receive a payload within "1s"
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees deduplicator "unique_sequences" hold 5 rows
@@ -189,18 +188,16 @@ Feature: The parametrization vocabulary on one revision
       key={"bucket":0} | "tenant":"theta" | "sequence":24
       "channel":"audit" | "tenant":"theta" | "sequence":24
       """
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
     When these Plexus commands are executed on the leader node
       """
