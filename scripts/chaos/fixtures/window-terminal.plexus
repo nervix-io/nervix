@@ -43,7 +43,7 @@ CREATE WIRE JSON CODEC terminal_total_json
   FROM WIRE SCHEMA terminal_total_wire
   TO SCHEMA terminal_total;
 
-CREATE PARAMETRIZER by_terminal_key SCHEMA terminal_key TTL 1h;
+CREATE PARAMETRIZER by_terminal_key SCHEMA terminal_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
 CREATE RELAY terminal_input SCHEMA terminal_reading PARAMETRIZED BY by_terminal_key CAPACITY 16;
 CREATE RELAY terminal_totals SCHEMA terminal_total PARAMETRIZED BY by_terminal_key CAPACITY 16;
 CREATE RELAY terminal_checks SCHEMA terminal_check PARAMETRIZED BY by_terminal_key CAPACITY 16;

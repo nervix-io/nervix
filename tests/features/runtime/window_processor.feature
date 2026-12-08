@@ -1451,7 +1451,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -1530,7 +1530,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -1622,7 +1622,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -1696,7 +1696,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
