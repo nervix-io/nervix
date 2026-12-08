@@ -552,11 +552,11 @@ async function main(): Promise<void> {
     report(fieldLine('FIELD', field));
   }
   const keyFields: Field[] = [];
-  const branch = schema.branch();
-  if (branch !== null) {
-    report(`PARAMETRIZER ${member(branch.parametrizer())}`);
-    for (let index = 0; index < branch.fieldsLength(); index += 1) {
-      const field = readField(member(branch.fields(index)));
+  const parametrization = schema.parametrization();
+  if (parametrization !== null) {
+    report(`PARAMETRIZER ${member(parametrization.parametrizer())}`);
+    for (let index = 0; index < parametrization.fieldsLength(); index += 1) {
+      const field = readField(member(parametrization.fields(index)));
       keyFields.push(field);
       report(fieldLine('KEY', field));
     }
@@ -770,11 +770,11 @@ function rowSchema(schema: wire.RowSchema): RowSchemaLines {
     fields.push(field);
     lines.push(fieldLine('FIELD', field));
   }
-  const branch = schema.branch();
-  if (branch !== null) {
-    lines.push(`PARAMETRIZER ${member(branch.parametrizer())}`);
-    for (let index = 0; index < branch.fieldsLength(); index += 1) {
-      const field = readField(member(branch.fields(index)));
+  const parametrization = schema.parametrization();
+  if (parametrization !== null) {
+    lines.push(`PARAMETRIZER ${member(parametrization.parametrizer())}`);
+    for (let index = 0; index < parametrization.fieldsLength(); index += 1) {
+      const field = readField(member(parametrization.fields(index)));
       keys.push(field);
       lines.push(fieldLine('KEY', field));
     }

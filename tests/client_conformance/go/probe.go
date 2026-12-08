@@ -624,11 +624,11 @@ func run() error {
 		fields = append(fields, parsed)
 		report(parsed.line("FIELD"))
 	}
-	if branch := schema.Branch(nil); branch != nil {
-		report("PARAMETRIZER " + string(branch.Parametrizer()))
-		for index := 0; index < branch.FieldsLength(); index++ {
+	if parametrization := schema.Parametrization(nil); parametrization != nil {
+		report("PARAMETRIZER " + string(parametrization.Parametrizer()))
+		for index := 0; index < parametrization.FieldsLength(); index++ {
 			row := new(session.RowField)
-			branch.Fields(row, index)
+			parametrization.Fields(row, index)
 			parsed, err := readField(row)
 			if err != nil {
 				return err
