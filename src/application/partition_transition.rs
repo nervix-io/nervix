@@ -868,10 +868,7 @@ mod tests {
             },
         ];
         assert_eq!(moves.units, expected);
-        let failure = moves
-            .failure
-            .as_ref()
-            .assured("a refused unit records why");
+        let failure = moves.failure.as_ref().assured("a refused unit records why");
         assert!(
             matches!(
                 failure.current_context(),
@@ -879,6 +876,9 @@ mod tests {
             ),
             "the first failure met is kept: the unit without an owner"
         );
-        assert!(moves.complete().is_err(), "retirement never counts a refused unit");
+        assert!(
+            moves.complete().is_err(),
+            "retirement never counts a refused unit"
+        );
     }
 }
