@@ -23,7 +23,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use bytes::Bytes;
 use nervix_backup::{
     ArchiveLayout, ArchiveRecord, BackupManifest, BranchLifecycleRecord, SectionDigester,
-    SectionPath, WasmStateDescriptor,
+    SectionPath, WasmStateDescriptor, WindowStateDescriptor,
 };
 use nervix_client_wire::{
     CommandDisposition, CommandOutcome as WireCommandOutcome, NodeEndpoints, OutcomeOrigin,
@@ -825,24 +825,89 @@ async fn assert_same_state_sections(
     off_the_runner(move || {
         let before_sections = state_sections(&before, directories);
         let after_sections = state_sections(&after, directories);
-        let differences = state_section_differences(&before_sections, &after_sections);
-        let mut report = String::new();
-        for difference in &differences {
-            std::fmt::Write::write_fmt(&mut report, format_args!("\n  {difference}"))
-                .assured("writing to a String cannot fail");
-        }
-        assert!(
-            differences.is_empty(),
-            "backup archives {} and {} hold different {state}: {} of {} and {} sections \
-             differ:{report}",
-            before.display(),
-            after.display(),
-            differences.len(),
-            before_sections.len(),
-            after_sections.len(),
+        assert_no_state_section_differences(
+            &before,
+            &after,
+            &before_sections,
+            &after_sections,
+            state,
         );
     })
     .await;
+}
+
+/// Fails naming every section that differs between the sections of the archives at `before` and
+/// `after`.
+fn assert_no_state_section_differences(
+    before: &Path,
+    after: &Path,
+    before_sections: &BTreeMap<String, Vec<u8>>,
+    after_sections: &BTreeMap<String, Vec<u8>>,
+    state: &str,
+) {
+    let differences = state_section_differences(before_sections, after_sections);
+    let mut report = String::new();
+    for difference in &differences {
+        std::fmt::Write::write_fmt(&mut report, format_args!("\n  {difference}"))
+            .assured("writing to a String cannot fail");
+    }
+    assert!(
+        differences.is_empty(),
+        "backup archives {} and {} hold different {state}: {} of {} and {} sections \
+         differ:{report}",
+        before.display(),
+        after.display(),
+        differences.len(),
+        before_sections.len(),
+        after_sections.len(),
+    );
+}
+
+/// Checks that each window descriptor of `after` is its counterpart in `before` published once
+/// more, and makes it that counterpart's bytes so the comparison of every other section follows.
+///
+/// A quiesced cut archives a running window as a final copy while the branch keeps its running copy,
+/// and the STOP that follows publishes the unchanged window once more as its final copy: the same
+/// rows, aggregates, sequences, lifetime and copy kind, one generation later. Returns how many
+/// windows it checked.
+fn align_final_window_publications(
+    before_sections: &BTreeMap<String, Vec<u8>>,
+    after_sections: &mut BTreeMap<String, Vec<u8>>,
+) -> usize {
+    let mut windows = 0_usize;
+    for (path, after_bytes) in after_sections.iter_mut() {
+        if !(path.ends_with("/descriptor.rkyv") && path.contains("/state/window_processor/")) {
+            continue;
+        }
+        // A window only one archive holds is reported with the other sections.
+        let Some(before_bytes) = before_sections.get(path) else {
+            continue;
+        };
+        let before_window = WindowStateDescriptor::decode(path, before_bytes)
+            .expect("the first archive's window descriptor decodes");
+        let mut after_window = WindowStateDescriptor::decode(path, after_bytes)
+            .expect("the second archive's window descriptor decodes");
+        let published_once_more = before_window
+            .revision
+            .checked_add(1)
+            .expect("an archived window's revision is below the largest one");
+        assert_eq!(
+            after_window.revision, published_once_more,
+            "{path}: the STOP publishes the window once more as its final copy, one generation \
+             after the copy the quiesced cut archived"
+        );
+        after_window.revision = before_window.revision;
+        assert_eq!(
+            after_window, before_window,
+            "{path}: apart from its final publication the stopped window is the window the \
+             quiesced cut archived"
+        );
+        after_bytes.clone_from(before_bytes);
+        windows = windows
+            .checked_add(1)
+            .expect("an archive holds fewer windows than usize counts");
+    }
+    windows
 }
 
 /// The bytes of every section an archive holds under one of `directories` of its domains' state.
@@ -894,6 +959,39 @@ async fn then_restored_branch_states_match(
         &["deduplicator", "window_processor"],
         "deduplicator keys or windows",
     )
+    .await;
+}
+
+#[then(
+    expr = "backup archives {string} and {string} have identical deduplicator and window state, \
+            each window published once more as the stop's final copy"
+)]
+async fn then_stopped_branch_states_match_with_final_window_publications(
+    world: &mut ScenarioWorld,
+    before: String,
+    after: String,
+) {
+    let before = archive_path(world, &before);
+    let after = archive_path(world, &after);
+    off_the_runner(move || {
+        let directories = &["deduplicator", "window_processor"];
+        let before_sections = state_sections(&before, directories);
+        let mut after_sections = state_sections(&after, directories);
+        let windows = align_final_window_publications(&before_sections, &mut after_sections);
+        assert!(
+            windows > 0,
+            "backup archives {} and {} hold no window in common to compare",
+            before.display(),
+            after.display(),
+        );
+        assert_no_state_section_differences(
+            &before,
+            &after,
+            &before_sections,
+            &after_sections,
+            "deduplicator keys or windows",
+        );
+    })
     .await;
 }
 

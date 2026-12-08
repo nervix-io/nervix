@@ -29,7 +29,9 @@ Feature: Admitted capture of stored deduplicator and window checkpoints
     And the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "stopped.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     And the measured backup admits a stored branch checkpoint above 32 MiB
-    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state
+    # The quiesced cut archived each window as a final copy while its branch kept running; the STOP
+    # publishes the unchanged window once more as its final copy, one generation later.
+    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state, each window published once more as the stop's final copy
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "stopped.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 21 models
