@@ -172,4 +172,48 @@ mod tests {
         drop(relay);
         assert_eq!(total(&executor), 0, "freed allocations leave the total");
     }
+
+    /// Arrow resizes a claim when its allocation grows or shrinks in place, and reads the pool's
+    /// figures: the claim follows the allocation, and the pool reports the node's total with no
+    /// limit of its own.
+    #[test]
+    fn a_claim_follows_its_allocation_and_the_pool_sets_no_limit() {
+        let executor = Executor::default();
+        let pool = HeldArrowPool::of(&executor);
+        let mut reservation = pool.reserve(1_000);
+        assert_eq!(reservation.size(), 1_000);
+        assert_eq!(pool.used(), 1_000);
+        reservation.resize(4_000);
+        assert_eq!(reservation.size(), 4_000);
+        assert_eq!(
+            total(&executor),
+            4_000,
+            "a grown allocation counts its new size"
+        );
+        reservation.resize(500);
+        assert_eq!(pool.used(), 500);
+        assert_eq!(pool.available(), isize::MAX);
+        assert_eq!(pool.capacity(), usize::MAX);
+        drop(reservation);
+        assert_eq!(total(&executor), 0);
+    }
+
+    /// A binary column's builder reports what the column it finishes carries, as Arrow measures
+    /// the visible part of a column: its values, one offset for each row and its validity bits.
+    #[test]
+    fn a_binary_builder_reports_the_bytes_its_finished_column_carries() {
+        let mut builder = arrow_array::builder::BinaryBuilder::new();
+        builder.append_value(b"first");
+        builder.append_null();
+        builder.append_value(vec![7_u8; 300]);
+        let reported =
+            super::super::column_builder_bytes(&mut builder, &arrow_schema::DataType::Binary);
+        let column = arrow_array::builder::ArrayBuilder::finish(&mut builder);
+        let carried: u64 = column
+            .to_data()
+            .get_slice_memory_size()
+            .expect("a binary column measures its visible part")
+            .arch_into();
+        assert_eq!(reported, carried);
+    }
 }

@@ -40,9 +40,13 @@ fn an_open_builder_reports_the_bytes_its_finished_batch_carries() {
     // Every column type a runtime schema has but `BYTES`, whose values only a codec appends.
     let schema = test_schema(&[
         ("u8", ParseAsType::U8),
+        ("i8", ParseAsType::I8),
         ("i16", ParseAsType::I16),
+        ("u16", ParseAsType::U16),
         ("u32", ParseAsType::U32),
         ("i64", ParseAsType::I64),
+        ("u64", ParseAsType::U64),
+        ("took", ParseAsType::Duration),
         ("flag", ParseAsType::Bool),
         ("text", ParseAsType::String),
         ("at", ParseAsType::Datetime),
@@ -66,9 +70,15 @@ fn an_open_builder_reports_the_bytes_its_finished_batch_carries() {
     for row in 0..5_u8 {
         for value in [
             RuntimeValue::U8(row),
+            RuntimeValue::I8(i8::try_from(row).expect("a row index below 128 fits i8")),
             RuntimeValue::I16(i16::from(row)),
+            RuntimeValue::U16(u16::from(row)),
             RuntimeValue::U32(u32::from(row)),
             RuntimeValue::I64(i64::from(row)),
+            RuntimeValue::U64(u64::from(row)),
+            RuntimeValue::Duration(nervix_models::DurationValue::from_nanoseconds(i64::from(
+                row,
+            ))),
             RuntimeValue::Bool(row % 2 == 0),
             RuntimeValue::String("x".repeat(usize::from(row) * 7)),
             datetime("2026-12-07T10:00:00+00:00"),

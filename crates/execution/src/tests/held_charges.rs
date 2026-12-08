@@ -97,3 +97,43 @@ fn an_encoded_body_shows_its_charge_once_however_many_destinations_share_it() {
     drop(again);
     assert_eq!(held.report().total_bytes, 0);
 }
+
+#[test]
+fn a_merge_shows_the_whole_charge_in_the_line_of_the_charge_it_joins() {
+    let executor = Executor::default();
+    let held = executor.held_memory();
+    let deliveries = held.line(nervix_models::HeldMemoryHolder::Deliveries);
+    let emitters = held.line(nervix_models::HeldMemoryHolder::Emitters);
+    let line = |holder| {
+        held.report()
+            .bytes_of(holder)
+            .assured("a report lists every kind of holder")
+    };
+
+    // A part shown in a line joins a charge shown in none: the whole charge shows in that line.
+    let plain = executor
+        .try_reserve(MemoryClass::Relay, 300)
+        .expect("an empty relay budget takes a small charge");
+    let shown = executor
+        .try_reserve(MemoryClass::Relay, 200)
+        .expect("the budget takes a second small charge")
+        .held_as(&deliveries);
+    let merged = plain.merge(shown).expect("one class rejoins");
+    assert_eq!(held.report().total_bytes, 500);
+    assert_eq!(line(nervix_models::HeldMemoryHolder::Deliveries), 500);
+
+    // A part shown in another line leaves it as it joins this charge's line.
+    let other = executor
+        .try_reserve(MemoryClass::Relay, 50)
+        .expect("the budget takes a third small charge")
+        .held_as(&emitters);
+    assert_eq!(line(nervix_models::HeldMemoryHolder::Emitters), 50);
+    let merged = merged.merge(other).expect("one class rejoins");
+    assert_eq!(line(nervix_models::HeldMemoryHolder::Emitters), 0);
+    assert_eq!(line(nervix_models::HeldMemoryHolder::Deliveries), 550);
+    assert_eq!(held.report().total_bytes, 550, "nothing counts twice");
+
+    drop(merged);
+    assert_eq!(held.report().total_bytes, 0);
+    assert_eq!(line(nervix_models::HeldMemoryHolder::Deliveries), 0);
+}

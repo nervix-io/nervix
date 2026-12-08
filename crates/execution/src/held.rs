@@ -195,10 +195,10 @@ impl HeldBytes {
             return Err(other);
         }
         let mut other = other;
-        let Some(bytes) = self.bytes.checked_add(other.bytes) else {
-            return Err(other);
-        };
-        self.bytes = bytes;
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .assured("the bytes a node holds in memory never reach u64::MAX");
         // The bytes now belong to this guard; the emptied one has nothing left to give back.
         other.bytes = 0;
         Ok(())
@@ -312,5 +312,30 @@ mod tests {
         drop(whole);
         assert_eq!(memory.report().total_bytes, 0);
         assert_eq!(line_bytes(&memory, HeldMemoryHolder::Deliveries), 0);
+    }
+
+    #[test]
+    fn a_copy_of_a_guard_counts_again_and_each_gives_back_its_own() {
+        let memory = HeldMemory::default();
+        let line = memory.line(HeldMemoryHolder::Emitters);
+        assert_eq!(line.holder(), HeldMemoryHolder::Emitters);
+        let own = line.hold(30);
+        assert_eq!(own.holder(), HeldMemoryHolder::Emitters);
+        let copy = own.clone();
+        assert_eq!(
+            memory.report().total_bytes,
+            60,
+            "a copy of a holder's own bytes copies their memory too"
+        );
+        assert_eq!(line_bytes(&memory, HeldMemoryHolder::Emitters), 60);
+        drop(own);
+        assert_eq!(memory.report().total_bytes, 30);
+        drop(copy);
+        let claim = memory.claim(25);
+        assert_eq!(claim.bytes(), 25);
+        assert_eq!(memory.report().total_bytes, 25);
+        drop(claim);
+        assert_eq!(memory.report().total_bytes, 0);
+        assert_eq!(line_bytes(&memory, HeldMemoryHolder::Emitters), 0);
     }
 }
