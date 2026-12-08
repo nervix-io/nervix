@@ -831,6 +831,12 @@ a waiter of a target replaced that way still hears a release of the replacement.
 credential replacement builds a new pool, and its connection-change notification wakes every
 waiter to check the pools again.
 
+Membership can retire a peer's relay owner while keeping its endpoint available for health
+checks. The connection can still carry probes while the peer is absent, and relay transfers and
+grant requests ask the slot to refresh its binding. Once a relay needs that binding and
+membership lists the peer again, the slot lets existing streams finish and authenticates again
+at the retained endpoint.
+
 A connection stops granting stream leases the moment it begins to drain, whether it is retiring or
 the transport is shutting down. A lease checks for the drain only after it holds its slot, so it
 either returns that slot at once or was granted before the drain began and is one the drain waits
@@ -1129,6 +1135,12 @@ A logical outgoing channel is identified by the authenticated destination node, 
 domain, destination relay, and branch. Different channels may run concurrently. Within one
 channel, the sender preserves FIFO order and permits at most one batch to wait for runtime admission.
 Each sender channel has a unique incarnation and a monotonically increasing sequence number.
+
+To see where a delivery waits, enable the `nervix_relay_admission=debug` logging directive on its
+sending and receiving nodes. Use the channel incarnation and sequence number to match each
+grant request and body transfer to the receiver's events. The receiver records its grant memory
+wait, body read, application handling, domain and relay lookup, memory wait for acknowledgement
+tracking, batch decoding and admission reply. Runtime events name a branch by its fingerprint.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
 with one owner, or the partition of a partitioned relay that owns the batch's key, as
