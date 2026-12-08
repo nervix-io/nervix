@@ -21,7 +21,7 @@ Feature: Parametrized branch inheritance
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main

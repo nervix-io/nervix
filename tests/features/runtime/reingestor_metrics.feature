@@ -21,12 +21,12 @@ Feature: Reingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_source SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_source SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_reingestor_metrics_source;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_node SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_node SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_reingestor_metrics_node;
-        CREATE IF NOT EXISTS PARAMETRIZER by_audit_reingestor_metrics_node SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_audit_reingestor_metrics_node SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY audit_notifications SCHEMA notification PARAMETRIZED BY by_audit_reingestor_metrics_node;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT reingestor_metrics_ingress ON edge PATH '/reingestor-metrics';

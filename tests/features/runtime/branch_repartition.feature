@@ -31,7 +31,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA enriched_wire MODE STRICT ( tenant string, seq integer, tier string );
       CREATE WIRE JSON CODEC enriched_codec FROM WIRE SCHEMA enriched_wire TO SCHEMA enriched_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -266,7 +266,7 @@ Feature: Changing a running branch's partition count
         last_value I32 OPTIONAL
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY counted_metrics SCHEMA counted PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
@@ -374,7 +374,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 8;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 8 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-shrink-{{test_id}}.example.com;
@@ -530,7 +530,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-expiry-{{test_id}}.example.com;
@@ -593,7 +593,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-twice-{{test_id}}.example.com;
@@ -665,7 +665,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-recovery-{{test_id}}.example.com;
@@ -794,7 +794,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, tier string );
       CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -991,7 +991,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-infer-{{test_id}}.example.com;
@@ -1100,7 +1100,7 @@ Feature: Changing a running branch's partition count
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m PARTITIONS <from>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m PARTITIONS <from> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge repartition-infer-backup-{{test_id}}.example.com;

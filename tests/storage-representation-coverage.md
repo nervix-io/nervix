@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX ARMS INFL` registry signature and `raft_cbbe03355889ec3b_`
+The `NERVIX ARMS BMAX` registry signature and `raft_285cc6fa64cf7762_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -84,6 +84,10 @@ expressions, subscription bindings and branch selections hold, a WASM processor'
 arms of each route, of each node with routes but a generator, and of each emitter, and a codec's
 `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
 their rounding words.
+
+RabbitMQ QUEUE and EXCHANGE emitters in `MODE NO ACK` generate one of the three explicit
+`ON LOST IN FLIGHT` actions. The same action survives canonical Plexus, registry storage and the
+complete Model and statement records in schedule and consensus properties.
 
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
 `FOR` members or `DOMAIN WIDE` with `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE`,
@@ -100,7 +104,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_cbbe03355889ec3b_` consensus namespace identifies the
+and the `raft_285cc6fa64cf7762_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -108,7 +112,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_cbbe03355889ec3b_` namespace and `ClusterState` encoding 79
+`raft_285cc6fa64cf7762_` namespace and `ClusterState` encoding 80
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

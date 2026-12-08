@@ -266,7 +266,7 @@ Feature: Stalled peers
       };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """

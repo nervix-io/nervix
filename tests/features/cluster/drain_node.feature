@@ -211,7 +211,7 @@ Feature: Drain node
 
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 

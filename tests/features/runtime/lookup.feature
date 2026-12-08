@@ -506,7 +506,7 @@ Feature: Resource-backed lookups
         tenant STRING
       );
 
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_tenant;
       CREATE RELAY enriched_orders SCHEMA order_out PARAMETRIZED BY by_tenant;

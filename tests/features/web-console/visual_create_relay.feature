@@ -9,7 +9,7 @@ Feature: Web console visual relay and subscription creation
       CREATE DOMAIN {{domain}};
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE SCHEMA order_record (tenant STRING, amount I64);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -67,7 +67,7 @@ Feature: Web console visual relay and subscription creation
       CREATE SCHEMA notification ( tenant STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/ingest';
@@ -374,7 +374,7 @@ Feature: Web console visual relay and subscription creation
       CREATE DOMAIN {{domain}};
       CREATE DOMAIN {{domain}}_other;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

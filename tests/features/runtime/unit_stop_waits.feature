@@ -23,7 +23,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge slow-stop-{{test_id}}.example.com;
@@ -120,7 +120,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge slow-rebuild-{{test_id}}.example.com;
@@ -209,7 +209,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
       CREATE SCHEMA tiered_order ( tenant STRING, id STRING, tier STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tiers SCHEMA tier PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
@@ -305,7 +305,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge slow-move-{{test_id}}.example.com;
@@ -386,7 +386,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge enforced-stop-{{test_id}}.example.com;

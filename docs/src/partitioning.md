@@ -9,7 +9,7 @@ business key; the external coordinate decides which execution unit owns it. See
 
 ```plexus
 CREATE SCHEMA tenant_key (tenant STRING);
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 100 EVICT LRU;
 ```
 
 `PARTITIONS INHERITED` follows the observed partition count. A topic with twelve partitions gives
@@ -20,7 +20,7 @@ coordinate, zero.
 
 ```plexus
 CREATE SCHEMA account_key (account STRING);
-CREATE PARAMETRIZER by_account SCHEMA account_key TTL 5m PARTITIONS 4 INHERITED;
+CREATE PARAMETRIZER by_account SCHEMA account_key TTL 5m PARTITIONS 4 INHERITED MAX BRANCHES 100 EVICT LRU;
 ```
 
 `PARTITIONS n INHERITED` declares a fixed number of groups, from 1 through 65535. External

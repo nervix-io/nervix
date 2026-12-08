@@ -17,7 +17,7 @@ Feature: Reorderer
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE RELAY filtered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
@@ -100,7 +100,7 @@ Feature: Reorderer
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -192,7 +192,7 @@ Feature: Reorderer
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_reorder_default SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reorder_default SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY default_preferences
         SCHEMA preference PARAMETRIZED BY by_reorder_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -261,7 +261,7 @@ Feature: Reorderer
         TO SCHEMA ordered_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming_events SCHEMA ordered_event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered_events SCHEMA ordered_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge key-order-{{test_id}}.example.com;

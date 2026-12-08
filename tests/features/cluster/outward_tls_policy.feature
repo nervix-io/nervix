@@ -23,7 +23,8 @@ Feature: Committed outward TLS algorithm policy
       ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
-    And the retained restricted TLS connections still carry application traffic
+    When the next transport write on each retained connection has to wait once
+    Then the retained restricted TLS connections still carry application traffic
 
     Examples:
       | cluster_size |

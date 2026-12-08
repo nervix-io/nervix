@@ -439,7 +439,7 @@ CREATE IF NOT EXISTS SCHEMA device_branch (
   device_id STRING
 );
 
-CREATE PARAMETRIZER by_device SCHEMA device_branch TTL 30m;
+CREATE PARAMETRIZER by_device SCHEMA device_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY device_activity_landing SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 1024;
 CREATE RELAY edge_activity_landing SCHEMA edge_activity PARAMETRIZED BY by_device CAPACITY 1024;

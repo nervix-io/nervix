@@ -41,7 +41,7 @@ CREATE WIRE JSON CODEC chaos_life_profile_json
 
 CREATE PARAMETRIZER chaos_life_branch SCHEMA chaos_branch_key TTL 10m MAX BRANCHES 16 EVICT LRU;
 
-CREATE PARAMETRIZER chaos_life_expiring SCHEMA chaos_branch_key TTL 20s;
+CREATE PARAMETRIZER chaos_life_expiring SCHEMA chaos_branch_key TTL 20s MAX BRANCHES 1024 EVICT LRU;
 
 CREATE PARAMETRIZER chaos_life_rotation SCHEMA chaos_branch_key TTL 10m MAX BRANCHES 2 EVICT LRU;
 

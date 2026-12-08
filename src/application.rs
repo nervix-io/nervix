@@ -2661,10 +2661,12 @@ impl Application {
             InterconnectRelayPayloadLane::new();
         let relay_payload_shutdown = shutdown.clone();
         let runtime_for_relay_payloads = runtime.clone();
+        let relay_payload_node = service.inner.interconnect.node_id().clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
             InterconnectRelayPayloadLane::run(
                 interconnect_relay_payload_rx,
                 runtime_for_relay_payloads,
+                relay_payload_node,
                 relay_payload_shutdown,
             )
             .await;

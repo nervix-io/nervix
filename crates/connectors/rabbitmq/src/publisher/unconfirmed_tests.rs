@@ -207,9 +207,8 @@ async fn a_no_ack_write_rejects_the_body_the_broker_refuses_for_its_size_and_wri
     assert_eq!(served.took, bodies(&[b"first", b"third", b"fourth"]));
 }
 
-/// A round trip the broker never answers runs out of the client's `timeout_ms` and leaves the
-/// write's messages unresolved for the host's retry: the elapsed deadline stays the typed cause, and
-/// its text leads the report.
+/// An unanswered round trip reports the messages the channel wrote and keeps the elapsed deadline
+/// as its typed cause.
 #[nervix_primitives::test]
 async fn a_no_ack_round_trip_the_broker_never_answers_fails_the_write_within_timeout_ms() {
     let resolver = LiteralAddressResolver::load().await;
@@ -224,6 +223,8 @@ async fn a_no_ack_round_trip_the_broker_never_answers_fails_the_write_within_tim
     let parts = written.into_parts();
     assert!(parts.delivered.is_empty());
     assert!(parts.rejected.is_empty());
+    let lost: Vec<usize> = parts.lost_in_flight.iter().map(|id| id.index()).collect();
+    assert_eq!(lost, vec![0, 1]);
     let failure = parts
         .infrastructure_error
         .assured("a round trip that ran out of timeout_ms fails the write");
@@ -253,9 +254,8 @@ async fn a_no_ack_round_trip_the_broker_never_answers_fails_the_write_within_tim
     assert_eq!(served.took, bodies(&[b"first", b"second"]));
 }
 
-/// A connection lost before the broker answers the round trip leaves the write unresolved for the
-/// host's retry. No broker answered it, so it carries no reply code, and the driver's failure stays
-/// its typed cause and leads the report.
+/// A connection lost before the broker answers the round trip reports the messages the channel
+/// wrote. The driver's failure stays its typed cause and carries no broker reply code.
 #[nervix_primitives::test]
 async fn a_no_ack_write_whose_connection_is_lost_keeps_the_drivers_failure() {
     let resolver = LiteralAddressResolver::load().await;
@@ -269,6 +269,8 @@ async fn a_no_ack_write_whose_connection_is_lost_keeps_the_drivers_failure() {
     let parts = written.into_parts();
     assert!(parts.delivered.is_empty());
     assert!(parts.rejected.is_empty());
+    let lost: Vec<usize> = parts.lost_in_flight.iter().map(|id| id.index()).collect();
+    assert_eq!(lost, vec![0, 1]);
     let failure = parts
         .infrastructure_error
         .assured("a lost connection fails the write");
@@ -289,4 +291,34 @@ async fn a_no_ack_write_whose_connection_is_lost_keeps_the_drivers_failure() {
     drop(publisher);
     let served = broker.every_connection_ended().await;
     assert_eq!(served.took, bodies(&[b"first", b"second"]));
+}
+
+#[nervix_primitives::test]
+async fn a_lost_connection_keeps_a_mandatory_return_out_of_the_lost_messages() {
+    let resolver = LiteralAddressResolver::load().await;
+    let script = Script {
+        unrouted_key: Some("order.unrouted"),
+        ..Script::qos(Step::HangUp)
+    };
+    let broker = StandInBroker::start(vec![script]).await;
+    let mut publisher = verified_publisher(&broker, &resolver, exchange(), Vec::new()).await;
+
+    let written = publisher
+        .publish(vec![
+            routed(0, "order.created", b"first"),
+            routed(1, "order.unrouted", b"second"),
+            routed(2, "order.created", b"third"),
+        ])
+        .await;
+
+    let parts = written.into_parts();
+    assert!(parts.delivered.is_empty());
+    let lost: Vec<usize> = parts.lost_in_flight.iter().map(|id| id.index()).collect();
+    assert_eq!(lost, vec![0, 2]);
+    let [rejected] = parts.rejected.as_slice() else {
+        panic!("the broker returned exactly one message");
+    };
+    assert_eq!(rejected.id.index(), 1);
+    assert_eq!(rejected.error.external_code, ExternalErrorCode::new("312"));
+    assert!(parts.infrastructure_error.is_some());
 }

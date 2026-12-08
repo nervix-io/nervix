@@ -459,12 +459,15 @@ fn window_choices(mode: EmitterPublishingModeKind) -> &'static [&'static str] {
     }
 }
 
-/// No `ON LOST IN FLIGHT`, and every action where the entity offers the clause in `mode`.
+/// Every action the entity offers in `mode`, and omission where a transport permits it.
 fn lost_in_flight_choices(
     declaration: nervix_models::LostInFlightDeclaration,
     mode: EmitterPublishingModeKind,
 ) -> Vec<Option<nervix_models::LostInFlightAction>> {
-    let mut choices = vec![None];
+    let mut choices = Vec::new();
+    if !declaration.requires_in_every_transport(mode) {
+        choices.push(None);
+    }
     if declaration.offered_in(mode) {
         choices.extend(nervix_models::LostInFlightAction::ALL.map(Some));
     }
@@ -612,6 +615,36 @@ fn on_lost_in_flight_is_offered_only_where_declared() {
         .destination
         .select_publishing(EmitterPublishingModeKind::BrokerAck);
     assert_eq!(draft.destination.publication.lost_in_flight, None);
+}
+
+#[test]
+fn rabbitmq_no_ack_requires_an_explicit_action_in_the_form() {
+    for entity in [
+        RabbitMqEmitterEntity::Queue,
+        RabbitMqEmitterEntity::Exchange,
+    ] {
+        let mut arbitrary =
+            nervix_arbitrary::Arbitrary::new(&[99; 4096], nervix_arbitrary::Domain::Plexus);
+        let model = arbitrary.create_emitter_to(EmitterEntityKind::RabbitMq(entity));
+        let mut draft = destination(&model.connector);
+        draft.select_publishing(EmitterPublishingModeKind::NoAck);
+        draft.publication.lost_in_flight = None;
+
+        let Err(error) = draft.build() else {
+            panic!("NO ACK requires a lost in-flight action for both RabbitMQ entities");
+        };
+        assert_eq!(
+            error.current_context(),
+            &EmitterDraftError::Missing("ON LOST IN FLIGHT action")
+        );
+
+        draft.publication.lost_in_flight = Some(LostInFlightAction::Fail);
+        let connector = draft.build().assured("the form has an explicit action");
+        assert_eq!(
+            connector.publishing().retry_policy().lost_in_flight,
+            Some(LostInFlightAction::Fail)
+        );
+    }
 }
 
 #[test]

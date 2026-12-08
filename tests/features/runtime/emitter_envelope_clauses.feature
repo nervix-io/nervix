@@ -53,7 +53,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found DELIVER"
       """
       CREATE RABBITMQ QUEUE EMITTER generated FROM events TO destination_client QUEUE 'orders'
-        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec
+        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING events_codec
         DELIVER AFTER 5s
         FLUSH IMMEDIATE;
       """

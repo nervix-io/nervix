@@ -16,7 +16,7 @@ Feature: Releasing a planned move's hold after a participant becomes unreachable
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;

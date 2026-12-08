@@ -52,10 +52,10 @@ use crate::{
     IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
     Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
     MembershipOperator, Model, ModelName, MongoDbConflictAction, MySqlConflictAction, NamePosition,
-    NodeParametrization, ParametrizerEviction, ParametrizerName, ParametrizerPartitions,
-    ParseAsType, PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs,
-    RangeOperator, RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode,
-    RestoreScope, RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+    NodeParametrization, ParametrizerName, ParametrizerPartitions, ParseAsType,
+    PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RangeOperator,
+    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
     SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
     SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
     WireSchemaField,
@@ -2181,14 +2181,7 @@ impl CreateParametrizer {
         if self.partitions != ParametrizerPartitions::ONE {
             rendered.push_str(&format!(" PARTITIONS {}", self.partitions));
         }
-        if let Some(eviction) = &self.eviction {
-            match eviction {
-                ParametrizerEviction::Lru { max_branches } => {
-                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
-                }
-            }
-        }
-        rendered.push(';');
+        rendered.push_str(&format!(" MAX BRANCHES {} EVICT LRU;", self.max_branches));
         Ok(rendered)
     }
 }
@@ -5150,7 +5143,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
-                            lost_in_flight: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("rmq_main"),
@@ -5167,7 +5160,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
-                            lost_in_flight: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("rmq_main"),

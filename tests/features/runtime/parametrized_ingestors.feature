@@ -33,7 +33,7 @@ Feature: Ingestor branch consistency
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
 
@@ -58,7 +58,7 @@ Feature: Ingestor branch consistency
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_branch TTL 5m; CREATE REDIS PUBSUB INGESTOR redis_notifications
+      CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU; CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
@@ -103,7 +103,7 @@ Feature: Ingestor branch consistency
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications_secondary SCHEMA tenant_user_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications_secondary SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications_secondary;
 
@@ -119,7 +119,7 @@ Feature: Ingestor branch consistency
           'client_id' = 'nervix-cucumber-parametrized-mqtt-b-{{test_id}}'
         };
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m; CREATE MQTT TOPIC INGESTOR mqtt_notifications
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU; CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_a_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications

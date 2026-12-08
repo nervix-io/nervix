@@ -18,7 +18,7 @@ Feature: Relay deliveries to a node that restarts
       """
       CREATE SCHEMA event (seq I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;

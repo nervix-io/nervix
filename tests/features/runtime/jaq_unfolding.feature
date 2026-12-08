@@ -434,7 +434,7 @@ Feature: JAQ codec unfolding
         TO SCHEMA tenant_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.events[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA sourced_tenant_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -537,7 +537,7 @@ Feature: JAQ codec unfolding
         TO SCHEMA tenant_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -602,7 +602,7 @@ Feature: JAQ codec unfolding
         TO SCHEMA tenant_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -731,7 +731,7 @@ Feature: JAQ codec unfolding
         TO SCHEMA split_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY delivered_events SCHEMA split_event PARAMETRIZED BY by_tenant;
       CREATE RELAY held_events SCHEMA split_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main

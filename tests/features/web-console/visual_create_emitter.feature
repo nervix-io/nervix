@@ -123,7 +123,7 @@ Feature: Web console visual emitter creation
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT visual_client CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE SCHEMA visual_key (user_id I64);
-      CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m;
+      CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_parametrized SCHEMA visual_event PARAMETRIZED BY visual_branch;
       CREATE HTTP ENDPOINT visual_other_endpoint ON visual_host PATH '/other';
       CREATE HTTP ENDPOINT INGESTOR visual_other_ingest FROM visual_other_endpoint MODE NO ACK

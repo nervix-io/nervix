@@ -63,7 +63,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, a integer, b integer, c integer, d integer, e integer, f integer, g integer, h integer, i integer, j integer, k integer, l integer, m integer, n integer, o integer, p integer, q integer, r integer, s integer, t integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge bounded-message-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -243,7 +243,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, secret string, seq integer, ingested_at_low_watermark integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY plain SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY root_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -415,7 +415,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge partition-counts-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -487,7 +487,7 @@ Feature: Bounded typed materialized relay inspection
       """
       CREATE SCHEMA event ( seq I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
       RELOCATE RELAY events PARTITION 0 ONTO NODE node-1 IGNORE PREFERENCES;
@@ -534,7 +534,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge waiting-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -563,10 +563,11 @@ Feature: Bounded typed materialized relay inspection
       SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
-    # The reading node keeps room for transport and the page's descriptor, but not for opening its
-    # container: decoding a group's identities alone takes the 1 MiB identity record bound.
+    # The reading node keeps room for the page's descriptor, which it reads under twice its few
+    # hundred bytes and gives back, but not for its container: receiving and opening two small rows
+    # takes about 5 KiB, the container's bytes beside the decoders' scratch and what the rows keep.
     When inspection client "reader" connects away from the last relay owner when possible
-    And bulk memory on the reading node keeps only "524288" bytes free
+    And bulk memory on the reading node keeps only "3072" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
       SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
@@ -596,7 +597,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge moving-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -668,7 +669,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, message string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge first-row-relay-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -717,7 +718,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, message string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge paged-relay-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -736,10 +737,13 @@ Feature: Bounded typed materialized relay inspection
     Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
     # Each record carries its 1 MiB message. A page another node reads sets aside, for every row
     # it selects, what encoding that row into the page's container adds, by the container
-    # encoder's own charges. With 8 MiB left on the relay's owner, every other node's reads return
-    # two rows a page, each page ending where the next row no longer fits, and the rest follow on
-    # the next pages.
-    When bulk memory on the owner of the last read relay keeps only "8388608" bytes free
+    # encoder's own charges: a column section of n such rows holds their projection, the IPC
+    # writer's growing copy of the body, which holds up to three times the body while it moves,
+    # and the section itself, about 5 MiB for each row, and the container then copies the
+    # section. With 12 MiB left on the relay's owner, every other node's reads return two rows a
+    # page, each page ending where the third row no longer fits, and the rest follow on the next
+    # pages.
+    When bulk memory on the owner of the last read relay keeps only "12582912" bytes free
     Then a client of every other node reads relay "events" materialized state at the default limit in more than one page with unchanged complete counts
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds

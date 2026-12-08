@@ -38,7 +38,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
 
@@ -209,7 +209,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_gauge_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_gauge_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_gauge_tenant;
 
@@ -343,7 +343,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_wait_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_wait_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY tenant_state SCHEMA notification
         PARAMETRIZED BY by_wait_tenant
@@ -519,7 +519,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_window_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_window_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_window_tenant;
 
@@ -651,7 +651,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_group_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_group_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
@@ -841,7 +841,7 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_move_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_move_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY tenant_state SCHEMA notification
         PARAMETRIZED BY by_move_tenant

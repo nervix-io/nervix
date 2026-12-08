@@ -76,7 +76,7 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          first_latency I64 OPTIONAL, last_latency I64 OPTIONAL, smallest I64 OPTIONAL, largest \
          I64 OPTIONAL, latency_p0 F64 OPTIONAL, note_bytes I64 OPTIONAL );
          CREATE SCHEMA tenant_key ( tenant STRING );
-         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
          CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
          CREATE RELAY unique_keys SCHEMA key_summary PARAMETRIZED BY by_tenant;
          CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;

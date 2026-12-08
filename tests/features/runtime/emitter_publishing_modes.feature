@@ -14,7 +14,7 @@ Feature: Emitter publishing modes
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_outgoing SCHEMA event PARAMETRIZED BY by_tenant;
 
       CREATE KAFKA CLIENT kafka_main CONFIG {
@@ -107,7 +107,7 @@ Feature: Emitter publishing modes
 
       CREATE RABBITMQ QUEUE EMITTER rabbit_no_ack FROM outgoing
         TO rabbit_main QUEUE 'rabbit_no_ack'
-          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s
+          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE EMITTER rabbit_ack_sequential FROM outgoing
@@ -474,7 +474,7 @@ Feature: Emitter publishing modes
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '127.0.0.1:9092'

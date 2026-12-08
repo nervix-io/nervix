@@ -5,6 +5,31 @@ Feature: Relay partitions
   beta and gamma in 1, lambda and rho in 2, acme and delta in 3. With PARTITIONS 2: eta, theta,
   lambda and rho land in partition 0, and acme, beta, gamma and delta in 1.
 
+  Scenario Outline: A parametrizer requires a positive maximum on every partition
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      """
+    And these Plexus commands fail with "MAX BRANCHES must be greater than 0"
+      """
+      CREATE PARAMETRIZER zero_limit SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 0 EVICT LRU;
+      """
+    And these Plexus commands fail with "MAX BRANCHES"
+      """
+      CREATE PARAMETRIZER missing_limit SCHEMA tenant_branch TTL 5m PARTITIONS 2;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A parametrizer declares its partition count and SHOW CREATE PARAMETRIZER renders every count but the default
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -20,10 +45,10 @@ Feature: Relay partitions
         SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_single
-        SCHEMA tenant_branch TTL 5m PARTITIONS 1;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 1 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_default
-        SCHEMA tenant_branch TTL 5m;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
     And these Plexus commands are executed on node "<reader>"
       """
@@ -39,7 +64,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant_single SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant_single SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
     When these Plexus commands are executed on node "<reader>"
       """
@@ -47,7 +72,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant_default SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant_default SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
     When the cluster is restarted
     And these Plexus commands are executed on node "<reader>"
@@ -92,7 +117,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -213,7 +238,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -292,7 +317,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -427,7 +452,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -525,7 +550,7 @@ Feature: Relay partitions
         SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_short
-        SCHEMA tenant_branch TTL 3s PARTITIONS 2;
+        SCHEMA tenant_branch TTL 3s PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -563,11 +588,23 @@ Feature: Relay partitions
       """
       max branches: 1
       """
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      physical_node_id="node-1"
+      """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"eta","seq":1}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    Then node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      physical_node_id="node-1"
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","seq":1}
       """
@@ -665,7 +702,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 2;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -777,7 +814,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -809,7 +846,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       """
     When these Plexus commands are executed through the client on the leader node
       """
@@ -845,7 +882,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       """
 
     Examples:
@@ -878,7 +915,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification

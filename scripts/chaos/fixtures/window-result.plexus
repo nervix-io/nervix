@@ -67,7 +67,7 @@ CREATE WIRE JSON CODEC window_failure_json
   FROM WIRE SCHEMA window_failure_wire
   TO SCHEMA window_failure;
 
-CREATE PARAMETRIZER by_window_key SCHEMA window_key TTL 1h;
+CREATE PARAMETRIZER by_window_key SCHEMA window_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
 CREATE RELAY window_input SCHEMA window_reading PARAMETRIZED BY by_window_key CAPACITY 16;
 CREATE RELAY window_totals SCHEMA window_total PARAMETRIZED BY by_window_key CAPACITY 16;
 CREATE RELAY window_ratios SCHEMA window_ratio PARAMETRIZED BY by_window_key CAPACITY 16;

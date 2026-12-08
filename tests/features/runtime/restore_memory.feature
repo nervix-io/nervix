@@ -22,7 +22,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer, note string );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA reading_summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-room-{{test_id}}.example.com;
@@ -129,9 +129,12 @@ Feature: Saved state restores without waiting for memory its own restores hold
       | 1            |
       | 3            |
 
-  # A window keeps its rows and the values its aggregates read, here the same 64 KiB notes twice, so the
-  # pool of the first restart holds either of the two parts and never both. No wait could help, so the
-  # restore is refused at once, again at each attempt, until the node starts with more room.
+  # A window keeps its rows and the values its aggregates read, here the last two readings' 64 KiB
+  # notes twice, and restores both parts as one charge. Each part reopens in about 135 KB, its section's
+  # bytes and what decodes from them, and the whole window in more than 260000 bytes. The 200000-byte pool
+  # of the first restart holds the startup preflight's pair of 80 KiB relay operations and either part,
+  # never both. No wait could help, so the restore is refused at once, again at each attempt, until the
+  # node starts with more room.
   Scenario Outline: A window larger than its node's pool is refused at once and continues once the pool holds it on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -146,7 +149,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer, note string );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA reading_summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-refused-{{test_id}}.example.com;
@@ -180,10 +183,10 @@ Feature: Saved state restores without waiting for memory its own restores hold
       """
       "tenant":"acme" | "samples":3 | "total":6
       """
-    Given node-1 starts with execution-relay-encoded-bytes = 64KiB
-    And node-1 starts with execution-relay-decoded-bytes = 64KiB
-    And node-1 starts with execution-relay-scratch-bytes = 32KiB
-    And node-1 starts with execution-state-read-memory-bytes = 400000
+    Given node-1 starts with execution-relay-encoded-bytes = 32KiB
+    And node-1 starts with execution-relay-decoded-bytes = 32KiB
+    And node-1 starts with execution-relay-scratch-bytes = 16KiB
+    And node-1 starts with execution-state-read-memory-bytes = 200000
     When the cluster is restarted
     Then within "60s" node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually reaches at least 2
       """
@@ -237,7 +240,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
       CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer, note string );
       CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY latest_purchases SCHEMA purchase PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge relay-room-{{test_id}}.example.com;
@@ -336,7 +339,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
       CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer, note string );
       CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY latest_purchases SCHEMA purchase PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge moved-back-{{test_id}}.example.com;
@@ -414,7 +417,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
       CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer, note string );
       CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY latest_purchases SCHEMA purchase PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge moving-room-{{test_id}}.example.com;

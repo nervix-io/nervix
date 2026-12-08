@@ -512,21 +512,20 @@ fail, is refused before it changes the window. The refusal, with operation `wind
 a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
 [error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
 not handle is reported and the row is not acknowledged. Sketches require this clause and duration
-`WIDTH` and `STEP`. A parametrized sketch also requires its parametrizer to declare `MAX BRANCHES
-... EVICT LRU`. That bounds live sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`.
-An unparametrized window has one state. A sketch's pane size is the greatest common divisor of its
-width and step, aligned to the Unix epoch. Each pane includes its starting timestamp and excludes
-the next pane's starting timestamp. Stepping removes records strictly before the step cutoff;
-records exactly at that cutoff remain. Panes are merged only from rows still in the active window
-and are rebuilt after stepping. Published branch snapshots share the retained Arrow input and
-argument columns, seal them in bounded sections, and rebuild the same sketches from those columns
-when ownership moves, a node recovers or a [backup](backup-and-restore.md) is restored. A window
-whose retained rows exceed one 8 MiB snapshot section persists through bounded pieces on quota-owned
-disk rather than in memory, so the window a node persists is bounded by its own `WIDTH` and `MAX
-STATE SIZE` and by the node's snapshot staging quota rather than by the bulk memory budget.
-Histogram delayed removals travel in bounded typed sections beside the columns. A restored window
-continues only under the archived window model and branch lifetime; otherwise it starts empty and
-the restore reports a warning.
+`WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state in each
+partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
+A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
+epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
+Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.
+Panes are merged only from rows still in the active window and are rebuilt after stepping.
+Published branch snapshots share the retained Arrow input and argument columns, seal them in bounded
+sections, and rebuild the same sketches from those columns when ownership moves, a node recovers or
+a [backup](backup-and-restore.md) is restored. A window whose retained rows exceed one 8 MiB
+snapshot section persists through bounded pieces on quota-owned disk rather than in memory, so the
+window a node persists is bounded by its own `WIDTH` and `MAX STATE SIZE` and by the node's snapshot
+staging quota rather than by the bulk memory budget. Histogram delayed removals travel in bounded
+typed sections beside the columns. A restored window continues only under the archived window model
+and branch lifetime; otherwise it starts empty and the restore reports a warning.
 
 Admission reads each consecutive run of retained rows as typed Arrow value slices with their
 validity bits. Counts and integer sums are exact across run boundaries. Floating-point sums and

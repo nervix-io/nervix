@@ -21,7 +21,7 @@ CREATE SCHEMA customer_branch (
   customer STRING
 );
 
-CREATE PARAMETRIZER by_customer SCHEMA customer_branch TTL 5m;
+CREATE PARAMETRIZER by_customer SCHEMA customer_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE RELAY orders_by_customer SCHEMA order_record PARAMETRIZED BY by_customer;
 

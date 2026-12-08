@@ -25,7 +25,7 @@ Feature: Inferencer admission
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, features array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored_now SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE RELAY scored_later SCHEMA later_scored PARAMETRIZED BY by_tenant;
@@ -128,7 +128,7 @@ Feature: Inferencer admission
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE RELAY rejected SCHEMA rejected PARAMETRIZED BY by_tenant;
@@ -200,7 +200,7 @@ Feature: Inferencer admission
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA ratios PARAMETRIZED BY by_tenant;
       CREATE RELAY rejected SCHEMA rejected PARAMETRIZED BY by_tenant;
@@ -269,7 +269,7 @@ Feature: Inferencer admission
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, features array, mask array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-collected-{{test_id}}.example.com;

@@ -70,6 +70,11 @@ use read::{
 
 #[path = "connector_poll.rs"]
 mod poll;
+use poll::PollIntake;
+
+#[path = "connector_arriving.rs"]
+mod arriving;
+use arriving::ArrivingAnswerEnd;
 
 #[path = "connector_paced.rs"]
 mod paced;
@@ -170,6 +175,9 @@ pub(super) struct IngestorIntakePolicy {
     pub(super) quiesced: QuiescedIntake,
     /// Whether the host flushes its ingest group after every intake nothing is acknowledged for.
     pub(super) flushes_each: bool,
+    /// The most bytes one value of a payload may take, when the statement's codec reads its
+    /// payloads value by value and the statement bounds each value.
+    pub(super) value_limit: Option<ValueLimit>,
 }
 
 impl IngestorIntakePolicy {
@@ -186,7 +194,14 @@ impl IngestorIntakePolicy {
         Self {
             quiesced: declared.quiesced_intake(),
             flushes_each: declared.host.drive.flushes_each_intake(acknowledged),
+            value_limit: None,
         }
+    }
+
+    /// Bounds every value of a payload the codec reads value by value by `limit`.
+    pub(super) const fn bounding_values(mut self, limit: Option<ValueLimit>) -> Self {
+        self.value_limit = limit;
+        self
     }
 }
 
@@ -1137,7 +1152,8 @@ impl RuntimeIngestorHost {
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
             let mut decoding =
-                BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes());
+                BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes())
+                    .with_value_limit(self.intake.value_limit);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1345,7 +1361,8 @@ impl RuntimeIngestorHost {
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
             let mut decoding =
-                BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes());
+                BatchDecoding::new(&self.codec, payloads, row_bound, self.refused_bytes())
+                    .with_value_limit(self.intake.value_limit);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1593,7 +1610,8 @@ impl RuntimeIngestorHost {
                 payload.kept_payloads(),
                 row_bound,
                 self.refused_bytes(),
-            );
+            )
+            .with_value_limit(self.intake.value_limit);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -2048,7 +2066,8 @@ impl RuntimeIngestorHost {
             retained.payload().kept_payloads(),
             row_bound,
             self.refused_bytes(),
-        );
+        )
+        .with_value_limit(self.intake.value_limit);
         let mut decoded = Vec::new();
         loop {
             nervix_primitives::task::consume_budget().await;

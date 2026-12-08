@@ -279,6 +279,16 @@ impl EmitterDestinationDraft {
         kind.capabilities().lost_in_flight.offered_in(mode)
     }
 
+    /// Whether the action must be chosen independently of the client's transport.
+    pub(super) fn lost_in_flight_required(&self) -> bool {
+        let (Some(kind), Some(mode)) = (self.kind, self.publication.kind) else {
+            return false;
+        };
+        kind.capabilities()
+            .lost_in_flight
+            .requires_in_every_transport(mode)
+    }
+
     /// Selects the publishing mode `mode`, dropping an `ON LOST IN FLIGHT` action it does not take.
     pub(super) fn select_publishing(&mut self, mode: vocabulary::EmitterPublishingModeKind) {
         self.publication.kind = Some(mode);
@@ -308,6 +318,11 @@ impl EmitterDestinationDraft {
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("publishing mode")))?;
         if !kind.capabilities().accepts_publishing_mode_kind(publishing) {
             return Err(Report::new(EmitterDraftError::Invalid("publishing mode")));
+        }
+        if self.lost_in_flight_required() && self.publication.lost_in_flight.is_none() {
+            return Err(Report::new(EmitterDraftError::Missing(
+                "ON LOST IN FLIGHT action",
+            )));
         }
         let entity = self.build_entity(kind)?;
         if let Some(requirement) = entity.unmet_publishing() {

@@ -27,8 +27,8 @@ Feature: Reingestor output flushing
       CREATE SCHEMA tenant_branch (
         tenant STRING
       );
-      CREATE PARAMETRIZER by_ingress SCHEMA tenant_seq_branch TTL 5m;
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_ingress SCHEMA tenant_seq_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_ingress;
       CREATE RELAY repartitioned SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge reingestor-flush-{{test_id}}.example.com;

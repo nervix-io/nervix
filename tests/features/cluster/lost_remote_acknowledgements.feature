@@ -24,7 +24,7 @@ Feature: Remote record acknowledgements returned between nodes
       CREATE WIRE JSON CODEC lost_ack_codec
         FROM WIRE SCHEMA lost_ack_wire TO SCHEMA lost_ack_event;
       CREATE SCHEMA lost_ack_key ( branch_name STRING );
-      CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m;
+      CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY lost_ack_records SCHEMA lost_ack_event PARAMETRIZED BY lost_ack_branch;
       CREATE KAFKA CLIENT lost_ack_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
