@@ -9,6 +9,13 @@
 # an ordering an assertion relies on.
 
 [[permission]]
+items = ["time::Instant"]
+limit = "The type appears in the external reactor signature. The adapter delegates timing to the driver runtime and its publish observation reads no clock."
+owner = "The RabbitMQ publishing transport adapter."
+path = "crates/connectors/rabbitmq/src/connection/publish_transport.rs"
+reason = "The async-rs reactor trait requires intervals to yield the standard library Instant type."
+
+[[permission]]
 items = ["sync::atomic::AtomicUsize", "sync::atomic::Ordering"]
 limit = "Runner bookkeeping that no invariant reads."
 owner = "The Shuttle runner of nervix-model-harness."

@@ -84,6 +84,10 @@ expressions, subscription bindings and branch selections hold, a WASM processor'
 emitter, and a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
 their rounding words.
 
+RabbitMQ QUEUE and EXCHANGE emitters in `MODE NO ACK` generate one of the three explicit
+`ON LOST IN FLIGHT` actions. The same action survives canonical Plexus, registry storage and the
+complete Model and statement records in schedule and consensus properties.
+
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
 `FOR` members or `DOMAIN WIDE` with `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE`,
 their selectors drawn from the node scope, and every `ALTER PLACEMENT` operation of both forms. The
