@@ -27,19 +27,19 @@ Feature: The parametrization vocabulary on one revision
       """
     And these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA reading ( tenant STRING, sequence I32 );
+      CREATE SCHEMA reading ( tenant STRING, sequence I64 );
       CREATE SCHEMA counted_reading ( tenant STRING OPTIONAL, note STRING OPTIONAL );
-      CREATE SCHEMA audited_reading ( tenant STRING, sequence I32, channel STRING );
-      CREATE SCHEMA key_failure ( failed_sequence I32, operation STRING, reason STRING );
+      CREATE SCHEMA audited_reading ( tenant STRING, sequence I64, channel STRING );
+      CREATE SCHEMA key_failure ( failed_sequence I64, operation STRING, reason STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE SCHEMA bucket_key ( bucket I32 );
+      CREATE SCHEMA bucket_key ( bucket I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
       CREATE PARAMETRIZER by_bucket SCHEMA bucket_key TTL 1h MAX BRANCHES 16 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
-      CREATE RELAY counted_readings SCHEMA counted_reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY counted_events SCHEMA counted_reading PARAMETRIZED BY by_tenant;
       CREATE RELAY failed_keys SCHEMA key_failure PARAMETRIZED BY by_tenant;
       CREATE RELAY bucketed_readings SCHEMA reading PARAMETRIZED BY by_bucket;
       CREATE RELAY audited_readings SCHEMA audited_reading UNPARAMETRIZED;
@@ -62,7 +62,7 @@ Feature: The parametrization vocabulary on one revision
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
-        TO counted_readings
+        TO counted_events
         SET tenant = branch.tenant,
             note = coalesce(note, 'even')
         ON GLOBAL ERROR LOG;
@@ -208,7 +208,7 @@ Feature: The parametrization vocabulary on one revision
       """
       CREATE SCHEMA reading (
         tenant STRING,
-        sequence I32
+        sequence I64
       );
       """
     When these Plexus commands are executed on the leader node
@@ -230,7 +230,7 @@ Feature: The parametrization vocabulary on one revision
       """
       CREATE SCHEMA audited_reading (
         tenant STRING,
-        sequence I32,
+        sequence I64,
         channel STRING
       );
       """
@@ -241,7 +241,7 @@ Feature: The parametrization vocabulary on one revision
     Then the last command output contains
       """
       CREATE SCHEMA key_failure (
-        failed_sequence I32,
+        failed_sequence I64,
         operation STRING,
         reason STRING
       );
@@ -263,7 +263,7 @@ Feature: The parametrization vocabulary on one revision
     Then the last command output contains
       """
       CREATE SCHEMA bucket_key (
-        bucket I32
+        bucket I64
       );
       """
     When these Plexus commands are executed on the leader node
@@ -321,11 +321,11 @@ Feature: The parametrization vocabulary on one revision
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW CREATE RELAY counted_readings;
+      SHOW CREATE RELAY counted_events;
       """
     Then the last command output contains
       """
-      CREATE RELAY counted_readings SCHEMA counted_reading PARAMETRIZED BY by_tenant CAPACITY 1;
+      CREATE RELAY counted_events SCHEMA counted_reading PARAMETRIZED BY by_tenant CAPACITY 1;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -413,7 +413,7 @@ Feature: The parametrization vocabulary on one revision
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
-        TO counted_readings
+        TO counted_events
           SET tenant = branch.tenant,
               note = coalesce(note, 'even')
         ON REJECTED STATE PRESERVE
