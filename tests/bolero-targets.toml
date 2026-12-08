@@ -3417,6 +3417,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime_schema/__fuzz__/runtime_schema__payload_decoding__tests__bolero_an_arriving_payload_decodes_as_it_would_whole/corpus"
+domain_version = 1
+features = []
+id = "payload-decoding-arriving-chunks"
+invariant = "A JAQ JSON or CBOR payload decoded as it arrives, its bytes handed over in arbitrary chunks with the sender pausing after some and what was read dropped, appends exactly the messages decoding it held whole appends, in order, and ends with the same refusal at the same position, a value larger than the same value limit or a malformed value included."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime_schema/payload_decoding_tests.rs"
+test = "runtime_schema::payload_decoding::tests::bolero_an_arriving_payload_decodes_as_it_would_whole"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__codec_properties__bolero_damaged_payloads_leave_a_group_as_its_payloads_decode_alone/corpus"
 domain_version = 33
 features = []
@@ -3691,7 +3706,7 @@ corpus = "crates/jaq/src/__fuzz__/streaming_properties__bolero_value_boundaries_
 domain_version = 1
 features = []
 id = "jaq-piece-value-boundaries"
-invariant = "A generated JSON payload of jaq's whole dialect, or a CBOR sequence, read in pieces cut at arbitrary points, each piece starting where the one before it stopped reading and a value a piece cut off read again with more of the payload, yields exactly the values jaq's own slice reader reads from the whole payload, in order, and never reads it as malformed."
+invariant = "A generated JSON payload of jaq's whole dialect, or a CBOR sequence, read in pieces cut at arbitrary points, each piece starting where the one before it stopped reading and a value a piece cut off read again with more of the payload, yields exactly the values jaq's own slice reader reads from the whole payload, in order, and never reads it as malformed; and the space a reader skips before a value, which an arriving payload's decoding drops, holds only JSON whitespace, after which jaq's reader reads the same values."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-jaq"

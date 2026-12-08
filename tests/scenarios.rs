@@ -2467,6 +2467,13 @@ async fn when_http_receiver_releases_held_responses(
     http_receiver(world, &name).set_held_response(Some(response));
 }
 
+/// Lets every response body the receiver writes in parts go on past its `hold body` steps, those it
+/// reaches later included.
+#[when(expr = "HTTP receiver {string} continues its held bodies")]
+fn when_http_receiver_continues_held_bodies(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).continue_held_bodies();
+}
+
 #[given(expr = "HTTP receiver {string} holds scripted responses again")]
 fn given_http_receiver_holds_responses_again(world: &mut ScenarioWorld, name: String) {
     http_receiver(world, &name).set_held_response(None);
@@ -17033,6 +17040,21 @@ async fn when_graceful_drain_pause_is_released(world: &mut ScenarioWorld, node_i
     world
         .fault_injection
         .release_graceful_drain_pause(&crate::common::cluster::node_name(&node_id));
+}
+
+/// Holds the ingestor in an entity hold, the quiesce a planned change of it engages, from its
+/// host's next turn on: its first turn when it has not started yet. Until the hold is released, the
+/// ingestor's `ON QUIESCE` decides what its intake does.
+#[given(expr = "ingestor {string} is held in an entity hold")]
+fn given_ingestor_is_held_in_an_entity_hold(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.hold_ingestor(ingestor);
+}
+
+#[when(expr = "the entity hold of ingestor {string} is released")]
+fn when_the_entity_hold_of_ingestor_is_released(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.release_ingestor_hold(&ingestor);
 }
 
 #[given(expr = "ingestor {string} pauses inside dispatch")]
