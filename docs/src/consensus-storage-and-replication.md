@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_6869a3521c9387c9_logs`, `raft_6869a3521c9387c9_meta`, `raft_6869a3521c9387c9_state` and
-`raft_6869a3521c9387c9_snapshots`, named by the stored-shape marker `6869a3521c9387c9` ([Keyspace
+`raft_433b89d536bb3e5d_logs`, `raft_433b89d536bb3e5d_meta`, `raft_433b89d536bb3e5d_state` and
+`raft_433b89d536bb3e5d_snapshots`, named by the stored-shape marker `433b89d536bb3e5d` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -622,8 +622,8 @@ validates their complete pair before returning the record. The parameters also c
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
 capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
-which a stop still under way is reported. They also carry
-the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+which a stop still under way is reported. They also carry the control-plane cadences, among
+them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
