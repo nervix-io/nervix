@@ -1278,8 +1278,10 @@ defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include
 that buffer in their bulk admission before encoding. Captured-section reads group sixteen
 bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. Existing operation working-set checks
-still apply. Peer receive limits derive from these final limits before transport construction.
+read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
+line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
+holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+limits derive from these final limits before transport construction.
 
 `--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
 memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.

@@ -525,7 +525,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
-                                lost_in_flight: None,
+                                lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                             },
                         },
                         client: client(),

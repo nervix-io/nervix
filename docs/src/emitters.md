@@ -457,7 +457,8 @@ whether they are sent again, counted as delivered or failed.
 | SQS | `ACK` | Successful per-record or per-entry service response |
 | Sentry | `ACK` | A `2xx` answer to the event's one-event envelope |
 | OTEL | `ACK` | Successful OTLP Export response; `partial_success` is acknowledged with a warning |
-| ClickHouse, Postgres, MySQL | `ACK` | Successful insert/write result |
+| ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
+| Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
 | Iceberg | `ACK` | Successful catalog commit |
 | HTTP | `ACK` | Complete successful response headers |
@@ -502,6 +503,8 @@ mode and keeps the rest of it.
 | Emitter | Where a transfer can break partway | Transfer |
 | --- | --- | --- |
 | Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
+| NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
+| ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
 
 Every other emitter takes no `ON LOST IN FLIGHT`.
 
@@ -1307,13 +1310,17 @@ the write lists them, with the same result, while a sharded deployment may apply
 MongoDB names every document it rejects, so its healthy documents are delivered by the write itself
 without a row-by-row pass.
 
-A write whose outcome is unknown — the connection failed or the destination stopped answering — is
-retried with its rows unresolved. The rows before it stay delivered, so the retry packs the same
-rows into the same writes again, and a write the destination already took is taken twice; use a
+A connection failure before a write starts leaves its rows pending for retry. When ClickHouse
+loses the result after an insert starts uploading, [its declared action](#clickhouse) settles only
+that insert's rows. Earlier inserts with answers keep them, and later inserts stay pending. If
+a one-row insert during isolation loses its result, only that row follows the action.
+
+Postgres and MySQL retry a write whose outcome is unknown with its rows unresolved. The rows
+before it stay delivered, so a retry can repeat a write that the destination already took. Use a
 conflict policy where duplicates matter. Where MongoDB answered for some documents of a write, the
 retry carries only the documents it left unresolved. That includes a write whose write concern the
-deployment could not satisfy: the documents the server applied stay applied, so they are delivered
-and never written again, as [MongoDB](#mongodb) describes.
+deployment could not satisfy. The documents the server applied stay applied and are delivered, as
+[MongoDB](#mongodb) describes.
 
 Each emitter writes a `BYTES` value in its native binary form: the octets themselves in a ClickHouse
 `String`, the `bytea` hex format Postgres reads back as the same octets, the octets bound to a MySQL
@@ -3769,6 +3776,7 @@ CREATE CLICKHOUSE TABLE EMITTER <name>
   FROM <relay>
   TO <client> TABLE 'sales.Orders'
     MODE <mode>
+    ON LOST IN FLIGHT <action>
     VALUES { '<field>' = <expression>, ... }
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
@@ -3794,7 +3802,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row or the write with; for example `VIOLATED_CONSTRAINT` |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is the rows of one insert whose upload began before its connection broke or its timeout_ms expired without an answer; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
@@ -3808,7 +3816,7 @@ See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilitie
 CREATE CLICKHOUSE TABLE EMITTER to_ch
   FROM notifications
   TO clickhouse_client TABLE 'my_table'
-  MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+  MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
     "clickhouse_user_id" = input.user_id,
     "clickhouse_now" = NOW(),
     "clickhouse_action" = LOWER(input.action)
@@ -3880,9 +3888,9 @@ connection and tries the answers in order; a literal IPv4 or IPv6 address is dia
 Every request keeps `addr` as its authority, and over HTTPS the server certificate must name that
 host, whichever address accepted the connection. The connection, lookup included, is made while the
 insert waits for its result, so `timeout_ms` bounds it too. A missing name, a silent name server or
-an unreachable answer fails the insert, which the emitter retries on its `RETRY POLICY`; nothing is
-acknowledged until ClickHouse returns the insert's result. A pooled connection stays in use when its
-host's answer changes, and the next connection resolves again.
+an unreachable answer fails before any rows can be sent. The emitter keeps them pending and
+retries on its `RETRY POLICY`. A pooled connection stays in use when its host's answer changes, and
+the next connection resolves again.
 
 ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
 `MAX MESSAGES` rows whose `JSONEachRow` body is at most `MAX SIZE` bytes, as
@@ -3891,6 +3899,20 @@ The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's comp
 and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
 neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
 compressed.
+
+Every ClickHouse table emitter must write [`ON LOST IN FLIGHT`](#lost-in-flight) after its retry
+policy. If the HTTP client starts uploading an insert and then the connection breaks or
+`timeout_ms` expires without a result, ClickHouse may have saved some or all of the rows. The
+action applies to every row in that insert, because Nervix cannot tell which ones ClickHouse kept.
+
+- `RESEND` retries the rows. Any rows already stored may appear twice.
+- `ASSUME DELIVERED` acknowledges the rows. Any rows ClickHouse missed are lost.
+- `FAIL` sends each row to the emitter's error arms as `unavailable` during `publish`, with no
+  external code.
+
+The action leaves earlier answered inserts and later unsent rows alone. Change it with
+`ALTER CLICKHOUSE TABLE EMITTER <name> SET ON LOST IN FLIGHT <action>`.
+
 ClickHouse writes each `JSONEachRow` line directly from the mapped Arrow columns in `VALUES`
 order, using the same typed JSON column writer as schemaful JSON emission. Null mapped values are
 written as `null`, including null list elements. Column names are escaped once for each write, and
@@ -3939,9 +3961,10 @@ names no ClickHouse exception. A setup only the operator can repair is a misconf
 `AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
 `default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
 `NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
-exception in `DESCRIBE` and retries at its retry policy's maximum delay. Every other answer, a lost
-connection, an expired `timeout_ms` or a failed lookup is transient: the insert's rows stay
-unresolved and the emitter retries them on its `RETRY POLICY`.
+exception in `DESCRIBE` and retries at its retry policy's maximum delay. Other ClickHouse answers
+are transient. The insert's rows stay unresolved and the emitter retries them on its
+`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
+broke or timed out without an answer.
 
 Each insert names every mapped column, `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, so a
 `VALUES` column the table lacks is refused with `NO_SUCH_COLUMN_IN_TABLE` rather than its value
@@ -3952,11 +3975,10 @@ Nervix never creates it. The lookup needs the `SHOW TABLES` privilege on the tab
 `INSERT` privilege the emitter writes with implies, and it takes a place under the client's
 `MAX REQUESTS` like an insert.
 
-For ClickHouse,
-Postgres, and MySQL, a failed multi-row insert is classified first as record-specific or
-infrastructure-wide. Infrastructure failures retry with backpressure. A record-specific failure is
-isolated by re-executing the insert one record at a time so healthy rows land and only poison rows
-follow the error arms. Postgres and MySQL re-execute them on the connection the failed insert
+For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
+or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific
+failure is isolated by re-executing the insert one record at a time so healthy rows land and only
+poison rows follow the error arms. Postgres and MySQL re-execute them on the connection the failed insert
 already holds, so isolation does not wait for the client's pool again, as [Database client
 pools](./database-client-pools.md#borrowing-and-waiting) describes. Isolation can reapply rows from
 the failed insert; use the emitter's idempotent write facilities where available. Dividing a flush
@@ -5243,7 +5265,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Sentry | Retry after an ambiguous HTTP result, which sends the same envelope and `event_id` again; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; an accepted event can still be subject to Sentry service policy | None |
 | OTEL | Retry after an ambiguous Export result, which resends the same request bytes; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; `partial_success` acknowledges the whole request, so receiver-rejected records in that response are lost | None |
 | HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the emitter writes with `write_header` |
-| ClickHouse | Retry after an ambiguous insert result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a crash after insert but before acknowledgement can also leave an inserted batch that later retries | None |
+| ClickHouse | `ON LOST IN FLIGHT RESEND` can repeat rows after an insert starts uploading and loses its result. A lost upstream ACK or attached sibling failure can also lead to a retry. | `ASSUME DELIVERED` acknowledges rows ClickHouse may have missed. `FAIL` sends uncertain rows to the error arms. Detached relay acceptance can precede a later delivery failure. | None |
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |
