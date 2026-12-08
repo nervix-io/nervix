@@ -157,5 +157,12 @@
     "nervix_server::runtime::state_replication::{impl#1}::expected_ownership_handoff_placements::expected",
     "nervix_server::runtime::wasm_guest_state_reset::PendingGuestWasmStateResets::requests",
     "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
-  ]
+  ],
+  "branch_inversion_renames": {
+    "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
+    "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
+    "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
+    "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
+    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#3}::restored_branches::instances"
+  }
 }

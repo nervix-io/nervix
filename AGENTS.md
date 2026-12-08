@@ -1705,7 +1705,11 @@ aliases, qualified paths and conditional documentation attributes are not those 
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
 when a count falls, run `just ratchet --update` and commit the baseline.
 The branch ownership baseline also pins the resolved declarations. Its count and set of sites can
-only shrink, and each existing expectation names the task that will remove it.
+only shrink, and each existing expectation names the task that will remove it. A change that renames
+the item holding a pinned declaration lists the accepted identity and its new one under
+`branch_inversion_renames`: the gate applies each rename to the accepted baseline and refuses one
+whose old declaration the change still holds or whose new identity was already pinned, and
+`just ratchet --update` drops a rename with the site it renamed.
 `just ratchet --show <count>` lists a count's sites. Some defects have no count: the gate refuses
 authored cryptography outside AWS-LC and a second AWS-LC module outright, whatever the baseline
 holds.
