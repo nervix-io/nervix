@@ -319,9 +319,9 @@ describes the headroom it needs.
 A node keeps every peer it is given. Every member must reach every other member for consensus,
 health and relay delivery, so a node keeps a dial target, its connections and a relay owner for
 every peer, however many there are; the operator decides the cluster's size, which licensing never
-limits. Connections follow the peers: each peer gets the fixed
-[pool layout](interconnect.md#listener-and-peer-topology) of six connections in each direction, the five
-preconnected connections and the on-demand bulk connection, and at most
+limits. Each peer gets the fixed [pool layout](interconnect.md#listener-and-peer-topology) of six
+serving slots in each direction, the five preconnected slots and the on-demand bulk slot. A slot
+may also keep one draining predecessor during replacement. At most
 `interconnect-concurrent-handshakes` connections are in setup at once. One health round probes
 every peer together.
 

@@ -35,6 +35,26 @@ use super::{
 };
 use crate::runtime_schema::batch_payload_bytes;
 
+/// Log elapsed time only when a diagnostic subscriber enables relay admission events.
+pub(crate) async fn trace_relay_admission_step<T>(
+    step: &'static str,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let started = tracing::enabled!(target: "nervix_relay_admission", tracing::Level::DEBUG)
+        .then(Instant::now);
+    debug!(target: "nervix_relay_admission", step, "relay admission step started");
+    let result = operation.await;
+    if let Some(started) = started {
+        debug!(
+            target: "nervix_relay_admission",
+            step,
+            elapsed = ?started.elapsed(),
+            "relay admission step finished"
+        );
+    }
+    result
+}
+
 /// The remote acknowledgement timing this node has installed, published whole.
 ///
 /// The node installs each committed timing group here. A delivery loads the group it captures as it
@@ -1704,16 +1724,18 @@ impl Runtime {
                 None => std::future::pending().await,
             }
         };
-        let Some(RemoteRelayTarget { services, schema }) = self
-            .wait_for_remote_stream_target(
+        let target = trace_relay_admission_step(
+            "relay target",
+            self.wait_for_remote_stream_target(
                 routing,
                 &remote.domain,
                 &remote.relay,
                 remote.ack_timing,
                 admission_cancelled,
-            )
-            .await?
-        else {
+            ),
+        )
+        .await?;
+        let Some(RemoteRelayTarget { services, schema }) = target else {
             return Ok(());
         };
         // An owner admits ingress only for a unit it owns; a payload addressed to a unit whose
@@ -1734,14 +1756,16 @@ impl Runtime {
                 None => std::future::pending().await,
             }
         };
-        let watch_owner = match self
-            .hold_remote_ack_watches(
+        let watches_held = trace_relay_admission_step(
+            "acknowledgement watch memory",
+            self.hold_remote_ack_watches(
                 watch_count,
                 cancelled,
                 remote.ack_timing.remote_relay_total_timeout,
-            )
-            .await
-        {
+            ),
+        )
+        .await;
+        let watch_owner = match watches_held {
             Ok(RemoteAckWatchAdmission::Cancelled) => return Ok(()),
             Ok(watch_owner) => watch_owner,
             Err(report) => {
@@ -1750,7 +1774,12 @@ impl Runtime {
                 }));
             }
         };
-        let decoded = match self.decode_remote_rows(&schema, &mut remote).await {
+        let row_decode = trace_relay_admission_step(
+            "relay row decode",
+            self.decode_remote_rows(&schema, &mut remote),
+        )
+        .await;
+        let decoded = match row_decode {
             Ok(decoded) => decoded,
             Err(report) => {
                 return Err(report.change_context(RuntimeError::decode_remote_relay(
@@ -1836,21 +1865,41 @@ impl Runtime {
         }
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
+                debug!(target: "nervix_relay_admission", "relay delivery cancelled before admission");
                 return Ok(());
             }
             *admission.admitted = true;
-            self.send_remote_relay_admission_outcome(admission.registration, RemoteAckOutcome::Ack)
-                .await;
+            debug!(target: "nervix_relay_admission", "relay delivery admitted");
+            trace_relay_admission_step(
+                "admission reply",
+                self.send_remote_relay_admission_outcome(
+                    admission.registration,
+                    RemoteAckOutcome::Ack,
+                ),
+            )
+            .await;
             self.inner
                 .fault_injection
                 .pause_remote_relay_dispatch_if_armed(&remote.domain)
                 .await;
         }
         let dispatch = if owner_ingress {
-            self.ingest_stream_boundary_message(&remote.domain, &remote.relay, &services, &batch)
-                .await
+            trace_relay_admission_step(
+                "relay owner ingress",
+                self.ingest_stream_boundary_message(
+                    &remote.domain,
+                    &remote.relay,
+                    &services,
+                    &batch,
+                ),
+            )
+            .await
         } else {
-            services.dispatch_routed_message(remote.unit, &batch).await
+            trace_relay_admission_step(
+                "routed relay dispatch",
+                services.dispatch_routed_message(remote.unit, &batch),
+            )
+            .await
         };
         drop(routed);
         if dispatch.is_ok() {
