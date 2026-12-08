@@ -1478,16 +1478,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until it becomes available.
 Authentication and authorization refusals from the driver also show as `misconfigured`.
 Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
-a host-owned key, such as
-`allow.auto.create.topics` or `delivery.report.only.error`, is
+a host-owned key, such as `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
 client and owned key without its configured value. The emitter, ingestor and both inspectors
-enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
-as another name for a property the
-client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
+pass the client's `allow.auto.create.topics` setting to librdkafka, or leave its producer or
+consumer default in place when the client omits it. A key librdkafka reads as another name for a
+property the client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
 prefix. Both refusals sit beneath the same client context and carry no configured value.

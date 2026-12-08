@@ -129,15 +129,38 @@ async fn when_payloads_are_posted_until_the_emitter_is_misconfigured(
 
 #[given("a scenario-owned Kafka broker is running")]
 async fn given_owned_broker(world: &mut ScenarioWorld) {
+    start_owned_broker(world, true).await;
+}
+
+#[given("a scenario-owned Kafka broker with topic auto-creation disabled is running")]
+async fn given_owned_broker_without_topic_creation(world: &mut ScenarioWorld) {
+    start_owned_broker(world, false).await;
+}
+
+async fn start_owned_broker(world: &mut ScenarioWorld, auto_create_topics: bool) {
     initialize_scenario_identity(world);
-    let broker = RestartableKafka::start(format!("kafka-{}", world.test_id))
-        .await
-        .assured("the scenario-owned Kafka broker starts");
+    let scope = format!("kafka-{}", world.test_id);
+    let broker = if auto_create_topics {
+        RestartableKafka::start(scope).await
+    } else {
+        RestartableKafka::start_without_topic_creation(scope).await
+    }
+    .assured("the scenario-owned Kafka broker starts");
     let address = broker.address().assured("the broker started").to_owned();
     world
         .placeholders
         .insert("owned_kafka_addr".to_owned(), address);
     world.kafka_producers.broker = Some(broker);
+}
+
+#[then(expr = "scenario-owned Kafka topic {string} does not exist")]
+async fn then_owned_topic_does_not_exist(world: &mut ScenarioWorld, topic: String) {
+    let topic = expand_placeholders(world, &topic);
+    let exists = owned_broker(world)
+        .topic_exists(&topic)
+        .await
+        .assured("the scenario-owned broker lists its topics");
+    assert!(!exists, "scenario-owned Kafka topic '{topic}' exists");
 }
 
 #[given(expr = "the scenario-owned Kafka broker has topic {string}")]
