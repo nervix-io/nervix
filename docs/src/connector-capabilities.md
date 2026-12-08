@@ -565,7 +565,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Entity | RABBITMQ QUEUE | Compare `RABBITMQ QUEUE`: options, modes, emit envelope/properties. Consumption chooses automatic NO ACK or per-delivery acknowledgement with prefetch one under ACK SEQUENTIAL and MAX under ACK PARALLEL; prefetch is ingest-only and scoped to each instance. Queue publication uses the default exchange with the queue name as its routing key, and waits for a channel round trip under NO ACK or publisher confirms under ACK. PERSISTENT, MANDATORY, TIMESTAMP and PROPERTIES are emit-only; consumption reads the delivered envelope and properties through metadata. Both directions preserve quoted queue names and use sorted_by_name headers with exact names. |
 | Reference | RABBITMQ client |  |
 | Locator and validation rule | QUEUE 'orders' (rabbitmq_queue) |  |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |  |
 | Options in statement order | No entity-specific options. |  |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |  |
 | Connector events | None declared. |  |
@@ -577,7 +577,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |  |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |  |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |  |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |  |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |  |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |  |
@@ -591,7 +591,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Entity | RABBITMQ EXCHANGE | Compare `RABBITMQ QUEUE`: locator, options, modes, emit envelope/properties. No ingestor consumes an exchange: provision its bindings and consume a bound queue with RABBITMQ QUEUE. ROUTING KEY and MANDATORY are emit-only: each record computes its routing key, and MANDATORY rejects an unroutable message instead of letting the broker drop it. Publication shares the queue emitter's modes, persistence, timestamp, properties and sorted_by_name headers with exact names; consumer prefetch belongs only to the queue ingestor. |
 | Reference | RABBITMQ client |  |
 | Locator and validation rule | EXCHANGE 'events' (rabbitmq_exchange) |  |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |  |
 | Options in statement order | `ROUTING KEY input.category` (expression); required |  |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |  |
 | Connector events | None declared. |  |
@@ -603,7 +603,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |  |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |  |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |  |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |  |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |  |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |  |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |  |
@@ -669,7 +669,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Entity | NATS SUBJECT | Compare `NATS SUBJECT`, `NATS STREAM`: locator, options, modes, emit envelope/properties. Core NATS on both sides. A subject ingestor joins a queue group, so the server hands each message to one of its members, and reads in NO ACK with no position to resume from; QUEUE GROUP and INSTANCES are ingest-only. A subject emitter publishes in NO ACK and completes once its client has flushed the write, without a server answer; REPLY TO is emit-only. JetStream is the NATS STREAM entity on each side: a stream also stores a Core publication to one of its subjects, and a subscription also receives a JetStream publication to its subject. Both directions use quoted, case-preserving subjects; publication subjects exclude subscription wildcards. |
 | Reference | NATS client |  |
 | Locator and validation rule | SUBJECT 'orders.Created' (nats_publish_subject) |  |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |  |
 | Options in statement order | No entity-specific options. |  |
 | Headers | `write_header`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |  |
 | Connector events | None declared. |  |
@@ -915,7 +915,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Entity | CLICKHOUSE TABLE | No ingest entity is declared. The ClickHouse connector inserts mapped rows into an existing table; its client declares TCP keep-alive and HTTP pool idle-reuse intervals. It declares no change-data-capture or query ingestor. |
 | Reference | CLICKHOUSE client |  |
 | Locator and validation rule | TABLE 'sales.Orders' (clickhouse_table) |  |
-| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |  |
 | Options in statement order | No entity-specific options. |  |
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |

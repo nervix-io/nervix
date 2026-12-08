@@ -3350,6 +3350,8 @@ inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO
 `tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
 one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
 NATS write handed to its client before the same connection finished flushing them.
+Both `RABBITMQ` emitters declare it in `MODE NO ACK` over either transport. Their unit is the
+messages of one write whose round-trip answer was lost or late.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -4634,11 +4636,11 @@ scheduled, so a capped hint reads shorter there.
   distinguished. A positive mandatory answer in an interrupted window stays unresolved if another
   answer can still carry its return; known rejections and safe nonmandatory answers are retained
   before retry. Every message keeps its own handover deadline. Under `NO ACK` the emitter drains
-  returns once the round trip that ends the write is answered and attributes them by the same
-  transport contents in written order. A return is never attributed to a later window or write, and
-  an unmatched return fails the write. Size-refusal recovery cannot continue on a replacement
-  channel while a positive mandatory answer still has an undecidable return outcome; the host
-  retries that unresolved prefix.
+  the returns available at the end of the write, including on a lost or timed-out round trip.
+  It attributes them by the same transport contents to matching mandatory messages in written
+  order. An unmatched return fails the write. Size-refusal recovery waits for a determinate
+  mandatory outcome before continuing on a replacement channel. The host retries an undecidable
+  prefix.
 
   The publisher converts each retained record envelope into its complete AMQP basic properties
   before sending that message: persistence, whole-second timestamp, the declared string properties
@@ -4648,13 +4650,15 @@ scheduled, so a capped hint reads shorter there.
   those same prepared properties. Host retries rebuild them from the original retained envelope,
   whose expressions are never evaluated again.
 
-  The broker answers no `NO ACK` message itself, so the emitter ends a `NO ACK` write with one round
-  trip on its channel, which the broker answers only after it has taken every message written before
-  it, and the answer delivers the write; a write costs that one round trip, not one per message.
-  When the client sets `timeout_ms`, a round trip the broker does not answer within it fails the
-  write with that bound as its typed cause, the write's messages stay unresolved for the host's
-  retry, and the host resumes the emitter; without the key the round trip waits as long as the
-  connection lives. A broker that closes the channel names its reason, and Lapin hands it only to
+  The emitter ends a `NO ACK` write with one round trip on its channel. Once the broker takes
+  the preceding messages, its answer delivers the write. The connection records each publish
+  start at the AMQP stream boundary. If the channel is lost or the answer misses `timeout_ms`,
+  the publisher reports the written records that have no definite outcome through
+  `PerRecordOutcome::fail_in_flight`. This includes a publish whose first frame began before the
+  driver failed. The host applies the required `ON LOST IN FLIGHT` action and retries records
+  the writer had yet to reach. A missed deadline keeps the key and configured bound as its typed
+  cause. Omitting `timeout_ms` makes the round trip wait for an answer or the connection to end.
+  A broker that closes the channel names its reason, and Lapin hands it only to
   what was waiting on the channel at that moment, so the emitter reads the reason from its
   connection's events, once for every channel it loses. The size refusal leaves the connection open,
   and the emitter opens its next channel on it; a message the broker had not confirmed ahead of the
