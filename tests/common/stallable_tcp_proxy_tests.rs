@@ -37,7 +37,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::codec::Framed;
 
 use crate::{
-    port_pool::{PortPoolError, release_test_ports, reserve},
+    port_pool::{PortPoolError, next_port, release_test_ports, reserve},
     stallable_tcp_proxy::{AcceptedConnection, StallableTcpProxy},
 };
 
@@ -679,4 +679,119 @@ async fn a_pulsar_pause_waits_for_the_ready_reply_to_reach_the_client() {
             );
         }
     }
+}
+
+/// An armed cut forwards exactly the bytes it allows and then ends the dependency's stream after
+/// them, resets the client that wrote past it, and leaves the connections opened after it alone.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_cut_forwards_its_bytes_then_resets_one_connection() {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .assured("loopback has a free ephemeral port");
+    let address = listener
+        .local_addr()
+        .assured("a bound listener knows its address");
+    let (recorded, mut recordings) = mpsc::unbounded_channel();
+    let dependency = nervix_primitives::task::spawn(async move {
+        let (mut cut, _) = listener
+            .accept()
+            .await
+            .assured("the proxy forwards the first connection");
+        let mut bytes = Vec::new();
+        cut.read_to_end(&mut bytes)
+            .await
+            .assured("the cut ends the dependency's stream in order");
+        recorded
+            .send(bytes)
+            .assured("the test waits for what the dependency read");
+        let (mut later, _) = listener
+            .accept()
+            .await
+            .assured("the proxy forwards a connection opened after the cut");
+        let mut chunk = [0_u8; 5];
+        later
+            .read_exact(&mut chunk)
+            .await
+            .assured("the later client writes five bytes");
+        later
+            .write_all(&chunk)
+            .await
+            .assured("the later client reads its echo");
+    });
+    let proxy = StallableTcpProxy::start(address.ip().to_string(), address.port())
+        .await
+        .assured("loopback has a free ephemeral port for the proxy");
+    proxy.cut_after(5);
+    let mut client = connect(&proxy).await;
+
+    // However the proxy's reads split them, the cut lets exactly five of these bytes through.
+    write(&mut client, b"abc").await;
+    write(&mut client, b"defg").await;
+
+    proxy
+        .cut_fired(OUTCOME_BOUND)
+        .await
+        .assured("the client wrote past the armed cut");
+    let read = timeout(OUTCOME_BOUND, recordings.recv())
+        .await
+        .assured("the dependency's stream ends within the bound")
+        .assured("the dependency reports what it read");
+    assert_eq!(read, b"abcde");
+    read_closed(&mut client).await;
+    let mut later = connect(&proxy).await;
+    write(&mut later, b"after").await;
+    read_echo(&mut later, b"after").await;
+    timeout(OUTCOME_BOUND, dependency)
+        .await
+        .assured("the dependency finishes within the bound")
+        .assured("the dependency task does not panic");
+}
+
+/// A proxy that waits for its dependency holds a client it accepted while the dependency refused
+/// connections, and forwards it once the dependency listens; a proxy that does not wait closes such
+/// a client's connection at once.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_proxy_holds_a_client_until_its_dependency_listens() {
+    let port = next_port().assured("the pool has a free port for the dependency");
+    let plain = StallableTcpProxy::start(Ipv4Addr::LOCALHOST.to_string(), port)
+        .await
+        .assured("the pool has a free port for the proxy");
+    let mut dropped = connect(&plain).await;
+    read_closed(&mut dropped).await;
+
+    let waiting = StallableTcpProxy::start_waiting_for_dependency(
+        Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        OUTCOME_BOUND,
+    )
+    .await
+    .assured("the pool has a free port for the proxy");
+    let mut held = connect(&waiting).await;
+    write(&mut held, b"early").await;
+    waiting.accepted_at_least(1).await;
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .await
+        .assured("the pool holds the dependency's port for it");
+    let dependency = nervix_primitives::task::spawn(async move {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .assured("the waiting proxy connects once the dependency listens");
+        let mut chunk = [0_u8; 5];
+        stream
+            .read_exact(&mut chunk)
+            .await
+            .assured("the held client's bytes reach the dependency");
+        stream
+            .write_all(&chunk)
+            .await
+            .assured("the held client reads its echo");
+    });
+
+    read_echo(&mut held, b"early").await;
+    timeout(OUTCOME_BOUND, dependency)
+        .await
+        .assured("the dependency finishes within the bound")
+        .assured("the dependency task does not panic");
+    release_test_ports(&[port]);
 }

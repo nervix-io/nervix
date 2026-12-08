@@ -267,7 +267,7 @@ impl SessionServiceImpl {
                 Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
             },
         };
-        rendered_inspection(state, show.format)
+        rendered_inspection(state, show.format, &self.inner.session_limits)
     }
 
     pub(super) async fn describe_materialized_relay(

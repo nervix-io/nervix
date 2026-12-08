@@ -59,6 +59,7 @@ checks = [
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer",
+  "connection::relay_owner::tests::shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return",
   "connection::relay_owner::tests::shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict",
   "connection::relay_owner::tests::shuttle_another_peer_progresses_while_one_peer_holds_its_protocol_guard",
   "connection::relay_owner::tests::shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position",
@@ -103,6 +104,8 @@ name = "nervix-client-core"
 
 [[package]]
 checks = [
+  "client_places::shuttle_tests::shuttle_a_canceled_client_wait_leaves_the_place_for_the_next_request",
+  "client_places::shuttle_tests::shuttle_client_places_grant_in_arrival_order",
   "confirmation_window::shuttle_tests::shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it",
   "confirmation_window::shuttle_tests::shuttle_a_failure_settles_every_answer_its_broker_gave_before_it",
   "confirmation_window::shuttle_tests::shuttle_a_give_up_settles_every_answer_its_driver_gives",

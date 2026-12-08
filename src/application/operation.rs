@@ -227,7 +227,11 @@ impl SessionServiceImpl {
                 StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
             }
         };
-        observed_answer(StateInspectionEntity::ClusterOperations, inspected)
+        observed_answer(
+            StateInspectionEntity::ClusterOperations,
+            inspected,
+            &self.inner.session_limits,
+        )
     }
 }
 

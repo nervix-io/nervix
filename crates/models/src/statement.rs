@@ -2004,8 +2004,9 @@ pub struct CreateParametrizer {
     pub schema: SchemaName,
     pub ttl: String,
     pub partitions: ParametrizerPartitions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eviction: Option<ParametrizerEviction>,
+    /// The maximum live branches in each partition. A full partition evicts its least recently
+    /// used branch.
+    pub max_branches: NonZeroU64,
 }
 
 impl CreateParametrizer {
@@ -2105,21 +2106,6 @@ pub enum AlterParametrizerError {
         stored: ParametrizerName,
         requested: ParametrizerName,
     },
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum ParametrizerEviction {
-    Lru { max_branches: NonZeroU64 },
-}
-
-impl ParametrizerEviction {
-    pub const fn max_branches(&self) -> NonZeroU64 {
-        match self {
-            Self::Lru { max_branches } => *max_branches,
-        }
-    }
 }
 
 #[derive(
@@ -2806,6 +2792,9 @@ pub struct EmitterRetryPolicy {
     pub pacing: RetryPolicy,
     /// The `GIVE UP AFTER` duration, absent when the emitter retries without a limit.
     pub give_up_after: Option<String>,
+    /// The `ON LOST IN FLIGHT` action for a transfer that broke after part of it was written, present
+    /// exactly where the emitter's entity takes it in this mode and over its client's transport.
+    pub lost_in_flight: Option<crate::LostInFlightAction>,
 }
 
 /// How many acknowledgements an acknowledging mode keeps outstanding at once: one for

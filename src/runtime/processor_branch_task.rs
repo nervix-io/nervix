@@ -43,7 +43,8 @@ use super::{
         abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
     },
     relay_interaction::{
-        RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteractionFailure, RelayInteractionWork,
+        RELAY_INTERACTION_COMMAND_CAPACITY, RelayCommandDrain, RelayInteractionFailure,
+        RelayInteractionWork,
     },
     *,
 };
@@ -137,8 +138,8 @@ pub(super) struct ProcessorBranchTask {
     pub(super) commands: mpsc::Sender<ProcessorBranchCommand>,
     pub(super) delivery_lifetime: CancellationToken,
     /// The branch's task. It is ended when this handle is dropped, so a branch never outlives the
-    /// processor task that owns it: a processor task ended before it could stop its branches, as a
-    /// shutdown grace ends one, ends every branch with it rather than leaving them running without
+    /// processor task that owns it: a processor task ended before it could stop its branches, as an
+    /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
 }
@@ -239,19 +240,33 @@ pub(super) enum ProcessorUnitRead {
 )]
 pub(super) const PROCESSOR_UNIT_READ_CAPACITY: usize = 1;
 
+impl ProcessorNodeCommand {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "classifies the input a processor command can handle at admission"
+        )
+    )]
+    pub(super) fn input_drain(&self, restoring: bool) -> RelayCommandDrain {
+        match (restoring, self) {
+            (true, Self::Handoff { .. }) => RelayCommandDrain::Deferred,
+            (
+                false,
+                Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. },
+            ) => RelayCommandDrain::Ready,
+            _ => RelayCommandDrain::Skip,
+        }
+    }
+}
+
 impl RelayInteractionCommand for ProcessorNodeCommand {
     fn drain_inputs_before_handling(&self) -> bool {
-        matches!(
-            self,
-            Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. }
-        )
+        self.input_drain(false) == RelayCommandDrain::Ready
     }
 
     fn cancels_external_waits_while_draining(&self) -> bool {
-        matches!(
-            self,
-            Self::Checkpoint { .. } | Self::Handoff { .. } | Self::PrepareWasmStateReset { .. }
-        )
+        self.drain_inputs_before_handling()
     }
 }
 
@@ -488,7 +503,10 @@ pub(super) async fn run_processor_node_runtime(
     let mut reads_open = true;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let ownership_frozen = ownership_freeze.observe().is_frozen();
+        // The observation registers for the freeze's next change before it is read, so a frozen
+        // unit waits for that change rather than polling it.
+        let freeze = ownership_freeze.observe();
+        let ownership_frozen = freeze.is_frozen();
         let now = match domain_clock.snapshot() {
             Ok(snapshot) => Some(snapshot.now()),
             Err(error) => {
@@ -661,12 +679,10 @@ pub(super) async fn run_processor_node_runtime(
             did_scheduled_work = true;
         }
         // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
-        // until it is complete.
-        if pending_restore.is_none()
-            && Instant::now() >= next_lru_snapshot
-            && prepared_reset.is_none()
-            && steps.reset_scope().is_none()
-        {
+        // until it is complete, so the unit takes no lifecycle snapshot of its own meanwhile.
+        let snapshots_lifecycle =
+            pending_restore.is_none() && prepared_reset.is_none() && steps.reset_scope().is_none();
+        if snapshots_lifecycle && Instant::now() >= next_lru_snapshot {
             if let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
@@ -694,33 +710,37 @@ pub(super) async fn run_processor_node_runtime(
         }
 
         let maintenance_timeout = if ownership_frozen {
-            Some(runtime_handle.ownership_freeze_recheck())
+            // A frozen unit does no maintenance. Its freeze's change wakes it to look again.
+            None
         } else if restore_attempt.is_some() {
             // The attempt's own progress wakes the task, and nothing else falls due while its
             // restore is pending.
             None
         } else {
-            let mut next_maintenance = match pending_restore.as_ref() {
-                Some(restore) => restore.retry_at(),
-                // The end of the build or of the step wakes the task, and the expiry scan waits
-                // for it, as it does for the unit's end.
-                None if pending_build.is_some()
-                    || steps.branch_step_runs()
-                    || steps.visits_whole_unit()
-                    || ending.is_some() =>
-                {
-                    next_lru_snapshot
-                }
-                None => next_expiration_scan.min(next_lru_snapshot),
-            };
-            if let Some(retry_at) = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry) {
-                next_maintenance = next_maintenance.min(retry_at);
-            }
-            Some(
-                next_maintenance
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO),
-            )
+            // Only maintenance the unit can do now falls due. A due wake comes before the unit's
+            // input, so a deadline it could not act on would keep it from taking any. The end of a
+            // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
+            // waits for a build, a step that changes single branches or visits every branch, and
+            // the unit's end, and the lifecycle snapshot waits for a reset.
+            let restore_retry = pending_restore
+                .as_ref()
+                .map(PendingProcessorBranchRestore::retry_at);
+            let expiry_scan = (pending_restore.is_none()
+                && pending_build.is_none()
+                && !steps.branch_step_runs()
+                && !steps.visits_whole_unit()
+                && ending.is_none())
+            .then_some(next_expiration_scan);
+            let lifecycle_snapshot = snapshots_lifecycle.then_some(next_lru_snapshot);
+            let claim_retry = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry);
+            [restore_retry, expiry_scan, lifecycle_snapshot, claim_retry]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|due| {
+                    due.checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                })
         };
         let wake = match maintenance_timeout {
             Some(timeout) => match RuntimeWake::after(timeout) {
@@ -737,15 +757,16 @@ pub(super) async fn run_processor_node_runtime(
             },
             None => RuntimeWake::never(),
         };
-        // A pending restore keeps new input in the relays; only a drain still delivers it. A unit
-        // whose parked input fills its bound takes no more until a claim releases some, and a step
-        // that holds the unit's input back, or an eviction to the branch limit that is due, takes
-        // none until the step or the eviction has ended.
+        // A pending restore keeps new input in the relays. A handover captures a finite cut of
+        // that input and waits to drain it until the restore has installed its branches. A unit
+        // whose parked input fills its bound also pauses input, as do steps that hold input back
+        // and due evictions to the branch limit.
+        let restoring = pending_restore.is_some();
         let parked_full = match moves.as_ref() {
             Some(moves) => moves.is_full(),
             None => false,
         };
-        let receive_input = pending_restore.is_none()
+        let receive_input = !restoring
             && pending_build.is_none()
             && !parked_full
             && !steps.pauses_input()
@@ -754,6 +775,17 @@ pub(super) async fn run_processor_node_runtime(
         // commands. Dropping the interaction's wait loses nothing: what it collected and every
         // pending command stay in the interaction for its next call.
         let takes_events = waiting.is_none() && ending.is_none();
+        let command_drain = |command: &ProcessorNodeCommand| {
+            let drain = command.input_drain(restoring);
+            #[cfg(feature = "testing")]
+            if drain == RelayCommandDrain::Deferred {
+                runtime_handle
+                    .inner
+                    .fault_injection
+                    .record_processor_restore_input_drain(&domain, &template.owner.node);
+            }
+            drain
+        };
         let event = match waiting.take() {
             Some(parked) if parked.at != progress => UnitEvent::Resumed(parked.event),
             parked => {
@@ -766,10 +798,11 @@ pub(super) async fn run_processor_node_runtime(
                     }
                     () = until_restore_progresses(&mut restore_attempt),
                         if restore_attempt.is_some() => UnitEvent::Progressed,
+                    () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    next = interaction.next_with_input(wake.clone(), receive_input),
+                    next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
                     woke = wake.wait(), if !takes_events => match woke {
                         Ok(()) => UnitEvent::Progressed,
@@ -928,8 +961,8 @@ pub(super) async fn run_processor_node_runtime(
                     "a batch event always carries the quiesce work the interaction recorded for it",
                 );
                 if pending_restore.is_some() {
-                    // A drain delivers input the restore has not caught up with. Processing it
-                    // would start a new lifetime for a branch the restore resumes.
+                    // A terminal stop can end the restore while a batch is still waiting.
+                    // Processing it here would start a new lifetime for an unrestored branch.
                     runtime_handle.handle_internal_processor_error_for_acks(
                         &domain,
                         template.owner.node.kind,
@@ -2091,7 +2124,7 @@ async fn deliver_processor_node_input(
             );
             if let Some(task) = entry.live() {
                 // The task stopped taking its input, so it is ending rather than holding input it
-                // accepted: it gets the teardown grace to end and is aborted after it.
+                // accepted, and is waited for until it has ended.
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the eviction, reset or ownership transfer transition ends its exact retained \
@@ -2102,7 +2135,7 @@ async fn deliver_processor_node_input(
                         &key,
                         task,
                         ProcessorBranchStopMode::Detach,
-                        runtime_handle.teardown_task_stop()
+                        runtime_handle.graceful_task_stop()
                     )
                 )
                 .await;
@@ -2604,9 +2637,14 @@ async fn run_processor_branch_task(
                     break;
                 }
             }
-            _ = sleep(runtime_handle.ownership_freeze_recheck()), if ownership_frozen => {}
         }
     }
+    #[cfg(feature = "testing")]
+    runtime_handle
+        .inner
+        .fault_injection
+        .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
+        .await;
     let mut released = entity_drop::DiscardedWorkCounts::default();
     while let Ok(ProcessorBranchInput { relay, batch, work }) = input.try_recv() {
         if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
@@ -2743,9 +2781,18 @@ pub(super) async fn stop_processor_branch_task(
             );
         })
         .await;
+    if let TaskStopOutcome::LimitPassed = &stopped {
+        warn!(
+            domain = domain.as_str(),
+            processor = processor.as_str(),
+            scope = %BranchScope::from(key),
+            "processor branch task was still finishing the work it holds when the limit of its \
+             stop passed; ending it"
+        );
+    }
     match stopped {
-        Ok(Some(Ok(()))) | Ok(None) => {}
-        Ok(Some(Err(error))) => {
+        TaskStopOutcome::Finished(Some(Ok(()))) | TaskStopOutcome::Finished(None) => {}
+        TaskStopOutcome::Finished(Some(Err(error))) => {
             warn!(
                 domain = domain.as_str(),
                 processor = processor.as_str(),
@@ -2754,14 +2801,9 @@ pub(super) async fn stop_processor_branch_task(
                 "processor branch task join failed"
             );
         }
-        Err(grace) => {
-            warn!(
-                domain = domain.as_str(),
-                processor = processor.as_str(),
-                scope = %BranchScope::from(key),
-                grace_period = %humantime::format_duration(grace),
-                "processor branch task exceeded shutdown grace period; aborting"
-            );
+        // An enforced stop ends the branch at once, with what it holds, and so does the limit of
+        // a graceful stop, as reported above.
+        TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
             let Some(task) = task.or_else(|| entry.task.lock().take()) else {
                 return;
             };
@@ -2774,7 +2816,7 @@ pub(super) async fn stop_processor_branch_task(
                     processor = processor.as_str(),
                     scope = %BranchScope::from(key),
                     error = %error,
-                    "aborted processor branch task join failed"
+                    "ended processor branch task join failed"
                 );
             }
         }
@@ -2823,7 +2865,7 @@ pub(super) async fn handoff_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Handoff(response),
-            runtime.planned_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         if let Ok(handoff) = receiver.await {
@@ -2864,7 +2906,7 @@ pub(super) async fn discard_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Discard(response),
-            runtime.teardown_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         match receiver.await {
@@ -2905,7 +2947,7 @@ pub(super) async fn shutdown_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Detach,
-            runtime.teardown_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         debug!(

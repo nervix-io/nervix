@@ -382,7 +382,7 @@ Feature: NATS emission
       };
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
         TO core_loss_out SUBJECT 'core_loss_out_{{test_id}}'
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING core_loss_codec
         INHERIT ALL
         SET padding = repeat('x', 1000)
@@ -443,7 +443,7 @@ Feature: NATS emission
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
         TO core_loss_out SUBJECT 'core_loss_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          ENCODE USING core_loss_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING core_loss_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
@@ -519,7 +519,7 @@ Feature: NATS emission
         TO SCHEMA columnar_event;
 
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY columnar_events SCHEMA columnar_event PARAMETRIZED BY by_tenant CAPACITY 64;
 
       CREATE NATS CLIENT nats_main
@@ -543,7 +543,7 @@ Feature: NATS emission
         ATTACHED
         TO nats_main SUBJECT 'columnar_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING columnar_event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING columnar_event_codec
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret)
         INVOKE write_header("route", "primary"),
@@ -621,7 +621,7 @@ Feature: NATS emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -641,7 +641,7 @@ Feature: NATS emission
         CONFIG {
           'addr' = '{{nats_addr}}'
         };
-        CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
@@ -725,7 +725,7 @@ Feature: NATS emission
         ATTACHED
         TO nats_main SUBJECT 'narrow_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING narrow_event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING narrow_event_codec
         INHERIT ALL
         INVOKE write_header("route", "narrow")
         FLUSH EACH 100ms MAX BATCH SIZE 64MiB
@@ -782,7 +782,7 @@ Feature: NATS emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -958,7 +958,7 @@ Feature: NATS emission
       CREATE NATS SUBJECT EMITTER held_output FROM held_events
         TO held_nats SUBJECT 'held_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING held_event_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING held_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;

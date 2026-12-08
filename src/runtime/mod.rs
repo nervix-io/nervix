@@ -149,7 +149,6 @@ use nervix_wasm::{
 use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tokio::io::AsyncBufReadExt;
 use tracing::{debug, error, info, trace, warn};
 use upon::Engine as TemplateEngine;
 
@@ -242,6 +241,7 @@ mod emitter_encoding;
 mod emitter_envelope;
 mod emitter_http_requests;
 mod emitter_lifecycle;
+mod emitter_lost_in_flight;
 mod emitter_ordering_group;
 mod emitter_publishing;
 mod emitter_record_writes;
@@ -281,6 +281,7 @@ mod inferencer_observation;
 mod inferencer_state;
 mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
+mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
 #[cfg(test)]
@@ -300,6 +301,7 @@ mod kafka_start;
 mod local_drain;
 mod local_save;
 mod lookup_hash_map;
+mod lookup_loading;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -424,7 +426,7 @@ use branch_buffering::{
     RouteOutputError, RuntimeFlushPolicy, RuntimeInputCollectPolicy, RuntimeInputCollector,
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
-use branch_key::BranchScope;
+pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
@@ -485,11 +487,13 @@ use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
 use emitter_encoding::EncodedRecordEmitter;
 use emitter_envelope::{CompiledEnvelope, EnvelopeError, EnvelopeInput, RowEnvelopes};
+use emitter_lost_in_flight::LostInFlightRows;
 use emitter_ordering_group::{CompiledOrderingGroup, OrderingGroupError, OrderingGroups};
 use emitter_publishing::{
     EmitterConnector, EmitterConnectorState, EmitterPublishBatchOwner, EmitterPublishControl,
     EmitterPublishFailure, EmitterPublishResult, RejectedEmitterRecord, RejectedRecordInput,
-    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records,
+    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records, route_row_error,
+    row_execution_time,
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
@@ -524,7 +528,7 @@ use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeR
 use entity_gate::{
     ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
     EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
-    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopWait,
+    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
@@ -548,11 +552,13 @@ use http_request_fields::{
     HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
 };
 use inferencer_state::ReplicatedInferencerState;
+use ingest_decoding::{
+    BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
+};
 use ingest_group::{
-    BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
-    EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_parametrized_entrypoint_input,
+    BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
+    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -1073,7 +1079,6 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
-pub use entity_gate::branch_task_stop_timeout;
 pub(crate) use entity_gate::{
     EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
     EntityGateOperationError, OwnershipHold,
@@ -1106,6 +1111,7 @@ pub(crate) use relay_batch::{RelayMessage, RelayRecordBatch};
 pub(crate) use relay_channel::{RelayBroadcast, RelayReceiver as RelaySubscriptionReceiver};
 pub(crate) use relay_subscription::RelaySubscriptionDefinition;
 use relay_subscription::{RelaySubscriptionRefusal, RelaySubscriptions};
+pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};

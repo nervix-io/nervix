@@ -62,6 +62,13 @@ path = "crates/connectors/mongodb/src/collection/checkout_wait.rs"
 reason = "The external driver's synchronous pool events need to identify the emitter operation being polled without sharing observation state between emitters."
 
 [[permission]]
+items = ["task_local"]
+limit = "This scope records elapsed time for one attempt. The modeled semaphore still owns admission, wakeups and cancellation. Native tests cover the retry clock's use of the measured time."
+owner = "The connector host's client-capacity wait measurement."
+path = "crates/connector/src/client_places.rs"
+reason = "A driver can report waits while polling inside an emitter attempt. The duration belongs to that attempt's future and follows it across polls without sharing a timer with another emitter."
+
+[[permission]]
 items = [
   "sync::atomic::AtomicBool",
   "sync::atomic::AtomicUsize",

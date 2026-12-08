@@ -132,7 +132,7 @@ fn mappings<'src>()
 }
 pub(super) fn logs_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelLogsPublishingMode, extra::Err<ParseError<'src>>> + Clone {
-    request_mode!(OtelLogsPublishingMode)
+    request_mode!(OtelLogsPublishingMode, OtelLogsEmitter)
 }
 pub(super) fn logs_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelLogsEmitter>, extra::Err<ParseError<'src>>>
@@ -152,7 +152,7 @@ pub(super) fn logs_body<'src>()
 pub(super) fn traces_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelTracesPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelTracesPublishingMode)
+    request_mode!(OtelTracesPublishingMode, OtelTracesEmitter)
 }
 pub(super) fn traces_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelTracesEmitter>, extra::Err<ParseError<'src>>>
@@ -172,7 +172,7 @@ pub(super) fn traces_body<'src>()
 pub(super) fn metrics_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelMetricsPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelMetricsPublishingMode)
+    request_mode!(OtelMetricsPublishingMode, OtelMetricsEmitter)
 }
 pub(super) fn metrics_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelMetricsEmitter>, extra::Err<ParseError<'src>>>

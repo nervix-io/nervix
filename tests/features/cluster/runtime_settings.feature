@@ -43,6 +43,24 @@ Feature: Declared data-plane runtime settings
       | 1            |
       | 3            |
 
+  @deloxide_stress
+  Scenario Outline: A node publishes when it reports a stop still under way on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-stop-report-after = 7s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-replica-confirmation-recheck=100ms runtime-stop-report-after=7s
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Two simultaneous capture/restore examples peaked at 26.7 GiB RSS; keep the shared-pool weight explicit.
   @runtime_materialized_capacity @long_running @slots_6 @deloxide_stress_restore
   Scenario Outline: Materialized metadata above eight MiB captures and restores on <cluster_size> nodes
@@ -59,7 +77,7 @@ Feature: Declared data-plane runtime settings
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_key (id I64);
-      CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h;
+      CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h MAX BRANCHES 98304 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_id
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge runtime-materialized-{{test_id}}.example.com;

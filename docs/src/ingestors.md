@@ -8,7 +8,7 @@ A typical ingestor:
 
 ```plexus
 CREATE PARAMETRIZER by_user
-  SCHEMA user_branch TTL 5m;
+  SCHEMA user_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE IF NOT EXISTS KAFKA TOPIC INGESTOR kafka_notifications
   FROM kafka_main
@@ -99,10 +99,13 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms; the records of one payload always
-  join one group together, so a payload that unfolds past the remaining room closes its group
-  above 1,024. This bound is independent of every route `FLUSH` policy and caps the first Arrow
-  batch built from external input at 1,023 messages plus one payload's records
+  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
+  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  on into the next group; only one value's records always stay together, so a value that unfolds
+  past the remaining room closes its group above 1,024. With every other codec the records of one
+  payload always join one group together, so a payload that unfolds past the remaining room closes
+  its group above 1,024. This bound is independent of every route `FLUSH` policy and caps the first
+  Arrow batch built from external input at 1,023 messages plus one value's or payload's records
 - executes `FILTER WHERE` once against that whole group
 - executes each route's ordered construction and `WHERE` program once against the surviving group
 - resolves the branch group from the referenced parametrizer
@@ -115,8 +118,9 @@ Branch execution receives these completed Arrow batches and does not buffer them
 flush policy.
 
 Ingestor acknowledgement is per payload. An acknowledged delivery mode acknowledges a payload once
-every record decoded from it has been acknowledged on every route it reached, and a negative
-acknowledgement of any of those records negatively acknowledges the payload.
+it was read to its end and every record decoded from it has been acknowledged on every route it
+reached, and a negative acknowledgement of any of those records negatively acknowledges the
+payload.
 `ACK PARALLEL MAX <n>` windows count payloads. A client ingestor's payload is one submitted batch.
 
 Timestamp selection and admission use one domain execution snapshot when the ingest group is
@@ -594,12 +598,15 @@ alteration decodes payloads buffered during its hold. `TIMESTAMP NOW` therefore 
 time. Bounds are per instance, and an endpoint has an independent buffer on every serving node.
 
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
-until its messages enter their ingest group, and overflow never discards it while it drains. Its
-sender was already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds every data-path permit held, the payload waits for one. It stays ahead of
-work that asks later and keeps its place at the front of the buffer. A new quiesce or a shutdown
-ends the wait and leaves the payload there. A payload its codec refuses leaves the buffer as a
-decode rejection. See
+until its messages enter their ingest group, and overflow never discards it while it drains. With a
+`JAQ JSON` or `JAQ CBOR` codec, that is as soon as its first messages are decoded. Its sender was
+already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
+transformation finds every data-path permit held, or no room in the relay class, the payload waits
+for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
+new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
+payload there. From then on the payload has left the buffer and finishes as work in motion. A
+payload its codec refuses leaves the buffer as a decode rejection, after the messages before the
+failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -637,8 +644,10 @@ Neither policy makes the ingestor present the payload again, and the other paylo
 continue through the ingestor's routes. An acknowledged delivery mode settles the refused payload's
 position on its transport together with the rest of the batch, so a Kafka consumer group commits
 past it and a RabbitMQ queue no longer holds it. In `MODE NO ACK` the payload is dropped with its
-rejection. A JAQ-backed codec that refuses one message an unfolding payload produced refuses the
-whole payload, and so does an unfolding that panics.
+rejection. A `JAQ JSON` or `JAQ CBOR` codec that refuses one value or message of an unfolding
+payload ends the payload there: the messages before it stay and move on, and nothing after it is
+read; so does an unfolding that panics. A codec that needs a payload's whole text, such as
+`JAQ YAML` or a protobuf `ON INGESTION`, refuses the whole payload.
 
 A paced poll's message its connector cannot decode into a payload before any codec sees it, such
 as a [Prometheus sample](#prometheus-samples) whose value is no number, takes the same path: the
@@ -667,10 +676,14 @@ its quiesce buffer retained.
 ## When Every Data-Path Permit Is Held
 
 A codec with an `ON INGESTION` transformation takes a data-path permit to
-[unfold](schemas-and-codecs.md#unfolding-payloads) each payload. The node makes one permit available
-per CPU by default and shares those permits with UDF calls, model runs and WASM state renders.
-When every permit is held, the ingestor keeps the payload it has accepted and waits its turn
-before decoding it.
+[unfold](schemas-and-codecs.md#unfolding-payloads) each payload, and charges the node's relay memory
+for the part of the payload it reads and what it holds. The node makes one permit available per CPU
+by default and shares those permits with UDF calls, model runs and WASM state renders. When every
+permit is held, or the relay class has no room, the ingestor keeps the payload it has accepted and
+waits its turn, holding nothing, before decoding it. The payload is never refused: a busy node
+delivers late. With a `JAQ JSON` or `JAQ CBOR` codec, a payload's first messages move on before the
+rest of it is read, so a large payload waits between the parts it reads, and each wait follows the
+rules below.
 
 - An ingestor's payload, acknowledged or not, waits in its host before it is decoded. The ingestor
   takes nothing further from its source while it waits, so the wait reaches the transport as
@@ -682,13 +695,14 @@ before decoding it.
   coalesces the occurrences it missed into one poll at the newest due instant.
 - An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a permit
   while its request lasts. The sender still holds the body and waits for an answer. A sender
-  that gives up the request gives up its place in line. Only a node that is stopping, or a body
-  whose unfolding needs a charge larger than its whole memory class, is answered 503 without
-  `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the sender to
-  send again. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
-  a permit like an ingestor's payload, and its connection reads nothing further meanwhile.
-  The frame counts as work its ingestor admitted, so a drain, an ownership handoff and a graceful
-  stop wait for it, and it ends unprocessed only when its ingestor's intake ends.
+  that gives up the request gives up its place in line. Only a node that is stopping is answered
+  503 without `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the
+  sender to send again. A body with a value larger than the whole relay class is a decode
+  rejection: `MODE ACK` answers 400 once the messages before that value were acknowledged. A
+  WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for a permit
+  like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts
+  as work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it,
+  and it ends unprocessed only when its ingestor's intake ends.
 
 While a payload waits, its ingestor keeps its transport within the transport's own bounds:
 
@@ -708,26 +722,29 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops before
-the payload has its permit, the payload is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
+the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
 quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
 `DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
-which a payload the ingestor already handed over still dispatches, lets it wait until a permit
-becomes available.
+which a payload the ingestor already handed over still dispatches, lets it wait until a permit and
+room in the relay class are available. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until
+the batch's first messages are decoded: from then on they move on, and the batch is work in motion
+and finishes.
 
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL, and
-optional LRU eviction policy:
+constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL and
+maximum branch count.
 
-- `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration>` declares the branch key schema and lifetime
+- `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
+  declares the key schema, lifetime and positive limit per partition. A full partition evicts its
+  least recently used branch.
 - `PARAMETRIZED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
-- `MAX BRANCHES <n> EVICT LRU` may be added to cap active branches and evict the least recently used branch when capacity is reached
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
@@ -749,7 +766,7 @@ Ingestors may declare an optional arrival filter and per-route construction clau
 
 ```plexus
 CREATE PARAMETRIZER by_tenant
-  SCHEMA tenant_branch TTL 5m;
+  SCHEMA tenant_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE IF NOT EXISTS HTTP ENDPOINT INGESTOR notifications_in
   FROM ingress MODE NO ACK
@@ -1085,7 +1102,7 @@ CREATE SCHEMA order_in (
   region STRING, order_id STRING, amount I64, card STRING SENSITIVE
 );
 CREATE SCHEMA region_key (region STRING);
-CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE CLIENT PRODUCER INGESTOR orders_in
   FROM SCHEMA order_in
@@ -1578,6 +1595,10 @@ response. A hold that begins or ends during a poll therefore leaves a gap of one
 
 #### `HTTP CLIENT`
 
+The optional `MAX REQUESTS` clause sets how many emitted requests can run through the named client
+at once on each node. Polling ingestors keep their own cadence. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
+
 Every key of an `HTTP CLIENT`'s `CONFIG` is Nervix's own. One client serves `HTTP REQUEST`
 ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 
@@ -1995,7 +2016,9 @@ it as:
 - `OWNED BY INGESTOR START AT EARLIEST` or `OWNED BY INGESTOR START AT LATEST`: the ingestor owns
   the subscription and declares where a newly created cursor begins. `EARLIEST` reads the topic's
   retained backlog; `LATEST` starts after the messages present when the subscription is created.
-  Dropping the ingestor or its domain removes its owned subscription.
+  If a new `LATEST` subscription must see the first messages you send, wait for its consumer to
+  join on Pulsar before publishing them. Dropping the ingestor or its domain removes its owned
+  subscription.
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
   Before an instance joins it, the instance checks that it exists. A missing subscription is the
   ingestor's transient error, as in `PULSAR subscription 'readers' of topic
@@ -2003,7 +2026,9 @@ it as:
   [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
   keep the ingestor or its domain from starting.
 
-`START AT` is required for an owned subscription and is unavailable for a provisioned subscription.
+`START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
+subscription. `START AT` is required for an owned subscription and is unavailable for a provisioned
+subscription.
 An existing subscription keeps its cursor regardless of the declared start position. `ALTER PULSAR
 TOPIC INGESTOR <name> SET START AT EARLIEST|LATEST` changes the policy for the next creation without
 seeking the existing cursor or discarding its backlog. The alteration is refused for a provisioned
@@ -2128,13 +2153,12 @@ An ingestor that loses its broker shows the failure as its transient error and r
 partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
 partitions it did not lose keep flowing.
 
-An ingestor whose client cannot connect when its domain starts does not start on the node that runs
-it, and that node keeps trying until the client connects, so the ingestor comes up once the broker
-can be reached. A failure that `START` reports names its cause: a broker that refuses the
-connection, such as for a missing or rejected credential, shows
-`failed to connect PULSAR client: the PULSAR broker refused the connection with AuthenticationError: ...`,
-and a connection that never opened, such as a TLS handshake the broker or the client refused, shows
-`no connection to the PULSAR broker opened` with the driver's error beneath it.
+Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
+The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
+connection or subscription failure as the ingestor's transient error, and Nervix retries on its
+[retry cadence](#retry-cadence). A broker that rejects a credential can report `the PULSAR broker
+refused the connection with AuthenticationError: …`. A failed connection or TLS handshake reports
+the driver's cause. When Pulsar accepts the connection and subscription, the ingestor begins reading.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation

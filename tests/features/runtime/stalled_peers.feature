@@ -338,7 +338,7 @@ Feature: Stalled peers
         'connect_timeout_ms' = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -387,7 +387,7 @@ Feature: Stalled peers
         'timeout_ms' = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -644,7 +644,7 @@ Feature: Stalled peers
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_main TABLE 'stalled_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;
@@ -654,9 +654,11 @@ Feature: Stalled peers
       {"user_id":42}
       """
     Then the silent endpoint "clickhouse_peer" eventually accepts a connection
+    # The emitter verifies its table before it first writes, so the silent server stalls the
+    # EXISTS TABLE lookup, which timeout_ms bounds as it bounds an insert.
     And within "20s" DESCRIBE EMITTER "to_clickhouse" on the leader node contains
       """
-      transient error: ClickHouse insert request failed
+      transient error: could not verify table 'stalled_{{test_id}}': the lookup of the ClickHouse table got no answer within timeout_ms (1s)
       """
 
     Examples:
@@ -951,7 +953,7 @@ Feature: Stalled peers
       };
       CREATE NATS SUBJECT EMITTER nats_out FROM notifications
         TO nats_main SUBJECT 'stalled_{{test_id}}'
-        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING notification_codec
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;

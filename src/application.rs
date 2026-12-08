@@ -2661,10 +2661,12 @@ impl Application {
             InterconnectRelayPayloadLane::new();
         let relay_payload_shutdown = shutdown.clone();
         let runtime_for_relay_payloads = runtime.clone();
+        let relay_payload_node = service.inner.interconnect.node_id().clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
             InterconnectRelayPayloadLane::run(
                 interconnect_relay_payload_rx,
                 runtime_for_relay_payloads,
+                relay_payload_node,
                 relay_payload_shutdown,
             )
             .await;
@@ -2875,7 +2877,13 @@ impl Application {
         // stopping them is what releases those, so each stop runs to completion rather than being
         // abandoned. A stop that hangs is ended by the platform supervising the node.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Runtime);
-        runtime.shutdown().await;
+        // An execution no save stopped is what this node's termination itself ends: each of its
+        // tasks finishes the work in its hands, within the termination's own limit, the shutdown
+        // timeout, which ends a task still running then.
+        match deadline.passes_at() {
+            Some(limit) => runtime.shutdown_within(limit).await,
+            None => runtime.shutdown().await,
+        }
         // Failure detection judged the node's peers while the runtime stopped, since a delivery the
         // runtime ended may have waited for it to judge a peer gone. Nothing waits for it any more.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::FailureDetection);

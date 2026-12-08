@@ -25,18 +25,18 @@ use meticulous::OptionExt as _;
 use thiserror::Error;
 
 use crate::{
-    AckWindow, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
-    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
-    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
-    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
-    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterWireSchema,
-    AlterWireSchemaOperation, Assignment, AssignmentTarget, AssignmentTargetScope, AvroType,
-    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, CborType,
-    ClientConfigEntry, ClientIngestMode, ClientResourceMount, CodecEncodingRule,
-    CodecJaqTransformations, CodecName, CodecWireFormat, CorrelationTimeoutAction,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    AckWindow, AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation,
+    AlterEmitter, AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
+    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
+    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
+    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
+    AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, Assignment, AssignmentTarget,
+    AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
+    BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
+    CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
@@ -52,7 +52,7 @@ use crate::{
     InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
     InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerEviction, ParametrizerName,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
     ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
@@ -990,13 +990,7 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
-            Self::AlterClient(alter) => Ok(clause_statement(
-                format!("ALTER CLIENT {}", alter.client.as_str()),
-                vec![Clause::braced(
-                    "SET CONFIG",
-                    config_entry_items(&alter.config)?,
-                )],
-            )),
+            Self::AlterClient(alter) => alter.to_canonical_plexus(),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(
@@ -1710,10 +1704,27 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
     alter_wire_schema_to_plexus("AVRO", alter)
 }
 
-/// Pool clauses after a connector-headed client name, before its mount and configuration.
+impl AlterClient {
+    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let clause = match &self.operation {
+            AlterClientOperation::SetConfig(config) => {
+                Clause::braced("SET CONFIG", config_entry_items(config)?)
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                Clause::line(format!("SET MAX REQUESTS {maximum}"))
+            }
+        };
+        Ok(clause_statement(
+            format!("ALTER CLIENT {}", self.client.as_str()),
+            vec![clause],
+        ))
+    }
+}
+
+/// Capacity clauses after a connector-headed client name, before its mount and configuration.
 ///
 /// A pool-capable client always declares both bounds in the order its grammar accepts.
-macro_rules! client_pool_clauses {
+macro_rules! client_capacity_clauses {
     ($client:expr, unpooled) => {
         Vec::new()
     };
@@ -1723,6 +1734,12 @@ macro_rules! client_pool_clauses {
             $client.pool.minimum(),
             $client.pool.maximum(),
         ))]
+    };
+    ($client:expr, request_limit) => {
+        match $client.max_requests {
+            Some(maximum) => vec![Clause::line(format!("MAX REQUESTS {maximum}"))],
+            None => Vec::new(),
+        }
     };
 }
 
@@ -1734,7 +1751,7 @@ macro_rules! impl_standard_client_canonical {
                     Ok(entity_labels::append_labels(self.configuration_to_canonical_plexus()?, &self.labels))
                 }
                 fn configuration_to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-                    let mut clauses = client_pool_clauses!(self, $pooling);
+                    let mut clauses = client_capacity_clauses!(self, $pooling);
                     if let Some(mount) = self.mount.as_ref() {
                         clauses.push(Clause::line(format!(
                             "MOUNT {} VERSION {}",
@@ -1757,7 +1774,7 @@ macro_rules! impl_standard_client_canonical {
 impl_standard_client_canonical! {
     CreateClientKafka => unpooled;
     CreateClientPulsar => unpooled;
-    CreateClientHttp => unpooled;
+    CreateClientHttp => request_limit;
     CreateClientSentry => unpooled;
     CreateClientOtel => unpooled;
     CreateClientPrometheus => unpooled;
@@ -1770,7 +1787,7 @@ impl_standard_client_canonical! {
     CreateClientAzureBlob => unpooled;
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
-    CreateClientClickHouse => unpooled;
+    CreateClientClickHouse => request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;
@@ -2160,14 +2177,7 @@ impl CreateParametrizer {
         if self.partitions != ParametrizerPartitions::ONE {
             rendered.push_str(&format!(" PARTITIONS {}", self.partitions));
         }
-        if let Some(eviction) = &self.eviction {
-            match eviction {
-                ParametrizerEviction::Lru { max_branches } => {
-                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
-                }
-            }
-        }
-        rendered.push(';');
+        rendered.push_str(&format!(" MAX BRANCHES {} EVICT LRU;", self.max_branches));
         Ok(rendered)
     }
 }
@@ -3173,6 +3183,9 @@ fn alter_emitter_operation_to_plexus(
         AlterEmitterOperation::SetInstances { instances } => {
             Ok(format!("SET INSTANCES {instances}"))
         }
+        AlterEmitterOperation::SetLostInFlight { action } => {
+            Ok(format!("SET {}", lost_in_flight_to_plexus(*action)))
+        }
         AlterEmitterOperation::SetBatch { policy } => {
             Ok(format!("SET {}", emitter_batch_policy_to_plexus(policy)))
         }
@@ -3505,13 +3518,23 @@ fn retry_policy_to_plexus(policy: &RetryPolicy) -> String {
 }
 
 /// An emitter's policy after its `RETRY POLICY` keywords: the shared pacing, then `GIVE UP AFTER`
-/// when the emitter stops retrying a unit at all.
+/// when the emitter stops retrying a unit at all, then `ON LOST IN FLIGHT` where the emitter says
+/// what happens to the messages of a transfer that broke partway.
 fn emitter_retry_policy_to_plexus(policy: &EmitterRetryPolicy) -> String {
     let pacing = retry_policy_to_plexus(&policy.pacing);
-    match &policy.give_up_after {
+    let limited = match &policy.give_up_after {
         Some(give_up_after) => format!("{pacing} GIVE UP AFTER {give_up_after}"),
         None => pacing,
+    };
+    match policy.lost_in_flight {
+        Some(action) => format!("{limited} {}", lost_in_flight_to_plexus(action)),
+        None => limited,
     }
+}
+
+/// `ON LOST IN FLIGHT <action>`, as a policy and its alteration write it.
+fn lost_in_flight_to_plexus(action: crate::LostInFlightAction) -> String {
+    format!("ON LOST IN FLIGHT {}", action.keywords())
 }
 
 fn ack_window_to_plexus(window: &AckWindow) -> String {
@@ -4352,6 +4375,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("http_main"),
                     mount: None,
+                    max_requests: None,
                     config: vec![
                         HttpConfigEntry {
                             key: "endpoint".to_string(),
@@ -5030,6 +5054,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("kafka_main"),
@@ -5046,6 +5071,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("pulsar_main"),
@@ -5062,6 +5088,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5078,6 +5105,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("rmq_main"),
@@ -5095,6 +5123,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("redis_main"),
@@ -5111,6 +5140,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mqtt_main"),
@@ -5128,6 +5158,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("nats_main"),
@@ -5144,6 +5175,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("zmq_main"),
@@ -5159,6 +5191,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sqs_main"),
@@ -5177,6 +5210,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sentry_main"),
@@ -5193,6 +5227,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("syslog_main"),
@@ -5281,6 +5316,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("sqs_main"),
@@ -5305,6 +5341,7 @@ mod tests {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("otel_main"),
@@ -5373,6 +5410,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("postgres_main"),
@@ -5437,6 +5475,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mysql_main"),
@@ -5498,6 +5537,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mongodb_main"),

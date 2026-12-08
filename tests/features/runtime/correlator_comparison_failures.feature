@@ -18,7 +18,7 @@ Feature: Correlator comparison failures
       CREATE SCHEMA settle_payment (tenant STRING, order_id STRING, amount I64, units I64);
       CREATE SCHEMA settled_order (tenant STRING, order_id STRING, item STRING, amount I64);
       CREATE SCHEMA settle_tenant (tenant STRING);
-      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m;
+      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC settle_order_codec TO SCHEMA settle_order
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA settle_payment_wire MODE STRICT (
@@ -144,7 +144,7 @@ Feature: Correlator comparison failures
       CREATE SCHEMA settle_payment (tenant STRING, order_id STRING, amount I64);
       CREATE SCHEMA settled_order (tenant STRING, order_id STRING, item STRING, amount I64);
       CREATE SCHEMA settle_tenant (tenant STRING);
-      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m;
+      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC settle_order_codec TO SCHEMA settle_order
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA settle_payment_wire MODE STRICT (

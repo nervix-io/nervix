@@ -29,9 +29,9 @@ use tokio::io::AsyncWriteExt as _;
 
 /// How many connections the stand-in accepted, and how many of those are still open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ConnectionCounts {
-    pub(crate) accepted: usize,
-    pub(crate) open: usize,
+pub struct ConnectionCounts {
+    pub accepted: usize,
+    pub open: usize,
 }
 
 /// What the stand-in answers the commands whose answers a check chooses.
@@ -40,10 +40,11 @@ struct Answers {
     ping: &'static [u8],
     publish: &'static [u8],
     publish_sequence: &'static [&'static [u8]],
+    publish_delay: Duration,
 }
 
 /// A `PING` refused for a missing login.
-pub(crate) const NO_LOGIN: &[u8] = b"-NOAUTH Authentication required.\r\n";
+pub const NO_LOGIN: &[u8] = b"-NOAUTH Authentication required.\r\n";
 
 /// What Redis answers a `PING`.
 const PONG: &[u8] = b"+PONG\r\n";
@@ -53,41 +54,56 @@ const NO_RECEIVERS: &[u8] = b":0\r\n";
 
 /// A loopback Redis stand-in that answers `CLIENT`, `PING` and `PUBLISH` and counts the connections
 /// clients open to it.
-pub(crate) struct CountingRedis {
+pub struct CountingRedis {
     address: SocketAddr,
     counts: watch::Receiver<ConnectionCounts>,
+    published: watch::Receiver<usize>,
     _listener: AbortOnDropHandle<()>,
 }
 
 impl CountingRedis {
-    pub(crate) async fn start() -> Self {
+    pub async fn start() -> Self {
         Self::start_with_publish_response(NO_RECEIVERS).await
     }
 
-    pub(crate) async fn start_with_publish_response(response: &'static [u8]) -> Self {
+    pub async fn start_with_publish_response(response: &'static [u8]) -> Self {
         Self::start_with(Answers {
             ping: PONG,
             publish: response,
             publish_sequence: &[],
+            publish_delay: Duration::ZERO,
         })
         .await
     }
 
     /// Answer each connection's first publishes in order, then accept any further publishes.
-    pub(crate) async fn start_with_publish_sequence(responses: &'static [&'static [u8]]) -> Self {
+    pub async fn start_with_publish_sequence(responses: &'static [&'static [u8]]) -> Self {
         Self::start_with(Answers {
             ping: PONG,
             publish: NO_RECEIVERS,
             publish_sequence: responses,
+            publish_delay: Duration::ZERO,
         })
         .await
     }
 
-    pub(crate) async fn start_with_ping_response(response: &'static [u8]) -> Self {
+    pub async fn start_with_ping_response(response: &'static [u8]) -> Self {
         Self::start_with(Answers {
             ping: response,
             publish: NO_RECEIVERS,
             publish_sequence: &[],
+            publish_delay: Duration::ZERO,
+        })
+        .await
+    }
+
+    /// Gives every publish the same delay while setup and health checks answer immediately.
+    pub async fn start_with_publish_delay(delay: Duration) -> Self {
+        Self::start_with(Answers {
+            ping: PONG,
+            publish: b":1\r\n",
+            publish_sequence: &[],
+            publish_delay: delay,
         })
         .await
     }
@@ -100,6 +116,7 @@ impl CountingRedis {
             .local_addr()
             .assured("a bound listener has an address");
         let (counter, counts) = watch::channel(ConnectionCounts::default());
+        let (publish_counter, published) = watch::channel(0_usize);
         let accepting = spawn(async move {
             loop {
                 consume_budget().await;
@@ -117,8 +134,9 @@ impl CountingRedis {
                         .assured("no more connections are open than were accepted");
                 });
                 let closed = counter.clone();
+                let publish_counter = publish_counter.clone();
                 spawn(async move {
-                    Self::answer(connection, answers).await;
+                    Self::answer(connection, answers, publish_counter).await;
                     closed.send_modify(|counts| {
                         counts.open = counts
                             .open
@@ -131,22 +149,23 @@ impl CountingRedis {
         Self {
             address,
             counts,
+            published,
             _listener: AbortOnDropHandle::new(accepting),
         }
     }
 
     /// The address a Redis client connects to.
-    pub(crate) fn url(&self) -> String {
+    pub fn url(&self) -> String {
         format!("redis://{}", self.address)
     }
 
-    pub(crate) fn counts(&self) -> ConnectionCounts {
+    pub fn counts(&self) -> ConnectionCounts {
         *self.counts.borrow()
     }
 
     /// Wait up to `within` until the counts satisfy `reached`, and return them. `expected` says
     /// what the check waits for when the counts never get there.
-    pub(crate) async fn reach(
+    pub async fn reach(
         &self,
         within: Duration,
         expected: &str,
@@ -163,8 +182,22 @@ impl CountingRedis {
         *observed.assured("the stand-in holds its counter for as long as it listens")
     }
 
+    /// Waits until the requested number of publishes have received replies.
+    pub async fn wait_for_publishes(&self, count: usize, within: Duration) -> usize {
+        let mut published = self.published.clone();
+        let observed = timeout(within, published.wait_for(|observed| *observed >= count)).await;
+        match observed {
+            Ok(result) => *result.assured("the server keeps its publish counter while listening"),
+            Err(_) => *self.published.borrow(),
+        }
+    }
+
     /// Answer every command `connection` sends until the client closes it.
-    async fn answer(connection: TcpStream, mut answers: Answers) {
+    async fn answer(
+        connection: TcpStream,
+        mut answers: Answers,
+        publish_counter: watch::Sender<usize>,
+    ) {
         let (mut input, mut output) = tokio::io::split(connection);
         let mut decoder: Decoder<AnySendSyncPartialState, PointerOffset<[u8]>> = Decoder::new();
         loop {
@@ -172,35 +205,45 @@ impl CountingRedis {
             let Ok(request) = redis::parse_redis_value_async(&mut decoder, &mut input).await else {
                 return;
             };
-            let answer = Self::answer_to(&request, &mut answers);
+            let (answer, publish) = Self::answer_to(&request, &mut answers);
+            if publish && !answers.publish_delay.is_zero() {
+                nervix_primitives::time::sleep(answers.publish_delay).await;
+            }
             if output.write_all(answer).await.is_err() {
                 return;
+            }
+            if publish {
+                publish_counter.send_modify(|count| {
+                    *count = count
+                        .checked_add(1)
+                        .assured("a test publishes far fewer records than usize counts");
+                });
             }
         }
     }
 
     /// The answer to one command, by its name: the setup's `CLIENT SETINFO`, the checkout's
     /// `PING` and a publisher's `PUBLISH`.
-    fn answer_to(request: &Value, answers: &mut Answers) -> &'static [u8] {
+    fn answer_to(request: &Value, answers: &mut Answers) -> (&'static [u8], bool) {
         let Value::Array(arguments) = request else {
-            return b"-ERR the request is not a command\r\n";
+            return (b"-ERR the request is not a command\r\n", false);
         };
         let Some(Value::BulkString(name)) = arguments.first() else {
-            return b"-ERR the command has no name\r\n";
+            return (b"-ERR the command has no name\r\n", false);
         };
         if name.eq_ignore_ascii_case(b"PING") {
-            answers.ping
+            (answers.ping, false)
         } else if name.eq_ignore_ascii_case(b"PUBLISH") {
             if let Some((reply, remaining)) = answers.publish_sequence.split_first() {
                 answers.publish_sequence = remaining;
-                reply
+                (reply, true)
             } else {
-                answers.publish
+                (answers.publish, true)
             }
         } else if name.eq_ignore_ascii_case(b"CLIENT") {
-            b"+OK\r\n"
+            (b"+OK\r\n", false)
         } else {
-            b"-ERR unknown command\r\n"
+            (b"-ERR unknown command\r\n", false)
         }
     }
 }

@@ -189,7 +189,8 @@ impl CoreBuffer {
     }
 
     /// A completed driver flush leaves no queued bytes, even when reconnection discarded part
-    /// of this attempt. Clear that drained state, but keep the uncertain records unresolved.
+    /// of this attempt. Clear that drained state; the attempt that handed over those records
+    /// reports its uncertain members to the host for the declared lost-in-flight action.
     fn flushed(&mut self, generation: u64) -> Result<(), Report<NatsEmitterError>> {
         let pending = std::mem::replace(self, Self::Empty);
         match pending {
@@ -254,7 +255,10 @@ impl CoreWrites {
             return outcome;
         }
         let timeout = self.timeout;
-        let write = self.write(client, subject, records, &mut outcome);
+        // The deadline can cancel `write` while its flush is pending. Keep the IDs outside that
+        // future so cancellation cannot discard the membership of the transfer it already made.
+        let mut handed_over = Vec::with_capacity(records.len());
+        let write = self.write(client, subject, records, &mut handed_over, &mut outcome);
         let written = match timeout {
             Some(timeout) => {
                 let bounded = nervix_primitives::time::timeout(timeout.bound(), write).await;
@@ -266,15 +270,21 @@ impl CoreWrites {
             None => write.await,
         };
         match written {
-            Ok(flushed) => match refusals.take() {
+            Ok(()) => match refusals.take() {
                 Some(refusal) => outcome.fail(Self::refused(refusal)),
                 None => {
-                    for record_id in flushed {
+                    for record_id in handed_over {
                         outcome.deliver(record_id);
                     }
                 }
             },
-            Err(failure) => outcome.fail(failure),
+            Err(failure) => {
+                if handed_over.is_empty() {
+                    outcome.fail(failure);
+                } else {
+                    outcome.fail_in_flight(failure, handed_over);
+                }
+            }
         }
         outcome
     }
@@ -291,8 +301,9 @@ impl CoreWrites {
     }
 
     /// Hands `records` to `client` and flushes them to its socket, after it flushed what an
-    /// earlier write left with the client. Answers with the records it flushed, having recorded in
-    /// `outcome` each record NATS refuses for good.
+    /// earlier write left with the client. Records each ID it handed over outside the future so a
+    /// failed or timed-out flush can still report the transfer's members. Records each member
+    /// NATS refuses for good in `outcome`.
     ///
     /// A cut-short write retains both its count and the connection that must complete its flush.
     async fn write(
@@ -300,8 +311,9 @@ impl CoreWrites {
         client: &NatsClient,
         subject: &Subject,
         records: Vec<EmitterRecord>,
+        handed_over: &mut Vec<EmitterRecordId>,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
-    ) -> Result<Vec<EmitterRecordId>, Report<EmitterWriteError>> {
+    ) -> Result<(), Report<EmitterWriteError>> {
         // Records handed over before what the client still holds is flushed would queue behind
         // it, and a write that retries those records would queue a second copy of each.
         if let CoreBuffer::Pending { .. } = self.pending {
@@ -309,7 +321,6 @@ impl CoreWrites {
         }
         let connection = CoreConnection::capture(client);
         let mut connector = client.clone();
-        let mut handed_over = Vec::with_capacity(records.len());
         for record in records {
             nervix_primitives::task::consume_budget().await;
             let record_id = record.id;
@@ -367,7 +378,7 @@ impl CoreWrites {
             }
         }
         self.flush(client).await.map_err(Self::publish_failure)?;
-        Ok(handed_over)
+        Ok(())
     }
 
     /// Drains the client's queued bytes, then checks the connection that flushed them. The
@@ -568,9 +579,14 @@ impl NatsSubjectEmitter {
             // Saturation is the policy here: the backoff doubles until it reaches the configured
             // ceiling and stays there, so a doubling that leaves `Duration` clamps to it too.
             let doubled = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "doubling past Duration MAX must remain at the configured retry ceiling",
-                delay.saturating_mul(2)
+                nervix::hidden_tunable,
+                "the backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "doubling past Duration MAX must remain at the configured retry ceiling",
+                    delay.saturating_mul(2)
+                )
             );
             delay = doubled.min(policy.max_backoff);
         }
@@ -1010,8 +1026,8 @@ mod tests {
     }
 
     /// A core write whose client cannot flush, because its server went down and refuses every
-    /// reconnection, fails within the client's `timeout_ms` and leaves its record unresolved. The
-    /// failure names the deadline it ran out of, which the emitter shows as its transient error.
+    /// reconnection, fails within the client's `timeout_ms` and names the records handed over.
+    /// The failure also names the deadline it ran out of.
     #[nervix_primitives::test]
     async fn a_core_write_its_client_cannot_flush_fails_within_timeout_ms() {
         let StrandedEmitter {
@@ -1028,6 +1044,7 @@ mod tests {
             "a record its client did not flush is not delivered"
         );
         assert!(outcome.rejected.is_empty());
+        assert_eq!(outcome.lost_in_flight, vec![EmitterRecordId::new(0)]);
         let failure = outcome
             .infrastructure_error
             .expect("the flush the client could not finish fails the write");
@@ -1041,6 +1058,38 @@ mod tests {
         assert_eq!(elapsed.key, DeadlineKey::Timeout);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(printable_description(&failure), Some(elapsed.to_string()));
+    }
+
+    /// Only records handed to the client belong to the broken transfer. A locally rejected
+    /// record keeps its own outcome even when the surrounding write runs out of time.
+    #[nervix_primitives::test]
+    async fn a_timed_out_core_write_reports_only_the_members_handed_to_its_client() {
+        let StrandedEmitter {
+            mut connector,
+            server: _down,
+        } = stranded_core_emitter(&[("timeout_ms", WRITE_TIMEOUT_MS)]).await;
+        let mut rejected = record(1, b"rejected", &[]);
+        rejected.envelope.reply_to = Some("reply.*".to_string());
+
+        let outcome = bounded(connector.publish(vec![
+            record(0, b"first", &[]),
+            rejected,
+            record(2, b"last", &[]),
+        ]))
+        .await
+        .into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert_eq!(outcome.rejected.len(), 1);
+        assert_eq!(outcome.rejected[0].id, EmitterRecordId::new(1));
+        assert_eq!(
+            outcome.lost_in_flight,
+            vec![EmitterRecordId::new(0), EmitterRecordId::new(2)]
+        );
+        let failure = outcome
+            .infrastructure_error
+            .assured("the write exhausted its configured deadline");
+        assert!(failure.downcast_ref::<DeadlineElapsed>().is_some());
     }
 
     /// A reconnect discards the partly written record. Flushing the replacement connection
@@ -1072,6 +1121,7 @@ mod tests {
             "a replacement connection cannot flush the record the failed connection discarded"
         );
         assert!(outcome.rejected.is_empty());
+        assert_eq!(outcome.lost_in_flight, vec![EmitterRecordId::new(0)]);
         let failure = outcome
             .infrastructure_error
             .assured("the interrupted write reports its uncertainty");
@@ -1168,6 +1218,7 @@ mod tests {
             .await
             .into_parts();
         assert!(refused.delivered.is_empty());
+        assert!(refused.lost_in_flight.is_empty());
         assert!(
             refused.infrastructure_error.is_some(),
             "the client still cannot flush the record it holds"
@@ -1362,6 +1413,7 @@ mod tests {
             .into_parts();
         assert!(outcome.delivered.is_empty());
         assert!(outcome.rejected.is_empty());
+        assert!(outcome.lost_in_flight.is_empty());
         let failure = outcome
             .infrastructure_error
             .assured("the client refused the publish");

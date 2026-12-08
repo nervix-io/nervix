@@ -88,8 +88,8 @@ fn every_record_is_published_once_and_its_row_is_handled() {
         }
         assert_eq!(records, 2, "each record is published exactly once");
         owner
-            .stop(crate::runtime::TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(crate::runtime::TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .assured("the relay owner ends with the model");
