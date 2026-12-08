@@ -32,6 +32,7 @@ use nervix_jaq::{
     CompiledJaqProgram, JaqFormatError, JaqInput, JaqProgramError, JaqStreamingFormat, PieceReach,
     PieceValue,
 };
+use nervix_models::PayloadSizeLimit;
 use nervix_primitives::sync::Arc;
 use serde_json::Value as JsonValue;
 use tracing::trace;
@@ -56,6 +57,49 @@ impl fmt::Display for UnfoldPosition {
             Self::Input { input } => write!(f, "input value {input}"),
             Self::Output { input, output } => write!(f, "input value {input}, output {output}"),
         }
+    }
+}
+
+/// The most bytes one value of a payload read value by value may take, as the clause of the
+/// statement that reads the payload declares it. A value's bytes start at its first byte: the
+/// space before it is no part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueLimit {
+    /// The clause that declares the limit, as its statement writes it, such as `MAX BODY SIZE`.
+    pub clause: &'static str,
+    pub size: PayloadSizeLimit,
+}
+
+impl ValueLimit {
+    /// Whether a value of `bytes` bytes, or one that already took `bytes` bytes and goes on, is
+    /// larger than the limit.
+    fn exceeded_by(self, bytes: usize) -> bool {
+        let bytes: u64 = bytes.arch_into();
+        bytes > self.size.bytes().get()
+    }
+
+    /// The bytes a piece that starts `space` bytes before a value needs at most to show whether
+    /// the value fits: the space, the most bytes the value may take, and the byte after them,
+    /// which ends a number. A piece that large holding no complete value holds more of the value
+    /// than the limit allows. A size past the address space caps nothing, so it saturates.
+    fn judging_piece(self, space: usize) -> usize {
+        let limit: usize = self.size.bytes().get().arch_into();
+        let value_end = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a value's end past the address space caps nothing, since no payload is that large",
+            space.saturating_add(limit)
+        );
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a piece size past the address space caps nothing, since no payload is that large",
+            value_end.saturating_add(1)
+        )
+    }
+}
+
+impl fmt::Display for ValueLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.clause, self.size)
     }
 }
 
@@ -85,9 +129,19 @@ enum DecodingInput {
 }
 
 /// Where a JSON or CBOR payload stands between the jobs that read it.
+///
+/// A payload held whole has all its bytes from the start. A payload that arrives as it is read
+/// has the bytes that arrived and were not read yet, which its caller holds and lets the decoding
+/// read: the caller adds what arrives, drops what was read, and tells when the payload ended.
 struct StreamingInput {
     format: JaqStreamingFormat,
+    /// The bytes of the payload the decoding may read: every byte of a payload held whole, and
+    /// the bytes of an arriving payload that arrived and were not dropped yet.
     payload_bytes: usize,
+    /// Whether `payload_bytes` reaches the payload's end. A payload held whole always does.
+    ended: bool,
+    /// The most bytes one value may take, when the statement that reads the payload bounds it.
+    value_limit: Option<ValueLimit>,
     /// Where the payload's next value starts: every byte before it was read.
     next_offset: usize,
     /// The zero-based position of the value that starts at `next_offset`.
@@ -146,6 +200,55 @@ impl StreamingInput {
         self.payload_bytes
             .checked_sub(self.next_offset)
             .assured("the bytes read lie within the payload")
+    }
+
+    /// Whether a piece that ends `piece_end` bytes in holds the payload's last byte.
+    fn reach(&self, piece_end: usize) -> PieceReach {
+        if self.ended && piece_end == self.payload_bytes {
+            return PieceReach::PayloadEnd;
+        }
+        PieceReach::More
+    }
+
+    /// Whether the next job needs bytes that have not arrived: more than the arrived bytes not
+    /// read yet hold, while the payload goes on.
+    fn awaits_input(&self) -> bool {
+        if self.ended {
+            return false;
+        }
+        let rest = self.rest();
+        match self.next_piece {
+            Some(NextPiece::Larger { wanted, .. }) => rest < wanted,
+            Some(NextPiece::Exactly(bytes)) => rest < bytes,
+            None => rest == 0,
+        }
+    }
+
+    /// Lets the next job read every byte that arrived when the payload's sender paused before
+    /// sending the bytes a piece that held no complete value waits for, and answers whether a
+    /// job can run now. A value that is complete then moves on without waiting for bytes that
+    /// may be long in coming, and a value still cut off waits for twice the bytes it now has.
+    fn sender_paused(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        let rest = self.rest();
+        let Some(NextPiece::Larger { than, wanted }) = self.next_piece else {
+            return false;
+        };
+        if rest <= than || rest >= wanted {
+            return false;
+        }
+        self.next_piece = Some(NextPiece::Larger { than, wanted: rest });
+        true
+    }
+
+    /// Forgets the bytes read so far, which the caller drops, and answers how many.
+    fn discard_read(&mut self) -> usize {
+        let read = self.next_offset;
+        self.payload_bytes = self.rest();
+        self.next_offset = 0;
+        read
     }
 
     /// The bytes a piece takes for a job that has room for `room` messages: the bytes that many
@@ -319,6 +422,8 @@ impl PayloadDecoding {
                         Some(format) => DecodingInput::Streaming(StreamingInput {
                             format,
                             payload_bytes,
+                            ended: true,
+                            value_limit: None,
                             next_offset: 0,
                             next_position: 0,
                             next_piece: None,
@@ -347,6 +452,76 @@ impl PayloadDecoding {
             program,
             input,
         })
+    }
+
+    /// Starts decoding a payload that arrives as it is read, none of which arrived yet, through
+    /// the ON INGESTION program of `codec`, which reads its payloads value by value. `limit`
+    /// bounds every value, and so what the caller holds of the payload: a value and the bytes
+    /// that arrived after it.
+    pub(crate) fn arriving(
+        codec: &Arc<CompiledCodec>,
+        history: PieceHistory,
+        limit: ValueLimit,
+    ) -> error_stack::Result<Self, CodecError> {
+        let mut decoding = Self::new(codec, 0, history)?.with_value_limit(Some(limit));
+        let DecodingInput::Streaming(input) = &mut decoding.input else {
+            return Err(codec.contract_violation(CodecContractError::ArrivingReadWhole));
+        };
+        input.ended = false;
+        Ok(decoding)
+    }
+
+    /// Bounds every value of the payload by `limit`. A payload read whole, in a format that
+    /// needs its whole text, has no value of its own to bound.
+    pub(crate) fn with_value_limit(mut self, limit: Option<ValueLimit>) -> Self {
+        if let DecodingInput::Streaming(input) = &mut self.input {
+            input.value_limit = limit;
+        }
+        self
+    }
+
+    /// Records that `bytes` more bytes of an arriving payload arrived, after the ones before.
+    pub(crate) fn received(&mut self, bytes: usize) {
+        if let DecodingInput::Streaming(input) = &mut self.input {
+            input.payload_bytes = input
+                .payload_bytes
+                .checked_add(bytes)
+                .assured("the bytes a caller holds of a payload fit in memory");
+        }
+    }
+
+    /// Records that an arriving payload ended: no byte follows the ones that arrived.
+    pub(crate) fn input_ended(&mut self) {
+        if let DecodingInput::Streaming(input) = &mut self.input {
+            input.ended = true;
+        }
+    }
+
+    /// Whether the next job needs bytes of an arriving payload that have not arrived yet.
+    pub(crate) fn awaits_input(&self) -> bool {
+        match &self.input {
+            DecodingInput::Streaming(input) => input.awaits_input(),
+            DecodingInput::Whole { .. } | DecodingInput::Ended => false,
+        }
+    }
+
+    /// Records that an arriving payload's sender has sent nothing further for now, so the next
+    /// job reads what arrived rather than waiting for the bytes a cut-off value waits for, and
+    /// answers whether a job can run now.
+    pub(crate) fn sender_paused(&mut self) -> bool {
+        match &mut self.input {
+            DecodingInput::Streaming(input) => input.sender_paused(),
+            DecodingInput::Whole { .. } | DecodingInput::Ended => false,
+        }
+    }
+
+    /// Forgets the bytes of an arriving payload read so far, which the caller drops from the
+    /// front of what it holds, and answers how many. Every later piece starts that much earlier.
+    pub(crate) fn discard_read(&mut self) -> usize {
+        match &mut self.input {
+            DecodingInput::Streaming(input) => input.discard_read(),
+            DecodingInput::Whole { .. } | DecodingInput::Ended => 0,
+        }
     }
 }
 
@@ -420,6 +595,14 @@ enum PieceChoice {
     Done(UnfoldedSet),
 }
 
+/// Where in a job's piece a value its piece ends before starts to be read, any space before it
+/// included, and its position in the payload.
+#[derive(Debug, Clone, Copy)]
+struct CutOffValue {
+    start: usize,
+    position: usize,
+}
+
 /// Where in a job's piece the value it was reading lies, and the piece's size.
 #[derive(Debug, Clone, Copy)]
 struct ValueInPiece {
@@ -480,6 +663,9 @@ impl PayloadDecoding {
             DecodingInput::Ended => return PieceChoice::Done(UnfoldedSet::ended()),
             DecodingInput::Whole { payload_bytes } => (0, *payload_bytes),
             DecodingInput::Streaming(input) => {
+                if input.awaits_input() {
+                    return PieceChoice::Done(UnfoldedSet::awaiting());
+                }
                 let wanted = match input.next_piece {
                     Some(NextPiece::Exactly(bytes)) => bytes,
                     Some(NextPiece::Larger { wanted, .. }) => wanted.min(input.rest()),
@@ -607,11 +793,7 @@ impl PayloadDecoding {
             .next_offset
             .checked_add(piece.len())
             .assured("a piece lies within its payload");
-        let reach = if piece_end == input.payload_bytes {
-            PieceReach::PayloadEnd
-        } else {
-            PieceReach::More
-        };
+        let reach = input.reach(piece_end);
         let mut values = input.format.piece_values(piece, reach);
         let mut messages = VecDeque::new();
         let mut position = input.next_position;
@@ -633,26 +815,11 @@ impl PayloadDecoding {
             let value = match values.next_value() {
                 PieceValue::Value(value) => value,
                 PieceValue::NeedMore => {
-                    if produced {
-                        return input.stop(value_start, position, messages, SetEnd::More);
-                    }
-                    if value_start > 0 {
-                        // Values that produced no message were read: the next piece starts after
-                        // them, sized from what was read.
-                        input.advance(value_start, position, 0);
-                        return UnfoldStep::Again;
-                    }
-                    // The piece held no complete value, so the next one holds twice its bytes.
-                    let than = piece.len();
-                    let wanted = than
-                        .checked_mul(2)
-                        .assured("a piece is smaller than half the address space")
-                        .max(
-                            than.checked_add(1)
-                                .assured("a piece is smaller than usize::MAX"),
-                        );
-                    input.next_piece = Some(NextPiece::Larger { than, wanted });
-                    return UnfoldStep::Again;
+                    let cut_off = CutOffValue {
+                        start: value_start,
+                        position,
+                    };
+                    return self.cut_off(input, piece, cut_off, messages);
                 }
                 PieceValue::End => {
                     return input.stop(value_start, position, messages, SetEnd::Ended);
@@ -669,6 +836,9 @@ impl PayloadDecoding {
                 position,
                 piece_bytes: piece.len(),
             };
+            if let Some(failed) = self.over_limit(input, piece, at) {
+                return input.stop(at.start, position, messages, SetEnd::Failed(failed));
+            }
             let value_bytes = value.held_bytes();
             if let Err(growth) = charge.hold(value_bytes) {
                 return self.ran_short(input, messages, growth, at);
@@ -721,6 +891,89 @@ impl PayloadDecoding {
                 .checked_add(1)
                 .assured("a payload holds fewer values than it has bytes");
         }
+    }
+
+    /// The failure of the complete value `at` describes, when it is larger than the payload's value
+    /// limit allows: its bytes, without the space before it, count.
+    fn over_limit(
+        &self,
+        input: &StreamingInput,
+        piece: &[u8],
+        at: ValueInPiece,
+    ) -> Option<Report<CodecError>> {
+        let limit = input.value_limit?;
+        let text = piece
+            .get(at.start..at.end)
+            .verified("a value read from a piece lies within it");
+        let space = input.format.leading_space(text);
+        let taken = text
+            .len()
+            .checked_sub(space)
+            .assured("the space before a value lies within its text");
+        if !limit.exceeded_by(taken) {
+            return None;
+        }
+        Some(self.value_over_limit(limit, at.position))
+    }
+
+    /// What a job does when its piece ends before the value `cut_off` describes does, after the
+    /// `messages` the job produced before it.
+    ///
+    /// A value that already took more bytes than the payload's value limit allows fails the
+    /// payload there. Otherwise the job ends with its messages, and the next one starts at the value;
+    /// with none, it runs again after the values and the space it read, or, when its piece held no
+    /// complete value, in a piece twice as large, and no larger than shows whether a bounded value
+    /// fits. Space before a value of an arriving payload is read, so it never gathers in what the
+    /// caller holds; a payload held whole reads it with the value.
+    fn cut_off(
+        &self,
+        input: &mut StreamingInput,
+        piece: &[u8],
+        cut_off: CutOffValue,
+        messages: VecDeque<UnfoldedMessage>,
+    ) -> UnfoldStep {
+        let CutOffValue { start, position } = cut_off;
+        let rest = piece
+            .get(start..)
+            .verified("a reader stops within its piece");
+        let space = input.format.leading_space(rest);
+        let value_text = start
+            .checked_add(space)
+            .assured("the space before a value lies within its piece");
+        if let Some(limit) = input.value_limit {
+            let taken = piece
+                .len()
+                .checked_sub(value_text)
+                .assured("a value starts within its piece");
+            if limit.exceeded_by(taken) {
+                let failed = self.value_over_limit(limit, position);
+                return input.stop(value_text, position, messages, SetEnd::Failed(failed));
+            }
+        }
+        let resume = if input.ended { start } else { value_text };
+        if !messages.is_empty() {
+            return input.stop(resume, position, messages, SetEnd::More);
+        }
+        if resume > 0 {
+            // Values that produced no message, or space, were read: the next piece starts after
+            // them, sized from what was read.
+            input.advance(resume, position, 0);
+            return UnfoldStep::Again;
+        }
+        let than = piece.len();
+        let doubled = than
+            .checked_mul(2)
+            .assured("a piece is smaller than half the address space")
+            .max(
+                than.checked_add(1)
+                    .assured("a piece is smaller than usize::MAX"),
+            );
+        let wanted = match input.value_limit {
+            Some(limit) => doubled.min(limit.judging_piece(space)),
+            None => doubled,
+        };
+        input.next_piece = Some(NextPiece::Larger { than, wanted });
+        UnfoldStep::Again
     }
 
     /// What a job does when its charge cannot grow to hold the value `at` describes: the value is
@@ -842,6 +1095,15 @@ impl PayloadDecoding {
             end: SetEnd::Ended,
             whole: true,
         })
+    }
+
+    /// The failure of the value at `position`, which is larger than `limit` allows.
+    fn value_over_limit(&self, limit: ValueLimit, position: usize) -> Report<CodecError> {
+        let cause = Report::new(CodecError::ValueExceedsLimit {
+            codec: self.codec.name.as_str().to_string(),
+            limit,
+        });
+        CodecError::at(cause, UnfoldPosition::Input { input: position })
     }
 
     /// The failure to read one value of the payload, with the reader's failure beneath.
@@ -1133,6 +1395,15 @@ impl UnfoldedSet {
         Self {
             messages: VecDeque::new(),
             end: SetEnd::Ended,
+            whole: false,
+        }
+    }
+
+    /// The empty set of an arriving payload whose next job needs bytes that have not arrived.
+    fn awaiting() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            end: SetEnd::More,
             whole: false,
         }
     }

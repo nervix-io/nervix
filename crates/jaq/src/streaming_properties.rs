@@ -198,7 +198,42 @@ fn bolero_value_boundaries_match_jaqs_own_reader_at_every_split() {
                 "the pieces of a well formed payload are well formed"
             );
             assert_eq!(read, expected, "{format:?} payload cut at {cuts:?}");
+            assert_space_before_a_value_is_no_part_of_it(format, &payload, cuts.len(), &expected);
         });
+}
+
+/// Space before a value, which an arriving payload's decoding skips, is no part of a value:
+/// reading after it yields `expected`, the values of `payload`, which a separator chosen by
+/// `drawn` precedes.
+fn assert_space_before_a_value_is_no_part_of_it(
+    format: JaqStreamingFormat,
+    payload: &[u8],
+    drawn: usize,
+    expected: &[String],
+) {
+    let mut spaced = Vec::new();
+    if format == JaqStreamingFormat::Json {
+        let kind = u8::try_from(drawn % 251).assured("below 251");
+        spaced.extend_from_slice(separator(kind, false, false).as_bytes());
+    }
+    spaced.extend_from_slice(payload);
+    let skipped = format.leading_space(&spaced);
+    let space = spaced
+        .get(..skipped)
+        .assured("the space lies within the payload");
+    assert!(
+        space.iter().all(u8::is_ascii_whitespace),
+        "only space is skipped: {spaced:?}"
+    );
+    let rest = spaced
+        .get(skipped..)
+        .assured("the space lies within the payload");
+    let (after_space, failed) = whole_payload_values(format, rest);
+    assert!(!failed, "the values after the space are well formed");
+    assert_eq!(
+        after_space, expected,
+        "{format:?} payload after {skipped} bytes of space"
+    );
 }
 
 #[test]

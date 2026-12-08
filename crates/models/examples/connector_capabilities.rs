@@ -173,6 +173,11 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         IngestorReferenceKind::Endpoint(endpoint) => format!("{endpoint:?} endpoint"),
         IngestorReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
     };
+    // The client kind the entity's statements reference, which reads the client's keys.
+    let client = match source_reference {
+        IngestorReferenceKind::Client(connector) => json!(connector.keyword()),
+        IngestorReferenceKind::Endpoint(_) | IngestorReferenceKind::Schema => Value::Null,
+    };
     let declared_locators = kind.locators();
     let modes: Vec<_> = delivery
         .iter()
@@ -201,11 +206,20 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "held": held.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
         "refused": refused.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
     });
-    let payload: Vec<_> = payload
-        .fields()
-        .iter()
-        .map(|field| format!("payload.{}: {}", field.name(), field.ty()))
-        .collect();
+    let mut payload_facts = Vec::new();
+    for field in payload.fields() {
+        let fact = format!("payload.{}: {}", field.name(), field.ty());
+        // A fact the entity offers with every codec reads alone; one a codec reading the payload
+        // value by value withholds says so.
+        if payload.offers_with(*field, true) {
+            payload_facts.push(fact);
+        } else {
+            payload_facts.push(format!(
+                "{fact}; refused with a codec that reads the payload value by value"
+            ));
+        }
+    }
+    let payload = payload_facts;
     let from = match source_reference {
         IngestorReferenceKind::Schema => "SCHEMA <schema>",
         IngestorReferenceKind::Client(_) => "<client>",
@@ -228,7 +242,8 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
         "instancing": instancing.as_ref(), "external_partitions": external_partitions,
         "payload": payload,
-        "reference": reference, "locator": locators(&declared_locators), "options": options,
+        "reference": reference, "client": client, "locator": locators(&declared_locators),
+        "options": options,
         "modes": modes, "quiesce": quiesce, "rate_limit": rate_limit, "metadata": metadata,
         "headers": header_model(headers), "host": host_policy(kind, host),
         "position": position_class.as_ref(),
@@ -348,6 +363,10 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::RejectValue => {
+            "when exceeded, ends the payload at that value as a decode rejection; the values \
+             before it stay sent and nothing after it is read"
+        }
         BufferOverflow::FailRead => {
             "when exceeded, fails the read and reconnects on the retry policy"
         }
@@ -412,6 +431,11 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         external_code,
         bounds: declared_bounds,
     } = kind.capabilities();
+    // The client kind the entity's statements reference, which reads the client's keys.
+    let client = match reference {
+        EmitterReferenceKind::Client(connector) => json!(connector.keyword()),
+        EmitterReferenceKind::Schema | EmitterReferenceKind::StorageClient(_) => Value::Null,
+    };
     let reference = match reference {
         EmitterReferenceKind::Client(connector) => format!("{connector} client"),
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
@@ -455,7 +479,8 @@ fn emitter(kind: EmitterEntityKind) -> Value {
     };
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "reference": reference, "locator": locator(declared_locator), "options": options,
+        "reference": reference, "client": client, "locator": locator(declared_locator),
+        "options": options,
         "modes": modes, "headers": header_model(headers),
         "instancing": instancing,
         "batch": batch, "batch_maximum": maximum, "body": body,

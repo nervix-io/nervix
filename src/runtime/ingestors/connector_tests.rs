@@ -332,8 +332,11 @@ impl PacedIngestorLoopServices for FakeHost {
         &mut self,
         poll: IngestorPoll,
         _intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        Ok(!poll.messages.is_empty())
+    ) -> IngestorIntakeResult<PollIntake> {
+        Ok(PollIntake {
+            entered: !poll.answer.is_empty(),
+            arriving: None,
+        })
     }
 
     fn should_skip_poll(&self) -> bool {
@@ -572,7 +575,7 @@ fn slowed_down_poll(delay: Duration) -> nervix_connector::IngestorResult<Ingesto
 
 pub(super) fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
     Ok(IngestorPoll {
-        messages: Vec::new(),
+        answer: nervix_connector::IngestorPollAnswer::Messages(Vec::new()),
         undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: Timestamp::from_unix_nanos(1),
@@ -2152,19 +2155,20 @@ async fn paced_reads_record_one_outcome_and_one_duration_for_each_poll_answer() 
         let mut connector = empty_ingestor(observations.clone());
         let (shutdown, receiver) = watch::channel(false);
         connector.stop_after_poll = Some(shutdown);
-        let mut poll = IngestorPoll {
-            messages: Vec::new(),
-            undecodable: Vec::new(),
-            dropped_header_values: 0,
-            observed_at: Timestamp::from_unix_nanos(1),
-        };
+        let mut messages = Vec::new();
         if expected == IngestorReadOutcome::Delivered {
-            poll.messages.push(nervix_connector::IngestorPollMessage {
+            messages.push(nervix_connector::IngestorPollMessage {
                 payload: vec![7],
                 headers: nervix_connector::RetainedIngestHeaders::none(),
                 metadata: nervix_connector::RetainedIngestMetadata::none(1),
             });
         }
+        let poll = IngestorPoll {
+            answer: nervix_connector::IngestorPollAnswer::Messages(messages),
+            undecodable: Vec::new(),
+            dropped_header_values: 0,
+            observed_at: Timestamp::from_unix_nanos(1),
+        };
         connector
             .polls
             .push_back(if expected == IngestorReadOutcome::Failed {
