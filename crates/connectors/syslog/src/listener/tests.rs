@@ -729,13 +729,17 @@ async fn a_connection_beyond_max_connections_is_closed_and_the_held_one_keeps_re
     let mut held = tokio::net::TcpStream::connect(bind_addr)
         .await
         .expect("the first sender connects");
-    held.write_all(b"5 first").await.expect("the first sender writes");
+    held.write_all(b"5 first")
+        .await
+        .expect("the first sender writes");
     assert_eq!(next_stream_frame(&mut ingestor).await, b"first");
 
     let mut refused = tokio::net::TcpStream::connect(bind_addr)
         .await
         .expect("the kernel completes the second sender's handshake");
-    held.write_all(b"6 second").await.expect("the held connection writes again");
+    held.write_all(b"6 second")
+        .await
+        .expect("the held connection writes again");
     // The listener accepts the second connection, closes it at once, and goes on reading the
     // connection it holds.
     assert_eq!(next_stream_frame(&mut ingestor).await, b"second");
@@ -758,13 +762,18 @@ async fn a_connection_beyond_max_connections_is_closed_and_the_held_one_keeps_re
         if listener.connection_permits.available_permits() == 1 {
             break;
         }
-        assert!(Instant::now() < deadline, "the ended connection gives its place back");
+        assert!(
+            Instant::now() < deadline,
+            "the ended connection gives its place back"
+        );
         nervix_primitives::time::sleep(Duration::from_millis(10)).await;
     }
     let mut next = tokio::net::TcpStream::connect(bind_addr)
         .await
         .expect("a later sender connects");
-    next.write_all(b"5 third").await.expect("the later sender writes");
+    next.write_all(b"5 third")
+        .await
+        .expect("the later sender writes");
     assert_eq!(next_stream_frame(&mut ingestor).await, b"third");
     ingestor.close().await.expect("the ingestor closes");
 }

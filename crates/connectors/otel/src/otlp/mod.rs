@@ -51,7 +51,7 @@ use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
     BackoffHint, BackoffHintSource, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
     EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, HttpClientConfig, MappedEmitterCarrier,
+    EmitterWriteError, EmitterWriteResult, Http2Windows, HttpClientConfig, MappedEmitterCarrier,
     MappedEmitterRows, MeasuredRequest, PreparedRowRequest, RejectedEmitterMember, RowRequest,
     RowRequestLimits, RowRequestOutcome, RowRequestPreparation, client_config_value,
     client_tls_paths, optional_client_config_value, read_tls_file,
@@ -697,9 +697,13 @@ impl OtlpEncoder {
                     Endpoint::from_shared(settings.endpoint.to_string()).map_err(|error| {
                         invalid_configuration(format!("invalid OTEL endpoint: {error}"))
                     })?;
+                let windows = Http2Windows::read(config, ConnectorKind::Otel.keyword())
+                    .map_err(|error| invalid_configuration(format!("{error:?}")))?;
                 endpoint = endpoint
                     .timeout(settings.timeout)
-                    .connect_timeout(settings.timeout);
+                    .connect_timeout(settings.timeout)
+                    .initial_stream_window_size(windows.stream)
+                    .initial_connection_window_size(windows.connection);
                 let tls = client_tls_paths(config);
                 if settings.endpoint.scheme() == "https" {
                     let host = settings.endpoint.host_str().verified(

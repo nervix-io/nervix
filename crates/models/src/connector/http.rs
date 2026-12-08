@@ -82,6 +82,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("follow_redirects", V::Boolean),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::optional("proxy", V::Url(&["http", "https"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
@@ -273,13 +275,16 @@ impl HttpRequestHeader {
 
 /// What the connector of a HTTP REQUEST ingestor holds and how long it waits.
 const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the response body",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("MAX BODY SIZE"),
-            overflow: BufferOverflow::FailPoll,
+    buffers: &[
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "the response body",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("MAX BODY SIZE"),
+                overflow: BufferOverflow::FailPoll,
+            },
         },
-    }],
+    ],
     waits: &[DeclaredWait {
         wait: "a request and the redirects it follows: name resolution, connection, TLS and each \
                response",
@@ -375,7 +380,19 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a HTTP REQUEST emitter holds and how long it waits.
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the request of one record, held whole while it is sent",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "record's request per attempt",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+    ],
     waits: &[
         DeclaredWait {
             wait: "room to run a request when the client sets MAX REQUESTS",

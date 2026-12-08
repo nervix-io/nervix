@@ -49,6 +49,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::optional("compression", V::Choice(&["gzip"])),
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("headers", V::PercentEncodedHeaders).secret(),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::required("protocol", V::Choice(&["grpc", "http/protobuf"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA.only_for_scheme("endpoint", "https"),
@@ -245,14 +247,28 @@ const METRIC: OptionDeclaration = OptionDeclaration {
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     // BATCH is required, so every Export request is divided at the emitter's MAX SIZE: a
     // candidate above it is halved, and a record that alone exceeds it is rejected.
-    buffers: &[DeclaredBuffer {
-        holds: "one Export request while it is sent: its converted records and their protobuf \
-                encoding, at most BATCH MAX SIZE encoded bytes",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "one Export request while it is sent: its converted records and their \
+                    protobuf encoding, at most BATCH MAX SIZE encoded bytes",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                overflow: BufferOverflow::Backpressure,
+            },
         },
-    }],
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "the Export response under http/protobuf, read whole after decompression",
+            bound: BufferBound::Unbounded,
+        },
+        DeclaredBuffer {
+            holds: "the Export response under grpc, decoded whole after decompression",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("4 MiB"),
+                overflow: BufferOverflow::FailPublish,
+            },
+        },
+    ],
     waits: &[DeclaredWait {
         wait: "an export: name resolution, connection, TLS and the response",
         bound: WaitBound::Key {

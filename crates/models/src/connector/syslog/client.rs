@@ -293,15 +293,17 @@ impl<'a> SyslogEntries<'a> {
     /// The most connections a stream listener holds at once, which `validate_side` requires of a
     /// stream listener's client.
     fn max_connections(&self) -> Result<NonZeroU32, Report<ClientConfigSchemaError>> {
-        let connections = self.values.get(MAX_CONNECTIONS_KEY).copied().verified(
-            "validate_side requires max_connections of a stream listener's client",
-        );
-        connections
-            .parse::<NonZeroU32>()
-            .change_context_lazy(|| ClientConfigSchemaError::InvalidValue {
+        let connections = self
+            .values
+            .get(MAX_CONNECTIONS_KEY)
+            .copied()
+            .verified("validate_side requires max_connections of a stream listener's client");
+        connections.parse::<NonZeroU32>().change_context_lazy(|| {
+            ClientConfigSchemaError::InvalidValue {
                 key: MAX_CONNECTIONS_KEY.to_string(),
                 expected: "positive integer of at most 4294967295",
-            })
+            }
+        })
     }
 
     /// The largest message a listener admits: the key, or the default its declaration states.

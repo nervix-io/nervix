@@ -175,13 +175,20 @@ pub struct NatsSubjectIngestor {
 
 /// What the connector of a NATS SUBJECT ingestor holds and how long it waits.
 const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages the subscription holds ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("65,536 messages"),
-            overflow: BufferOverflow::DropUncounted,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the connection's read buffer, grown to hold a whole message; only the \
+                    server's max_payload bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages the subscription holds ahead of the host",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -433,13 +440,29 @@ const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
 
 /// What the connector of a NATS STREAM ingestor holds and how long it waits.
 const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "deliveries a pull request brought ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the connection's read buffer, grown to hold a whole message; only the \
+                    server's max_payload bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "deliveries a pull request brought ahead of the host, each at most the \
+                    server's max_payload; the pull sets no byte limit",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the pull's inbox subscription, which holds the requested deliveries; a \
+                    request above its capacity would overflow it",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",

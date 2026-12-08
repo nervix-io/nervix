@@ -130,7 +130,10 @@ fn a_stream_listener_requires_its_connection_ceiling(#[case] protocol: &str) {
             choices: STREAM_PROTOCOLS,
         }
     );
-    let collector = entries(&[("protocol", protocol), ("addr", "collector.example.test:6514")]);
+    let collector = entries(&[
+        ("protocol", protocol),
+        ("addr", "collector.example.test:6514"),
+    ]);
     SyslogCollectorClient::read(&collector).expect("a collector holds no listener's connections");
     values.push(("max_connections", "0"));
     assert!(matches!(

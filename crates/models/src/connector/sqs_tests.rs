@@ -328,9 +328,16 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
         omitted: OmittedDeadline::Unbounded,
     };
 
-    let [gathered] = ingest.bounds.buffers else {
-        panic!("an SQS queue ingestor holds only the messages it gathers for one host read");
+    let [response, gathered] = ingest.bounds.buffers else {
+        panic!("an SQS queue ingestor holds one response and the messages it gathers for a read");
     };
+    assert_eq!(
+        response.bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Driver("10 messages of at most 1 MiB each"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
     assert_eq!(
         gathered.bound,
         BufferBound::Bounded {

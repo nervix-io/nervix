@@ -33842,7 +33842,11 @@ fn node_syslog_ingestor_addr(world: &ScenarioWorld, node_id: &str, configured: &
 
 /// A TCP connection to a Syslog listener, retried while the listener starts.
 #[when(expr = "Syslog TCP connection {string} is opened to {string}")]
-async fn when_syslog_tcp_connection_is_opened(world: &mut ScenarioWorld, name: String, addr: String) {
+async fn when_syslog_tcp_connection_is_opened(
+    world: &mut ScenarioWorld,
+    name: String,
+    addr: String,
+) {
     let addr = expand_placeholders(world, &addr);
     let stream = connect_syslog_tcp(&addr).await;
     assert!(

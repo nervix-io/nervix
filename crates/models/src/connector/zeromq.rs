@@ -67,7 +67,8 @@ pub struct ZeroMqPullIngestor {
 /// What the connector of a ZEROMQ PULL holds and how long it waits.
 const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
-        holds: "the frame a peer is sending",
+        holds: "the frame and the multipart message each peer is sending; the driver reserves \
+                the length a frame header announces before its payload arrives",
         bound: BufferBound::Unbounded,
     }],
     waits: &[
@@ -95,7 +96,8 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What the connector of a ZEROMQ PUSH holds and how long it waits.
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
-        holds: "bytes queued for a peer",
+        holds: "bytes queued for a peer: about one message and the codec's 128 KiB write mark, \
+                since each send waits for its flush; no option bounds it",
         bound: BufferBound::Unbounded,
     }],
     waits: &[

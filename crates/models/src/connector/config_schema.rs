@@ -33,6 +33,16 @@ pub const CLIENT_CONFIG_REDACTION: &str = "********";
 )]
 const MAX_TCP_KEEPALIVE: Duration = Duration::from_secs(32_767);
 
+/// The largest HTTP/2 flow-control window.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "RFC 9113 section 6.9.1 caps a flow-control window at 2^31 - 1 octets"
+    )
+)]
+pub const HTTP2_MAX_WINDOW_BYTES: u32 = 2_147_483_647;
+
 /// The reader that owns a declared key's interpretation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientConfigOwner {
@@ -228,6 +238,9 @@ pub enum ClientConfigValue {
     NonnegativeMilliseconds,
     WholeSecondsMilliseconds,
     TcpKeepaliveMilliseconds,
+    /// An HTTP/2 flow-control window in bytes: positive and at most 2^31 - 1, the largest window
+    /// RFC 9113 section 6.9.1 admits.
+    Http2WindowBytes,
     Url(&'static [&'static str]),
     /// A URL with one of these schemes that names a host and a nonzero port and nothing else: no
     /// credentials, path, query or fragment.
@@ -256,6 +269,7 @@ impl ClientConfigValue {
             Self::WholeSecondsMilliseconds => {
                 "positive, schedulable whole seconds written in milliseconds"
             }
+            Self::Http2WindowBytes => "positive integer of at most 2147483647 bytes",
             Self::TcpKeepaliveMilliseconds => {
                 "whole seconds from 1000 through 32767000 milliseconds"
             }
@@ -337,6 +351,14 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
+            Self::Http2WindowBytes => {
+                let window = value.parse::<u64>().change_context(invalid())?;
+                let admitted = Self::PositiveInteger.admits_count(value, window)
+                    && window <= u64::from(HTTP2_MAX_WINDOW_BYTES);
+                if !admitted {
+                    return Err(Report::new(invalid()));
+                }
+            }
             Self::NonnegativeMilliseconds if Self::is_zero_milliseconds(value) => {}
             Self::Milliseconds | Self::NonnegativeMilliseconds => {
                 ClientDeadline::parse(value).change_context(invalid())?;
@@ -401,6 +423,7 @@ impl ClientConfigValue {
             | Self::NonnegativeMilliseconds
             | Self::WholeSecondsMilliseconds
             | Self::TcpKeepaliveMilliseconds
+            | Self::Http2WindowBytes
             | Self::HostPort
             | Self::DriverUrl(_)
             | Self::DriverAddress
@@ -481,6 +504,21 @@ impl ClientConfigKey {
         Self::optional("connect_timeout_ms", ClientConfigValue::Milliseconds);
     pub const IDLE_TIMEOUT: Self =
         Self::optional("idle_timeout_ms", ClientConfigValue::Milliseconds);
+    /// The HTTP/2 receive window of each stream an HTTP client opens: how many bytes of one
+    /// response the server may send before the client reads them. Its default is the window hyper
+    /// 1.12 sets, written explicitly so that a driver upgrade cannot move it.
+    pub const HTTP2_STREAM_WINDOW: Self = Self::defaulted(
+        "http2_stream_window_bytes",
+        ClientConfigValue::Http2WindowBytes,
+        "2097152",
+    );
+    /// The HTTP/2 receive window of each connection an HTTP client opens, shared by its streams,
+    /// with hyper 1.12's default as for [`Self::HTTP2_STREAM_WINDOW`].
+    pub const HTTP2_CONNECTION_WINDOW: Self = Self::defaulted(
+        "http2_connection_window_bytes",
+        ClientConfigValue::Http2WindowBytes,
+        "5242880",
+    );
 
     pub const fn required(name: &'static str, value: ClientConfigValue) -> Self {
         Self {

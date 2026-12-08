@@ -110,6 +110,18 @@ fn defaulted_keys_preserve_authored_configuration_and_explicit_values() {
 }
 
 #[test]
+fn an_http2_window_is_positive_and_within_the_protocols_largest_window() {
+    let key = ClientConfigKey::HTTP2_STREAM_WINDOW;
+    for value in ["1", "65535", "2097152", "2147483647"] {
+        key.validate(value)
+            .assured("a window within the protocol's range");
+    }
+    for value in ["0", "2147483648", "-1", "1.5", "2MiB", ""] {
+        assert!(key.validate(value).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn tcp_keepalive_values_fit_the_socket_option_without_truncation() {
     let key = ClientConfigKey::optional(
         "tcp_keepalive_ms",
@@ -1138,6 +1150,8 @@ fn http_declares_one_strict_client_transport_contract() {
         [
             "endpoint",
             "follow_redirects",
+            "http2_connection_window_bytes",
+            "http2_stream_window_bytes",
             "proxy",
             "timeout_ms",
             "tls_ca_file",
@@ -1359,6 +1373,10 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             .as_millis()
                             .to_string()
                     }
+                    ClientConfigValue::Http2WindowBytes => arbitrary
+                        .entropy()
+                        .boundary_biased(1..=u64::from(HTTP2_MAX_WINDOW_BYTES))
+                        .to_string(),
                     ClientConfigValue::TcpKeepaliveMilliseconds => {
                         Duration::from_secs(arbitrary.entropy().boundary_biased(1..=32_767))
                             .as_millis()

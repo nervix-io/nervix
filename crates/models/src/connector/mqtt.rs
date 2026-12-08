@@ -407,15 +407,34 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a MQTT TOPIC emitter holds and how long it waits.
 const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "publishes queued for the driver",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
-            ),
-            overflow: BufferOverflow::FailPublish,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "publishes queued for the driver",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(
+                    "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
+                ),
+                overflow: BufferOverflow::FailPublish,
+            },
         },
-    }],
+        DeclaredBuffer {
+            holds: "QOS 1 and 2 publishes the driver keeps, whole, until the broker answers them, \
+                    also after ACK TIMEOUT ended the emitter's wait",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver(
+                    "the broker's Receive Maximum, at most 65,535 publishes",
+                ),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "each packet the broker sends the emitter, decoded whole",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("10,240 bytes"),
+                overflow: BufferOverflow::FailRead,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "connection: name resolution, TCP, TLS and CONNECT",
