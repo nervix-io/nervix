@@ -48,9 +48,12 @@ async fn runtime_report_chain_branch_routing_logs() {
     branch.routing_snapshot = None;
     let mut logs = ReportLogObserver::new();
     logs.observe(async {
-        branch
-            .retry_processor_pending_materialized(&named("calculate"))
-            .await;
+        let mut calculate = branch
+            .processors
+            .remove(&named::<ModelName>("calculate"))
+            .assured("the fixture branch holds its processor");
+        branch.retry_processor_parked(Some(&mut calculate)).await;
+        branch.processors.insert(named("calculate"), calculate);
         branch.retry_materialized_waiters(&named("profiles")).await;
         branch.tick(&snapshot).await;
         branch.force_flush(&snapshot).await;
@@ -362,9 +365,12 @@ async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluatio
     let parked = completion.remote_progress();
     assert!(parked.1, "the parked root publishes its park");
 
-    branch
-        .retry_processor_pending_materialized(&processor)
-        .await;
+    let mut node = branch
+        .processors
+        .remove(&processor)
+        .assured("the fixture branch holds its processor");
+    branch.retry_processor_parked(Some(&mut node)).await;
+    branch.processors.insert(processor.clone(), node);
     branch.retry_materialized_waiters(&profiles).await;
 
     assert!(

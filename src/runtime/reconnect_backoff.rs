@@ -170,12 +170,13 @@ impl AcknowledgementKeepalive for [CorrelatorPendingMessage] {
 
 impl AcknowledgementKeepalive for CorrelatorBranchState {
     fn needs_keepalive(&self) -> bool {
-        !self.pending_left.is_empty() || !self.pending_right.is_empty()
+        self.waiting_records() != 0
     }
 
     fn keep_alive(&self) {
-        self.pending_left.as_slice().keep_alive();
-        self.pending_right.as_slice().keep_alive();
+        let (left, right) = self.waiting();
+        left.keep_alive();
+        right.keep_alive();
     }
 }
 

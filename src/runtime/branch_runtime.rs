@@ -759,32 +759,21 @@ impl BranchRuntime {
         result
     }
 
-    pub(super) async fn checkpoint_processor_live_state(
+    /// Retries the messages `processor` parked on materialized state. The caller took `processor`,
+    /// the processor this branch holds if it holds one, out of this branch for the event and puts it
+    /// back once it ends, so an event the caller drops leaves the processor with the caller.
+    pub(super) async fn retry_processor_parked(
         &mut self,
-        processor_id: &ModelName,
-        execution_now: Timestamp,
-        purpose: ProcessorCheckpointPurpose,
-    ) -> OwnershipHandoffResult<()> {
-        let Some(mut processor) = self.processors.remove(processor_id) else {
-            return Ok(());
-        };
-        let result = processor
-            .checkpoint_live_state(self, execution_now, purpose)
-            .await;
-        self.processors.insert(processor_id.clone(), processor);
-        result
-    }
-
-    pub(super) async fn retry_processor_pending_materialized(&mut self, processor_id: &ModelName) {
+        processor: Option<&mut RelayProcessorNode>,
+    ) {
         if let Err(error) = self.refresh_domain_routing() {
             warn!(error = %format_args!("{error:#}"), "failed to refresh routing for pending processor work");
             return;
         }
-        let Some(mut processor) = self.processors.remove(processor_id) else {
+        let Some(processor) = processor else {
             return;
         };
         processor.retry_parked(self).await;
-        self.processors.insert(processor_id.clone(), processor);
     }
 
     pub(super) async fn retry_materialized_waiters(&mut self, updated_relay: &RelayName) {
@@ -900,19 +889,58 @@ impl BranchRuntime {
         incoming_relay: &RelayName,
         batch: RelayRecordBatch,
     ) {
-        self.rebind_input_origin(&batch.key);
-        if let Err(error) = self.refresh_domain_routing() {
-            for ack in &batch.acks {
-                ack.no_ack(error.to_string());
-            }
-            return;
+        let mut processor = self.processors.remove(processor_id);
+        self.accept_processor_input(processor_id, processor.as_mut(), incoming_relay, batch)
+            .await;
+        if let Some(processor) = processor {
+            self.processors.insert(processor_id.clone(), processor);
         }
-        let Some(mut processor) = self.processors.remove(processor_id) else {
+    }
+
+    /// Hands `batch` to `processor`, as [`Self::execute_processor_input`] does for the processor
+    /// this branch holds, and refuses it when the branch holds none. The caller took `processor`,
+    /// this branch's `processor_id` if it holds one, out of this branch for the event and puts it
+    /// back once it ends, so an event the caller drops leaves the processor with the caller.
+    pub(super) async fn accept_processor_input(
+        &mut self,
+        processor_id: &ModelName,
+        processor: Option<&mut RelayProcessorNode>,
+        incoming_relay: &RelayName,
+        batch: RelayRecordBatch,
+    ) {
+        let Some(batch) = self.prepare_processor_input(batch) else {
+            return;
+        };
+        let Some(processor) = processor else {
             for ack in batch.acks.iter() {
                 ack.no_ack("processor is not instantiated for this branch");
             }
             return;
         };
+        self.run_processor_input(processor_id, processor, incoming_relay, batch)
+            .await;
+    }
+
+    /// Binds this branch to `batch`'s origin and refreshes its routing, refusing the batch when
+    /// the routing cannot be read.
+    fn prepare_processor_input(&mut self, batch: RelayRecordBatch) -> Option<RelayRecordBatch> {
+        self.rebind_input_origin(&batch.key);
+        if let Err(error) = self.refresh_domain_routing() {
+            for ack in &batch.acks {
+                ack.no_ack(error.to_string());
+            }
+            return None;
+        }
+        Some(batch)
+    }
+
+    async fn run_processor_input(
+        &mut self,
+        processor_id: &ModelName,
+        processor: &mut RelayProcessorNode,
+        incoming_relay: &RelayName,
+        batch: RelayRecordBatch,
+    ) {
         // One accepted unit of domain work reads its clock once. Delivery latency compares the
         // batch's domain ingestion watermarks against this same instant, so it stays inside the
         // domain's logical coordinate instead of mixing in wall time.
@@ -927,7 +955,6 @@ impl BranchRuntime {
                     batch.acks.iter(),
                     &error.change_context(RelayProcessorError::ExecutionTime),
                 );
-                self.processors.insert(processor_id.clone(), processor);
                 return;
             }
         };
@@ -947,7 +974,6 @@ impl BranchRuntime {
         processor
             .accept_input(self, incoming_relay, batch, &snapshot)
             .await;
-        self.processors.insert(processor_id.clone(), processor);
     }
 
     pub(super) async fn flush_processor_collected_inputs(&mut self, processor_id: &ModelName) {
@@ -999,12 +1025,30 @@ impl BranchRuntime {
         }
     }
 
+    /// Runs `processor`'s due work, as [`Self::tick`] does for every processor this branch holds.
+    /// The caller took `processor`, the processor this branch holds if it holds one, out of this
+    /// branch for the event and puts it back once it ends, so an event the caller drops leaves the
+    /// processor with the caller.
+    pub(super) async fn tick_processor(
+        &mut self,
+        processor: Option<&mut RelayProcessorNode>,
+        snapshot: &DomainExecutionSnapshot,
+    ) {
+        if let Err(error) = self.refresh_domain_routing() {
+            warn!(error = %format_args!("{error:#}"), "failed to refresh routing for processor tick");
+            return;
+        }
+        let Some(processor) = processor else {
+            return;
+        };
+        processor.tick(self, snapshot).await;
+    }
+
     pub(super) async fn force_flush(&mut self, snapshot: &DomainExecutionSnapshot) {
         if let Err(error) = self.refresh_domain_routing() {
             warn!(error = %format_args!("{error:#}"), "failed to refresh routing for processor flush");
             return;
         }
-        let now = snapshot.now();
         let routing =
             self.routing_snapshot.as_ref().cloned().verified(
                 "the routing refresh above returned unless it installed a current snapshot",
@@ -1015,13 +1059,47 @@ impl BranchRuntime {
             let Some(mut processor) = self.processors.remove(&processor_id) else {
                 continue;
             };
-            processor.flush_all_collected_inputs(self).await;
-            processor.flush_guest_buffers(self, now).await;
-            processor.refresh(&routing);
-            processor.flush_route_buffers(self, now).await;
-            processor.tick(self, snapshot).await;
+            self.flush_processor(&mut processor, &routing, snapshot)
+                .await;
             self.processors.insert(processor_id, processor);
         }
+    }
+
+    /// Publishes everything `processor` holds back for a force flush, as [`Self::force_flush`]
+    /// does for every processor this branch holds. The caller took `processor`, the processor this
+    /// branch holds if it holds one, out of this branch for the event and puts it back once it ends,
+    /// so an event the caller drops leaves the processor with the caller.
+    pub(super) async fn force_flush_processor(
+        &mut self,
+        processor: Option<&mut RelayProcessorNode>,
+        snapshot: &DomainExecutionSnapshot,
+    ) {
+        if let Err(error) = self.refresh_domain_routing() {
+            warn!(error = %format_args!("{error:#}"), "failed to refresh routing for processor flush");
+            return;
+        }
+        let Some(processor) = processor else {
+            return;
+        };
+        let routing =
+            self.routing_snapshot.as_ref().cloned().verified(
+                "the routing refresh above returned unless it installed a current snapshot",
+            );
+        self.flush_processor(processor, &routing, snapshot).await;
+    }
+
+    async fn flush_processor(
+        &mut self,
+        processor: &mut RelayProcessorNode,
+        routing: &DomainRoutingSnapshot,
+        snapshot: &DomainExecutionSnapshot,
+    ) {
+        let now = snapshot.now();
+        processor.flush_all_collected_inputs(self).await;
+        processor.flush_guest_buffers(self, now).await;
+        processor.refresh(routing);
+        processor.flush_route_buffers(self, now).await;
+        processor.tick(self, snapshot).await;
     }
 
     pub(super) fn next_deadline(&self) -> Option<Timestamp> {

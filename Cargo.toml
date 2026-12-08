@@ -329,6 +329,11 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "window_sketches"
 required-features = ["benchmarks"]
 

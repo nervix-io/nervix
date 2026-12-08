@@ -321,6 +321,7 @@ checks = [
   "runtime::partition_claims::shuttle_tests::shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs",
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",
+  "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_branch_handed_to_a_step_takes_no_input_while_its_sibling_does",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_steps_outcome_survives_every_dropped_wait_and_is_reported_once",
