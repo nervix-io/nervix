@@ -82,6 +82,35 @@ impl CopyHolds {
     }
 }
 
+/// The key and value bytes of the chunk sets removed because a newer checkpoint replaced the
+/// header that selected them, since the last completed maintenance sweep reported them. A sweep
+/// reports them with the bytes it reclaimed itself, so replaced chunks count as reclaimed whether
+/// their header switch or a sweep removed them.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a header switch counts the replaced chunk set it removes, and a completed \
+                  maintenance sweep reports and clears the count",
+        key = "the store's replaced chunk bytes",
+        bound = "one read-modify-write per removal or sweep; no guard"
+    )
+)]
+pub(in crate::runtime) struct ReplacedChunkBytes {
+    pending: AtomicU64,
+}
+
+impl ReplacedChunkBytes {
+    pub(super) fn add(&self, bytes: u64) {
+        self.pending.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn take(&self) -> u64 {
+        self.pending.swap(0, Ordering::Relaxed)
+    }
+}
+
 /// One hold on a chunk set, released when the last clone of its copy is dropped.
 #[derive(Debug)]
 struct CopyHold {
@@ -781,6 +810,15 @@ mod tests {
             .assured("the chunk count reads")
     }
 
+    /// The key and value bytes every stored chunk takes, as a removal counts them.
+    fn chunk_bytes(store: &RuntimeStateStore) -> u64 {
+        store.checkpoint_chunks.iter().fold(0_u64, |total, item| {
+            let (key, value) = item.into_inner().assured("a chunk reads");
+            let bytes = u64::try_from(key.len() + value.len()).verified("one chunk fits u64");
+            total.checked_add(bytes).assured("the chunk bytes fit u64")
+        })
+    }
+
     /// A receive writes each chunk as it completes and holds less than one chunk between writes,
     /// charged to bulk, however the bytes arrive.
     #[nervix_primitives::test]
@@ -961,6 +999,41 @@ mod tests {
                 lsm: 3,
                 payload: third,
             })
+        );
+    }
+
+    /// The chunk set a newer checkpoint replaced is removed by its header switch, and the next
+    /// completed sweep reports its bytes as reclaimed, once.
+    #[nervix_primitives::test]
+    async fn a_sweep_reports_the_chunk_sets_a_header_switch_removed() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        store
+            .persist_latest_snapshot(&placement, 1, &payload(2, 1))
+            .assured("the first checkpoint persists");
+        let replaced = chunk_bytes(&store);
+        store
+            .persist_latest_snapshot(&placement, 2, &payload(1, 3))
+            .assured("the second checkpoint persists");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "the header switch removed the first chunk set"
+        );
+        let swept = store
+            .reclaim_restore_staging(|_, _| true, || Ok(()))
+            .assured("a sweep runs");
+        assert_eq!(
+            swept.reclaimed_bytes, replaced,
+            "the sweep reports the chunk set the second checkpoint replaced"
+        );
+        let again = store
+            .reclaim_restore_staging(|_, _| true, || Ok(()))
+            .assured("a second sweep runs");
+        assert_eq!(
+            again.reclaimed_bytes, 0,
+            "a replaced chunk set is reported once"
         );
     }
 }

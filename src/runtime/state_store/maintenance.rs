@@ -267,12 +267,16 @@ impl RuntimeStateStore {
             // readers retain their own complete snapshots through Fjall's retention mechanism.
             drop(view);
             let mut after = self.restore_staging_observation(&mut check)?;
-            after.reclaimed_bytes = reclaimed;
-            if after.reclaimed_bytes > 0 {
+            if reclaimed > 0 {
                 self.db
                     .persist(PersistMode::SyncAll)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
+            // The chunk sets a newer checkpoint replaced were removed by its header switch; they
+            // count as reclaimed together with what this sweep removed.
+            after.reclaimed_bytes = reclaimed
+                .checked_add(self.replaced_chunk_bytes.take())
+                .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
             Ok(after)
         })
     }

@@ -941,6 +941,8 @@ pub(in crate::runtime) struct RuntimeStateStore {
     /// The chunk sets a receive, a preparation or an offered copy holds beyond the headers that
     /// select them. Added to only under the installation barrier.
     copy_holds: Arc<copies::CopyHolds>,
+    /// The bytes of replaced chunk sets a header switch removed since the last completed sweep.
+    replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
     /// Makes applied writes durable, one synchronization for every writer waiting at once. The
     /// storage job that synchronizes holds its own handle.
     durability: Arc<DurabilityBarrier>,
@@ -969,6 +971,7 @@ struct LatestSnapshotWriter {
     namespace_view: fjall::Snapshot,
     replica_installs: Arc<nervix_primitives::sync::blocking::Mutex<()>>,
     copy_holds: Arc<copies::CopyHolds>,
+    replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
 }
 
 /// The placement a prepared copy was written under, and the one it is published under.
@@ -1207,13 +1210,14 @@ impl LatestSnapshotWriter {
         if self.copy_holds.holds(&prefix) {
             return Ok(());
         }
-        generation::remove_bounded(
+        let removed = generation::remove_bounded(
             &self.db,
             &self.checkpoint_chunks,
             &prefix,
             |_| Ok(true),
             &mut || Ok(()),
         )?;
+        self.replaced_chunk_bytes.add(removed);
         Ok(())
     }
 
@@ -1563,6 +1567,7 @@ impl RuntimeStateStore {
             forced_recovery_completions,
             replica_installs: Arc::new(nervix_primitives::sync::blocking::Mutex::new(())),
             copy_holds: Arc::new(copy_holds),
+            replaced_chunk_bytes: Arc::new(copies::ReplacedChunkBytes::default()),
             durability: Arc::new(DurabilityBarrier::new()),
             executor,
         })
@@ -1578,6 +1583,7 @@ impl RuntimeStateStore {
             namespace_view: self.db.snapshot(),
             replica_installs: self.replica_installs.clone(),
             copy_holds: self.copy_holds.clone(),
+            replaced_chunk_bytes: self.replaced_chunk_bytes.clone(),
         }
     }
 
