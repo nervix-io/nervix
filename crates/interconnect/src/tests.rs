@@ -480,6 +480,79 @@ async fn a_control_waits_for_room_in_the_peers_full_application_queue() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+/// A control waiting for room in the peer's full application queue stops waiting once its sender
+/// gives up and resets the stream: it holds no place, and the next control takes the room the
+/// application frees.
+#[nervix_primitives::test]
+async fn a_control_whose_sender_resets_its_stream_stops_waiting_for_the_full_queue() {
+    let options = TransportOptions {
+        incoming_queue_capacity: 1,
+        ..TransportOptions::default()
+    };
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        mut incoming_b,
+        ..
+    } = connected_transports_with_options(options).await;
+    transport_a
+        .send(&node_b, Envelope::Control(ControlEnvelope::Terminate))
+        .await
+        .expect("the first control fills the peer's application queue");
+    let abandoned = timeout(
+        Duration::from_millis(500),
+        transport_a.send(&node_b, Envelope::Control(ControlEnvelope::Terminate)),
+    )
+    .await;
+    assert!(
+        abandoned.is_err(),
+        "the second control must still be waiting when its sender gives up"
+    );
+    // Dropping the send resets its stream, and the reset reaches the peer asynchronously. Room
+    // freed before it arrives goes to the waiting control, as it would to any waiter, so the
+    // application frees room only after the reset had time to arrive over loopback.
+    nervix_primitives::time::sleep(Duration::from_millis(500)).await;
+
+    let first = timeout(Duration::from_secs(2), incoming_b.recv())
+        .await
+        .expect("the first control should reach the application")
+        .expect("the peer's incoming queue should remain open");
+    assert!(matches!(
+        first.envelope,
+        Envelope::Control(ControlEnvelope::Terminate)
+    ));
+    assert!(
+        timeout(Duration::from_millis(500), incoming_b.recv())
+            .await
+            .is_err(),
+        "a control whose sender reset its stream must not be delivered"
+    );
+
+    let next = Envelope::Control(ControlEnvelope::Terminate);
+    timeout(Duration::from_secs(2), transport_a.send(&node_b, next))
+        .await
+        .expect("the next control should find the room the application freed")
+        .expect("the next control should be delivered");
+    let received = timeout(Duration::from_secs(2), incoming_b.recv())
+        .await
+        .expect("the next control should reach the application")
+        .expect("the peer's incoming queue should remain open");
+    assert!(matches!(
+        received.envelope,
+        Envelope::Control(ControlEnvelope::Terminate)
+    ));
+    assert!(
+        timeout(Duration::from_millis(500), incoming_b.recv())
+            .await
+            .is_err(),
+        "only the next control is delivered, never the abandoned one"
+    );
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
 #[test]
 fn invalid_transport_options_report_the_failed_contract() {
     let cases = [
