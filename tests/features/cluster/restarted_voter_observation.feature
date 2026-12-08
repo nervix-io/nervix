@@ -23,6 +23,8 @@ Feature: Restarted voter observation before automatic failover
     Then node-1 reaches automatic scheduling while its gossip does not list the relayed voter live
     When node-1 completes that scheduling pass and receives further voter heartbeats
     Then node "node-1" sees node "node-3" live
+    And node "node-1" eventually reports interconnect to "node-3" as "connected"
+    And node "node-3" eventually reports interconnect to "node-1" as "connected"
     When these Plexus commands are executed on node "node-1"
       """
       SHOW CLUSTER STATUS;
