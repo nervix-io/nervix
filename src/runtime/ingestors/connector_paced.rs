@@ -22,19 +22,22 @@ use super::*;
 )]
 pub(super) trait PacedIngestorLoopServices: IngestorLoopServices {
     fn record_poll(&self, outcome: IngestorReadOutcome, elapsed: Duration);
-    /// Takes in the messages `poll` returned, in intake batches of at most `intake_batch`
-    /// messages, each an ingest group of its own.
+    /// Takes in what `poll` answered: messages read whole in intake batches of at most
+    /// `intake_batch` messages, each an ingest group of its own, or one answer as it arrives.
     async fn intake_poll(
         &mut self,
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool>;
+    ) -> IngestorIntakeResult<PollIntake>;
     fn should_skip_poll(&self) -> bool;
     /// What a scenario's test peer answers the next resume, absent while it refuses nothing.
     #[cfg(feature = "testing")]
     fn resume_fault(&self) -> Option<crate::fault_injection::IngestorResumeFault> {
         None
     }
+    /// Engages or releases the entity hold a scenario armed for this ingestor, at this turn.
+    #[cfg(feature = "testing")]
+    fn apply_hold_turn(&self) {}
     /// Publishes a failed poll's `reason`, with the back-off hint its answer stated.
     fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>);
 }
@@ -49,7 +52,7 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         &mut self,
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
+    ) -> IngestorIntakeResult<PollIntake> {
         RuntimeIngestorHost::intake_poll(self, poll, intake_batch).await
     }
 
@@ -63,6 +66,30 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
             .inner
             .fault_injection
             .ingestor_resume_fault(&self.ingestor)
+    }
+
+    #[cfg(feature = "testing")]
+    fn apply_hold_turn(&self) {
+        let ingestor = DomainNodeRef::node_in(
+            self.domain.clone(),
+            ModelKind::Ingestor,
+            self.ingestor.clone(),
+        );
+        let turn = self
+            .runtime
+            .inner
+            .fault_injection
+            .ingestor_hold_turn(&ingestor);
+        match turn {
+            Some(crate::fault_injection::IngestorHoldTurn::Engage) => {
+                self.quiesce.engage(IngestorQuiesceCause::EntityHold);
+            }
+            Some(crate::fault_injection::IngestorHoldTurn::Release) => {
+                // The host engaged this hold at an earlier turn, so the release always finds it.
+                self.quiesce.release(IngestorQuiesceCause::EntityHold);
+            }
+            None => {}
+        }
     }
 
     fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
@@ -196,6 +223,8 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
 
     loop {
         nervix_primitives::task::consume_budget().await;
+        #[cfg(feature = "testing")]
+        host.apply_hold_turn();
         let preparation = prepare_paced_ingestor(
             &mut connector,
             &mut host,
@@ -276,14 +305,17 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
         let elapsed = started_at.elapsed();
         let poll = match poll {
             Ok(poll) => {
-                let outcome = if poll.messages.is_empty() {
-                    IngestorReadOutcome::Empty
-                } else {
-                    IngestorReadOutcome::Delivered
-                };
-                host.record_poll(outcome, elapsed);
-                failed_poll = false;
-                retry.reset();
+                // An answer still arriving has its outcome once the host read it.
+                if !poll.answer.arrives() {
+                    let outcome = if poll.answer.is_empty() {
+                        IngestorReadOutcome::Empty
+                    } else {
+                        IngestorReadOutcome::Delivered
+                    };
+                    host.record_poll(outcome, elapsed);
+                    failed_poll = false;
+                    retry.reset();
+                }
                 poll
             }
             Err(error) => {
@@ -306,10 +338,19 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
         };
-        host.clear_transient_error();
+        if !poll.answer.arrives() {
+            host.clear_transient_error();
+        }
         match host.intake_poll(poll, intake_batch).await {
-            Ok(true) => flush_paced_ingestor(&mut host).await,
-            Ok(false) => {}
+            Ok(intake) => {
+                if let Some(end) = intake.arriving {
+                    failed_poll =
+                        !record_arriving_poll(&mut host, end, started_at.elapsed(), &mut retry);
+                }
+                if intake.entered {
+                    flush_paced_ingestor(&mut host).await;
+                }
+            }
             // The ingestor stopped while the poll waited, which is no failure; the loop sees the
             // stop at its next turn.
             Err(error) if error.current_context().stopped() => {}
@@ -329,6 +370,40 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
         host.report_error(format!("{error:#}"));
     }
     host.mark_unready();
+}
+
+/// Records the outcome of a poll whose answer arrived as it was read, once `end` says how its
+/// reading ended, `elapsed` after the poll started, and answers whether the poll succeeded. A
+/// transport that failed before the answer ended fails the poll as a transient error, which the
+/// next poll retries; the messages decoded before the failure were taken in.
+fn record_arriving_poll<H>(
+    host: &mut H,
+    end: ArrivingAnswerEnd,
+    elapsed: Duration,
+    retry: &mut IngestorRetryCadence,
+) -> bool
+where
+    H: PacedIngestorLoopServices,
+{
+    match end {
+        ArrivingAnswerEnd::Failed { failure, .. } => {
+            host.record_poll(IngestorReadOutcome::Failed, elapsed);
+            host.record_poll_error(format!("{failure:#}"), None);
+            false
+        }
+        ArrivingAnswerEnd::Read { bytes: 0 } => {
+            host.record_poll(IngestorReadOutcome::Empty, elapsed);
+            retry.reset();
+            host.clear_transient_error();
+            true
+        }
+        ArrivingAnswerEnd::Read { .. } | ArrivingAnswerEnd::NotTaken { .. } => {
+            host.record_poll(IngestorReadOutcome::Delivered, elapsed);
+            retry.reset();
+            host.clear_transient_error();
+            true
+        }
+    }
 }
 
 async fn flush_paced_ingestor<H>(host: &mut H)

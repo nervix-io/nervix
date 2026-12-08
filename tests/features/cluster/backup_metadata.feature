@@ -51,7 +51,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -188,6 +188,7 @@ Feature: Large native restore metadata
       | cluster_size | save_mib | branches | restored_inputs | restore_owners |
       | 3            | 1        | 2        | 4               | 2              |
 
+  # This archive adds 1,024 lifecycle entries to the two live branches of one owner.
   @long_running
   Scenario Outline: Native lifecycle and Kafka metadata above the bulk budget back up within it and resume exactly on <cluster_size> nodes
     Given Kafka is running
@@ -210,7 +211,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 2048 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {

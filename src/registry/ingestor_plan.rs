@@ -41,7 +41,7 @@ use nervix_models::{
 use nervix_primitives::sync::Arc;
 
 use super::{
-    domain_activation_plan::{DomainActivationPlan, PlannedSignalingProtocol},
+    domain_activation_plan::{DomainActivationPlan, PlannedCodec, PlannedSignalingProtocol},
     entrypoint_plan::{
         EntrypointOwner, EntrypointPlanError, EntrypointRouteContext, LoweredFilter,
         PlannedEntryRoute,
@@ -158,7 +158,7 @@ macro_rules! client_plan {
 client_plan!(HttpRequestIngestorStartPlan {
     method: String,
     headers: Vec<nervix_models::HttpRequestHeader>,
-    max_body_size: nervix_models::PayloadSizeLimit,
+    response: nervix_models::HttpBodyReading,
     every: nervix_models::DomainClockPeriod,
 });
 
@@ -728,6 +728,12 @@ impl IngestorInputPlan {
     ) -> Result<DecidedInput, Report<EntrypointPlanError>> {
         match &ingestor.input {
             IngestorInput::Transport(transport) => {
+                let Some(codec) = activation.codecs.get(&transport.codec) else {
+                    return Err(Report::new(EntrypointPlanError::MissingCodec {
+                        ingestor: ingestor.name.clone(),
+                        codec: transport.codec.clone(),
+                    }));
+                };
                 let source = IngestorConnectorPlan::decide(
                     &IngestorDelivery {
                         domain,
@@ -738,13 +744,8 @@ impl IngestorInputPlan {
                     placement,
                     unit,
                     activation,
+                    codec,
                 )?;
-                let Some(codec) = activation.codecs.get(&transport.codec) else {
-                    return Err(Report::new(EntrypointPlanError::MissingCodec {
-                        ingestor: ingestor.name.clone(),
-                        codec: transport.codec.clone(),
-                    }));
-                };
                 Ok(DecidedInput {
                     plan: Self::Transport(TransportInputPlan {
                         codec: transport.codec.clone(),
@@ -1063,6 +1064,7 @@ impl WebsocketsConnectionIngestorStartPlan {
 }
 
 impl IngestorConnectorPlan {
+    /// The plan of `source`, whose payloads `codec` decodes.
     fn decide(
         delivery: &IngestorDelivery<'_>,
         source: &IngestorEntity,
@@ -1070,20 +1072,22 @@ impl IngestorConnectorPlan {
         placement: &NodePlacement,
         unit: Unit,
         activation: &DomainActivationPlan,
+        codec: &PlannedCodec,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let name = delivery.name;
         let instance_count = NonZeroU64::new(placement.units.len().arch_into())
             .assured("a scheduled ingestor has at least one unit");
         match (source, source_model) {
             (
-                IngestorEntity::Http(HttpIngestor::Request(HttpRequestIngestor {
-                    client: expected,
-                    method,
-                    headers,
-                    max_body_size,
-                    every,
-                    ..
-                })),
+                IngestorEntity::Http(HttpIngestor::Request(
+                    polled @ HttpRequestIngestor {
+                        client: expected,
+                        method,
+                        headers,
+                        every,
+                        ..
+                    },
+                )),
                 Model::ClientHttp(resolved),
             ) => Ok(Self::Http(HttpIngestorStartPlan::Request(
                 HttpRequestIngestorStartPlan {
@@ -1096,8 +1100,10 @@ impl IngestorConnectorPlan {
                     )?,
                     method: method.clone(),
                     headers: headers.clone(),
-                    max_body_size: max_body_size
-                        .unwrap_or(nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE),
+                    response: nervix_models::HttpBodyReading::of(
+                        polled.max_body_size_in_effect(),
+                        codec.decodes_value_by_value(),
+                    ),
                     every: *every,
                 },
             ))),
@@ -1437,7 +1443,9 @@ mod tests {
                     client: client(),
                     method: "GET".to_owned(),
                     headers: Vec::new(),
-                    max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
+                    response: nervix_models::HttpBodyReading::Whole {
+                        max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
+                    },
                     every: cadence(),
                 },
             )),
@@ -2212,6 +2220,17 @@ mod tests {
         #[case] case: IngestorCase,
         #[case] different: Model,
     ) {
+        let ScheduledDomain { schedule, .. } = unplaced_schedule(domain_models(
+            case.source.clone(),
+            case.source_model.clone(),
+        ));
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
+                .expect("the fixture surfaces resolve");
+        let codec = activation
+            .codecs
+            .get(&named::<nervix_models::CodecName>("json"))
+            .expect("the fixture domain declares the codec its ingestor decodes with");
         let error = IngestorConnectorPlan::decide(
             &IngestorDelivery {
                 domain: &named("validation"),
@@ -2225,7 +2244,8 @@ mod tests {
             )
             .placement,
             Unit::SINGLE,
-            &DomainActivationPlan::default(),
+            &activation,
+            codec,
         )
         .expect_err("a differently named source must not be planned");
 

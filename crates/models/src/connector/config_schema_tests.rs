@@ -300,7 +300,6 @@ fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
         matches!(refusal.current_context(), ClientConfigSchemaError::UnknownKey { key } if key == "topic.metadata.refresh.interval.ms")
     );
     for key in [
-        "allow.auto.create.topics",
         "delivery.report.only.error",
         "enable.auto.commit",
         "enable.partition.eof",
@@ -312,6 +311,14 @@ fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
         assert!(
             matches!(refusal.current_context(), ClientConfigSchemaError::Reserved { key: refused } if refused == key)
         );
+    }
+    for value in ["true", "false"] {
+        schema
+            .validate(&[
+                entry("bootstrap.servers", "broker-1:9092"),
+                entry("allow.auto.create.topics", value),
+            ])
+            .assured("Kafka delegates topic creation policy to librdkafka");
     }
 }
 
@@ -1138,6 +1145,7 @@ fn http_declares_one_strict_client_transport_contract() {
         [
             "endpoint",
             "follow_redirects",
+            "idle_timeout_ms",
             "proxy",
             "timeout_ms",
             "tls_ca_file",
@@ -1150,12 +1158,14 @@ fn http_declares_one_strict_client_transport_contract() {
         .validate(&[
             entry("endpoint", "https://api.example.com"),
             entry("follow_redirects", "true"),
+            entry("idle_timeout_ms", "30000"),
             entry("proxy", "http://proxy.example.com:8080"),
             entry("timeout_ms", "5000"),
         ])
         .assured("the declared HTTP transport settings are valid together");
     for (key, value) in [
         ("follow_redirects", "yes"),
+        ("idle_timeout_ms", "0"),
         ("proxy", "socks5://proxy.example.com:1080"),
     ] {
         let refusal = client

@@ -19,7 +19,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
         record STRING, error_class STRING, operation STRING, external_code STRING OPTIONAL
       );
       CREATE JAQ JSON CODEC intake_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m;
+      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_branch;
       CREATE RELAY failed_events SCHEMA failed_event PARAMETRIZED BY by_branch;
       CREATE VHOST edge clickhouse-loss-{{test_id}}.example.com;
