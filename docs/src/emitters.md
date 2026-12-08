@@ -1083,9 +1083,8 @@ exact size measurement, retained membership, failure attribution and lifecycle f
 Its [measured observations](./emitter-batching.md#measured-observations) explain tuning evidence
 and its throughput, latency, CPU and memory scopes.
 The database emitters bound every insert or bulk write by both limits, as
-[Database writes](#database-writes) describes. An OTEL emitter with the clause bounds each export
-request; without it, OTEL keeps one request per pending Arrow batch, and with or without it a
-request never combines records of two pending Arrow batches. Iceberg keeps its data-file and commit
+[Database writes](#database-writes) describes. An OTEL emitter requires the clause, which bounds each
+export request; a request never combines records of two pending Arrow batches. Iceberg keeps its data-file and commit
 boundaries.
 
 ### Batch payloads
@@ -3448,7 +3447,7 @@ CREATE OTEL LOGS EMITTER <name>
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
-  [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
@@ -3465,7 +3464,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
 | Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
-| BATCH | optional |
+| BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
@@ -3473,7 +3472,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3498,7 +3497,7 @@ CREATE OTEL TRACES EMITTER <name>
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
-  [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
@@ -3515,7 +3514,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
 | Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
-| BATCH | optional |
+| BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
@@ -3523,7 +3522,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3549,7 +3548,7 @@ CREATE OTEL METRICS EMITTER <name>
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
-  [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
+  BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
@@ -3566,7 +3565,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
 | Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
-| BATCH | optional |
+| BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
@@ -3574,7 +3573,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3665,7 +3664,9 @@ CREATE OTEL LOGS EMITTER audit_to_otel
     'service.name' = 'checkout-pipeline',
     'deployment.environment.name' = 'prod'
   }
-  SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 2s MAX BATCH SIZE 1MiB
+  SCOPE 'nervix/audit' VERSION '1.0'
+  BATCH MAX MESSAGES 1000 MAX SIZE 1MiB
+  FLUSH EACH 2s MAX BATCH SIZE 1MiB
   ON GENERAL ERROR LOG;
 ```
 
@@ -3698,6 +3699,7 @@ VALUES {
 }
 ATTRIBUTES { 'http.route' = input.route }
 RESOURCE { 'service.name' = 'checkout-pipeline' }
+BATCH MAX MESSAGES 1000 MAX SIZE 1MiB
 ```
 
 `METRIC` names the metric and its required `UNIT`, with an optional `DESCRIPTION`, followed by its
@@ -3706,9 +3708,10 @@ sum maps the keys of the generated table's `GAUGE / SUM` rows, and a histogram t
 `HISTOGRAM` rows. An integer `value` is sent as OTLP `as_int` and a floating-point one as
 `as_double`.
 
-BATCH is optional and has no learned protocol maximum. A Collector's common 4 MiB gRPC receive
-default is deployment advice: configure the receiver and the emitter's `MAX SIZE` together.
-Nervix does not impose that receiver default as a limit on every Export request.
+`BATCH` is required: an Export request holds every record it carries while it is sent, so the
+emitter's `MAX SIZE` bounds that memory. It has no learned protocol maximum. A Collector's common
+4 MiB gRPC receive default is deployment advice: configure the receiver and the emitter's
+`MAX SIZE` together.
 
 Nervix builds Export requests from one pending Arrow batch at a time. Without `BATCH`, a batch
 becomes one Export request carrying the emitter's resource and scope and every record the batch

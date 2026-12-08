@@ -1112,7 +1112,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     scope,
                 } = otel.mappings();
                 let export = OtelExportPlan {
-                    batch: emitter.batch,
+                    batch: required_batch(),
                     client: EmitterClientSpec::declared(
                         otel.client(),
                         &client.name,

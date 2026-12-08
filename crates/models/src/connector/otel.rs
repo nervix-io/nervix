@@ -19,8 +19,8 @@ use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, DeadlineKey, DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
+        DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -243,9 +243,15 @@ const METRIC: OptionDeclaration = OptionDeclaration {
 
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
+    // BATCH is required, so every Export request is divided at the emitter's MAX SIZE: a
+    // candidate above it is halved, and a record that alone exceeds it is rejected.
     buffers: &[DeclaredBuffer {
-        holds: "the export request of a publish without BATCH",
-        bound: BufferBound::Unbounded,
+        holds: "one Export request while it is sent: its converted records and their protobuf \
+                encoding, at most BATCH MAX SIZE encoded bytes",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+            overflow: BufferOverflow::Backpressure,
+        },
     }],
     waits: &[DeclaredWait {
         wait: "an export: name resolution, connection, TLS and the response",
@@ -323,7 +329,9 @@ const fn otel_capabilities(
         reference: EmitterReferenceKind::Client(ConnectorKind::Otel),
         body: EmitterBodyForm::Values,
         payload: super::EmitterPayloadFormat::Otlp,
-        batch: EmitterBatchLegality::Optional { maximum: None },
+        // An Export request holds every record it carries while it is sent, so the emitter's
+        // own BATCH bounds it.
+        batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes,
         // One export request is applied whole or not at all.

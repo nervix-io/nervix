@@ -15,7 +15,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
         RESOURCE { 'service.name' = input.body }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -39,7 +39,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = input.severity }
         ATTRIBUTES { 'codes' = [1, 2], 'service' = input.body }
         RESOURCE { 'service.name' = 'example', 'attempts' = [1, 2] }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -140,7 +140,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

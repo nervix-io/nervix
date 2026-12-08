@@ -187,7 +187,7 @@ single_client_emitter_plan! {
         attributes: Vec<String>,
         resource: Vec<OtelResourcePlan>,
         scope: Option<nervix_models::OtelScope>,
-        batch: Option<EmitterBatchPolicy>,
+        batch: EmitterBatchPolicy,
     }
 }
 

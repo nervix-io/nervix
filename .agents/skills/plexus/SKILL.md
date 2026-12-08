@@ -1004,7 +1004,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope

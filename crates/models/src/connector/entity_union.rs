@@ -137,8 +137,7 @@ macro_rules! connector_ingestor_kinds {
 
 /// The guarantee every operation of an alteration relies on to find its pair's Model in the input
 /// it changes.
-pub(crate) const ALTERED_PAIR_CHECKED: &str =
-    "apply_alter compared the stored pair with the pair the alteration's head names before \
+pub(crate) const ALTERED_PAIR_CHECKED: &str = "apply_alter compared the stored pair with the pair the alteration's head names before \
      applying any operation, and no operation changes the pair an input reads";
 
 /// Declares the ingestors of one connector: the union of its entity Models, the kind that names each

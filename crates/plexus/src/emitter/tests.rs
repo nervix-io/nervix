@@ -339,15 +339,45 @@ fn to_tokens(input: &str) -> Vec<Token> {
 }
 
 fn otel_emitter(signal: &str, values: &str, tail: &str) -> String {
+    otel_emitter_batched(signal, values, tail, "BATCH MAX MESSAGES 100 MAX SIZE 1MiB")
+}
+
+fn otel_emitter_batched(signal: &str, values: &str, tail: &str, batch: &str) -> String {
     let (entity, option) = match signal {
         "LOGS" | "TRACES" => (signal, ""),
         _ => ("METRICS", signal),
     };
     format!(
         "CREATE OTEL {entity} EMITTER telemetry FROM telemetry_relay TO otel_main {option} MODE \
-         ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} FLUSH IMMEDIATE ON \
-         GENERAL ERROR LOG;"
+         ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} {batch} FLUSH \
+         IMMEDIATE ON GENERAL ERROR LOG;"
     )
+}
+
+/// An export request holds every record it carries while it is sent, so each OTEL emitter bounds
+/// it with its own `BATCH`: a statement without one is refused.
+#[test]
+fn otel_emitters_require_a_batch_clause() {
+    for (signal, values) in [
+        ("LOGS", "'time' = input.event_ts, 'body' = input.message"),
+        ("TRACES", "'trace_id' = input.trace_id"),
+        (
+            "METRIC 'requests' UNIT '1' GAUGE",
+            "'time' = input.event_ts, 'value' = input.value",
+        ),
+    ] {
+        let unbatched = otel_emitter_batched(signal, values, "", "");
+        let error =
+            parse_create_emitter(&unbatched).expect_err("an OTEL emitter without BATCH is refused");
+        assert!(
+            format!("{error:?}").contains("BATCH"),
+            "{signal}: {error:?}"
+        );
+        let batched =
+            otel_emitter_batched(signal, values, "", "BATCH MAX MESSAGES 100 MAX SIZE 1MiB");
+        let parsed = parse_create_emitter(&batched).expect("a batched OTEL emitter parses");
+        assert!(parsed.batch.is_some(), "{signal}");
+    }
 }
 
 #[test]
@@ -446,7 +476,7 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
     assert!(
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             POLICY BACKOFF 250ms MAX 30s BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
         .is_err()
     );
@@ -462,7 +492,7 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO ACK \
              RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             input.message} BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
         .is_err()
     );
@@ -470,7 +500,7 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
              POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} ENCODE USING telemetry_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
         .is_err()
     );
