@@ -82,7 +82,10 @@ use std::{
     time::Duration,
 };
 
-use async_rs::{Tokio, TokioRuntime, traits::Reactor};
+use async_rs::{
+    Runtime, Tokio, TokioRuntime,
+    traits::{Reactor, RuntimeKit},
+};
 use error_stack::{Context, Report, ResultExt as _};
 use lapin::{
     AsyncTcpStream, Connection, ConnectionProperties,
@@ -108,6 +111,11 @@ use socket2::{SockRef, Socket};
 use thiserror::Error;
 
 use crate::{address::RabbitMqAddress, answer::BrokerAnswer};
+
+mod publish_transport;
+
+pub(crate) use publish_transport::PublishProgress;
+use publish_transport::{ObservedBrokerStream, PublishReactor};
 
 /// The transport Lapin runs the AMQP protocol over, on the Tokio reactor.
 type BrokerStream = AsyncTcpStream<<Tokio as Reactor>::TcpStream>;
@@ -569,12 +577,21 @@ impl RabbitMqBroker {
     /// AMQP handshake; its owner opens its channel within the rest of the budget. The module
     /// documentation describes each step.
     pub(crate) async fn connect(&self) -> RabbitMqConnectResult<OpeningConnection> {
-        self.connect_within(self.connect_timeout).await
+        self.connect_within(self.connect_timeout, None).await
+    }
+
+    pub(crate) async fn connect_observing_publishes(
+        &self,
+        progress: PublishProgress,
+    ) -> RabbitMqConnectResult<OpeningConnection> {
+        self.connect_within(self.connect_timeout, Some(progress))
+            .await
     }
 
     async fn connect_within(
         &self,
         connect_timeout: ConfiguredDeadline,
+        progress: Option<PublishProgress>,
     ) -> RabbitMqConnectResult<OpeningConnection> {
         let deadline = OperationBudget::start(connect_timeout.bound(), LookupShare::Whole);
         let runtime = lapin::runtime::default_runtime().map_err(|error| {
@@ -589,7 +606,13 @@ impl RabbitMqBroker {
             deadline,
             connect_timeout,
         };
-        let connection = self.handshake(runtime, stream, &budget).await?;
+        let connection = if let Some(progress) = progress {
+            let stream = AsyncTcpStream::Plain(ObservedBrokerStream::new(stream, progress));
+            self.handshake(PublishReactor::runtime(runtime), stream, &budget)
+                .await?
+        } else {
+            self.handshake(runtime, stream, &budget).await?
+        };
         Ok(OpeningConnection {
             connection,
             socket,
@@ -708,10 +731,10 @@ impl RabbitMqBroker {
     /// stays off; the hook takes the stream established here from a queue of one. A handshake that
     /// runs out of the budget names `connect_timeout_ms` beneath the failed handshake; the caller
     /// drops the socket's second handle, which ends the loop Lapin started.
-    async fn handshake(
+    async fn handshake<RK: RuntimeKit + Clone + Send + Sync + 'static>(
         &self,
-        runtime: TokioRuntime,
-        stream: BrokerStream,
+        runtime: Runtime<RK>,
+        stream: AsyncTcpStream<<RK as Reactor>::TcpStream>,
         budget: &OpeningBudget,
     ) -> RabbitMqConnectResult<Connection> {
         // The transports one handshake hands Lapin's transport hook: the stream established

@@ -100,9 +100,21 @@ pub struct RestartableKafka {
 
 impl RestartableKafka {
     pub async fn start(scope: impl Into<String>) -> io::Result<Self> {
+        Self::start_with_topic_creation(scope, true).await
+    }
+
+    /// Starts an isolated broker that refuses implicit topic creation.
+    pub async fn start_without_topic_creation(scope: impl Into<String>) -> io::Result<Self> {
+        Self::start_with_topic_creation(scope, false).await
+    }
+
+    async fn start_with_topic_creation(
+        scope: impl Into<String>,
+        auto_create_topics: bool,
+    ) -> io::Result<Self> {
         let mut environment = DependencyEnvironment::new(scope, ContainerMode::Ephemeral);
         environment
-            .start_kafka_running(KafkaRun::Restartable)
+            .start_kafka_running(KafkaRun::Restartable, auto_create_topics)
             .await?;
         Ok(Self { environment })
     }
@@ -120,6 +132,12 @@ impl RestartableKafka {
         )
         .await?;
         Ok(())
+    }
+
+    /// Reads the broker's topic list without requesting metadata for a missing topic.
+    pub async fn topic_exists(&self, topic: &str) -> io::Result<bool> {
+        let topics = self.tool("kafka-topics.sh", &["--list"]).await?;
+        Ok(topics.lines().any(|listed| listed == topic))
     }
 
     /// The producers the broker knows by the id it gave them on the one partition of `topic`.

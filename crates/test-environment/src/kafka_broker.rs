@@ -51,10 +51,14 @@ const KAFKA_SCRAM_ITERATIONS: u32 = 4096;
 
 impl DependencyEnvironment {
     pub async fn start_kafka(&mut self) -> io::Result<()> {
-        self.start_kafka_running(KafkaRun::Once).await
+        self.start_kafka_running(KafkaRun::Once, true).await
     }
 
-    pub(super) async fn start_kafka_running(&mut self, run: KafkaRun) -> io::Result<()> {
+    pub(super) async fn start_kafka_running(
+        &mut self,
+        run: KafkaRun,
+        auto_create: bool,
+    ) -> io::Result<()> {
         if !self.mark_starting("kafka").await? {
             return Ok(());
         }
@@ -63,7 +67,7 @@ impl DependencyEnvironment {
         let container_name = self.container_name("kafka");
         let container = self
             .start_container("kafka", KAFKA_PLAINTEXT_PORT, "Kafka", || {
-                let request = KafkaImage::new(container_name.clone(), run)
+                let request = KafkaImage::new(container_name.clone(), run, auto_create)
                     .with_container_name(&container_name)
                     .with_copy_to(
                         "/etc/kafka/secrets/kafka.keystore.p12",
@@ -167,7 +171,8 @@ pub(super) struct KafkaImage {
 }
 
 impl KafkaImage {
-    fn new(docker_host: String, run: KafkaRun) -> Self {
+    fn new(docker_host: String, run: KafkaRun, auto_create_topics: bool) -> Self {
+        let auto_create_topics = if auto_create_topics { "true" } else { "false" };
         let env = [
             ("KAFKA_NODE_ID", "1"),
             ("KAFKA_PROCESS_ROLES", "broker,controller"),
@@ -219,6 +224,7 @@ impl KafkaImage {
             ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1"),
             ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
             ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
+            ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", auto_create_topics),
             ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
             ("KAFKA_SSL_KEYSTORE_FILENAME", "kafka.keystore.p12"),
             ("KAFKA_SSL_KEYSTORE_CREDENTIALS", "kafka_keystore_creds"),
@@ -349,7 +355,7 @@ mod tests {
 
     #[test]
     fn kafka_advertises_separate_host_and_docker_listeners() {
-        let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once);
+        let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once, true);
 
         assert_eq!(
             image.advertised_listeners(KafkaHostPorts {
