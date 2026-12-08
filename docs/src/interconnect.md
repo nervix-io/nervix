@@ -174,9 +174,10 @@ logical channel.
 
 A node keeps this layout for every peer it has, and no count limits the peers: every member must
 reach every other member, so a node dials every peer the application publishes and accepts the
-connections of every peer that authenticates. The layout bounds each peer's connections to six in
-each direction, the five preconnected connections plus the on-demand bulk connection, and a node
-performs at most `--interconnect-concurrent-handshakes` connection handshakes at once, 32 by
+connections of every peer that authenticates. Each peer has six serving connection slots in each
+direction, the five preconnected slots plus the on-demand bulk slot. Each slot can also hold one
+draining predecessor during replacement, for at most twelve bound connections per direction.
+A node performs at most `--interconnect-concurrent-handshakes` connection handshakes at once, 32 by
 default. [Node Settings](node-settings.md) owns these options.
 
 ## Peer Name Resolution
@@ -545,6 +546,10 @@ answer arrived.
 
 ## Wire Contract And Payloads
 
+The connection hello carries the position in its traffic class's fixed pool and the dialing
+process's binding sequence. The receiver checks the position against the class's slot count.
+The current fingerprint covers this binding so both peers follow the same replacement contract.
+
 The current contract includes the free licensing singleton in snapshots. Licensing limits no base
 feature, so creation and restore commands capture no domain quota, membership verdicts carry no
 quota refusal and committed grace periods protect no member names. These shapes advance the same
@@ -829,8 +834,14 @@ waiter to check the pools again.
 A connection stops granting stream leases the moment it begins to drain, whether it is retiring or
 the transport is shutting down. A lease checks for the drain only after it holds its slot, so it
 either returns that slot at once or was granted before the drain began and is one the drain waits
-for. The drain therefore completes only after every leased slot has returned, and the connection
-grants no further lease while it closes.
+for. The drain completes when every leased slot has returned, or the connection ends.
+
+The accepting node binds connections by authenticated peer, traffic class and pool slot. A later
+binding from the same peer run can take the serving place while the predecessor finishes every
+stream it leased. Both connections keep their own HTTP/2 and stream limits. While both places are
+occupied, a further replacement retries on the usual reconnect cadence. Each closure releases its
+own binding. The next run of a peer binds a slot once that peer's earlier connections in the slot
+have closed.
 
 Memory and CPU execution are isolated by class:
 
@@ -3133,6 +3144,10 @@ outage and a node that cannot run beside its peer are each visible as themselves
 `bulk_window` class of the execution memory series counts the bulk receive windows a node backs:
 its reserved bytes are one window for every bulk stream the node has open, and its reservation
 count grows with every bulk stream it opens.
+
+A draining outbound connection logs the peer, traffic class and pool slot at debug level when it
+waits for leases. Each blocked subquota names its outstanding leases, such as discovery on a
+management connection or append on a replication connection.
 
 Typed-request observations are labeled by the subquota a request uses: operation `liveness` counts
 application health together with the other requests of that subquota, the drain-status polls of
