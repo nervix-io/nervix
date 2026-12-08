@@ -306,6 +306,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod storage_keys;
 mod subscription_restoration;
 mod unit_stops;
 mod waiting_operations;
@@ -874,6 +875,12 @@ struct ScenarioWorld {
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,
+    /// The key documents a scenario wrote for its nodes, by name.
+    storage_key_documents: BTreeMap<String, storage_keys::StorageKeyDocument>,
+    /// The lookup token every node derived for a customer.
+    storage_key_tokens: storage_keys::DerivedTokens,
+    /// A data key wrapped under a customer's derived key, with its root.
+    storage_key_wrapped: storage_keys::DerivedWrapped,
 }
 
 impl fmt::Debug for ScenarioWorld {

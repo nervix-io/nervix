@@ -322,6 +322,14 @@ refusals and transport failures use the existing `events.subscribe` outcome coun
 stream admission is observed by the gauge, without claiming a decision was committed.
 
 
+## Storage Key Metrics
+
+`nervix_storage_keys_state`, `nervix_storage_keys_entries`, `nervix_storage_keys_generations`,
+`nervix_storage_keys_reload_failures_total` and
+`nervix_storage_keys_last_adoption_timestamp_seconds` report what a node's storage key source
+provides and how its checks went, with fixed label sets and no key name.
+[Storage Keys](storage-keys.md#what-a-node-reports) owns their meaning.
+
 ## Client Ingestors
 
 The six client-ingestor families describe the node that executes the ingestor and use `domain` and

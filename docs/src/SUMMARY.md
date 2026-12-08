@@ -62,6 +62,7 @@
   - [Lookups](./lookups.md)
   - [Sessions](./sessions.md)
   - [Backup And Restore](./backup-and-restore.md)
+  - [Storage Keys](./storage-keys.md)
   - [Client Implementation Manual](./client-implementation-manual.md)
   - [Examples](./examples.md)
     - [Paced Simulation Drivers](./paced-simulation-drivers.md)

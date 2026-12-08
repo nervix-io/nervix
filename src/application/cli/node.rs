@@ -4,9 +4,9 @@
 //!
 //! - **Owns.** The command-line form of the node's identity, tags, listen and advertised
 //!   addresses, session transport mode, TLS files, name resolution files, storage paths, trace
-//!   collector, bootstrap permission and initial administrator credential, and their conversion
-//!   into the node's resolved identity, including the addresses derived from others when they are
-//!   not given.
+//!   collector, bootstrap permission, initial administrator credential and storage key document,
+//!   and their conversion into the node's resolved identity, including the addresses derived from
+//!   others when they are not given.
 //! - **Depends on.** The vocabulary's node names, tags and endpoints, the resolver's configuration
 //!   and the cluster's interconnect address derivation.
 //! - **Must not know.** Settings, or what the node runs once it has started.
@@ -28,6 +28,7 @@ use crate::{
         authentication::DEFAULT_USER,
         error::AppError,
         node_identity::{GrpcTransport, NodeIdentity},
+        storage_keys::StorageKeySource,
         tracing_setup::TraceCollector,
     },
     cluster,
@@ -124,6 +125,24 @@ pub struct NodeArgs {
     pub init_default_user_password: Option<String>,
     #[arg(long, env = "NERVIX_CLUSTER_BOOTSTRAP_HOST")]
     pub cluster_bootstrap_host: Option<String>,
+    #[arg(
+        long,
+        env = "NERVIX_STORAGE_KEYS_FILE",
+        conflicts_with = "storage_keys",
+        help = "A storage key document file, re-read when it or a secret file it references \
+                changes; the node runs without storage keys when neither this nor --storage-keys \
+                is given"
+    )]
+    pub storage_keys_file: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "NERVIX_STORAGE_KEYS",
+        hide_env_values = true,
+        help = "A storage key document given inline, fixed until the node restarts; a command \
+                line or environment value may be visible to other processes, so prefer \
+                --storage-keys-file"
+    )]
+    pub storage_keys: Option<String>,
     #[arg(
         long,
         env = "NERVIX_DNS_RESOLVER_CONFIG",
@@ -306,6 +325,8 @@ impl TryFrom<NodeArgs> for NodeIdentity {
             hosts_file: args.dns_hosts_file,
             name_servers,
         };
+        let storage_keys =
+            StorageKeySource::from_options(args.storage_keys_file, args.storage_keys);
         let tags = NodeTags::from_assignments(args.node_tags.iter().map(String::as_str))
             .change_context(AppError::InvalidNodeTags)?;
         nervix_interconnect::validate_cluster_id(&args.cluster_id)
@@ -338,6 +359,7 @@ impl TryFrom<NodeArgs> for NodeIdentity {
             .dns(dns)
             .db_path(PathBuf::from(args.db_path))
             .temp_dir(args.temp_dir)
+            .storage_keys(storage_keys)
             .build())
     }
 }
@@ -489,5 +511,41 @@ mod tests {
             ));
             assert!(format!("{error:?}").contains(reason));
         }
+    }
+
+    fn storage_key_source_of(extra: &[&str]) -> Result<StorageKeySource, clap::Error> {
+        let mut arguments = vec![
+            "nervix",
+            "--node-id=node-1",
+            "--interconnect-tls-ca=ca.pem",
+            "--interconnect-tls-cert=cert.pem",
+            "--interconnect-tls-key=key.pem",
+        ];
+        arguments.extend_from_slice(extra);
+        let command_line = TestCommandLine::try_parse_from(arguments)?;
+        let identity =
+            NodeIdentity::try_from(command_line.node).expect("the remaining options are valid");
+        Ok(identity.storage_keys)
+    }
+
+    #[test]
+    fn a_node_reads_its_storage_keys_from_one_source_and_never_prints_an_inline_document() {
+        assert!(matches!(
+            storage_key_source_of(&[]),
+            Ok(StorageKeySource::None)
+        ));
+        let file = storage_key_source_of(&["--storage-keys-file=/etc/nervix/keys.json"])
+            .expect("a document file is accepted");
+        assert_eq!(format!("{file:?}"), "File(\"/etc/nervix/keys.json\")");
+        let inline = storage_key_source_of(&["--storage-keys={\"scope\": \"secret-scope\"}"])
+            .expect("an inline document is accepted");
+        assert!(matches!(inline, StorageKeySource::Inline(_)));
+        assert_eq!(format!("{inline:?}"), "Inline(redacted)");
+        assert_eq!(inline.described(), "inline (redacted)");
+        let both = storage_key_source_of(&[
+            "--storage-keys-file=/etc/nervix/keys.json",
+            "--storage-keys={}",
+        ]);
+        assert!(both.is_err(), "the two sources exclude each other");
     }
 }

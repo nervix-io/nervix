@@ -206,6 +206,7 @@ nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
+notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -708,6 +709,9 @@ nix = "0.30"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
+# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
+# document and its secret files.
+notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
