@@ -4706,7 +4706,9 @@ boundary. Hyper enforces header capacity with 431 and closes incomplete headers 
 A read into an allocation the input charge does not cover yet waits for room before it reads;
 an input-memory refusal passes its complete admission report through the foreign I/O error, and
 the request ledger retains only its status classification. Idle and TLS setup expiry also carry typed
-connection-expiry reports in their I/O errors.
+connection-expiry reports in their I/O errors. The warning for a failed HTTP or HTTPS endpoint
+connection renders Hyper's error with every cause beneath it, so an idle expiry or a client's reset
+is named in the log rather than hidden behind "connection error".
 After an input refusal, Hyper completes the response and half-closes writes before the node
 discards residual transport bytes within `http-refusal-drain-timeout`. This prevents an ongoing
 upload's reset from erasing the response. The drain keeps the accepted connection's lease, uses

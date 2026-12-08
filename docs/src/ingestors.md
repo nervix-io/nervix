@@ -3761,7 +3761,9 @@ Both endpoints use the node's [Listener Bounds](node-settings.md#listener-bounds
 admission, HTTP parsing, and TLS. The tables below give each endpoint's input bounds. If a
 WebSocket frame or assembled message is too large, or the socket runs out of idle time while
 waiting for input, Nervix ends that session without sending a WebSocket Close frame. Other
-sessions keep running.
+sessions keep running. An HTTP request never runs out of idle time while its endpoint prepares
+the answer, from its complete body until the graph's outcome or the end of a pause: its client is
+waiting for Nervix, and that wait ends only as the table's network waits declare.
 
 #### HTTP ENDPOINT
 
