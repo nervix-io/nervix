@@ -1345,7 +1345,7 @@ static void suite_await_held_rows(nx_session *session) {
     suite_require(false, "the reorderer held both rows within 120 seconds");
 }
 
-/* Two rows reorderer c_held holds back until their hour-long release time, published through a
+/* Two rows reorderer c_held holds back until its route's hourly flush, published through a
  * client ingestor whose producer stays open with their submission pending. */
 static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const char *domain) {
     suite_completed(session, "CREATE SCHEMA c_reading ( id U32 );");
@@ -1358,7 +1358,7 @@ static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const ch
         "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     suite_completed(session,
         "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
-        "TO c_ordered INHERIT ALL FLUSH IMMEDIATE;");
+        "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);
     suite_check(nx_fields_add(fields, suite_bytes("id"), 2, NX_TYPE_U32, 0, false, false));

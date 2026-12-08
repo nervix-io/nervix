@@ -94,7 +94,7 @@ public final class CommandReportTests {
     }
 
     /**
-     * Two rows a reorderer holds back until their hour-long release time, published through a client
+     * Two rows a reorderer holds back until its route's hourly flush, published through a client
      * ingestor whose producer stays open with their submission pending.
      */
     private static Nervix.Producer rowsHeldByAReorderer(Nervix.Session owner, String domain, String reorderer) {
@@ -107,7 +107,7 @@ public final class CommandReportTests {
                     + "TIMESTAMP NOW TO readings_" + reorderer + " INHERIT ALL UNPARAMETRIZED "
                     + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
                 "CREATE REORDERER " + reorderer + " FROM readings_" + reorderer + " BY input.id MAX TIME 1h "
-                    + "UNPARAMETRIZED TO ordered_" + reorderer + " INHERIT ALL FLUSH IMMEDIATE;")) {
+                    + "UNPARAMETRIZED TO ordered_" + reorderer + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;")) {
             completed(owner, statement);
         }
         Nervix.Producer writing;

@@ -69,7 +69,7 @@ module RubySuite
 
     private
 
-    # Two rows a reorderer holds back until their hour-long release time, published through a client
+    # Two rows a reorderer holds back until its route's hourly flush, published through a client
     # ingestor whose producer stays open with their submission pending. Yields the reorderer's name and
     # the name of the relay it writes to.
     def rows_held_by_a_reorderer(owner, domain)
@@ -84,7 +84,7 @@ module RubySuite
         "TIMESTAMP NOW TO readings_#{reorderer} INHERIT ALL UNPARAMETRIZED " \
         'FLUSH IMMEDIATE ON GENERAL ERROR LOG;',
         "CREATE REORDERER #{reorderer} FROM readings_#{reorderer} BY input.id MAX TIME 1h " \
-        "UNPARAMETRIZED TO #{ordered} INHERIT ALL FLUSH IMMEDIATE;"
+        "UNPARAMETRIZED TO #{ordered} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;"
       ].each { |statement| completed(statement, owner) }
       fields = NX::Fields.new
       fields.add('id', NX::FieldType::U32)
