@@ -1349,103 +1349,166 @@ fn offsets_bytes<T>(offsets: &[T]) -> u64 {
 /// the types `ParseAsType::arrow_data_type` names, which `make_builder` builds; a builder of
 /// another type holds nothing this measure knows of.
 fn column_builder_bytes(builder: &mut dyn ArrayBuilder, data_type: &ArrowDataType) -> u64 {
-    fn validity(bits: Option<&[u8]>) -> u64 {
-        bits.map_or(0, slice_bytes)
-    }
-    fn primitive<T: arrow_array::ArrowPrimitiveType>(builder: &mut dyn ArrayBuilder) -> u64 {
-        builder
-            .as_any_mut()
-            .downcast_mut::<arrow_array::builder::PrimitiveBuilder<T>>()
-            .map_or(0, |builder| {
-                add_held_bytes(
-                    slice_bytes(builder.values_slice()),
-                    validity(builder.validity_slice()),
-                )
-            })
-    }
     use arrow_array::types::{
         DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
         Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     };
     match data_type {
-        ArrowDataType::UInt8 => primitive::<UInt8Type>(builder),
-        ArrowDataType::Int8 => primitive::<Int8Type>(builder),
-        ArrowDataType::UInt16 => primitive::<UInt16Type>(builder),
-        ArrowDataType::Int16 => primitive::<Int16Type>(builder),
-        ArrowDataType::UInt32 => primitive::<UInt32Type>(builder),
-        ArrowDataType::Int32 => primitive::<Int32Type>(builder),
-        ArrowDataType::UInt64 => primitive::<UInt64Type>(builder),
-        ArrowDataType::Int64 => primitive::<Int64Type>(builder),
-        ArrowDataType::Float32 => primitive::<Float32Type>(builder),
-        ArrowDataType::Float64 => primitive::<Float64Type>(builder),
+        ArrowDataType::UInt8 => primitive_builder_bytes::<UInt8Type>(builder),
+        ArrowDataType::Int8 => primitive_builder_bytes::<Int8Type>(builder),
+        ArrowDataType::UInt16 => primitive_builder_bytes::<UInt16Type>(builder),
+        ArrowDataType::Int16 => primitive_builder_bytes::<Int16Type>(builder),
+        ArrowDataType::UInt32 => primitive_builder_bytes::<UInt32Type>(builder),
+        ArrowDataType::Int32 => primitive_builder_bytes::<Int32Type>(builder),
+        ArrowDataType::UInt64 => primitive_builder_bytes::<UInt64Type>(builder),
+        ArrowDataType::Int64 => primitive_builder_bytes::<Int64Type>(builder),
+        ArrowDataType::Float32 => primitive_builder_bytes::<Float32Type>(builder),
+        ArrowDataType::Float64 => primitive_builder_bytes::<Float64Type>(builder),
         ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => {
-            primitive::<TimestampNanosecondType>(builder)
+            primitive_builder_bytes::<TimestampNanosecondType>(builder)
         }
         ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => {
-            primitive::<DurationNanosecondType>(builder)
+            primitive_builder_bytes::<DurationNanosecondType>(builder)
         }
-        ArrowDataType::Boolean => builder
-            .as_any_mut()
-            .downcast_mut::<BooleanBuilder>()
-            .map_or(0, |builder| {
-                add_held_bytes(
-                    slice_bytes(builder.values_slice()),
-                    validity(builder.validity_slice()),
-                )
-            }),
-        ArrowDataType::Utf8 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<StringBuilder>()
-                .map_or(0, |builder| {
-                    [
-                        slice_bytes(builder.values_slice()),
-                        offsets_bytes(builder.offsets_slice()),
-                        validity(builder.validity_slice()),
-                    ]
-                    .into_iter()
-                    .fold(0, add_held_bytes)
-                })
-        }
-        ArrowDataType::Binary => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<BinaryBuilder>()
-                .map_or(0, |builder| {
-                    [
-                        slice_bytes(builder.values_slice()),
-                        offsets_bytes(builder.offsets_slice()),
-                        validity(builder.validity_slice()),
-                    ]
-                    .into_iter()
-                    .fold(0, add_held_bytes)
-                })
-        }
-        ArrowDataType::FixedSizeList(element, _) => builder
-            .as_any_mut()
-            .downcast_mut::<FixedSizeListBuilder<Box<dyn ArrayBuilder>>>()
-            .map_or(0, |builder| {
-                let bits = validity(builder.validity_slice());
-                add_held_bytes(
-                    bits,
-                    column_builder_bytes(builder.values().as_mut(), element.data_type()),
-                )
-            }),
-        ArrowDataType::List(element) => builder
-            .as_any_mut()
-            .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
-            .map_or(0, |builder| {
-                let own = add_held_bytes(
-                    offsets_bytes(builder.offsets_slice()),
-                    validity(builder.validity_slice()),
-                );
-                add_held_bytes(
-                    own,
-                    column_builder_bytes(builder.values().as_mut(), element.data_type()),
-                )
-            }),
+        ArrowDataType::Boolean => boolean_builder_bytes(builder),
+        ArrowDataType::Utf8 => string_builder_bytes(builder),
+        ArrowDataType::Binary => binary_builder_bytes(builder),
+        ArrowDataType::FixedSizeList(element, _) => fixed_size_list_builder_bytes(builder, element),
+        ArrowDataType::List(element) => list_builder_bytes(builder, element),
         _ => 0,
     }
+}
+
+/// The bytes a validity bitmap holds, when the builder keeps one.
+fn validity_bytes(bits: Option<&[u8]>) -> u64 {
+    match bits {
+        Some(bits) => slice_bytes(bits),
+        None => 0,
+    }
+}
+
+/// The bytes a primitive builder of `T` holds: its values and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn primitive_builder_bytes<T: arrow_array::ArrowPrimitiveType>(
+    builder: &mut dyn ArrayBuilder,
+) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<arrow_array::builder::PrimitiveBuilder<T>>()
+    else {
+        return 0;
+    };
+    add_held_bytes(
+        slice_bytes(builder.values_slice()),
+        validity_bytes(builder.validity_slice()),
+    )
+}
+
+/// The bytes a boolean builder holds: its value bits and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn boolean_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<BooleanBuilder>() else {
+        return 0;
+    };
+    add_held_bytes(
+        slice_bytes(builder.values_slice()),
+        validity_bytes(builder.validity_slice()),
+    )
+}
+
+/// The bytes a string builder holds: its values, its offsets and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn string_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<StringBuilder>() else {
+        return 0;
+    };
+    [
+        slice_bytes(builder.values_slice()),
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    ]
+    .into_iter()
+    .fold(0, add_held_bytes)
+}
+
+/// The bytes a binary builder holds: its values, its offsets and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn binary_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<BinaryBuilder>() else {
+        return 0;
+    };
+    [
+        slice_bytes(builder.values_slice()),
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    ]
+    .into_iter()
+    .fold(0, add_held_bytes)
+}
+
+/// The bytes a fixed-size list builder holds: its validity bits and its elements' builder.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn fixed_size_list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<FixedSizeListBuilder<Box<dyn ArrayBuilder>>>()
+    else {
+        return 0;
+    };
+    let bits = validity_bytes(builder.validity_slice());
+    add_held_bytes(
+        bits,
+        column_builder_bytes(builder.values().as_mut(), element.data_type()),
+    )
+}
+
+/// The bytes a list builder holds: its offsets, its validity bits and its elements' builder.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
+    else {
+        return 0;
+    };
+    let own = add_held_bytes(
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    );
+    add_held_bytes(
+        own,
+        column_builder_bytes(builder.values().as_mut(), element.data_type()),
+    )
 }
 
 /// The bytes a batch's columns actually hold.
@@ -1515,7 +1578,12 @@ impl RuntimeRecordBatch {
     /// cannot measure. Unlike [`Self::estimated_bytes`] it never stands above every limit, since it
     /// is added to a count rather than compared with one.
     pub(crate) fn held_bytes(&self) -> u64 {
-        self.held.get_or_measure(|| self.measure_held_bytes())
+        if let Some(bytes) = self.held.measured() {
+            return bytes;
+        }
+        let bytes = self.measure_held_bytes();
+        self.held.record(bytes);
+        bytes
     }
 
     fn measure_held_bytes(&self) -> u64 {

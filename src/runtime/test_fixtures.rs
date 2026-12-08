@@ -1861,3 +1861,31 @@ impl FilledCpuPlace {
         }
     }
 }
+
+/// Relays a test builds on its own, whose content counts in held memory no node shows.
+impl super::relay_boundary::RelayConsumerFanout {
+    /// A fan-out of `capacity` owner places.
+    #[cfg(any(feature = "shuttle", feature = "loom"))]
+    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::new(capacity, &super::relay_boundary::test_held_memory())
+    }
+}
+
+impl super::relay_boundary::BranchCollapseNode {
+    /// A branch-collapsing node of `capacity` owner places.
+    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::new(capacity, &super::relay_boundary::test_held_memory())
+    }
+}
+
+impl super::RelayBoundaryFanout {
+    /// A direct fan-out of `capacity` owner places.
+    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::direct(capacity, &super::relay_boundary::test_held_memory())
+    }
+
+    /// A branch-collapsing fan-out of `capacity` owner places.
+    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::branch_collapse(capacity, &super::relay_boundary::test_held_memory())
+    }
+}

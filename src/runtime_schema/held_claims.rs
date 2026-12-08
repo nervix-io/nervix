@@ -109,7 +109,7 @@ impl HeldMeasure {
     }
 
     /// The bytes a holder measured before, if one did.
-    fn measured(&self) -> Option<u64> {
+    pub(crate) fn measured(&self) -> Option<u64> {
         let packed = self.0.load(Ordering::Relaxed);
         if packed == Self::UNMEASURED {
             return None;
@@ -117,14 +117,9 @@ impl HeldMeasure {
         Some(packed)
     }
 
-    /// The bytes `measure` gives, worked out by the first holder that asks.
-    pub(crate) fn get_or_measure(&self, measure: impl FnOnce() -> u64) -> u64 {
-        if let Some(bytes) = self.measured() {
-            return bytes;
-        }
-        let bytes = measure();
+    /// Keep `bytes`, what a holder measured the columns to carry, for every later holder.
+    pub(crate) fn record(&self, bytes: u64) {
         self.0.store(bytes, Ordering::Relaxed);
-        bytes
     }
 }
 

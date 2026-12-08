@@ -480,13 +480,14 @@ impl PendingIngestGroup {
 
     /// Report what the record builder holds now.
     fn observe_held(&mut self) {
-        if let Some(held) = &mut self.held {
-            held.resize(
-                self.records
-                    .as_mut()
-                    .map_or(0, RuntimeRecordBatchBuilder::held_bytes),
-            );
-        }
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        let bytes = match &mut self.records {
+            Some(records) => records.held_bytes(),
+            None => 0,
+        };
+        held.resize(bytes);
     }
 
     /// The group's record builder, opened for `codec`'s schema with the group's first message.

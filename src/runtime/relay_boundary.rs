@@ -772,12 +772,6 @@ impl RelayConsumerFanout {
         }
     }
 
-    /// A fan-out whose content counts in a line no node shows.
-    #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &test_held_memory())
-    }
-
     #[cfg(test)]
     pub(super) fn subscription_receiver(&self) -> RelaySubscriptionReceiver<RelayRecordBatch> {
         self.subscriptions.receivers().new_receiver()
@@ -1087,12 +1081,6 @@ impl BranchCollapseNode {
         }
     }
 
-    /// A branch-collapsing node whose content counts in a line no node shows.
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &test_held_memory())
-    }
-
     #[cfg(test)]
     pub(super) fn subscription_receiver(&self) -> RelaySubscriptionReceiver<RelayRecordBatch> {
         self.fanout.subscription_receiver()
@@ -1191,18 +1179,6 @@ impl RelayBoundaryFanout {
         held: &nervix_execution::HeldMemory,
     ) -> Self {
         Self::BranchCollapse(Arc::new(BranchCollapseNode::new(capacity, held)))
-    }
-
-    /// A direct fan-out whose content counts in a line no node shows.
-    #[cfg(test)]
-    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::direct(capacity, &test_held_memory())
-    }
-
-    /// A branch-collapsing fan-out whose content counts in a line no node shows.
-    #[cfg(test)]
-    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::branch_collapse(capacity, &test_held_memory())
     }
 
     pub(super) fn uses_branch_collapse(&self) -> bool {
