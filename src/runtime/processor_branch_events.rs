@@ -204,6 +204,8 @@ pub(super) async fn run_beside_commands<F: Future>(
 pub(super) struct BranchCommands {
     receiver: mpsc::Receiver<ProcessorBranchCommand>,
     deferred: DeferredCommands,
+    /// The drop that threw the last event away, which ends the branch on the loop's next turn.
+    dropped: Option<oneshot::Sender<entity_drop::DiscardedWorkCounts>>,
     checkpoints: CheckpointsWithoutLiveState,
     runtime: Runtime,
     domain: DomainName,
@@ -227,14 +229,6 @@ impl BranchStop {
     }
 }
 
-/// What a branch did with the command it kept longest for the end of an event.
-pub(super) enum KeptCommand {
-    /// It answered a checkpoint.
-    Answered,
-    /// It stops.
-    Stop(BranchStop),
-}
-
 impl BranchCommands {
     /// The commands `receiver` brings to the branch of `identity`, whose one processor is `branch`'s.
     pub(super) fn new(
@@ -246,6 +240,7 @@ impl BranchCommands {
         Self {
             receiver,
             deferred: DeferredCommands::new(),
+            dropped: None,
             checkpoints: CheckpointsWithoutLiveState::of(branch.owner.node.kind),
             runtime: context.runtime_handle.clone(),
             domain: context.domain.clone(),
@@ -303,64 +298,101 @@ impl BranchCommands {
 
     /// Runs `event`, which can change what the branch holds, to its end beside the branch's
     /// commands, and counts it among the events the branch handled. Inspections answered meanwhile
-    /// read what the branch held at `now`, as the event began.
+    /// read what the branch held at `now`, as the event began. The drop that destroys the processor
+    /// throws the event away where it waits and returns `None`: the branch keeps the drop, and
+    /// [`Self::answer_kept`] ends the branch with it on the loop's next turn.
     pub(super) async fn run<T>(
         &mut self,
         branch: &mut BranchRuntime,
         events: &mut HandledEvents,
         now: Timestamp,
         event: impl AsyncFnOnce(&mut BranchRuntime, Option<&mut RelayProcessorNode>) -> T,
-    ) -> EventEnd<T> {
+    ) -> Option<T> {
         let boundary = self.boundary(branch, *events, now);
         events.record();
-        self.drive(branch, &boundary, event).await
+        match self.drive(branch, &boundary, event).await {
+            EventEnd::Finished(output) => Some(output),
+            EventEnd::Dropped(response) => {
+                self.dropped = Some(response);
+                None
+            }
+        }
     }
 
-    /// Takes up the command kept longest for the end of an event, if the branch kept one. A
-    /// checkpoint's own work, a WASM guest's save included, runs beside further commands like any
+    /// Takes up the commands kept for the end of the last event, in the order they arrived, and
+    /// returns how the branch stops if one of them, or the drop that threw the event away, stops it.
+    /// A checkpoint's own work, a WASM guest's save included, runs beside further commands like any
     /// event.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "the retained processor branch takes up its kept commands between its events"
+        )
+    )]
     pub(super) async fn answer_kept(
         &mut self,
         branch: &mut BranchRuntime,
         events: HandledEvents,
-    ) -> Option<KeptCommand> {
-        let (purpose, response) = match self.deferred.next()? {
-            DeferredCommand::Checkpoint { purpose, response } => (purpose, response),
-            DeferredCommand::Stop(mode) => return Some(KeptCommand::Stop(self.stop(branch, mode))),
-            DeferredCommand::Closed => {
-                let detach = BranchStop::ending(ProcessorBranchStopMode::Detach);
-                return Some(KeptCommand::Stop(detach));
+    ) -> Option<BranchStop> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(response) = self.dropped.take() {
+                let mode = ProcessorBranchStopMode::Discard(response);
+                return Some(BranchStop::ending(mode));
             }
-        };
-        let result = match branch.domain_clock.snapshot() {
-            Ok(clock) => {
-                let now = clock.now();
-                let boundary = self.boundary(branch, events, now);
-                let checkpoint =
-                    async |branch: &mut BranchRuntime, node: Option<&mut RelayProcessorNode>| {
-                        let Some(node) = node else {
-                            return Ok(());
-                        };
-                        node.checkpoint_live_state(branch, now, purpose).await
-                    };
-                match self.drive(branch, &boundary, checkpoint).await {
-                    EventEnd::Finished(result) => result,
-                    EventEnd::Dropped(response) => {
-                        let mode = ProcessorBranchStopMode::Discard(response);
-                        return Some(KeptCommand::Stop(BranchStop::ending(mode)));
-                    }
+            let (purpose, response) = match self.deferred.next()? {
+                DeferredCommand::Checkpoint { purpose, response } => (purpose, response),
+                DeferredCommand::Stop(mode) => return Some(self.stop(branch, mode)),
+                DeferredCommand::Closed => {
+                    return Some(BranchStop::ending(ProcessorBranchStopMode::Detach));
                 }
+            };
+            let Some(result) = self.checkpoint(branch, events, purpose).await else {
+                // A drop threw the checkpoint away: the branch's end answers its requester, and
+                // the next turn takes the drop.
+                continue;
+            };
+            response
+                .send(result)
+                .means_peer_left("processor branch checkpoint requester");
+        }
+    }
+
+    /// Runs a checkpoint of `purpose` as an event beside the branch's commands, or returns `None`
+    /// once the drop that destroys the processor threw it away, which the branch keeps.
+    async fn checkpoint(
+        &mut self,
+        branch: &mut BranchRuntime,
+        events: HandledEvents,
+        purpose: ProcessorCheckpointPurpose,
+    ) -> Option<OwnershipHandoffResult<()>> {
+        let clock = match branch.domain_clock.snapshot() {
+            Ok(clock) => clock,
+            Err(error) => {
+                return Some(Err(OwnershipHandoffError::checkpoint(format!(
+                    "processor branch '{}' in domain '{}' lost its clock: {error:#}",
+                    self.processor.as_str(),
+                    self.domain.as_str(),
+                ))));
             }
-            Err(error) => Err(OwnershipHandoffError::checkpoint(format!(
-                "processor branch '{}' in domain '{}' lost its clock: {error:#}",
-                self.processor.as_str(),
-                self.domain.as_str(),
-            ))),
         };
-        response
-            .send(result)
-            .means_peer_left("processor branch checkpoint requester");
-        Some(KeptCommand::Answered)
+        let now = clock.now();
+        let boundary = self.boundary(branch, events, now);
+        let checkpoint = async |branch: &mut BranchRuntime,
+                                node: Option<&mut RelayProcessorNode>| {
+            let Some(node) = node else {
+                return Ok(());
+            };
+            node.checkpoint_live_state(branch, now, purpose).await
+        };
+        match self.drive(branch, &boundary, checkpoint).await {
+            EventEnd::Finished(result) => Some(result),
+            EventEnd::Dropped(response) => {
+                self.dropped = Some(response);
+                None
+            }
+        }
     }
 
     fn boundary(

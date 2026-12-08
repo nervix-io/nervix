@@ -1066,9 +1066,10 @@ impl BranchRuntime {
     }
 
     /// Publishes everything `processor` holds back for a force flush, as [`Self::force_flush`]
-    /// does for every processor this branch holds. The caller took `processor`, the processor this
-    /// branch holds if it holds one, out of this branch for the event and puts it back once it ends,
-    /// so an event the caller drops leaves the processor with the caller.
+    /// does for every processor this branch holds, after retrying the messages it parked on
+    /// materialized state whose dependency may have arrived since. The caller took `processor`, the
+    /// processor this branch holds if it holds one, out of this branch for the event and puts it
+    /// back once it ends, so an event the caller drops leaves the processor with the caller.
     pub(super) async fn force_flush_processor(
         &mut self,
         processor: Option<&mut RelayProcessorNode>,
@@ -1081,6 +1082,9 @@ impl BranchRuntime {
         let Some(processor) = processor else {
             return;
         };
+        if !processor.pending_materialized.is_empty() {
+            processor.retry_parked(self).await;
+        }
         let routing =
             self.routing_snapshot.as_ref().cloned().verified(
                 "the routing refresh above returned unless it installed a current snapshot",
