@@ -1775,6 +1775,18 @@ while `'message.max.bytes' = 'big'` is refused. The generated
 keys, accepted driver names and defaults. A successful offline check does not establish that a
 broker is reachable, credentials work or the named topic exists.
 
+The bounds of what librdkafka holds in memory are declared keys an operator sets. A consumer
+prefetches at most `queued.max.messages.kbytes` (default `65536`, in units of 1,000 bytes) across
+its partitions and `queued.min.messages` (default `100000`) for each partition, fetching
+`max.partition.fetch.bytes` (default `1048576`) per partition at a time. A producer queues at most
+`queue.buffering.max.kbytes` (default `1048576` KiB). Nervix writes each of these with its
+librdkafka 2.12.1 default when the client leaves it out, so a driver upgrade cannot move it.
+`fetch.max.bytes` and `receive.message.max.bytes` stay librdkafka's derivation from the queue bound
+unless the client writes them. One fetch response per broker can arrive after the consumer's
+queue reached its bound, so a consumer can hold up to its queue bound plus one `fetch.max.bytes`
+for each broker it reads from, and a node holds that for every Kafka consumer it runs: one for each
+ingestor instance on each branch placed on it.
+
 An accepted native property without an explicit key declaration remains confidential: for example,
 `'statistics.interval.ms' = '100'` is accepted, but public inspection shows its value as `********`.
 Invalid configuration reports name the client and key without quoting its value. The typed
