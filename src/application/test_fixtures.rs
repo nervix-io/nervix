@@ -358,6 +358,10 @@ fn test_node_name(id: impl std::fmt::Display) -> ClusterNodeName {
 /// Builds the service the way `run` does, with test defaults for everything the caller does
 /// not supply. Every scenario in this module needs the same shape, so they share one builder
 /// rather than repeating the field list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a part of the service that its one caller prepared"
+)]
 fn test_session_service(
     cluster: Arc<cluster::ClusterHandle>,
     consensus: &Consensus,
