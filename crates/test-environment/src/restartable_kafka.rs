@@ -37,9 +37,6 @@ while [ -e /tmp/nervix-broker.pid ]; do sleep 0.1; done
 "#;
 const START_SCRIPT: &str = "rm /tmp/nervix-broker-held";
 
-/// The broker's listener inside its container, which Kafka's tools there use.
-const CONTAINER_LISTENER: &str = "localhost:9093";
-
 /// How often a broker that starts again is asked whether it answers.
 const READINESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -181,45 +178,21 @@ impl RestartableKafka {
         let mut command = vec![
             format!("/opt/kafka/bin/{tool}"),
             "--bootstrap-server".to_string(),
-            CONTAINER_LISTENER.to_string(),
+            KAFKA_CONTAINER_LISTENER.to_string(),
         ];
         for argument in arguments {
             command.push((*argument).to_string());
         }
-        self.execute(tool, command).await
+        execute_in(self.container(), tool, command).await
     }
 
     async fn run(&self, operation: &'static str, script: String) -> io::Result<String> {
-        self.execute(operation, vec!["sh".to_string(), "-c".to_string(), script])
-            .await
-    }
-
-    async fn execute(&self, operation: &'static str, command: Vec<String>) -> io::Result<String> {
-        let mut executed = self
-            .container()
-            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit()))
-            .await
-            .map_err(testcontainers_error(operation))?;
-        let output = executed
-            .stdout_to_vec()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        let exit_code = executed
-            .exit_code()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        if exit_code == Some(0) {
-            return String::from_utf8(output).map_err(io::Error::other);
-        }
-        let failure = executed
-            .stderr_to_vec()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        Err(io::Error::other(format!(
-            "{operation} exited with {exit_code:?}: {}{}",
-            String::from_utf8_lossy(&output),
-            String::from_utf8_lossy(&failure)
-        )))
+        execute_in(
+            self.container(),
+            operation,
+            vec!["sh".to_string(), "-c".to_string(), script],
+        )
+        .await
     }
 }
 
