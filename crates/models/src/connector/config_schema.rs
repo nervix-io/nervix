@@ -71,6 +71,14 @@ pub enum ClientConfigPresence {
         selector: &'static str,
         choices: &'static [&'static str],
     },
+    /// The key is written exactly while the named choice key selects one of these values:
+    /// required with it and refused without it. A key only one side reads is required when the
+    /// client is bound to that side, because the client alone cannot know its side: see
+    /// [`ClientConfigSchema::require_side_keys`].
+    ExactlyForChoice {
+        selector: &'static str,
+        choices: &'static [&'static str],
+    },
 }
 
 /// A query option of a driver URL whose value Nervix owns rather than the driver.
@@ -569,6 +577,19 @@ impl ClientConfigKey {
         }
     }
 
+    /// Require this key while the choice key `selector` selects one of `choices`, and refuse it
+    /// otherwise.
+    pub const fn exactly_for_choice(
+        self,
+        selector: &'static str,
+        choices: &'static [&'static str],
+    ) -> Self {
+        Self {
+            presence: ClientConfigPresence::ExactlyForChoice { selector, choices },
+            ..self
+        }
+    }
+
     pub const fn driver(self) -> Self {
         Self {
             owner: ClientConfigOwner::Driver,
@@ -737,6 +758,15 @@ pub enum ClientConfigSchemaError {
         selector: &'static str,
         choices: &'static [&'static str],
     },
+    #[error(
+        "missing client config key '{key}', which '{selector}' {} requires",
+        .choices.join(" or ")
+    )]
+    MissingForChoice {
+        key: &'static str,
+        selector: &'static str,
+        choices: &'static [&'static str],
+    },
     #[error("client config key '{key}' is read only by {readers}")]
     ReadByOtherSide {
         key: &'static str,
@@ -779,8 +809,8 @@ impl ClientConfigSchema {
             {
                 assert!(Self::owns_choice(keys, address, option, value));
             }
-            if let ClientConfigPresence::OptionalForChoice { selector, choices } =
-                keys[index].presence
+            if let ClientConfigPresence::OptionalForChoice { selector, choices }
+            | ClientConfigPresence::ExactlyForChoice { selector, choices } = keys[index].presence
             {
                 assert!(Self::selects_choices(keys, selector, choices));
             }
@@ -1251,6 +1281,37 @@ impl ClientConfigSchema {
         Ok(())
     }
 
+    /// Requires what the side binding the client reads exactly while a choice selects it, such as
+    /// a listener's connection ceiling over a stream protocol. A statement asks it after every
+    /// other check of the client, so a more specific refusal is reported first.
+    pub fn require_side_keys(
+        self,
+        entries: &[ClientConfigEntry],
+        side: ClientConfigSide,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        for key in self.keys {
+            let ClientConfigPresence::ExactlyForChoice { selector, choices } = key.presence else {
+                continue;
+            };
+            if key.readers == ClientConfigReaders::Every || !key.readers.read_on(side) {
+                continue;
+            }
+            let written = |name: &str| entries.iter().find(|entry| entry.key == name);
+            if written(key.name).is_some() {
+                continue;
+            }
+            let selected = written(selector).map(|entry| entry.value.as_str());
+            if selected.is_some_and(|selected| choices.contains(&selected)) {
+                return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
+                    key: key.name,
+                    selector,
+                    choices,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_at(
         self,
         entries: &[ClientConfigEntry],
@@ -1315,10 +1376,29 @@ impl ClientConfigSchema {
         stage: ConfigValueStage,
     ) -> Result<(), Report<ClientConfigSchemaError>> {
         for key in self.keys {
-            let ClientConfigPresence::OptionalForChoice { selector, choices } = key.presence else {
-                continue;
+            let (selector, choices, exact) = match key.presence {
+                ClientConfigPresence::OptionalForChoice { selector, choices } => {
+                    (selector, choices, false)
+                }
+                ClientConfigPresence::ExactlyForChoice { selector, choices } => {
+                    (selector, choices, true)
+                }
+                _ => continue,
             };
             if !values.contains_key(key.name) {
+                // A templated selector is decided when the client is rendered, which validates
+                // again.
+                let required = values.get(selector).is_some_and(|selected| {
+                    choices.contains(selected)
+                        && !(matches!(stage, ConfigValueStage::Declared) && selected.contains("{{"))
+                });
+                if exact && required && key.readers == ClientConfigReaders::Every {
+                    return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
+                        key: key.name,
+                        selector,
+                        choices,
+                    }));
+                }
                 continue;
             }
             let refused = || {

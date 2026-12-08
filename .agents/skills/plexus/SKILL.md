@@ -1115,7 +1115,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   client transport, and use only the documented `SYSLOG LISTENER INGESTOR ... MODE NO ACK` ingestor
   and `SYSLOG COLLECTOR EMITTER ... MODE NO ACK` forms. Read its `Client`, `Quiesce` and `Emitter`
   sections before choosing direction-specific keys, promising retention across a suspension, or
-  sizing a frame; a successful collector write confirms local socket acceptance and flush.
+  sizing a frame; a successful collector write confirms local socket acceptance and flush. A
+  `tcp` or `tls` client a listener reads must write `max_connections`, the most connections the
+  listener holds on each node; it has no default, and a collector refuses the key.
 - For a Sentry emitter, reference a `SENTRY CLIENT` containing the project DSN and a positive
   `timeout_ms`, and use a codec that emits one Sentry event JSON object per record. Do not add header
   writes to the Sentry route.

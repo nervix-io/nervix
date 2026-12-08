@@ -1282,7 +1282,8 @@ fn bolero_schema_checked_client_entries_round_trip() {
                 match key.presence {
                     // Every key is generated, so a key conditioned on a choice narrows that
                     // choice to what every such key permits.
-                    ClientConfigPresence::OptionalForChoice { selector, choices } => {
+                    ClientConfigPresence::OptionalForChoice { selector, choices }
+                    | ClientConfigPresence::ExactlyForChoice { selector, choices } => {
                         conditioned_choices
                             .entry(selector)
                             .or_default()

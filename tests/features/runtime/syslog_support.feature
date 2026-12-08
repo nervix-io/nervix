@@ -263,6 +263,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.crt'
@@ -361,6 +362,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
@@ -396,6 +398,67 @@ Feature: Syslog support
       | 1            | 0             |
       | 3            | 1             |
 
+  Scenario Outline: A Syslog TCP listener closes a connection beyond its client's max_connections on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA syslog_message (
+        message STRING
+      );
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT syslog_listener
+        CONFIG {
+          'protocol' = 'tcp',
+          'max_connections' = '1',
+          'addr' = '{{syslog_ingest_addr}}'
+        };
+      CREATE SYSLOG LISTENER INGESTOR syslog_intake
+        FROM syslog_listener MODE NO ACK
+        ON QUIESCE SUSPEND
+        DECODE USING syslog_codec
+        TO syslog_events
+          INHERIT message
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
+      START;
+      """
+    Then within "5s" DESCRIBE INGESTOR "syslog_intake" on the leader node contains
+      """
+      status: running
+      """
+    When Syslog TCP connection "held" is opened to "{{syslog_ingest_addr}}"
+    And Syslog TCP connection "held" sends an octet-counted frame
+      """
+      {{syslog_pri}}1 2003-10-11T22:14:15.003Z edge-1 worker 1 ID47 - held first
+      """
+    Then the relay subscription receives a payload
+      """
+      "message":"held first"
+      """
+    When Syslog TCP connection "beyond" is opened to "{{syslog_ingest_addr}}"
+    Then within "5s" Syslog TCP connection "beyond" is closed by the listener
+    When Syslog TCP connection "held" sends an octet-counted frame
+      """
+      {{syslog_pri}}1 2003-10-11T22:14:15.003Z edge-1 worker 1 ID47 - held second
+      """
+    Then the relay subscription receives a payload
+      """
+      "message":"held second"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   Scenario Outline: Syslog TCP intake accepts mixed RFC 6587 framing and exposes peer metadata
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -417,6 +480,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'max_message_size' = '4096'
         };
@@ -476,6 +540,7 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
+        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
@@ -531,6 +596,7 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
+        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
@@ -587,6 +653,7 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
+        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
@@ -645,6 +712,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}'
         };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
@@ -703,6 +771,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'framing' = 'octet-counting'
         };
@@ -758,6 +827,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'framing' = 'non-transparent'
         };
@@ -810,6 +880,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'max_message_size' = '512'
         };
@@ -875,6 +946,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
@@ -942,6 +1014,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key'
@@ -1003,6 +1076,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
@@ -1072,6 +1146,7 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
@@ -1135,6 +1210,7 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
+          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'idle_timeout_ms' = '1000'
         };

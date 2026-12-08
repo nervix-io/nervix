@@ -78,7 +78,7 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_emit_addr}}'
+        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_forwarded_addr}}'
@@ -140,7 +140,7 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_emit_addr}}'
+        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_dns_addr}}', 'framing' = 'octet-counting'
@@ -205,7 +205,7 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls', 'addr' = '{{syslog_emit_addr}}',
+        'protocol' = 'tls', 'max_connections' = '64', 'addr' = '{{syslog_emit_addr}}',
         'tls_cert_file' = '{{syslog_tls}}/tls.crt',
         'tls_key_file' = '{{syslog_tls}}/tls.key',
         'tls_client_ca_file' = '{{syslog_tls}}/ca.crt'

@@ -352,6 +352,18 @@ impl<Version> ConfiguredClientRef<'_, Version> {
             .assured("a configured client has a connector declaration");
         declaration.config.validate_side(self.config, side)
     }
+
+    /// Requires the keys the side binding this client reads exactly while a choice selects them.
+    pub fn require_side_keys(
+        &self,
+        side: ClientConfigSide,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        let declaration = self
+            .connector
+            .client()
+            .assured("a configured client has a connector declaration");
+        declaration.config.require_side_keys(self.config, side)
+    }
 }
 
 /// Declares the client Model of one connector: its name, its mount and its configuration.
