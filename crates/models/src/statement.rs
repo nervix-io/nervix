@@ -12,6 +12,7 @@
 )]
 
 mod codec_encoding;
+mod codec_reading;
 mod parametrization;
 
 use std::{
@@ -1606,12 +1607,6 @@ impl CodecJaqTransformations {
     pub fn has_any(&self) -> bool {
         self.on_ingestion.is_some() || self.on_emitting.is_some()
     }
-
-    /// Whether a JAQ codec of `format` with these transformations decodes an ingested payload
-    /// value by value as it arrives: an `ON INGESTION` program over a format read value by value.
-    pub fn decode_value_by_value(&self, format: CodecJaqFormat) -> bool {
-        self.on_ingestion.is_some() && format.reads_value_by_value()
-    }
 }
 
 #[derive(
@@ -1636,18 +1631,6 @@ pub enum CodecJaqFormat {
     Cbor,
 }
 
-impl CodecJaqFormat {
-    /// Whether a payload of this format is read value by value as it arrives: a JSON or CBOR
-    /// payload is a sequence of values, each of which ends where its last byte does, while YAML,
-    /// TOML and XML need their whole text.
-    pub fn reads_value_by_value(self) -> bool {
-        match self {
-            Self::Json | Self::Cbor => true,
-            Self::Yaml | Self::Toml | Self::Xml => false,
-        }
-    }
-}
-
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -1670,24 +1653,6 @@ pub enum CodecWireFormat<Version = u64> {
 }
 
 impl CodecWireFormat {
-    /// Whether this format decodes an ingested payload value by value as it arrives, so the
-    /// payload's messages move on before it ends and its size is not known while they flow: a
-    /// `JAQ JSON` or `JAQ CBOR` codec with an `ON INGESTION` program. Every other codec decodes a
-    /// payload whole.
-    pub fn decodes_value_by_value(&self) -> bool {
-        match self {
-            Self::JaqNative {
-                format,
-                transformations,
-            } => transformations.decode_value_by_value(*format),
-            Self::Json { .. }
-            | Self::Cbor { .. }
-            | Self::Avro { .. }
-            | Self::Syslog
-            | Self::Protobuf(_) => false,
-        }
-    }
-
     /// The wire schema this format reads, as one reference whose kind and identifier are chosen
     /// together. Formats that carry their own decoding contract name no wire schema at all.
     pub fn wire_schema_reference(&self) -> Option<NodeRef> {
