@@ -49,6 +49,29 @@ pub(in crate::runtime) struct RestorableBranchLifecycle {
     transferred: Option<RuntimeStatePlacement>,
 }
 
+/// A copy a transfer left, read whole for the unit starting on this node, and the
+/// `restore_metadata` charge of its exact length that covers it until the unit has decoded it.
+#[derive(Debug)]
+pub(in crate::runtime) struct ResumedCopy {
+    entry: PersistedRuntimeStateEntry,
+    charge: nervix_execution::Reservation,
+}
+
+impl ResumedCopy {
+    /// The copy, for the state that decodes it, and the charge its caller holds meanwhile.
+    pub(in crate::runtime) fn into_parts(
+        resumed: Option<Self>,
+    ) -> (
+        Option<PersistedRuntimeStateEntry>,
+        Option<nervix_execution::Reservation>,
+    ) {
+        match resumed {
+            Some(Self { entry, charge }) => (Some(entry), Some(charge)),
+            None => (None, None),
+        }
+    }
+}
+
 impl RestorableBranchLifecycle {
     pub(in crate::runtime) fn lsm(&self) -> u64 {
         self.snapshot.lsm
@@ -1717,8 +1740,8 @@ impl Runtime {
     }
 
     /// The copy a transfer left for `placement`, read whole from this node's store for a unit that
-    /// decodes it from one buffer, or `None` when no transfer left one. A caller that can wait
-    /// holds [`Self::transferred_copy_charge`] around this read.
+    /// decodes it from one buffer, or `None` when no transfer left one. A unit that can wait reads
+    /// it with [`Self::read_transferred_copy`] instead.
     fn take_transferred_runtime_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1729,40 +1752,82 @@ impl Runtime {
         self.stored_runtime_state_snapshot(placement)
     }
 
-    /// One `restore_metadata` charge of the exact length of the copy a transfer left for
-    /// `placement`, which the unit starting on this node holds while it reads and decodes that
-    /// copy. It waits for room while holding nothing of the class. `None` when no transfer left a
-    /// copy: the unit then resumes from what the store holds, as a restart does.
-    pub(in crate::runtime) async fn transferred_copy_charge(
+    /// The copy a transfer left for `placement`, consumed once: `resumed`, when the unit starting
+    /// here read it with [`Self::read_transferred_copy`], or otherwise read whole from the store.
+    fn take_transferred_runtime_state(
         &self,
         placement: &RuntimeStatePlacement,
-    ) -> error_stack::Result<Option<nervix_execution::Reservation>, RuntimePersistenceError> {
-        let length = if let Some(prepared) =
-            self.inner.prepared_runtime_state_snapshots.get(placement)
-        {
-            Some(prepared.copy.length)
-        } else if let Some(passive) = self.inner.passive_runtime_state_snapshots.get(placement) {
-            Some(passive.length)
-        } else if let Some(entity) = placement.branch_lifecycle()
-            && let Some(lifecycle) = self.branch_lifecycle(&entity)
-            && lifecycle.passive_checkpoint(placement).is_some()
-            && let Some(store) = self.inner.state_store.as_ref()
-        {
-            store
-                .selected_copy(placement)?
-                .map(|copy| copy.metadata.length)
-        } else {
-            None
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> Result<Option<PersistedRuntimeStateEntry>, Report<RuntimePersistenceError>> {
+        let Some(entry) = resumed else {
+            return self.take_transferred_runtime_state_snapshot(placement);
         };
-        let Some(length) = length else {
+        // The record of the transfer goes with the copy the unit read for it.
+        self.take_transferred_runtime_state_copy(placement);
+        Ok(Some(entry))
+    }
+
+    /// Whether a transfer left this node the copy of `placement` it selects, for the unit starting
+    /// here to resume from once. Asking consumes nothing.
+    fn holds_transferred_copy(&self, placement: &RuntimeStatePlacement) -> bool {
+        if self
+            .inner
+            .prepared_runtime_state_snapshots
+            .contains_key(placement)
+            || self
+                .inner
+                .passive_runtime_state_snapshots
+                .contains_key(placement)
+        {
+            return true;
+        }
+        let Some(entity) = placement.branch_lifecycle() else {
+            return false;
+        };
+        let Some(lifecycle) = self.branch_lifecycle(&entity) else {
+            return false;
+        };
+        lifecycle.passive_checkpoint(placement).is_some()
+    }
+
+    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
+    /// starting here under one `restore_metadata` charge of its exact length, which the caller
+    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
+    /// the class, and covers exactly the copy read: when another copy replaced the one described
+    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
+    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    pub(in crate::runtime) async fn read_transferred_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
+        if !self.holds_transferred_copy(placement) {
+            return Ok(None);
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
-        self.inner
-            .executor
-            .reserve(MemoryClass::RestoreMetadata, length.max(1))
-            .await
-            .map(Some)
-            .change_context(RuntimePersistenceError::StorageAdmission)
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(described) = store.selected_copy(placement)? else {
+                return Ok(None);
+            };
+            let length = described.metadata.length;
+            // The described copy's database view is given back before the charge waits.
+            drop(described);
+            let charge = self
+                .inner
+                .executor
+                .reserve(MemoryClass::RestoreMetadata, length.max(1))
+                .await
+                .change_context(RuntimePersistenceError::StorageAdmission)?;
+            let Some(selected) = store.selected_copy(placement)? else {
+                return Ok(None);
+            };
+            if selected.metadata.length == length {
+                let (entry, charge) = store.read_selected_copy(selected, charge).await?;
+                return Ok(Some(ResumedCopy { entry, charge }));
+            }
+        }
     }
 
     /// Refuse to prepare `length` bytes of `placement` for this node to take over when its whole
@@ -2339,6 +2404,9 @@ impl Runtime {
         Ok(())
     }
 
+    /// The deduplicator state of `placement`, as [`Self::resumed_deduplicator_state`] builds it
+    /// when no copy was read for its unit, for tests and benchmarks.
+    #[cfg(any(test, feature = "benchmarks"))]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2351,7 +2419,26 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedDeduplicatorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
+        self.resumed_deduplicator_state(placement, None)
+    }
+
+    /// The deduplicator state of `placement` on this node: from `resumed`, the copy a transfer left
+    /// that the unit starting here read with [`Self::read_transferred_copy`], or else from a copy a
+    /// transfer left, the state this node already holds, or what its store holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "this operation installs, snapshots or retires retained execution state at \
+                      an explicit lifetime boundary"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_deduplicator_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedDeduplicatorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
         if transferred.is_none()
             && let Some(existing) = self.inner.replicated_deduplicator_states.get(&placement)
         {
@@ -2651,6 +2738,9 @@ impl Runtime {
         Ok(state)
     }
 
+    /// The window processor state of `placement`, as [`Self::resumed_window_processor_state`]
+    /// builds it when no copy was read for its unit, for tests.
+    #[cfg(test)]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2663,7 +2753,26 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedWindowProcessorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
+        self.resumed_window_processor_state(placement, None)
+    }
+
+    /// The window processor state of `placement` on this node: from `resumed`, the copy a transfer
+    /// left that the unit starting here read with [`Self::read_transferred_copy`], or else from a
+    /// copy a transfer left, the state this node already holds, or what its store holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "this operation installs, snapshots or retires retained execution state at \
+                      an explicit lifetime boundary"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_window_processor_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedWindowProcessorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
         if transferred.is_none()
             && let Some(existing) = self
                 .inner

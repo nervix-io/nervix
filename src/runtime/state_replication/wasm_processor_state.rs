@@ -371,7 +371,25 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
+        self.resumed_wasm_processor_state(placement, None)
+    }
+
+    /// [`Self::replicated_wasm_processor_state`] for the unit starting on this node, from
+    /// `resumed`, the copy a transfer left that the unit read with `read_transferred_copy`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "this operation installs, snapshots or retires retained execution state at \
+                      an explicit lifetime boundary"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_wasm_processor_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
         if transferred.is_none()
             && let Some(existing) = self.inner.replicated_wasm_processor_states.get(&placement)
         {

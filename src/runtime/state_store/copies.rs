@@ -464,10 +464,35 @@ impl RuntimeStateStore {
         charge: Reservation,
     ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
     {
-        let mut reader = self.held_copy_reader(placement, copy)?;
-        let capacity = usize::try_from(copy.length())
+        let reader = self.held_copy_reader(placement, copy)?;
+        self.read_whole(reader, copy.metadata(), charge).await
+    }
+
+    /// Read all of `selected` through the database view that selected it, so a copy selected
+    /// since is not what it reads, on a storage worker into one buffer that `charge`, which covers
+    /// the copy's exact length, keeps charged.
+    pub(in crate::runtime) async fn read_selected_copy(
+        &self,
+        selected: checkpoint_reader::SelectedCopy,
+        charge: Reservation,
+    ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
+    {
+        let checkpoint_reader::SelectedCopy { metadata, reader } = selected;
+        self.read_whole(reader, metadata, charge).await
+    }
+
+    /// Read all of the copy `metadata` describes from `reader` on a storage worker into one buffer
+    /// that `charge`, which covers the copy's exact length, keeps charged.
+    async fn read_whole(
+        &self,
+        mut reader: checkpoint_reader::CheckpointReader,
+        metadata: CheckpointMetadata,
+        charge: Reservation,
+    ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
+    {
+        let capacity = usize::try_from(metadata.length)
             .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
-        let lsm = copy.lsm();
+        let lsm = metadata.lsm;
         self.executor
             .run_blocking(charge, move |charge, _cancellation| {
                 let mut payload = Vec::new();

@@ -1,11 +1,13 @@
-//! Installing a materialized relay snapshot another node transferred, under full memory classes.
+//! Installing a copy another node transferred, under full memory classes.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** The order in which the install of a transferred snapshot takes its memory classes,
-//!   beside work that holds one of them and needs another, and the charges it ends with.
-//! - **Depends on.** The runtime's install entry, its state store, its executor's memory classes
-//!   and the sealed container's encoder.
+//! - **Owns.** The order in which the install of a transferred materialized relay snapshot takes
+//!   its memory classes, beside work that holds one of them and needs another, and the charges it
+//!   ends with; and that a unit starting from a transferred copy reads exactly the copy its charge
+//!   covers.
+//! - **Depends on.** The runtime's install entry and takeover read, its state store, its
+//!   executor's memory classes and the sealed container's encoder.
 //! - **Must not know.** How the snapshot travelled, placement decisions or connectors.
 
 #![cfg_attr(
@@ -166,4 +168,58 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
             "the install gave back its whole {class:?} charge"
         );
     }
+}
+
+/// A unit starting from a copy a transfer left reads exactly the copy its charge covers. When a
+/// newer copy replaces the one it described while its charge waits for room, it gives the charge
+/// back and takes one of the newer copy's exact length before it reads that copy.
+#[nervix_primitives::test]
+async fn a_takeover_charges_the_exact_length_of_the_copy_it_reads() {
+    let executor = Executor::default();
+    let waits = CapacityWaits::new();
+    let directory = tempfile::tempdir().assured("the test can create a state directory");
+    let runtime = stored_runtime(executor.reporting_waits_to(&waits), &directory);
+    // Both copies are larger than one chunk, so the store keeps them in pieces.
+    let first = vec![1_u8; 70 * 1024];
+    let newer = vec![2_u8; 150 * 1024];
+    let placement = received(&runtime, first);
+    let class = MemoryClass::RestoreMetadata;
+    let held = executor
+        .try_reserve(class, executor.memory(class).capacity_bytes)
+        .assured("the test holds the whole restore metadata class");
+    let takeover = nervix_primitives::task::spawn({
+        let runtime = runtime.clone();
+        let placement = placement.clone();
+        async move { runtime.read_transferred_copy(&placement).await }
+    });
+    timeout(PROGRESS, waits.began())
+        .await
+        .assured("the takeover waits for restore metadata room");
+
+    // A newer copy replaces the described one while the charge waits.
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the runtime has a state store")
+        .persist_latest_snapshot(&placement, 8, &newer)
+        .assured("the newer copy is stored");
+    drop(held);
+    let resumed = timeout(PROGRESS, takeover)
+        .await
+        .assured("the takeover ends once room frees")
+        .assured("the takeover joins")
+        .assured("the takeover reads its copy")
+        .assured("a transfer left a copy");
+
+    assert_eq!(resumed.entry.lsm, 8, "the takeover reads the newer copy");
+    assert!(
+        resumed.entry.payload == newer,
+        "the takeover reads the newer copy's bytes"
+    );
+    assert_eq!(
+        executor.memory(class).reserved_bytes,
+        u64::try_from(newer.len()).assured("a test payload length fits u64"),
+        "the charge covers exactly the copy the takeover read"
+    );
 }
