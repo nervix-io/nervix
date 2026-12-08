@@ -1767,10 +1767,20 @@ impl Application {
                     });
                 }
                 // A member whose recorded run answers is live whatever gossip says of it, so it
-                // keeps its target and its connections like any other. Any other member gossip
-                // does not list keeps a target its probe travels by, at the endpoint it has.
+                // keeps its target and its connections like any other. So is a member whose
+                // recorded run this node has not probed yet, until the probe of that run ends: a
+                // node that has just started, or whose member has just recorded another run, has
+                // no evidence that the run is gone, and leaving the member out would end every
+                // exchange it has open with this node, a relay batch this node already took from it
+                // among them. Any other member gossip does not list, and one not probed yet, keeps
+                // a target its probe travels by, at the endpoint it has.
                 let present_members = cluster_for_health
                     .present_runs()
+                    .into_iter()
+                    .map(|run| run.node_id().clone())
+                    .collect::<BTreeSet<_>>();
+                let unprobed_members = cluster_for_health
+                    .unprobed_runs()
                     .into_iter()
                     .map(|run| run.node_id().clone())
                     .collect::<BTreeSet<_>>();
@@ -1780,6 +1790,9 @@ impl Application {
                         live_node_ids.insert(member.clone());
                         outbound_targets.insert(member.clone(), endpoint);
                     } else {
+                        if unprobed_members.contains(&member) {
+                            live_node_ids.insert(member.clone());
+                        }
                         unanswering_members.insert(member.clone(), endpoint);
                     }
                     scheduled_probes.push(ScheduledProbe {
