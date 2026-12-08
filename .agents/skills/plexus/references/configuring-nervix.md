@@ -474,9 +474,11 @@ current connection, retry and deadline limits.
   it. `CREATE KAFKA CLIENT` refuses `auto.offset.reset`, and `OFFSET BY DOMAIN` takes no `START AT`:
   in an unpaced domain a plain `START` reads what a partition retains and `START AT NOW` skips it.
 - For Kafka's reserved client keys and offline configuration checks, follow `Ingestors` → `Kafka`
-  and `Connector Capabilities` → `KAFKA client`. Provision both input and output topics explicitly:
-  consumers disable auto-creation, while a producer's metadata request can let the broker create
-  an output topic under its own policy. Offline validation establishes no broker availability.
+  and `Connector Capabilities` → `KAFKA client`. A client may set `allow.auto.create.topics`;
+  otherwise librdkafka defaults it to `false` for consumers and `true` for producers. A broker
+  may create a missing topic when its policy and the client setting permit it; otherwise provision
+  the topic. Nervix sends no topic-creation request. Offline validation establishes no broker
+  availability.
 - Every Kafka client writes each librdkafka property under the Apache Kafka Java client's name,
   such as `bootstrap.servers`, `linger.ms`, `acks`, `retries`, `compression.type` and
   `delivery.timeout.ms`, and writes no `topic.` prefixed key other than librdkafka's own

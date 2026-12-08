@@ -456,10 +456,15 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         }
         EmitterInstancingCapability::Single { reason } => format!("single: {reason}"),
     };
-    let modes: Vec<_> = publishing_modes
-        .iter()
-        .map(|mode| format!("{}{}", mode.kind.example(), requirements(mode.requires)))
-        .collect();
+    let mut modes = Vec::with_capacity(publishing_modes.len());
+    for mode in publishing_modes {
+        let mut example = format!("{}{}", mode.kind.example(), requirements(mode.requires));
+        if lost_in_flight.requires_in_every_transport(mode.kind) {
+            let action = LostInFlightAction::Resend.keywords();
+            example = format!("{example} ON LOST IN FLIGHT {action}");
+        }
+        modes.push(example);
+    }
     let options: Vec<_> = options.iter().map(option).collect();
     let envelope: Vec<_> = envelope.iter().map(|clause| clause.example()).collect();
     let properties: Vec<_> = properties

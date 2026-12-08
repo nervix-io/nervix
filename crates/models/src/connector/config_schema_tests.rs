@@ -300,7 +300,6 @@ fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
         matches!(refusal.current_context(), ClientConfigSchemaError::UnknownKey { key } if key == "topic.metadata.refresh.interval.ms")
     );
     for key in [
-        "allow.auto.create.topics",
         "delivery.report.only.error",
         "enable.auto.commit",
         "enable.partition.eof",
@@ -312,6 +311,14 @@ fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
         assert!(
             matches!(refusal.current_context(), ClientConfigSchemaError::Reserved { key: refused } if refused == key)
         );
+    }
+    for value in ["true", "false"] {
+        schema
+            .validate(&[
+                entry("bootstrap.servers", "broker-1:9092"),
+                entry("allow.auto.create.topics", value),
+            ])
+            .assured("Kafka delegates topic creation policy to librdkafka");
     }
 }
 
