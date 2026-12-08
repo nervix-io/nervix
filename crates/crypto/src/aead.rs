@@ -28,14 +28,20 @@ pub const KEY_LEN: usize = 32;
 /// Width of the nonce in bytes.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "SP 800-38D section 8.2.1 deterministic IVs are 96 bits")
+    nervix::constant(
+        fixed,
+        reason = "SP 800-38D section 8.2.1 deterministic IVs are 96 bits"
+    )
 )]
 pub const NONCE_LEN: usize = 12;
 
 /// Width of the authentication tag in bytes.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "the full 128-bit GCM tag, the longest SP 800-38D permits")
+    nervix::constant(
+        fixed,
+        reason = "the full 128-bit GCM tag, the longest SP 800-38D permits"
+    )
 )]
 pub const TAG_LEN: usize = 16;
 
@@ -46,7 +52,10 @@ pub const TAG_LEN: usize = 16;
 /// counter as well, so a key never approaches the limit of either construction.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "SP 800-38D section 8.3 bounds one key at 2^32 invocations")
+    nervix::constant(
+        fixed,
+        reason = "SP 800-38D section 8.3 bounds one key at 2^32 invocations"
+    )
 )]
 pub const MAX_INVOCATIONS: u64 = 1 << 32;
 
@@ -55,7 +64,10 @@ pub const MAX_INVOCATIONS: u64 = 1 << 32;
 /// SP 800-38D section 5.2.1.1 bounds a plaintext at 2^39 - 256 bits.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "SP 800-38D section 5.2.1.1 bounds a plaintext at 2^39 - 256 bits")
+    nervix::constant(
+        fixed,
+        reason = "SP 800-38D section 5.2.1.1 bounds a plaintext at 2^39 - 256 bits"
+    )
 )]
 pub const MAX_PLAINTEXT_LEN: u64 = (1 << 36) - 32;
 
@@ -174,7 +186,9 @@ impl Sealer {
                 Aad::from(associated_data),
                 buffer,
             )
-            .assured("AES-256-GCM seals every plaintext within the SP 800-38D length, checked above");
+            .assured(
+                "AES-256-GCM seals every plaintext within the SP 800-38D length, checked above",
+            );
         Ok(nonce)
     }
 

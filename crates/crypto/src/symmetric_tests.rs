@@ -4,8 +4,8 @@
 //! Vector sources:
 //! - AES-256-GCM: McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)", test cases 13
 //!   to 16, the AES-256 cases the NIST GCM validation also uses.
-//! - Key wrap: RFC 3394 sections 4.3 and 4.6 (256-bit KEK).
-//! - HMAC-SHA-256: RFC 4231 test cases 1, 2 and 6.
+//! - Key wrap: RFC 3394 section 4.6 (256-bit KEK wrapping 256 bits of key data).
+//! - HMAC-SHA-256: RFC 4231 test cases 1 and 2.
 //! - KBKDF: NIST ACVP KDF-1.0 counter mode, HMAC-SHA2-256, 32-bit counter before the fixed data,
 //!   test cases 1283 and 1291 of the published internal projection.
 
@@ -128,10 +128,7 @@ fn gcm_seals_the_published_vector_under_the_nonce_its_counter_names() {
     let second = sealer
         .seal_in_place_append_tag(&[], &mut Vec::new())
         .assured("an empty plaintext is far below the limit");
-    assert_eq!(
-        second.to_bytes(),
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    );
+    assert_eq!(second.to_bytes(), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(sealer.invocations(), 2);
 }
 
@@ -150,7 +147,10 @@ fn gcm_refuses_the_invocation_after_its_limit() {
         result.map_err(|report| *report.current_context()),
         Err(AeadError::InvocationLimitReached)
     );
-    assert_eq!(refused, b"refused", "a refused invocation leaves its plaintext untouched");
+    assert_eq!(
+        refused, b"refused",
+        "a refused invocation leaves its plaintext untouched"
+    );
 }
 
 #[test]
@@ -183,15 +183,17 @@ fn key_wrap_matches_rfc_3394_and_refuses_an_altered_value() {
     altered[0] ^= 0x80;
     let refused = kek.unwrap(&WrappedKey::from_bytes(altered));
     assert_eq!(
-        refused.map(|_| ()).map_err(|report| *report.current_context()),
+        refused
+            .map(|_| ())
+            .map_err(|report| *report.current_context()),
         Err(KeyWrapError::IntegrityCheckFailed)
     );
 }
 
 #[test]
 fn key_wrap_refuses_a_value_wrapped_under_another_key() {
-    let wrapped = WrappingKey::new(SecretBytes::copy_from(&[1; 32]))
-        .wrap(&SecretBytes::copy_from(&[9; 32]));
+    let wrapped =
+        WrappingKey::new(SecretBytes::copy_from(&[1; 32])).wrap(&SecretBytes::copy_from(&[9; 32]));
     let other = WrappingKey::new(SecretBytes::copy_from(&[2; 32]));
     assert!(other.unwrap(&wrapped).is_err());
 }
@@ -293,7 +295,10 @@ fn bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces() {
                 let nonce = sealer
                     .seal_in_place_append_tag(&case.associated_data, &mut buffer)
                     .assured("bounded generated plaintexts are far below the limit");
-                assert!(nonces.insert(nonce.to_bytes()), "a sealer never repeats a nonce");
+                assert!(
+                    nonces.insert(nonce.to_bytes()),
+                    "a sealer never repeats a nonce"
+                );
                 let mut altered = buffer.clone();
                 let opened = sealer
                     .key()
@@ -345,7 +350,9 @@ fn bolero_key_wrap_restores_the_complete_key_and_refuses_any_altered_bit() {
             let kek = WrappingKey::new(SecretBytes::copy_from(&case.kek));
             let data_key = SecretBytes::copy_from(&case.data_key);
             let wrapped = kek.wrap(&data_key);
-            let unwrapped = kek.unwrap(&wrapped).assured("a key unwraps under its own KEK");
+            let unwrapped = kek
+                .unwrap(&wrapped)
+                .assured("a key unwraps under its own KEK");
             assert_eq!(unwrapped.expose(), &case.data_key);
 
             let mut altered = wrapped.to_bytes();

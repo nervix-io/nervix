@@ -71,9 +71,10 @@ impl WrappingKey {
     #[must_use]
     pub fn wrap(&self, data_key: &SecretBytes<KEY_LEN>) -> WrappedKey {
         let mut output = [0; WRAPPED_LEN];
-        self.kek()
-            .wrap(data_key.expose(), &mut output)
-            .assured("KW wraps a 32-byte input, a multiple of eight of at least sixteen bytes, into 40 bytes");
+        self.kek().wrap(data_key.expose(), &mut output).assured(
+            "KW wraps a 32-byte input, a multiple of eight of at least sixteen bytes, into 40 \
+             bytes",
+        );
         WrappedKey(output)
     }
 
@@ -82,10 +83,9 @@ impl WrappingKey {
         let kek = self.kek();
         // AWS-LC writes exactly the 32 unwrapped bytes into the secret's own cell, which
         // `try_fill_with` clears again when the integrity check fails.
-        SecretBytes::try_fill_with(|output| {
-            kek.unwrap(&wrapped.0, output)
-                .map(|_| ())
-                .map_err(|_| Report::new(KeyWrapError::IntegrityCheckFailed))
+        SecretBytes::try_fill_with(|output| match kek.unwrap(&wrapped.0, output) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Report::new(KeyWrapError::IntegrityCheckFailed)),
         })
     }
 }

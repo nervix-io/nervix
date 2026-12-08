@@ -41,9 +41,9 @@ pub fn derive<const N: usize>(
         .assured("aws-lc-rs provides KBKDF counter mode with HMAC-SHA-256");
     Ok(SecretBytes::fill_with(|output| {
         kbkdf_ctr_hmac(algorithm, secret, fixed_input, output).assured(
-            "KBKDF refuses only an empty secret, an empty output or a 32-bit counter overflow; the \
-             secret and output are nonempty, checked above, and a const array's width stays far \
-             below 2^32 blocks of 32 bytes",
+            "KBKDF refuses only an empty secret, an empty output or a 32-bit counter overflow; \
+             the secret and output are nonempty, checked above, and a const array's width stays \
+             far below 2^32 blocks of 32 bytes",
         );
     }))
 }

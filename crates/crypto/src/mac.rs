@@ -13,7 +13,10 @@ use crate::secret::SecretBytes;
 /// Width of the key and of the full, untruncated tag.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "SHA-256 output width, the full HMAC-SHA-256 tag (FIPS 198-1)")
+    nervix::constant(
+        fixed,
+        reason = "SHA-256 output width, the full HMAC-SHA-256 tag (FIPS 198-1)"
+    )
 )]
 pub const TAG_LEN: usize = 32;
 
