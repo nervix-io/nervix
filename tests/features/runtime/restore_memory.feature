@@ -129,7 +129,8 @@ Feature: Saved state restores without waiting for memory its own restores hold
       | 1            |
       | 3            |
 
-  # A window keeps its rows and the values its aggregates read, here the same 64 KiB notes twice, so the
+  # A window keeps its rows and the values its aggregates read, here the same three 64 KiB notes twice.
+  # Each part reopens in about 200 KB, its section's bytes and what decodes from them, so the 300000-byte
   # pool of the first restart holds either of the two parts and never both. No wait could help, so the
   # restore is refused at once, again at each attempt, until the node starts with more room.
   Scenario Outline: A window larger than its node's pool is refused at once and continues once the pool holds it on <cluster_size> nodes
@@ -183,7 +184,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
     Given node-1 starts with execution-relay-encoded-bytes = 64KiB
     And node-1 starts with execution-relay-decoded-bytes = 64KiB
     And node-1 starts with execution-relay-scratch-bytes = 32KiB
-    And node-1 starts with execution-state-read-memory-bytes = 400000
+    And node-1 starts with execution-state-read-memory-bytes = 300000
     When the cluster is restarted
     Then within "60s" node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually reaches at least 2
       """
