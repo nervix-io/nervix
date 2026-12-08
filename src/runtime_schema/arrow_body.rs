@@ -1591,6 +1591,7 @@ mod decoding_charge_tests {
                 decoded_limit: u64::MAX,
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
+                held: None,
             };
             let (held, decoded) = executor
                 .run_cpu(
