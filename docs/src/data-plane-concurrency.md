@@ -1049,8 +1049,8 @@ comes while the task still waits for its domain's routing releases what the task
 to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
 stream.
 
-A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
-commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
+A parametrized entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers
+its commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
 of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
 supervisor keeps answering the checkpoints of its branch record, which a planned move's capture
 and a quiesced backup ask for. A new key's branch build waits for nothing there: the entry point's
