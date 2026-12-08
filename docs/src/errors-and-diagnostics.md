@@ -2001,12 +2001,18 @@ file and the step that failed.
 An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
 uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
 name. For example, `DESCRIBE EMITTER` shows
-`misconfigured: table 'Analytics.Events.orders' does not exist`. Refused catalog access uses
+`misconfigured: table 'Analytics.Events.orders' does not exist`. A table registered at another
+location than `LOCATION`, or one the mapped columns cannot be written into, uses
+`EntityVerificationError::Incompatible`, which `DESCRIBE EMITTER` shows as
+`misconfigured: table 'Analytics.Events.orders' cannot be used as configured` followed by the
+cause. Refused catalog access uses
 `EntityVerificationError::Refused` and a lookup interrupted by an outage uses
 `EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
 REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
 It lets the emitter distinguish credential failures from a temporary outage even when the
-catalog uses the same error wording. An `IcebergEmitterError` identifies the operation beneath
+catalog uses the same error wording. A lookup the catalog answered carries that answer as its
+external code where the emitter's declaration names it, such as `403` or `503`; a lookup no
+catalog answered, such as one whose connection was refused, carries none. An `IcebergEmitterError` identifies the operation beneath
 the host's open, lifecycle, verification or write error. A failure to create the staging
 directory retains the filesystem error. A failure to read or append staged batches retains the
 stage's own error report.

@@ -602,6 +602,9 @@ current connection, retry and deadline limits.
   names. The stream keeps unread messages only as long as its own retention and limits allow, so
   check them before relying on `SUSPEND` across a long pause. Read `Ingestors` → `NATS` for
   redelivery, `MaxRequestBatch`, `MaxRequestExpires` and `AckWait`.
+- A `NATS SUBJECT` emitter writes one `ON LOST IN FLIGHT` action after its `MODE NO ACK` retry
+  policy. Choose `RESEND`, `ASSUME DELIVERED` or `FAIL` for an uncertain Core NATS write; a
+  `NATS STREAM` emitter refuses the clause. Read `Emitters` → `NATS` for the precise outcomes.
 - For NATS routing by the actual delivery, use the metadata fields declared in `Ingestors` →
   `NATS`; a wildcard subscription's subject is concrete, and a stream's reply is its acknowledgement
   subject. `NATS SUBJECT` emitters can write `REPLY TO`; read `Emitters` → `NATS` for its value

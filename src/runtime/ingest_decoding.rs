@@ -24,7 +24,8 @@ use nervix_execution::{ExecutionError, Executor};
 
 use super::*;
 use crate::runtime_schema::{
-    ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
+    ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd, SetLimit,
+    SourcedStop,
 };
 
 /// The bytes of one payload of a batch, which stay in place for as long as the payload is decoded.
@@ -380,6 +381,21 @@ pub(in crate::runtime) enum PayloadDecodeFailure {
     NotAdmitted(Report<UnfoldingNotAdmitted>),
 }
 
+/// Why a payload unfolded whole from a [`PayloadSource`] was not decoded.
+#[derive(Debug)]
+pub(in crate::runtime) enum SourcedDecodeFailure<E> {
+    /// The payload was not decoded, as [`PayloadDecodeFailure`] says.
+    Decode(PayloadDecodeFailure),
+    /// The source could not read a piece of the payload.
+    Source(E),
+}
+
+impl<E> SourcedDecodeFailure<E> {
+    fn codec(report: Report<CodecError>) -> Self {
+        Self::Decode(PayloadDecodeFailure::Codec(report))
+    }
+}
+
 /// Decodes all of `payload` into `builder`, every message of it, and answers how many messages it
 /// decoded into, for a reader that keeps a payload's messages only with all of its others, such as
 /// a lookup reading its file line by line. Each job of an unfolding waits behind the node's
@@ -395,8 +411,32 @@ pub(in crate::runtime) async fn decode_whole_payload(
         decode_with_codec(codec, payload, decoder, builder).map_err(PayloadDecodeFailure::Codec)?;
         return Ok(1);
     }
-    let decoding = PayloadDecoding::new(codec, payload.len(), PieceHistory::default())
-        .map_err(PayloadDecodeFailure::Codec)?;
+    let mut source = payload;
+    let unfolded = unfold_whole_payload(executor, codec, &mut source, payload.len(), builder).await;
+    match unfolded {
+        Ok(messages) => Ok(messages),
+        Err(SourcedDecodeFailure::Decode(failure)) => Err(failure),
+        Err(SourcedDecodeFailure::Source(never)) => match never {},
+    }
+}
+
+/// Unfolds all of a payload of `payload_bytes` bytes, read from `source`, through the ON INGESTION
+/// program of `codec` into `builder`, every message of it, and answers how many messages it
+/// unfolded into. Each job waits behind the node's data-path semaphore, holding nothing while it
+/// waits for memory, and reads its piece of the payload only once its charge covers it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the caller supplies the source the payload's pieces are read from")
+)]
+pub(in crate::runtime) async fn unfold_whole_payload<S: PayloadSource>(
+    executor: &Executor,
+    codec: &Arc<CompiledCodec>,
+    source: &mut S,
+    payload_bytes: usize,
+    builder: &mut RuntimeRecordBatchBuilder,
+) -> Result<usize, SourcedDecodeFailure<S::Error>> {
+    let decoding = PayloadDecoding::new(codec, payload_bytes, PieceHistory::default())
+        .map_err(SourcedDecodeFailure::codec)?;
     let mut decoding = Some(decoding);
     let mut messages = 0_usize;
     loop {
@@ -405,21 +445,26 @@ pub(in crate::runtime) async fn decode_whole_payload(
             messages: usize::MAX,
             before_position: None,
         };
-        let next = PayloadDecoding::next_set(executor, &mut decoding, payload, limit).await;
+        let next = PayloadDecoding::next_set_from(executor, &mut decoding, source, limit).await;
         let ChargedSet { mut set, charge } = match next {
             Ok(charged) => charged,
-            Err(stopped) => match stopped_decoding(codec, stopped) {
-                Ok(report) => return Err(PayloadDecodeFailure::Codec(report)),
-                Err(refusal) => return Err(PayloadDecodeFailure::NotAdmitted(refusal)),
-            },
+            Err(SourcedStop::Source(error)) => return Err(SourcedDecodeFailure::Source(error)),
+            Err(SourcedStop::Decoding(stopped)) => {
+                return match stopped_decoding(codec, stopped) {
+                    Ok(report) => Err(SourcedDecodeFailure::codec(report)),
+                    Err(refusal) => Err(SourcedDecodeFailure::Decode(
+                        PayloadDecodeFailure::NotAdmitted(refusal),
+                    )),
+                };
+            }
         };
         let appended = if set.is_whole() {
             set.append_whole_to(codec, builder)
-                .map_err(PayloadDecodeFailure::Codec)?
+                .map_err(SourcedDecodeFailure::codec)?
         } else {
             let appended = set.append_to(codec, builder);
             if let Some(failed) = appended.failed {
-                return Err(PayloadDecodeFailure::Codec(failed));
+                return Err(SourcedDecodeFailure::codec(failed));
             }
             appended.messages
         };
@@ -430,7 +475,7 @@ pub(in crate::runtime) async fn decode_whole_payload(
         match set.into_end() {
             SetEnd::More => {}
             SetEnd::Ended => return Ok(messages),
-            SetEnd::Failed(failed) => return Err(PayloadDecodeFailure::Codec(failed)),
+            SetEnd::Failed(failed) => return Err(SourcedDecodeFailure::codec(failed)),
         }
     }
 }

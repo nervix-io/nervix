@@ -686,3 +686,75 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         .expect("the route task should stop")
         .expect("the route task should not panic");
 }
+
+/// One unacknowledged single-row batch for the lane accounting tests below.
+fn lane_batch(user_id: u32) -> EntrypointInput {
+    RelayRecordBatch::single(
+        test_schema(&[("user_id", ParseAsType::U32)]),
+        None,
+        test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
+        AckSet::empty(),
+    )
+    .expect("lane batch should build")
+}
+
+/// A checkpoint request taken while nothing is in hand or queued is answered at once.
+#[test]
+fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
+    let mut lanes = BranchDispatchLanes::default();
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::AnswerNow(_)
+    ));
+    assert!(!lanes.holds_checkpoint());
+}
+
+/// A held checkpoint is released by the hand-overs admitted before it and by nothing admitted
+/// after it.
+#[test]
+fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
+    let mut lanes = BranchDispatchLanes::default();
+    let first = lanes.admit(lane_batch(1));
+    let second = lanes.admit(lane_batch(2));
+    let earlier = [first.admission, second.admission];
+    lanes.queue(None, first);
+    lanes.queue(None, second);
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::Held
+    ));
+    assert!(lanes.holds_checkpoint());
+
+    let later = lanes.admit(lane_batch(3));
+    assert!(later.admission > earlier[1]);
+    lanes.release(later.admission);
+    lanes.release(earlier[0]);
+    assert!(
+        lanes.take_released_checkpoint().is_none(),
+        "one hand-over admitted before the request is still queued"
+    );
+    lanes.release(earlier[1]);
+    assert!(lanes.take_released_checkpoint().is_some());
+    assert!(!lanes.holds_checkpoint());
+}
+
+/// Refusing the queued hand-overs of an expired or evicted branch releases them from a held
+/// checkpoint, the hand-overs admitted after the request alike, which it never counted.
+#[test]
+fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
+    let mut lanes = BranchDispatchLanes::default();
+    let first = lanes.admit(lane_batch(1));
+    lanes.queue(None, first);
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::Held
+    ));
+    let later = lanes.admit(lane_batch(2));
+    lanes.queue(None, later);
+
+    lanes.reject_queued(&None, "branch generation expired before queued dispatch");
+    assert!(lanes.take_released_checkpoint().is_some());
+}

@@ -690,6 +690,11 @@ resubmitting an outcome that might already have produced output.
 | Client probes | A child process per probe of another language, or one blocking task for the in-process probe of the shared Rust binding, owned by the scenario that started it | The client probe fixture, `tests/common/client_conformance.rs` |
 | Snapshot receive probe | One authenticated interconnect transport, using placements from a validated public backup archive. Its listener port comes from the shared scenario pool. An owner-ending channel wakes its cleanup task on normal completion, panic or cancellation; that task shuts down the transport before releasing its temporary credentials and port reservation. A failed bind also returns its reservation. Normal completion awaits cleanup. A scoped reservation holds all but 4096 bytes of the node's Bulk capacity and releases on every exit. Earlier reservation releases cannot enlarge the allowance. Whole-reservation nonblocking attempts share one 60-second fixture deadline and preserve the last typed refusal; they never retain a partial grant while earlier work finishes. Requests retain the snapshot protocol's own deadline, and complete checkpoint bytes and digest are compared before and after a capacity refusal | `tests/common/cluster/snapshot_receive.rs`, driven by `tests/backup/snapshot_receive.rs` |
 
+The controlled NATS endpoint can set a small receive window before it accepts a connection for a
+loss-during-write scenario. Its held publish then backs up the client's real TCP socket while the
+scenario replaces the connection. Other scenarios keep the ordinary listener and socket window;
+the fixture never changes the broker or another scenario's clients.
+
 An armed command pause belongs to its node and stage. A request to another node cannot consume its
 observation, and a `NotLeader` or `TransactionDetached` reply before admission cannot satisfy a
 pause in admitted work.

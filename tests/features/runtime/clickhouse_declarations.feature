@@ -125,7 +125,7 @@ Feature: ClickHouse declarations
       """
       CREATE CLICKHOUSE TABLE EMITTER outgoing FROM events
         TO checked TABLE '<table>'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -174,7 +174,7 @@ Feature: ClickHouse declarations
       """
       CREATE CLICKHOUSE TABLE EMITTER outgoing FROM events
         TO checked TABLE 'catalog.database.Events'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -208,10 +208,10 @@ Feature: ClickHouse declarations
       """
 
     Examples:
-      | mode                                     | body                                                     | batch                               |
-      | NO ACK RETRY POLICY BACKOFF 100ms MAX 1s | VALUES { 'id' = input.id }                               | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
-      | ACK RETRY POLICY BACKOFF 100ms MAX 1s    | VALUES { 'id' = input.id } INVOKE write_header('x', 'y') | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
-      | ACK RETRY POLICY BACKOFF 100ms MAX 1s    | VALUES { 'id' = input.id } ON CONFLICT DO NOTHING        | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
-      | ACK RETRY POLICY BACKOFF 100ms MAX 1s    | VALUES { 'id' = input.id, 'id' = input.id }              | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
-      | ACK RETRY POLICY BACKOFF 100ms MAX 1s    | VALUES { 'id' = NULL }                                   | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
-      | ACK RETRY POLICY BACKOFF 100ms MAX 1s    | VALUES { 'id' = input.id }                               |                                     |
+      | mode                                                           | body                                                     | batch                               |
+      | NO ACK RETRY POLICY BACKOFF 100ms MAX 1s                       | VALUES { 'id' = input.id }                               | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
+      | ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND | VALUES { 'id' = input.id } INVOKE write_header('x', 'y') | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
+      | ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND | VALUES { 'id' = input.id } ON CONFLICT DO NOTHING        | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
+      | ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND | VALUES { 'id' = input.id, 'id' = input.id }              | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
+      | ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND | VALUES { 'id' = NULL }                                   | BATCH MAX MESSAGES 10 MAX SIZE 1MiB |
+      | ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND | VALUES { 'id' = input.id }                               |                                     |
