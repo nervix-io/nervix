@@ -27,9 +27,11 @@ peer Close diagnostics during signaling, which refusals and closes are shown as 
 how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
-For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures
-reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
-reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
+Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
+ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
+answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
+each action does, which answers reject rows, and client connection settings.
+`DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
@@ -924,6 +926,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Give every hash map an explicit `FROM RESOURCE <resource> VERSION <u64>|LATEST` clause. `LATEST`
   is resolved when the statement is applied, and the stored hash map and `SHOW CREATE HASH MAP`
   contain the resulting number.
+- Pick a hash map's codec by how its file is written: a `JAQ JSON` or `JAQ CBOR` codec reads the
+  file value by value (pretty-printed JSON, values over several lines, CBOR sequences), every other
+  codec one non-blank line per payload. See
+  [Lookups](../../../docs/src/lookups.md).
 - Declare connection-pool bounds on every `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` client, after
   the client name and before an optional `MOUNT`: `POOL SIZE MIN <u32> MAX <positive_u32>`, in that order,
   with the minimum no greater than the maximum. The clause is required even when only ingestors

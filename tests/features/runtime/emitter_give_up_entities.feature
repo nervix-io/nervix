@@ -232,7 +232,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_stranded FROM events
         TO clickhouse_down TABLE 'stranded_{{test_id}}'
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE

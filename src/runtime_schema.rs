@@ -62,7 +62,7 @@ use nervix_approx_into::ApproxInto;
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_columnar_json::{FieldNulls, JsonColumnSpec, JsonColumns, NestedNulls};
 use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Written};
-use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError};
+use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError, JaqStreamingFormat};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
     DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
@@ -118,8 +118,8 @@ pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub use payload_decoding::UnfoldPosition;
 pub(crate) use payload_decoding::{
-    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
-    UnfoldedSet,
+    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
+    SetLimit, SourcedStop, UnfoldedSet,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1038,15 +1038,23 @@ impl CompiledCodec {
     /// program, whose payload's messages move on as each value is decoded. Every other codec reads
     /// a payload whole.
     pub(crate) fn decodes_in_pieces(&self) -> bool {
+        self.piece_format().is_some()
+    }
+
+    /// The format of the values this codec reads a payload in pieces as, when it reads one so:
+    /// JSON values, which are text, or CBOR data items.
+    pub(crate) fn piece_format(&self) -> Option<JaqStreamingFormat> {
         match &self.wire_schema {
             CompiledWireSchema::JaqNative(native) => {
-                native.transformations.on_ingestion.is_some() && native.format.streaming().is_some()
+                // Only a codec with an ON INGESTION program reads a payload at all.
+                native.transformations.on_ingestion.as_ref()?;
+                native.format.streaming()
             }
             CompiledWireSchema::Json(_)
             | CompiledWireSchema::Cbor(_)
             | CompiledWireSchema::Avro(_)
             | CompiledWireSchema::Syslog(_)
-            | CompiledWireSchema::Protobuf(_) => false,
+            | CompiledWireSchema::Protobuf(_) => None,
         }
     }
 
