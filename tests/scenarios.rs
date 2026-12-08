@@ -18769,6 +18769,32 @@ async fn then_kafka_topic_does_not_exist(world: &mut ScenarioWorld, topic: Strin
     );
 }
 
+#[then(expr = "within {string} Kafka topic {string} exists")]
+async fn then_within_duration_kafka_topic_exists(
+    world: &mut ScenarioWorld,
+    duration: String,
+    topic: String,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let budget = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + budget;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .kafka_topic_exists(&topic)
+            .expect("failed to read Kafka topic metadata")
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Kafka topic '{topic}' did not appear within {budget:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The consumer group names a step's docstring lists, one per line.
 fn kafka_consumer_group_names(world: &ScenarioWorld, step: &Step) -> BTreeSet<String> {
     let mut groups = BTreeSet::new();

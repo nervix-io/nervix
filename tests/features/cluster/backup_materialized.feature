@@ -88,7 +88,10 @@ Feature: Materialized backup and archived lifecycle resumption
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-3" reaches its runtime installation pause
-    When bulk memory on node "node-3" keeps only "2097152" bytes free
+    # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
+    # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
+    # one bulk charge, which it does not.
+    When bulk memory on node "node-3" keeps only "524288" bytes free
     And runtime installation on node "node-3" is released
     Then the background command request succeeds
     And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance asked for bulk memory
