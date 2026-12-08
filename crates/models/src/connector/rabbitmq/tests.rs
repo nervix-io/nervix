@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    IngestorEntityKind, RuntimeCapability, ZeroMqIngestorEntity,
+    IngestorEntityKind, LostInFlightAction, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -258,6 +258,16 @@ fn queue_emission_declares_codec_batches_and_broker_confirmation_modes() {
             EmitterPublishingModeKind::BrokerAck,
         ]
     );
+    assert!(
+        declaration
+            .lost_in_flight
+            .requires_in_every_transport(EmitterPublishingModeKind::NoAck)
+    );
+    assert!(
+        !declaration
+            .lost_in_flight
+            .offered_in(EmitterPublishingModeKind::BrokerAck)
+    );
     assert_eq!(
         declaration.headers,
         Some(HeaderModel::exact(HeaderLayout::SortedByName))
@@ -380,6 +390,7 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
     assert_eq!(declaration.batch, queue.batch);
     assert!(!declaration.requires_batch_transformation);
     assert_eq!(declaration.publishing_modes, queue.publishing_modes);
+    assert_eq!(declaration.lost_in_flight, queue.lost_in_flight);
     assert_eq!(declaration.headers, queue.headers);
     assert_eq!(
         declaration.locator,
@@ -420,6 +431,9 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
             RuntimeCapability::Publishing(EmitterPublishingModeKind::NoAck),
             RuntimeCapability::Publishing(EmitterPublishingModeKind::BrokerAck),
             RuntimeCapability::GiveUp,
+            RuntimeCapability::LostInFlight(LostInFlightAction::Resend),
+            RuntimeCapability::LostInFlight(LostInFlightAction::AssumeDelivered),
+            RuntimeCapability::LostInFlight(LostInFlightAction::Fail),
             RuntimeCapability::Option {
                 keywords: "ROUTING KEY"
             },
@@ -461,7 +475,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
-                lost_in_flight: None,
+                lost_in_flight: Some(crate::LostInFlightAction::Resend),
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),
@@ -482,7 +496,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
-                lost_in_flight: None,
+                lost_in_flight: Some(crate::LostInFlightAction::Resend),
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),

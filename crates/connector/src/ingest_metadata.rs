@@ -336,25 +336,87 @@ impl IngestMessageMetadata for RetainedIngestMetadata {
         self.payload_bytes
     }
     fn visit_metadata(&self, values: &mut dyn IngestMetadataValues) {
-        for value in self.values() {
-            match value {
-                RetainedIngestMetadataValue::Absent => values.absent(),
-                RetainedIngestMetadataValue::String(value) => values.string(value),
-                RetainedIngestMetadataValue::Bytes(value) => values.bytes(value),
-                RetainedIngestMetadataValue::Bool(value) => values.bool(*value),
-                RetainedIngestMetadataValue::U8(value) => values.u8(*value),
-                RetainedIngestMetadataValue::U16(value) => values.u16(*value),
-                RetainedIngestMetadataValue::U32(value) => values.u32(*value),
-                RetainedIngestMetadataValue::I32(value) => values.i32(*value),
-                RetainedIngestMetadataValue::I64(value) => values.i64(*value),
-                RetainedIngestMetadataValue::U64(value) => values.u64(*value),
-                RetainedIngestMetadataValue::Datetime(value) => values.datetime(*value),
-                RetainedIngestMetadataValue::Unrepresentable { ty, value } => {
-                    values.unrepresentable(*ty, value);
-                }
-                RetainedIngestMetadataValue::Invalid { ty, failure } => {
-                    values.invalid(*ty, failure);
-                }
+        visit_retained_values(self.values(), values);
+    }
+}
+
+/// The metadata of a message whose payload arrives after the message was taken in, such as a
+/// polled answer read value by value as it arrives: the values of the fields its entity
+/// declares, without the payload's size, which is not known while its messages flow.
+///
+/// Its entity refuses every read of `payload.bytes` when a codec reads the payload as it
+/// arrives, and the host retains no such message: a pause that keeps one reads its payload whole
+/// first and retains it with its size, through [`Self::retained`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrivingIngestMetadata {
+    fields: Option<Arc<[RetainedIngestMetadataValue]>>,
+}
+
+impl ArrivingIngestMetadata {
+    /// The values, in declared order, of a message whose payload is still arriving.
+    pub fn from_values(values: Vec<RetainedIngestMetadataValue>) -> Self {
+        if values.is_empty() {
+            return Self { fields: None };
+        }
+        Self {
+            fields: Some(Arc::from(values)),
+        }
+    }
+
+    /// The same values with the size of the payload, once all `payload_bytes` of it arrived.
+    pub fn retained(&self, payload_bytes: usize) -> RetainedIngestMetadata {
+        RetainedIngestMetadata {
+            fields: self.fields.clone(),
+            payload_bytes,
+        }
+    }
+
+    /// The values in declared order.
+    pub fn values(&self) -> &[RetainedIngestMetadataValue] {
+        match &self.fields {
+            Some(values) => values,
+            None => &[],
+        }
+    }
+}
+
+impl IngestMessageMetadata for ArrivingIngestMetadata {
+    /// A payload still arriving has no size. Nothing asks for it: its entity refuses
+    /// `payload.bytes` with a codec that reads the payload as it arrives, a polled entity takes no
+    /// `RATE LIMIT`, and the host retains such a message only through [`Self::retained`].
+    fn payload_bytes(&self) -> usize {
+        unreachable!(
+            "no projection, allowance or retention reads the size of a payload still arriving"
+        )
+    }
+    fn visit_metadata(&self, values: &mut dyn IngestMetadataValues) {
+        visit_retained_values(self.values(), values);
+    }
+}
+
+/// Hands `retained` values, in declared order, to `values`.
+fn visit_retained_values(
+    retained: &[RetainedIngestMetadataValue],
+    values: &mut dyn IngestMetadataValues,
+) {
+    for value in retained {
+        match value {
+            RetainedIngestMetadataValue::Absent => values.absent(),
+            RetainedIngestMetadataValue::String(value) => values.string(value),
+            RetainedIngestMetadataValue::Bytes(value) => values.bytes(value),
+            RetainedIngestMetadataValue::Bool(value) => values.bool(*value),
+            RetainedIngestMetadataValue::U8(value) => values.u8(*value),
+            RetainedIngestMetadataValue::U16(value) => values.u16(*value),
+            RetainedIngestMetadataValue::U32(value) => values.u32(*value),
+            RetainedIngestMetadataValue::I32(value) => values.i32(*value),
+            RetainedIngestMetadataValue::I64(value) => values.i64(*value),
+            RetainedIngestMetadataValue::U64(value) => values.u64(*value),
+            RetainedIngestMetadataValue::Datetime(value) => values.datetime(*value),
+            RetainedIngestMetadataValue::Unrepresentable { ty, value } => {
+                values.unrepresentable(*ty, value);
+            }
+            RetainedIngestMetadataValue::Invalid { ty, failure } => {
+                values.invalid(*ty, failure);
             }
         }
     }

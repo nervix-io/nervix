@@ -176,6 +176,9 @@ pub(super) struct MappedValuesPlan {
     pub(super) label: &'static str,
     pub(super) columns: Vec<String>,
     pub(super) program: SpannedNode<Program>,
+    /// How the row store holds each mapped value, for a store that declares it; a protocol
+    /// emitter's named fields declare exact types instead.
+    pub(super) encodings: Option<&'static nervix_models::StoreEncodings>,
 }
 
 impl MappedValuesPlan {
@@ -183,6 +186,7 @@ impl MappedValuesPlan {
         emitter: &nervix_models::EmitterName,
         label: &EmitterPlanLabel,
         mappings: &[EmitterValueMapping],
+        encodings: Option<&'static nervix_models::StoreEncodings>,
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if mappings.is_empty() {
             return Err(Report::new(EmitterStartPlanError::EmptyValues {
@@ -220,6 +224,7 @@ impl MappedValuesPlan {
                 .map(|mapping| mapping.column.clone())
                 .collect(),
             program,
+            encodings,
         })
     }
 
@@ -824,8 +829,14 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 .batch
                 .verified("the registry checked this entity's required BATCH declaration")
         };
+        // A row store's declaration travels with its mapping, so the host refuses each value the
+        // store cannot hold before the write.
+        let encodings = match connector.mapped_value_types() {
+            Some(nervix_models::MappedValueTypes::Columns(encodings)) => Some(encodings),
+            Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
+        };
         let decide_values = |mappings: &[EmitterValueMapping]| {
-            MappedValuesPlan::decide(&emitter.name, &label, mappings)
+            MappedValuesPlan::decide(&emitter.name, &label, mappings, encodings)
         };
         // The registry required the action where a transfer can break partway and refused it
         // elsewhere, against the client this plan is decided with.

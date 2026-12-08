@@ -329,7 +329,7 @@ Feature: Web console backup and restore
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA metric_summary ( tenant STRING, samples I64, latency_p0 F64 OPTIONAL );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge console-restore-warnings-{{test_id}}.example.com;

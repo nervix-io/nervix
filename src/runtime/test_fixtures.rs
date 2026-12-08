@@ -369,7 +369,7 @@ pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) ->
             schema: named(schema),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         }),
     }
 }
@@ -1175,7 +1175,7 @@ impl EntrypointTestDomain<'_> {
                         schema: named("entrypoint_branch"),
                         ttl: "5m".to_string(),
                         partitions: nervix_models::ParametrizerPartitions::ONE,
-                        eviction: None,
+                        max_branches: nonzero_ext::nonzero!(1024u64),
                     }),
                     fingerprint,
                 ));

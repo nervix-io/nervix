@@ -98,6 +98,12 @@ pub mod futures {
     };
 }
 
+/// The standard library's thread-local storage, for code no model runs that every thread reaches,
+/// such as a process allocator's bookkeeping: a modeled thread-local would enter the model from
+/// outside it. Each operating-system thread has its own value, whatever the mode.
+#[cfg(feature = "native")]
+pub use std::thread_local;
+
 /// Tokio's own `select!`, for a task of [`task`] that waits on real primitives.
 #[cfg(feature = "native")]
 pub use tokio::select;

@@ -21,7 +21,7 @@ Feature: RabbitMQ emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -93,7 +93,7 @@ Feature: RabbitMQ emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -329,7 +329,7 @@ Feature: RabbitMQ emission
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'unprovisioned_{{test_id}}'
-          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -357,9 +357,9 @@ Feature: RabbitMQ emission
       """
 
     Examples:
-      | cluster_size | mode                           |
-      | 1            | NO ACK                         |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+      | cluster_size | mode                           | lost_in_flight           |
+      | 1            | NO ACK                         | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |                          |
 
   # The broker refuses a login by closing the connection, and a publish its user may not make by
   # closing the channel, both with ACCESS_REFUSED. It took no message either way, so the record is
@@ -393,7 +393,7 @@ Feature: RabbitMQ emission
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ <entity> EMITTER guarded FROM events
         TO broker <destination>
-          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -421,13 +421,13 @@ Feature: RabbitMQ emission
       """
 
     Examples:
-      | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+      | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             | lost_in_flight                     |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |                                    |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused | ON LOST IN FLIGHT ASSUME DELIVERED |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 | ON LOST IN FLIGHT ASSUME DELIVERED |
+      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |                                    |
+      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |                                    |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         | ON LOST IN FLIGHT ASSUME DELIVERED |
 
   # Every attempt ends in an answer of the broker, so its reply code is what the emitter knows of the
   # failure once it gives the record up, whether a login or the queue's lookup was answered.

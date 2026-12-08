@@ -57,6 +57,8 @@ mod relay;
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "connection_replacement.rs"]
+mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
 #[path = "materialized.rs"]

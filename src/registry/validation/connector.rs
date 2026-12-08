@@ -629,11 +629,16 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     key: mapping.mapping.column.clone(),
                 })
             })?;
-        if expected.declares_rejected(&field.data_type) {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedDuration {
+        if let nervix_models::MappedValueTypes::Columns(encodings) = types
+            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
+            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+        {
+            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
                 section: mapping.section,
                 key: mapping.mapping.column.clone(),
+                position,
                 entity: emitter.connector.kind(),
+                reason,
             }));
         }
         if !expected.admits(&field.data_type) {
@@ -1726,6 +1731,7 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
         refuse_undeclared_payload_reads(
             domain,
             identifier,
+            models,
             input,
             IngestorPayloadReadSite::RateLimit(position),
             &program.inner,
@@ -1789,22 +1795,47 @@ fn measure_schema() -> CreateSchema {
     }
 }
 
+/// Refuses a read of a payload fact the input's entity does not declare, or one its codec
+/// withholds because it decodes each payload value by value as it arrives.
 fn refuse_undeclared_payload_reads(
     domain: &DomainName,
     identifier: &ModelName,
+    models: &ModelIndex,
     input: &IngestorInput,
     site: IngestorPayloadReadSite,
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = input.entity_kind();
+    let declared = kind.capabilities().payload;
     for (namespace, field) in collect_program_field_refs(program) {
-        if namespace == "payload" && kind.capabilities().payload.position(&field).is_none() {
+        if namespace != "payload" {
+            continue;
+        }
+        let Some(fact) = declared.field(&field) else {
             return Err(Report::new(RegistryError::UndeclaredIngestorPayload {
                 domain: domain.clone(),
                 ingestor: identifier.clone(),
                 field: FieldName::parse(&field)
                     .assured("lowered field references carry valid field names"),
                 kind,
+                site,
+            }));
+        };
+        // A client ingestor names no codec. A codec this domain does not hold is refused where the
+        // ingestor's references are resolved.
+        let Some(codec) = input.codec() else {
+            continue;
+        };
+        let Some(codec_model) = models.configured::<CreateCodec>(ModelName::from(codec)) else {
+            continue;
+        };
+        if !declared.offers_with(fact, codec_model.wire_format.decodes_value_by_value()) {
+            return Err(Report::new(RegistryError::WithheldIngestorPayload {
+                domain: domain.clone(),
+                ingestor: identifier.clone(),
+                field: FieldName::parse(&field)
+                    .assured("lowered field references carry valid field names"),
+                codec: codec.clone(),
                 site,
             }));
         }
@@ -1906,6 +1937,7 @@ pub(in crate::registry) fn validate_ingestor_filter_where_for_internal_schemas(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         input,
         IngestorPayloadReadSite::FilterWhere,
         &parsed.inner,
@@ -1983,6 +2015,7 @@ pub(in crate::registry) fn effective_ingestor_output_filter_map_schema(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         &ingestor.input,
         IngestorPayloadReadSite::Route(output.relay.clone()),
         &parsed.inner,

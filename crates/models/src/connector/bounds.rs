@@ -174,6 +174,10 @@ pub enum BufferOverflow {
     /// A response that exceeds the bound fails the poll that read it: the ingestor reports the
     /// failure as its transient error, and the next poll reads again.
     FailPoll,
+    /// A value of a payload read value by value that exceeds the bound ends the payload at that
+    /// value as a decode rejection: the messages of the values before it stay sent, and nothing
+    /// after it is read.
+    RejectValue,
     /// An incoming message or frame above the bound fails the ingestor read and ends its
     /// connection. The host reconnects on its declared retry policy.
     FailRead,

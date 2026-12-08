@@ -307,6 +307,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod storage_keys;
+mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
 mod waiting_operations;
@@ -2471,6 +2472,13 @@ async fn when_http_receiver_releases_held_responses(
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
     http_receiver(world, &name).set_held_response(Some(response));
+}
+
+/// Lets every response body the receiver writes in parts go on past its `hold body` steps, those it
+/// reaches later included.
+#[when(expr = "HTTP receiver {string} continues its held bodies")]
+fn when_http_receiver_continues_held_bodies(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).continue_held_bodies();
 }
 
 #[given(expr = "HTTP receiver {string} holds scripted responses again")]
@@ -7996,7 +8004,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor
@@ -10092,7 +10100,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
-             tenant_branch TTL 5m PARTITIONS {partitions};"
+             tenant_branch TTL 5m PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
         )
     } else {
         String::new()
@@ -17027,6 +17035,21 @@ async fn when_graceful_drain_pause_is_released(world: &mut ScenarioWorld, node_i
         .release_graceful_drain_pause(&crate::common::cluster::node_name(&node_id));
 }
 
+/// Holds the ingestor in an entity hold, the quiesce a planned change of it engages, from its
+/// host's next turn on: its first turn when it has not started yet. Until the hold is released, the
+/// ingestor's `ON QUIESCE` decides what its intake does.
+#[given(expr = "ingestor {string} is held in an entity hold")]
+fn given_ingestor_is_held_in_an_entity_hold(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.hold_ingestor(ingestor);
+}
+
+#[when(expr = "the entity hold of ingestor {string} is released")]
+fn when_the_entity_hold_of_ingestor_is_released(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.release_ingestor_hold(&ingestor);
+}
+
 #[given(expr = "ingestor {string} pauses inside dispatch")]
 async fn given_ingestor_dispatch_pause(world: &mut ScenarioWorld, ingestor: String) {
     let ingestor = world.ingestor_dispatch_ref(&ingestor);
@@ -18759,6 +18782,32 @@ async fn then_kafka_topic_does_not_exist(world: &mut ScenarioWorld, topic: Strin
         !exists,
         "Kafka topic '{topic}' exists, but nothing in the scenario created it"
     );
+}
+
+#[then(expr = "within {string} Kafka topic {string} exists")]
+async fn then_within_duration_kafka_topic_exists(
+    world: &mut ScenarioWorld,
+    duration: String,
+    topic: String,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let budget = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + budget;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .kafka_topic_exists(&topic)
+            .expect("failed to read Kafka topic metadata")
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Kafka topic '{topic}' did not appear within {budget:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// The consumer group names a step's docstring lists, one per line.

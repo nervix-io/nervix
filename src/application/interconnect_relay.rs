@@ -11,7 +11,7 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, fmt};
 
 use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
@@ -19,10 +19,12 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use nervix_interconnect::{ControlEnvelope, Envelope, RelayAdmission, RelayPayload};
 use nervix_models::{ClusterNodeName, DomainName, RelayName};
 use nervix_primitives::sync::{CancellationToken, mpsc};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::session_service::SessionServiceImpl;
-use crate::runtime::{DomainRoutingCache, Runtime, SharedDomainRouting};
+use crate::runtime::{
+    BranchScope, DomainRoutingCache, Runtime, SharedDomainRouting, trace_relay_admission_step,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum ControlDispatchError {
@@ -116,13 +118,30 @@ impl InterconnectRelayPayloadLane {
         None
     }
 
+    #[tracing::instrument(
+        name = "relay_receiver",
+        target = "nervix_relay_admission",
+        level = "debug",
+        skip_all,
+        fields(
+            source_node = %channel.peer_node_id,
+            target_node = %target_node,
+            domain = %channel.domain,
+            relay = %channel.relay,
+            scope = %channel.branch,
+            delivery = ?message.payload.delivery,
+            route = ?channel.kind,
+        )
+    )]
     async fn handle(
         runtime: Runtime,
+        target_node: &ClusterNodeName,
         channel: InterconnectRelayChannel,
         message: InterconnectRelayPayload,
         routing: Option<SharedDomainRouting>,
         cache: Option<DomainRoutingCache>,
     ) -> InterconnectRelayCompletion {
+        debug!(target: "nervix_relay_admission", "relay application handling started");
         let routing = match routing {
             Some(routing) => routing,
             None => {
@@ -137,10 +156,12 @@ impl InterconnectRelayPayloadLane {
                         () = nervix_primitives::time::sleep(bound) => {}
                     }
                 };
-                match runtime
-                    .wait_for_domain_routing(&message.payload.domain, ended)
-                    .await
-                {
+                let published = trace_relay_admission_step(
+                    "domain routing",
+                    runtime.wait_for_domain_routing(&message.payload.domain, ended),
+                )
+                .await;
+                match published {
                     Some(routing) => routing,
                     None => {
                         let error =
@@ -173,6 +194,7 @@ impl InterconnectRelayPayloadLane {
     pub(in crate::application) async fn run(
         mut receiver: mpsc::UnboundedReceiver<InterconnectRelayPayload>,
         runtime: Runtime,
+        target_node: ClusterNodeName,
         shutdown: CancellationToken,
     ) {
         #[cfg_attr(
@@ -211,7 +233,9 @@ impl InterconnectRelayPayloadLane {
                     let cache = routing_cache_pool
                         .get_mut(&channel.domain)
                         .and_then(Vec::pop);
-                    active.push(Self::handle(runtime.clone(), channel, message, routing, cache));
+                    active.push(Self::handle(
+                        runtime.clone(), &target_node, channel, message, routing, cache,
+                    ));
                 }
                 completed = active.next(), if !active.is_empty() => {
                     let Some(completed) = completed else {
@@ -235,6 +259,7 @@ impl InterconnectRelayPayloadLane {
                     if let Some(payload) = next {
                         active.push(Self::handle(
                             runtime.clone(),
+                            &target_node,
                             channel,
                             payload,
                             routing,
@@ -271,6 +296,15 @@ impl SessionServiceImpl {
             .change_context(ControlDispatchError::Send {
                 node: node_id.clone(),
             })
+    }
+}
+
+impl fmt::Display for InterconnectRelayBranch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Valid(key) => fmt::Display::fmt(&BranchScope::from(key), formatter),
+            Self::Invalid => formatter.write_str("invalid branch"),
+        }
     }
 }
 

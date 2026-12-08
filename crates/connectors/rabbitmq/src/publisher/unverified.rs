@@ -40,11 +40,11 @@ use nervix_connector::{
 };
 use nervix_models::RABBITMQ_REPLY_CODES;
 
-use super::{RabbitMqChannel, RabbitMqDestination};
+use super::{ChannelMode, RabbitMqChannel, RabbitMqDestination};
 use crate::{
     answer::BrokerAnswer,
     channel_closure::ChannelClosures,
-    connection::{OpeningConnection, OpeningStepFailure, RabbitMqBroker},
+    connection::{OpeningConnection, OpeningStepFailure, PublishProgress, RabbitMqBroker},
 };
 
 /// A connection whose channel is open and whose destination the host has yet to verify.
@@ -52,6 +52,7 @@ pub(super) struct UnverifiedChannel {
     opening: OpeningConnection,
     closures: ChannelClosures,
     channel: lapin::Channel,
+    mode: ChannelMode,
 }
 
 /// The connection and channel an emitter publishes through once its destination was found.
@@ -59,6 +60,7 @@ pub(super) struct VerifiedChannel {
     pub(super) connection: lapin::Connection,
     pub(super) closures: ChannelClosures,
     pub(super) channel: lapin::Channel,
+    pub(super) mode: ChannelMode,
 }
 
 impl UnverifiedChannel {
@@ -68,10 +70,18 @@ impl UnverifiedChannel {
         broker: &RabbitMqBroker,
         mode: BrokerPublishingMode,
     ) -> EmitterStartResult<Self> {
-        let opening = broker
-            .connect()
-            .await
-            .map_err(RabbitMqChannel::connect_error)?;
+        let (opening, channel_mode) = match mode {
+            BrokerPublishingMode::NoAck => {
+                let progress = PublishProgress::default();
+                let opening = broker.connect_observing_publishes(progress.clone()).await;
+                (opening, ChannelMode::NoAck(progress))
+            }
+            BrokerPublishingMode::Ack(confirmation) => {
+                let opening = broker.connect().await;
+                (opening, ChannelMode::Ack(confirmation))
+            }
+        };
+        let opening = opening.map_err(RabbitMqChannel::connect_error)?;
         let closures = ChannelClosures::listen(opening.connection());
         let channel = opening
             .within_budget(
@@ -88,6 +98,7 @@ impl UnverifiedChannel {
             opening,
             closures,
             channel,
+            mode: channel_mode,
         })
     }
 
@@ -101,6 +112,7 @@ impl UnverifiedChannel {
             opening,
             closures,
             channel,
+            mode,
         } = self;
         let lookup = match destination {
             RabbitMqDestination::Queue(queue) => {
@@ -142,6 +154,7 @@ impl UnverifiedChannel {
                 connection: opening.opened(),
                 closures,
                 channel,
+                mode,
             }),
             Err(failure) => Err(Self::lookup_failure(destination.entity(), failure)),
         }

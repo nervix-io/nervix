@@ -346,21 +346,20 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) parametrizer: ParametrizerName,
     /// How long a branch stays without traffic before it expires.
     pub(crate) ttl: Duration,
-    /// How many branches the relay keeps before it evicts one, when its parametrization bounds
-    /// them.
-    pub(crate) max_branches: Option<NonZeroUsize>,
+    /// How many branches a partition keeps before it evicts one.
+    pub(crate) max_branches: NonZeroUsize,
 }
 
 impl RouteBranchRetention {
     /// How `relay`, which is parametrized by `branch`, retains the branches of that declaration.
     fn of(relay: &PlannedRelay, parametrizer: &ParametrizerName) -> Self {
-        let ttl = relay.retention.branch_ttl.assured(
-            "the activation plan retains the branches of every parametrized relay for a TTL",
-        );
+        let retention = relay
+            .retention
+            .assured("the activation plan supplies retention for every parametrized relay");
         Self {
             parametrizer: parametrizer.clone(),
-            ttl,
-            max_branches: relay.retention.branch_capacity,
+            ttl: retention.ttl,
+            max_branches: retention.max_branches,
         }
     }
 }
@@ -742,7 +741,7 @@ mod tests {
 
     use nervix_models::{
         AssignmentTarget, AssignmentTargetScope, CreateParametrizer, FieldReference, FieldScope,
-        ParametrizerEviction, ProcessorInputs, ProcessorOutputs, ScheduledDomain,
+        ProcessorInputs, ProcessorOutputs, ScheduledDomain,
     };
 
     use super::*;
@@ -793,7 +792,7 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_branches: None,
+            max_branches: nonzero_ext::nonzero!(1024usize),
         }
     }
 
@@ -882,10 +881,8 @@ mod tests {
             schema: named("value_key"),
             ttl: "90s".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: Some(ParametrizerEviction::Lru {
-                max_branches: NonZeroU64::new(8)
-                    .assured("the fixture's branch capacity is a nonzero literal"),
-            }),
+            max_branches: NonZeroU64::new(8)
+                .assured("the fixture's branch capacity is a nonzero literal"),
         }));
         models.push(ingestor_with_params(
             "source",
@@ -909,7 +906,7 @@ mod tests {
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_branches: NonZeroUsize::new(8),
+                max_branches: nonzero_ext::nonzero!(8usize),
             })
         );
     }
