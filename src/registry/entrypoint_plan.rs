@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_inherited_routes_and_decides_how_each_route_branches() {
+    fn lowers_inherited_routes_and_decides_how_each_route_parametrizes() {
         let mut models = domain_models();
         models.push(ingestor(
             "unparametrized_source",
@@ -825,7 +825,7 @@ mod tests {
             "broker",
             &["value"],
         ));
-        models.push(reingestor("rebranch", "events", "by_value", &["value"]));
+        models.push(reingestor("reparametrize", "events", "by_value", &["value"]));
         let plans = planned_entrypoints(models).assured("the fixture schedule plans");
 
         assert_eq!(plans.routes().count(), 3);
