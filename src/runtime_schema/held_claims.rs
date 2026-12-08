@@ -25,7 +25,7 @@
 use arch_into::ArchInto as _;
 use arrow_buffer::{MemoryPool, MemoryReservation};
 use nervix_execution::{Executor, HeldClaim, HeldMemory};
-use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+use nervix_primitives::unmodeled::sync::atomic::{AtomicU64, Ordering};
 
 /// The node's held memory, as the pool Arrow claims buffers in.
 #[derive(Debug, Clone)]
@@ -85,7 +85,10 @@ impl MemoryReservation for HeldArrowReservation {
 /// any other, so it makes no claim beyond itself.
 ///
 /// One atomic holds it: [`Self::UNMEASURED`] until the first measurement, the bytes after it. A
-/// copy of the batch starts unmeasured.
+/// copy of the batch starts unmeasured. The atomic is a real one in every mode: it is a memo of a
+/// value any reader can work out again, not part of any protocol a model checks, so a model gains
+/// nothing from a scheduling point at each batch's measure, and a modeled atomic would enlarge every
+/// batch in a modeled build.
 #[derive(Debug)]
 pub(crate) struct HeldMeasure(AtomicU64);
 

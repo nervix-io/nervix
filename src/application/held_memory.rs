@@ -38,8 +38,9 @@ pub(in crate::application) async fn held_memory_of(
         }
         let held = match interconnect.request(&node, DescribeHeldMemoryRequest).await {
             Ok(DescribeHeldMemoryResponse { report }) => NodeHeldMemory::Reported(report),
+            // The reply's reporting boundary: the whole chain of contexts, on one line.
             Err(error) => NodeHeldMemory::Unavailable {
-                reason: error.current_context().to_string(),
+                reason: format!("{error:#}"),
             },
         };
         (node, held)

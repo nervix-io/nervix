@@ -387,8 +387,9 @@ pub struct Reservation {
     allowance: Option<StdArc<AllowanceHold>>,
     /// The line of the node's held memory that counts this charge's bytes too, when the charge
     /// stands for bytes a graph holds. It follows the charge through every split, merge, growth
-    /// and narrowing, so the line and the class never measure the same bytes twice.
-    held: Option<HeldBytes>,
+    /// and narrowing, so the line and the class never measure the same bytes twice. Boxed, since
+    /// few charges show in a line and every charge carries the field.
+    held: Option<Box<HeldBytes>>,
 }
 
 impl Reservation {
@@ -438,7 +439,9 @@ impl Reservation {
         let second = bytes
             .checked_sub(first)
             .verified("the requested first part was checked against the reservation");
-        let first_held = held.as_mut().map(|held| held.split_off(first.into()));
+        let first_held = held
+            .as_mut()
+            .map(|held| Box::new(held.split_off(first.into())));
         Ok((
             Self {
                 class,
@@ -492,7 +495,7 @@ impl Reservation {
         match (&mut self.held, other.held.take()) {
             (Some(held), Some(other_held)) => {
                 // A part another line counted leaves that line as it joins this one.
-                if let Err(apart) = held.absorb(other_held) {
+                if let Err(apart) = held.absorb(*other_held) {
                     drop(apart);
                 }
                 held.resize(u64::from(bytes));
@@ -521,7 +524,7 @@ impl Reservation {
     }
 
     fn hold_as(&mut self, line: &HeldLine) {
-        self.held = Some(line.hold(self.bytes.into()));
+        self.held = Some(Box::new(line.hold(self.bytes.into())));
     }
 
     /// Hold `permit` beside the permits this charge holds already.

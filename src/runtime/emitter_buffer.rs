@@ -1370,6 +1370,9 @@ impl EmitterBatchBuffer {
             cadence: BranchBufferTimer::default(),
             buffered_messages,
             observations: None,
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
         }
     }
 

@@ -35,6 +35,13 @@ reason = "Each record must change in the same scheduling step as the reservation
 
 [[permission]]
 items = ["sync::atomic::AtomicU64", "sync::atomic::Ordering"]
+limit = "A memo of the bytes a batch's columns carry, which never change: every read that finds it empty measures the same value and stores it, nothing branches on it but the choice to measure again, and no check reads it or relies on its order."
+owner = "The held-bytes measure a runtime batch keeps for every holder that counts it in a line of the node's held memory."
+path = "src/runtime_schema/held_claims.rs"
+reason = "Each holder on the relay path reads it for every batch it takes; a modeled atomic would add a scheduling point to every such read and enlarge every batch in a modeled build, though the value synchronizes nothing."
+
+[[permission]]
+items = ["sync::atomic::AtomicU64", "sync::atomic::Ordering"]
 limit = "Fixture bookkeeping that no invariant reads; no model builds these fixtures."
 owner = "The application unit-test fixtures."
 path = "src/application/test_fixtures.rs"
