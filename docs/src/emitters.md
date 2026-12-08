@@ -502,6 +502,7 @@ mode and keeps the rest of it.
 
 | Emitter | Where a transfer can break partway | Transfer |
 | --- | --- | --- |
+| RabbitMQ QUEUE and EXCHANGE | `MODE NO ACK` | The messages written before the channel was lost or the round-trip answer missed its deadline, including a message whose write had started |
 | Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
 | NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
 | ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
@@ -2166,6 +2167,7 @@ CREATE RABBITMQ QUEUE EMITTER <name>
   FROM <relay>
   TO <client> QUEUE 'orders'
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
     [PERSISTENT]
     [MANDATORY]
@@ -2183,7 +2185,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | RABBITMQ client |
 | Locator and validation rule | QUEUE 'orders' (rabbitmq_queue) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
 | Options in statement order | No entity-specific options. |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -2195,7 +2197,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
@@ -2212,6 +2214,7 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
   TO <client> EXCHANGE 'events'
   (ROUTING KEY input.category)
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
     [PERSISTENT]
     [MANDATORY]
@@ -2229,7 +2232,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | RABBITMQ client |
 | Locator and validation rule | EXCHANGE 'events' (rabbitmq_exchange) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
 | Options in statement order | `ROUTING KEY input.category` (expression); required |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -2241,7 +2244,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
-| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
@@ -2352,9 +2355,10 @@ The broker's reply tells Nervix what can be retried and what can be settled.
   `RETRY POLICY`'s `MAX` from the first failure. `GIVE UP AFTER` still applies. When the emitter
   gives up after a broker reply, the error carries its decimal code, such as `403`, as
   `error.external_code`. See [emitter outcomes and lifecycle](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
-- **Transient.** A lost connection, a timeout or an unclassified reply leaves the unresolved
-  records pending on the ordinary retry schedule. For example, a `406 PRECONDITION_FAILED`
-  reply about a queue setting uses this schedule.
+- **Transient.** The ordinary retry schedule applies to unresolved records. In `NO ACK`, a lost
+  channel or a missed round-trip deadline first settles the messages already written according to
+  the emitter's `ON LOST IN FLIGHT` action. A broker reply that does not identify a record remains
+  part of the write's diagnostic.
 - **Record rejection.** When the broker returns a message with `311 CONTENT_TOO_LARGE` or
   `312 NO_ROUTE`, or reports a size refusal the emitter can tie to a message, the emitter sends
   that message's records through its error arms. Other messages keep their own outcomes.
@@ -2370,12 +2374,12 @@ Under `ACK` the broker returns the message ahead of its confirmation, but the dr
 that return to another message's confirm. Nervix publishes up to `MAX` messages concurrently,
 collects that window's answers, and attributes every return before refilling the window or
 reporting a mandatory record delivered. Each message retains its original `ACK TIMEOUT`.
-Under `NO ACK` the return precedes the answer to the round trip that ends the write, so the emitter
-reads every return of the write once that answer arrives. A return names the message's exchange,
-routing key, complete AMQP properties and body, not its Nervix record. It rejects the first matching
-message in publication order: within the current confirmation window under `ACK`, or the write
-under `NO ACK`. Identical transport messages therefore take returns in that order. A return never
-changes a record settled by an earlier window.
+Under `NO ACK` the return precedes the answer to the round trip that ends the write. The emitter
+also keeps the returns it already received if the channel or round-trip answer is lost. A return
+identifies the message by exchange, routing key, complete AMQP properties and body. It rejects
+the first matching mandatory message in publication order, within the current confirmation
+window under `ACK` or the current write under `NO ACK`. Identical mandatory messages take returns
+in that order.
 
 If a confirmation window is interrupted by a timeout or channel loss, a mandatory record's
 positive confirm alone may not establish delivery: another unresolved confirm can carry its
@@ -2383,22 +2387,29 @@ return. Such records stay unresolved for retry, which can duplicate a message th
 Definitively attributed returns remain rejected, and positive nonmandatory answers remain delivered.
 An unmatched return fails the write instead of guessing which record to reject.
 
-Both entities publish the same way. `ACK` enables publisher confirms and waits for the confirm of
-each message. A broker nack is an infrastructure failure and is retried with backpressure. In `NO ACK` the broker confirms nothing,
-so once a write's messages are on the channel, the emitter asks the channel for one round trip,
-which the broker answers only after it has taken every message written before it, and that answer
-acknowledges them. A `NO ACK` write therefore waits for one round trip to the broker however many
-messages it carries, and a channel or connection lost before the answer leaves the write's messages
-to the retry. When the client sets `timeout_ms`, a round trip the broker does not answer within it
-fails the write, reported naming the key and its bound, and leaves the write's messages to the
-retry, which reopens the emitter's connection first. Without `timeout_ms` the round trip waits as
-long as the connection lives.
+Both entities publish the same way. `ACK` enables publisher confirms and waits for each message's
+confirmation. A broker nack is an infrastructure failure and is retried with backpressure. In
+`NO ACK`, the emitter makes one round trip after a write. The broker answers once it has taken the
+messages written before that request. The answer acknowledges them in one step, however many
+messages the write carries.
+
+In `MODE NO ACK`, both entities require `ON LOST IN FLIGHT RESEND`, `ON LOST IN FLIGHT ASSUME
+DELIVERED` or `ON LOST IN FLIGHT FAIL` after the retry policy. The action applies when the channel
+or connection breaks before the broker's answer, or when the round trip reaches the client's
+`timeout_ms`. It covers every unresolved message whose write started, including one cut partway
+through. Messages whose write never started stay pending for retry, and attributed mandatory
+returns stay rejected. The timeout report names `timeout_ms` and its bound. When the client omits
+that key, the round trip waits as long as the connection lives.
+
+`MODE ACK` uses the broker's confirmations as its completion rule and refuses the clause. When
+altering from `ACK` to `NO ACK`, include `SET ON LOST IN FLIGHT <action>` in the same `ALTER` as
+`SET MODE NO ACK`. Setting `MODE ACK` replaces the policy with one that takes its answers from
+the broker. See [Lost in flight](#lost-in-flight) for each action's delivery outcome.
 
 Publisher confirms establish the broker's acceptance, not that any consumer processed the
-message. `MANDATORY` checks routing, and `PERSISTENT` requests persistence; neither replaces
-publisher confirms or a durable destination. A transient message can be routed and confirmed
-without surviving a broker restart. A lost confirm or round-trip answer can cause a retry to
-repeat a message the broker already accepted, so consumers must tolerate duplicates.
+message. `MANDATORY` checks routing, and `PERSISTENT` requests persistence. Persistence across a
+broker restart requires a persistent message and a durable destination. A retry after a lost
+confirm or `ON LOST IN FLIGHT RESEND` can repeat a message the broker already accepted.
 
 The broker's `max_message_size`, 16 MiB by default in RabbitMQ 4.x, applies to the message body
 alone. A larger body prompts the broker to close the channel with `406 PRECONDITION_FAILED`. Nervix
@@ -2798,7 +2809,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | NATS client |
 | Locator and validation rule | SUBJECT 'orders.Created' (nats_publish_subject) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
 | Options in statement order | No entity-specific options. |
 | Headers | `write_header`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -3817,7 +3828,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | CLICKHOUSE client |
 | Locator and validation rule | TABLE 'sales.Orders' (clickhouse_table) |
-| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
 | Options in statement order | No entity-specific options. |
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
@@ -5298,7 +5309,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Kafka | `ACK` retry after an ambiguous delivery report or timeout; librdkafka's own resend after a lost broker answer unless the client enables idempotence; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` can lose a record after local producer-queue admission; broker durability follows Kafka client and topic configuration | None; Kafka producer idempotence is pass-through client configuration, which keeps librdkafka's own resends from storing a record twice but not a retry the emitter sends after `ACK TIMEOUT` |
 | Pulsar | `ACK` retry after an ambiguous broker receipt; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` does not expose broker failures after producer acceptance; retention and durability remain broker policy | None |
 | NATS | JetStream retry after an ambiguous `PubAck`; Core `NO ACK` retry of a write that timed out or lost its connection only with `ON LOST IN FLIGHT RESEND`, including records the server may already have received; either mode after a lost upstream ACK or attached sibling failure | Core NATS `NO ACK` confirms only a local drain and flush on the write's connection, so a later connection failure can lose what the server has not read. `ON LOST IN FLIGHT ASSUME DELIVERED` can count an uncertain record as delivered when the server missed it; `FAIL` sends its unknown outcome to the emitter's error arms | On a `NATS STREAM` emitter, `MESSAGE ID`: JetStream does not store again a message whose `Nats-Msg-Id` its stream stored within the stream's duplicate window, which the stream's operator configures. A retry carries the ID its first attempt carried, and an ID computed from the record's own fields also covers its redelivery within that window. Core `NO ACK` offers none |
-| RabbitMQ | Confirming `ACK` retry after a nack, timeout, or lost confirm; `NO ACK` retry after its channel or connection is lost before a write's round trip completes; either mode after a lost upstream ACK or attached sibling failure | Without `MANDATORY`, a message no binding routes is dropped by the broker and its record reported delivered; `NO ACK` can lose a record after the broker's channel has taken it; persistence requires PERSISTENT and a provisioned durable queue | None |
+| RabbitMQ | `ACK` retry after a nack, timeout or lost confirm. `NO ACK` with `ON LOST IN FLIGHT RESEND` can repeat a written message after a lost round-trip answer. Either mode can repeat a message after a lost upstream ACK or attached sibling failure. | Without `MANDATORY`, the broker drops a message no binding routes and Nervix reports it delivered. `ON LOST IN FLIGHT ASSUME DELIVERED` can acknowledge a message the broker missed. `FAIL` reports each uncertain message to the error arms. Persistence requires `PERSISTENT` and a provisioned durable queue. | None |
 | SQS | Retry after an ambiguous `SendMessage` or `SendMessageBatch` result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; SQS retains its own at-least-once behavior | On a FIFO queue, `DEDUPLICATION ID` or the queue's content-based deduplication: SQS does not deliver again a message whose id, or body, it accepted within the previous five minutes. A retry carries the id and body its first attempt carried, and an id computed from the record's own fields also covers its redelivery within that interval |
 | MQTT | QoS 1 or 2 retry after an ambiguous handshake or a missed `ACK TIMEOUT`, as a new publish beside the client's own publish of the record, answered late or sent again after a reconnect that resumes the session; at QoS 1, the client's own resend after a reconnect of a publish whose `PUBACK` the lost connection carried away; any mode after a lost upstream ACK or attached sibling failure | QoS 0 can lose a record after client acceptance; later delivery follows the configured broker and session guarantees | None |
 | Redis Pub/Sub | Retry after a `PUBLISH` whose answer missed the driver's 500 ms or was lost with its connection, which Redis may already have delivered; retry after Redis accepts `PUBLISH` but the Nervix ACK is lost, or after attached sibling failure | Any failure after detached relay acceptance; subscribers that are absent or disconnected miss the message | None |

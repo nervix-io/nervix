@@ -3353,6 +3353,8 @@ inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO
 `tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
 one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
 NATS write handed to its client before the same connection finished flushing them.
+Both `RABBITMQ` emitters declare it in `MODE NO ACK` over either transport. Their unit is the
+messages of one write whose round-trip answer was lost or late.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -4637,11 +4639,11 @@ scheduled, so a capped hint reads shorter there.
   distinguished. A positive mandatory answer in an interrupted window stays unresolved if another
   answer can still carry its return; known rejections and safe nonmandatory answers are retained
   before retry. Every message keeps its own handover deadline. Under `NO ACK` the emitter drains
-  returns once the round trip that ends the write is answered and attributes them by the same
-  transport contents in written order. A return is never attributed to a later window or write, and
-  an unmatched return fails the write. Size-refusal recovery cannot continue on a replacement
-  channel while a positive mandatory answer still has an undecidable return outcome; the host
-  retries that unresolved prefix.
+  the returns available at the end of the write, including on a lost or timed-out round trip.
+  It attributes them by the same transport contents to matching mandatory messages in written
+  order. An unmatched return fails the write. Size-refusal recovery waits for a determinate
+  mandatory outcome before continuing on a replacement channel. The host retries an undecidable
+  prefix.
 
   The publisher converts each retained record envelope into its complete AMQP basic properties
   before sending that message: persistence, whole-second timestamp, the declared string properties
@@ -4651,13 +4653,15 @@ scheduled, so a capped hint reads shorter there.
   those same prepared properties. Host retries rebuild them from the original retained envelope,
   whose expressions are never evaluated again.
 
-  The broker answers no `NO ACK` message itself, so the emitter ends a `NO ACK` write with one round
-  trip on its channel, which the broker answers only after it has taken every message written before
-  it, and the answer delivers the write; a write costs that one round trip, not one per message.
-  When the client sets `timeout_ms`, a round trip the broker does not answer within it fails the
-  write with that bound as its typed cause, the write's messages stay unresolved for the host's
-  retry, and the host resumes the emitter; without the key the round trip waits as long as the
-  connection lives. A broker that closes the channel names its reason, and Lapin hands it only to
+  The emitter ends a `NO ACK` write with one round trip on its channel. Once the broker takes
+  the preceding messages, its answer delivers the write. The connection records each publish
+  start at the AMQP stream boundary. If the channel is lost or the answer misses `timeout_ms`,
+  the publisher reports the written records that have no definite outcome through
+  `PerRecordOutcome::fail_in_flight`. This includes a publish whose first frame began before the
+  driver failed. The host applies the required `ON LOST IN FLIGHT` action and retries records
+  the writer had yet to reach. A missed deadline keeps the key and configured bound as its typed
+  cause. Omitting `timeout_ms` makes the round trip wait for an answer or the connection to end.
+  A broker that closes the channel names its reason, and Lapin hands it only to
   what was waiting on the channel at that moment, so the emitter reads the reason from its
   connection's events, once for every channel it loses. The size refusal leaves the connection open,
   and the emitter opens its next channel on it; a message the broker had not confirmed ahead of the
@@ -5286,11 +5290,30 @@ looks its stream up again before it publishes more.
 
 ### Verification of provisioned entities
 
+Nervix never creates an external entity explicitly: it sends no create command, administrative
+call or declaration that creates a queue, topic, stream, subscription, exchange, table or other
+database object, collection, catalog, namespace or bucket. Some drivers and servers create an
+entity implicitly as part of their own semantics: a Kafka or Pulsar broker can create a topic a
+producer opens, and MongoDB creates a collection on the first insert into it. That creation is the
+driver's or server's decision under its own configuration, and no connector switches it off with a
+setting it forces. A lookup never creates an entity, and never refuses one the external system
+would create as part of its semantics. An entity the external system does not create is
+provisioned by test setup, deployment policy or operator action, and the lookups this section
+describes check it.
+
+[Kafka Rules 03](https://app.clickup.com/t/86bd91ebn) and [MongoDB Rules
+05](https://app.clickup.com/t/86bd91ebq) remove the enforcement the Kafka and MongoDB connectors
+still have: Kafka's forced and reserved `allow.auto.create.topics=false` and its refusal of a topic
+the broker would create, and MongoDB's refusal at open of a collection MongoDB would create on the
+first insert. Until each lands, this chapter's passages on that enforcement, its connector's row in
+the table below included, describe the code as it stands. [Pulsar Rules
+01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
+
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
 and before marking the instance ready. A connector that has a separate check uses a read-only
-lookup through its retained transport and existing deadline. The lookup never creates an external
-entity. Each readiness attempt records one connector outcome.
+lookup through its retained transport and existing deadline. Each readiness attempt records one
+connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
@@ -5427,9 +5450,10 @@ Each ingestor unit opens its connector before registration, so a failed unit sta
 intake for that unit; its sibling units retain their own lifecycles. An invalid emitter declaration
 or expression fails planning before its new
 execution plan is published. An emitter initialization failure is reported as an emitter initialization error;
-the emitter remains unavailable and retries opening on its configured backoff. Invalid settings
-and missing external topics, queues, tables, namespaces, or other required entities surface as
-start errors: Nervix does not create them as a side effect. During execution, read and publish
+the emitter remains unavailable and retries opening on its configured backoff. Invalid settings,
+and a missing topic, queue, table, namespace or other required entity that its external system
+does not create itself, surface as start errors, as [Verification of provisioned
+entities](#verification-of-provisioned-entities) describes. During execution, read and publish
 failures are classified separately from definitive record rejections. A connector builds each
 definitive record rejection with the helper that names its class: `RejectedEmitterMember::external`
 for a refusal of the outside system (`refused`), `over_destination_limit` for a record larger than
