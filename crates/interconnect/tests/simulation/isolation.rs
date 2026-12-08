@@ -228,15 +228,9 @@ struct HostBounds {
 }
 
 impl HostBounds {
-    /// The documented node-wide admissions of the shared queue in one direction: the incoming
-    /// queue. A request of a reserved kind waits for a stream slot of its kind instead, which the
-    /// lease bound below covers.
-    fn shared_admissions() -> usize {
-        TransportOptions::default().incoming_queue_capacity
-    }
-
-    /// No pool, stream partition, shared admission queue or memory budget exceeds its configured
-    /// bound, and no worker class runs more jobs than it has workers.
+    /// No pool, stream partition or memory budget exceeds its configured bound, no node serves more
+    /// requests than its inbound connections carry streams, and no worker class runs more jobs
+    /// than it has workers.
     fn check(self, host: &str, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self
@@ -261,13 +255,24 @@ impl HostBounds {
                 "{host} leased more {class:?} streams than its connections carry: {observation:?}"
             );
         }
-        for direction in [ConnectionDirection::Outbound, ConnectionDirection::Inbound] {
-            let pending = observation.pending(direction, RequestSubquota::Shared);
-            assert!(
-                pending <= Self::shared_admissions(),
-                "{host} admitted {pending} {direction:?} shared requests: {observation:?}"
-            );
-        }
+        // A sender's requests wait for its peer's streams, however many there are, so only what a
+        // node serves has a bound: every served request arrived on a stream of an inbound
+        // connection.
+        let inbound_streams = PoolClass::ALL
+            .into_iter()
+            .map(|class| {
+                observation
+                    .connections(ConnectionDirection::Inbound, class)
+                    .checked_mul(class.stream_slots_per_connection())
+                    .assured("fixture connection counts are small")
+            })
+            .sum::<usize>();
+        let served = observation.pending(ConnectionDirection::Inbound, RequestSubquota::Shared);
+        assert!(
+            served <= inbound_streams,
+            "{host} serves {served} shared requests on {inbound_streams} inbound streams: \
+             {observation:?}"
+        );
         let executor = &observation.executor;
         for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
             assert!(
