@@ -57,10 +57,14 @@ impl SessionServiceImpl {
             let generation = captured.generation;
             let _capture_charge = captured.charge;
             // Leave room for IPC framing and rkyv pointers beside the measured retained values.
-            let groups = generation.bounded_groups(
-                MATERIALIZED_IDENTITIES_BYTES / 2,
-                MATERIALIZED_COLUMNS_BYTES / 2,
-            );
+            let groups = generation
+                .bounded_groups(
+                    MATERIALIZED_IDENTITIES_BYTES / 2,
+                    MATERIALIZED_COLUMNS_BYTES / 2,
+                )
+                .change_context_lazy(|| {
+                    failure_context(&request.domain, "materialized groups could not be bounded")
+                })?;
             let descriptor = MaterializedRelayDescriptor {
                 domain: request.domain.clone(),
                 entity: placement.identifier.clone(),

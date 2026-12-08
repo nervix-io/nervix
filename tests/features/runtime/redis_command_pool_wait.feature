@@ -14,7 +14,7 @@ Feature: Redis command-pool backpressure
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id integer, tenant string);
       CREATE WIRE JSON CODEC outgoing FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge redis-pool-wait-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';

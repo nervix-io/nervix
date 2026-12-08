@@ -107,7 +107,7 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA job ( tenant STRING, seq I64 );
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
       CREATE RELAY done SCHEMA job PARAMETRIZED BY by_tenant;
       CREATE VHOST edge spin-{{test_id}}.example.com;
@@ -175,7 +175,7 @@ Feature: Bounded execution and transient memory
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT (tenant string, vector array);
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
       CREATE VHOST edge slow-{{test_id}}.example.com;
@@ -361,7 +361,8 @@ Feature: Bounded execution and transient memory
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_ingestor
         FROM polled_http METHOD 'GET' EVERY 1s

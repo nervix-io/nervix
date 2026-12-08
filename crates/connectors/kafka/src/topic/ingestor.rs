@@ -86,10 +86,7 @@ use retirement::KafkaConsumerHandle;
 use thiserror::Error;
 use tracing::debug;
 
-use super::{
-    ALLOW_TOPIC_CREATION,
-    outcomes::{ingestor_outcome, names_missing_topic},
-};
+use super::outcomes::{ingestor_outcome, names_missing_topic};
 
 const KAFKA: &str = "kafka";
 
@@ -1778,8 +1775,8 @@ pub fn earliest_message_offsets(
 }
 
 /// The configuration of every Kafka consumer Nervix runs: the client's pass-through entries, then
-/// the keys Nervix decides, which override any entry of the same name. A consumer never lets the
-/// broker create a topic it names, because Nervix provisions nothing in an external system.
+/// the keys Nervix decides, which override any entry of the same name. Topic creation follows the
+/// client's setting or librdkafka's consumer default; Nervix sends no explicit creation request.
 fn consumer_config(
     entries: &[ClientConfigEntry],
     group_id: &str,
@@ -1793,7 +1790,6 @@ fn consumer_config(
     config.set("group.id", group_id);
     config.set("enable.partition.eof", "false");
     config.set("enable.auto.commit", auto_commit);
-    config.set(ALLOW_TOPIC_CREATION, "false");
     config
 }
 
@@ -2223,7 +2219,7 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_never_lets_the_broker_create_a_topic_whatever_the_client_sets() {
+    fn a_consumer_keeps_the_clients_topic_creation_setting() {
         let entries = [
             ClientConfigEntry {
                 key: "bootstrap.servers".to_string(),
@@ -2241,13 +2237,16 @@ mod tests {
 
         let config = consumer_config(&entries, "nervix_domain_orders_events", true);
 
-        assert_eq!(config.get("allow.auto.create.topics"), Some("false"));
+        assert_eq!(config.get("allow.auto.create.topics"), Some("true"));
         assert_eq!(config.get("group.id"), Some("nervix_domain_orders_events"));
         assert_eq!(config.get("enable.auto.commit"), Some("true"));
         assert_eq!(config.get("enable.partition.eof"), Some("false"));
         assert_eq!(config.get("bootstrap.servers"), Some("127.0.0.1:9092"));
         let manual = consumer_config(&entries, "nervix_domain_orders_events", false);
         assert_eq!(manual.get("enable.auto.commit"), Some("false"));
+        assert_eq!(manual.get("allow.auto.create.topics"), Some("true"));
+        let default = consumer_config(&entries[..1], "nervix_domain_orders_events", true);
+        assert_eq!(default.get("allow.auto.create.topics"), None);
     }
 
     #[test]

@@ -20,7 +20,7 @@ Feature: A Core NATS publisher chooses what to do when its connection breaks dur
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (branch string, record string, padding string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC intake_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m;
+      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_branch;
       CREATE RELAY failed_events SCHEMA failed_event PARAMETRIZED BY by_branch;
       CREATE VHOST edge nats-loss-{{test_id}}.example.com;

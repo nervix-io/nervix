@@ -5,9 +5,11 @@
 //! - **Owns.** Where each value of a streaming format ends in a piece of its payload, read with
 //!   jaq's slice reader, which tells how far it read, for JSON, and with jaq's byte reader on a
 //!   source that counts what the reader took, for CBOR and for telling a value the piece cut off
-//!   from a malformed one; and the memory a value read this way holds.
-//! - **Depends on.** `jaq-json`'s JSON readers and `jaq-fmts`' CBOR reader, which decide what a value
-//!   is. Nothing here reads JSON or CBOR syntax itself.
+//!   from a malformed one; where the space before a value ends; and the memory a value read this
+//!   way holds.
+//! - **Depends on.** `jaq-json`'s JSON readers, the `hifijson` lexer they read with, which decides
+//!   what JSON space is, and `jaq-fmts`' CBOR reader, which decide what a value is. Nothing here
+//!   reads JSON or CBOR syntax itself.
 //! - **Must not know.** Programs, schemas, ingest groups or what a caller does with a value.
 
 #![cfg_attr(
@@ -23,6 +25,7 @@ use std::{io, mem::size_of};
 use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::Report;
+use hifijson::{SliceLexer, token::Lex as _};
 use jaq_fmts::read as jaq_read;
 use jaq_json::{Num as JaqNum, Val as JaqVal};
 use meticulous::OptionExt as _;
@@ -60,6 +63,24 @@ impl JaqStreamingFormat {
             reach,
             json,
             read: 0,
+        }
+    }
+
+    /// The bytes at the start of `bytes`, which start where a value may start, that are space
+    /// before the next value: the JSON whitespace the lexer of jaq's JSON reader skips there. A
+    /// comment jaq's reader also skips is not counted, so it stays with the value after it. CBOR
+    /// has no space between its data items.
+    pub fn leading_space(self, bytes: &[u8]) -> usize {
+        match self {
+            Self::Json => {
+                let mut lexer = SliceLexer::new(bytes);
+                lexer.eat_whitespace();
+                bytes
+                    .len()
+                    .checked_sub(lexer.as_slice().len())
+                    .assured("the lexer skips only bytes it was given")
+            }
+            Self::Cbor => 0,
         }
     }
 }

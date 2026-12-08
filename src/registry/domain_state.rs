@@ -674,6 +674,17 @@ impl DomainState {
                                                 ingestor: identifier.clone(),
                                             },
                                         )?;
+                                        // Validated against the client and codec this ingestor
+                                        // reads through now, so changing either is refused too
+                                        // when it leaves the pair unable to read its answers.
+                                        polled
+                                            .validate_answer_reading(http_client, codec_model)
+                                            .change_context_lazy(|| {
+                                                RegistryError::InvalidHttpRequestAnswers {
+                                                    domain: domain.clone(),
+                                                    ingestor: identifier.clone(),
+                                                }
+                                            })?;
                                     }
                                     graph.add_edge(client_node, source, EdgeKind::RequiredBy);
                                 }

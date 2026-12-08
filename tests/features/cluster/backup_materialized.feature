@@ -88,7 +88,10 @@ Feature: Materialized backup and archived lifecycle resumption
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-3" reaches its runtime installation pause
-    When bulk memory on node "node-3" keeps only "2097152" bytes free
+    # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
+    # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
+    # one bulk charge, which it does not.
+    When bulk memory on node "node-3" keeps only "524288" bytes free
     And runtime installation on node "node-3" is released
     Then the background command request succeeds
     And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance asked for bulk memory
@@ -162,7 +165,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge backup-materialized-{{test_id}}.example.com;
@@ -318,7 +321,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-materialized-stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
@@ -675,7 +678,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE occurred_at AS RFC3339;
       CREATE SCHEMA sequence_key ( sequence I64 );
-      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m;
+      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_sequence WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-paced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
