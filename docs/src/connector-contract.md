@@ -5296,24 +5296,22 @@ database object, collection, catalog, namespace or bucket. Some drivers and serv
 entity implicitly as part of their own semantics: a Kafka or Pulsar broker can create a topic a
 producer opens, and MongoDB creates a collection on the first insert into it. That creation is the
 driver's or server's decision under its own configuration, and no connector switches it off with a
-setting it forces. A lookup never creates an entity, and never refuses one the external system
-would create as part of its semantics. An entity the external system does not create is
-provisioned by test setup, deployment policy or operator action, and the lookups this section
-describes check it.
+setting it forces. A connector lookup sends no explicit create request, but the external system
+may still create an entity in response under its own policy, as a Kafka broker can when a producer
+asks for topic metadata. A lookup never refuses an entity the external system would create as part
+of its semantics. An entity the external system does not create is provisioned by test setup,
+deployment policy or operator action, and the lookups this section describes check it.
 
-[Kafka Rules 03](https://app.clickup.com/t/86bd91ebn) and [MongoDB Rules
-05](https://app.clickup.com/t/86bd91ebq) remove the enforcement the Kafka and MongoDB connectors
-still have: Kafka's forced and reserved `allow.auto.create.topics=false` and its refusal of a topic
-the broker would create, and MongoDB's refusal at open of a collection MongoDB would create on the
-first insert. Until each lands, this chapter's passages on that enforcement, its connector's row in
-the table below included, describe the code as it stands. [Pulsar Rules
-01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
+[MongoDB Rules 05](https://app.clickup.com/t/86bd91ebq) removes MongoDB's refusal at open of a
+collection MongoDB would create on the first insert. Until it lands, this chapter's MongoDB
+passages, including the connector's row in the table below, describe the code as it stands.
+[Pulsar Rules 01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
 
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
-and before marking the instance ready. A connector that has a separate check uses a read-only
-lookup through its retained transport and existing deadline. Each readiness attempt records one
-connector outcome.
+and before marking the instance ready. A connector that has a separate check uses a lookup through
+its retained transport and existing deadline, without an explicit creation call. Each readiness
+attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
