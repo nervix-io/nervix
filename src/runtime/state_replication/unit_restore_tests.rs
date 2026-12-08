@@ -192,7 +192,7 @@ impl PartitionedRelay {
                     schema: key.name,
                     ttl: "5m".to_string(),
                     partitions: ParametrizerPartitions::Direct(partitions.count()),
-                    eviction: None,
+                    max_branches: nonzero_ext::nonzero!(1024u64),
                 }),
                 other,
             ),

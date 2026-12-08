@@ -22,7 +22,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (branch string, record string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC intake_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m;
+      CREATE PARAMETRIZER by_branch SCHEMA event_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_branch;
       CREATE RELAY failed_events SCHEMA failed_event PARAMETRIZED BY by_branch;
       CREATE RELAY received_events SCHEMA received_event UNPARAMETRIZED;

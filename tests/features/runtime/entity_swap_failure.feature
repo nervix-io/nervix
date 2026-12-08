@@ -15,7 +15,7 @@ Feature: A failed entity swap keeps the running domain
       CREATE SCHEMA reading ( tenant STRING, value I64 );
       CREATE SCHEMA summary ( tenant STRING, samples I64, last_value I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC readings_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant CAPACITY 8;
       CREATE RELAY readings_without_receipts SCHEMA reading PARAMETRIZED BY by_tenant;
@@ -148,7 +148,7 @@ Feature: A failed entity swap keeps the running domain
         FROM WIRE SCHEMA swap_event_wire
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {
@@ -364,7 +364,7 @@ Feature: A failed entity swap keeps the running domain
         FROM WIRE SCHEMA swap_event_wire
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {

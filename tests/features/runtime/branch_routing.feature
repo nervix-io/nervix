@@ -30,7 +30,7 @@ Feature: Keyed branch behavior
         user_id U32
       );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_notifications SCHEMA tenant_user_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_notifications SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_source_notifications;
 
@@ -89,7 +89,7 @@ Feature: Keyed branch behavior
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -170,7 +170,7 @@ Feature: Keyed branch behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -242,7 +242,7 @@ Feature: Keyed branch behavior
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_source_one;
@@ -323,10 +323,10 @@ Feature: Keyed branch behavior
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress

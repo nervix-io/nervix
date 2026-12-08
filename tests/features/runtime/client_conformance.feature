@@ -148,7 +148,7 @@ Feature: Cross-language client conformance
         TO SCHEMA typed_message
         ENCODE at AS RFC3339, raw AS BASE64;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m <partition_clause>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m <partition_clause> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY typed_rows SCHEMA typed_row PARAMETRIZED BY by_tenant LABELS { 'probe' = ' retained Δ ' };
       CREATE VHOST edge conformance-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT typed_ingress ON edge PATH '/typed';
@@ -589,7 +589,7 @@ Feature: Cross-language client conformance
         echo U32
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY typed_rows SCHEMA typed_in_row PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR typed_in
         FROM SCHEMA typed_in_row

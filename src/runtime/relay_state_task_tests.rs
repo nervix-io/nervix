@@ -217,7 +217,7 @@ struct PreparedHolder {
 async fn prepare_holder(
     runtime: &Runtime,
     sibling_value: Option<i64>,
-    branch_capacity: Option<NonZeroUsize>,
+    branch_capacity: NonZeroUsize,
 ) -> PreparedHolder {
     let domain = domain("default");
     install_unpaced_test_domain(runtime, &domain);
@@ -278,10 +278,10 @@ async fn prepare_holder(
         unit,
         partitioning: transition.current,
         state,
-        retention: RelayRetention {
-            branch_capacity,
-            ..RelayRetention::default()
-        },
+        retention: Some(crate::registry::PlannedRelayRetention {
+            ttl: Duration::from_secs(300),
+            max_branches: branch_capacity,
+        }),
         receiver: RelayRuntimeFanIn::new(input.new_receiver()),
         transition: Some(transition),
         parked_capacity: 2,
@@ -299,7 +299,7 @@ async fn prepare_holder(
 async fn start_holder(
     runtime: &Runtime,
     sibling_value: Option<i64>,
-    branch_capacity: Option<NonZeroUsize>,
+    branch_capacity: NonZeroUsize,
 ) -> HolderFixture {
     let PreparedHolder {
         domain,
@@ -324,7 +324,7 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, Some(7), None).await;
+    let holder = start_holder(&runtime, Some(7), nonzero_capacity(1024)).await;
 
     let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
@@ -390,7 +390,7 @@ async fn apply_a_sibling_key_that_evicts_a_row_awaiting_release() {
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, Some(NonZeroUsize::MIN)).await;
+    let holder = start_holder(&runtime, None, NonZeroUsize::MIN).await;
 
     let memory = executor
         .reserve(
@@ -448,7 +448,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         subject,
         schema,
         ..
-    } = prepare_holder(&runtime, None, Some(NonZeroUsize::MIN)).await;
+    } = prepare_holder(&runtime, None, NonZeroUsize::MIN).await;
     let RelayStateTaskSpec {
         relay,
         unit,
@@ -488,7 +488,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         partitioning,
         state,
         branches,
-        branch_capacity: retention.branch_capacity,
+        branch_capacity: retention.map(|policy| policy.max_branches),
         clock,
         moves: Some(moves),
     };
@@ -541,7 +541,7 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, None).await;
+    let holder = start_holder(&runtime, None, nonzero_capacity(1024)).await;
     let memory = executor
         .reserve(
             MemoryClass::Bulk,

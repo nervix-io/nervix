@@ -25,7 +25,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_incoming SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
@@ -117,7 +117,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_incoming SCHEMA swap_event UNPARAMETRIZED;
       CREATE RELAY swap_regrouped SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
@@ -206,7 +206,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_state SCHEMA swap_event PARAMETRIZED BY by_swap_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY swap_generated SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
