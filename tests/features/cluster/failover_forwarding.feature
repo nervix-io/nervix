@@ -30,7 +30,7 @@ Feature: A relay owner fails over while another node forwards to it
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -102,7 +102,7 @@ Feature: A relay owner fails over while another node forwards to it
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -177,7 +177,7 @@ Feature: A relay owner fails over while another node forwards to it
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -266,7 +266,7 @@ Feature: A relay owner fails over while another node forwards to it
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';

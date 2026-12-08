@@ -436,15 +436,13 @@ impl Runtime {
             unit,
             partitioning,
             state,
-            retention:
-                RelayRetention {
-                    branch_ttl,
-                    branch_capacity,
-                },
+            retention,
             receiver,
             transition,
             parked_capacity,
         } = spec;
+        let branch_ttl = retention.map(|policy| policy.ttl);
+        let branch_capacity = retention.map(|policy| policy.max_branches);
         let runtime = self.clone();
         let domain = domain.clone();
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;

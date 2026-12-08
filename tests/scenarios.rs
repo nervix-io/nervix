@@ -8032,7 +8032,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor
@@ -10128,7 +10128,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
-             tenant_branch TTL 5m PARTITIONS {partitions};"
+             tenant_branch TTL 5m PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
         )
     } else {
         String::new()

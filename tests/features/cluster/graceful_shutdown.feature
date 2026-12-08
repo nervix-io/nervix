@@ -342,7 +342,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge follower-drain-{{test_id}}.example.com;
@@ -725,7 +725,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA shutdown_order_wire
         TO SCHEMA shutdown_order;
       CREATE SCHEMA shutdown_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m;
+      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY shutdown_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE RELAY shutdown_unique_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE KAFKA CLIENT shutdown_kafka CONFIG {
@@ -1410,7 +1410,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA tenant_total_wire
         TO SCHEMA tenant_total;
       CREATE SCHEMA generated_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m;
+      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_amounts SCHEMA tenant_amount PARAMETRIZED BY by_generated_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated_totals SCHEMA tenant_total PARAMETRIZED BY by_generated_tenant;
@@ -1642,7 +1642,7 @@ Feature: Graceful shutdown
 
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
@@ -1751,7 +1751,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
@@ -1808,7 +1808,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;

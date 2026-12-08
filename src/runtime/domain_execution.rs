@@ -2023,7 +2023,7 @@ mod tests {
                     schema: named("tenant_key"),
                     ttl: "5m".to_string(),
                     partitions: nervix_models::ParametrizerPartitions::ONE,
-                    eviction: None,
+                    max_branches: nonzero_ext::nonzero!(1024u64),
                 })),
                 scheduled_model(tenant_relay(
                     "incoming",
