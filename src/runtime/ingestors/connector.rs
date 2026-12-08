@@ -51,7 +51,7 @@ use crate::{
 
 #[path = "connector_acknowledgement.rs"]
 mod acknowledgement;
-use acknowledgement::{BatchRoots, RuntimeBatchAcknowledgement};
+use acknowledgement::{AcknowledgedPayloads, BatchRoots, RuntimeBatchAcknowledgement};
 
 #[path = "connector_cadence.rs"]
 pub(super) mod cadence;
@@ -1683,74 +1683,6 @@ async fn until_stopped<T>(
         biased;
         output = delivery => Some(output),
         _ = stop.wait_for(|stop| *stop) => None,
-    }
-}
-
-/// The acknowledgement of an acknowledged batch's payloads while their runs of messages are
-/// accepted.
-struct AcknowledgedPayloads<'t> {
-    roots: BatchRoots<'t>,
-    /// The root of each payload some of whose messages were accepted, by its place in the batch.
-    payloads: Vec<Option<PayloadRoot>>,
-    /// The roots of payloads that ended, whose own share resolves once the group that holds the
-    /// payload's last run was dispatched.
-    after_flush: Vec<AckSet>,
-}
-
-impl<'t> AcknowledgedPayloads<'t> {
-    fn new(trackers: &'t IngestorAckRootTrackers, payloads: usize) -> Self {
-        let mut roots = Vec::with_capacity(payloads);
-        roots.resize_with(payloads, || None);
-        Self {
-            roots: BatchRoots::new(trackers, payloads),
-            payloads: roots,
-            after_flush: Vec::new(),
-        }
-    }
-
-    /// The ACK set the next run of the payload at `payload` takes, opening the payload's root with
-    /// its first run.
-    fn run(&mut self, payload: usize, without_route_senders: bool) -> AckSet {
-        let roots = &mut self.roots;
-        let root = self
-            .payloads
-            .get_mut(payload)
-            .verified("a batch decodes only its own payloads")
-            .get_or_insert_with(|| PayloadRoot::new(roots.dispatched()));
-        root.next_run(without_route_senders)
-    }
-
-    /// The ACK set of what the ingestor's own arms send of the payload at `payload`, which its codec
-    /// refused: a share of the payload's root, opening the root when no message of the payload was
-    /// accepted, so the root resolves only once what the arms send was accepted.
-    fn refusal(&mut self, payload: usize) -> AckSet {
-        self.run(payload, false)
-    }
-
-    /// The payload at `payload` was read to its end or failed. One without any message accepted
-    /// resolves its root at once.
-    fn ended(&mut self, payload: usize) {
-        let root = self
-            .payloads
-            .get_mut(payload)
-            .verified("a batch decodes only its own payloads")
-            .take();
-        match root {
-            Some(root) => self.after_flush.push(root.into_root()),
-            None => self.roots.consumed(),
-        }
-    }
-
-    /// The group that holds every run accepted so far was dispatched, so the payloads that ended
-    /// resolve their own share.
-    fn flushed(&mut self) {
-        for root in self.after_flush.drain(..) {
-            root.ack_success();
-        }
-    }
-
-    fn into_roots(self) -> BatchRoots<'t> {
-        self.roots
     }
 }
 
