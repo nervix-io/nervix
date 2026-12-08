@@ -1581,6 +1581,7 @@ Feature: Window processor runtime behavior
       """
     And these Plexus commands are executed on the leader node
       """
+      DELETE SUBSCRIPTION input_subscription;
       CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
       """
     Then Kafka consumer group "window_stop_{{test_id}}" eventually has 1 consumers
@@ -1663,6 +1664,7 @@ Feature: Window processor runtime behavior
     And within "30s" Kafka consumer group "window_move_{{test_id}}" next offset for topic "window_move_{{test_id}}" partition 0 is "at least 4"
     When these Plexus commands are executed on the leader node
       """
+      DELETE SUBSCRIPTION input_subscription;
       CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
       RELOCATE WINDOW PROCESSOR moving_window ONTO NODE {{window_destination}} IGNORE PREFERENCES;
       """
