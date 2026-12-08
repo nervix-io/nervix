@@ -3207,7 +3207,7 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
+corpus = "src/runtime/window_processor/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
 domain_version = 1
 features = []
 id = "runtime-window-result-failures"
@@ -3216,7 +3216,7 @@ manifest = "Cargo.toml"
 max_input_bytes = 32
 package = "nervix-server"
 random_iterations = 128
-source = "src/runtime/window_processor.rs"
+source = "src/runtime/window_processor/tests.rs"
 test = "runtime::window_processor::tests::bolero_window_results_match_a_sliding_pair_with_failed_calculations"
 test_target = "lib"
 
