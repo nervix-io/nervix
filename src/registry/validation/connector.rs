@@ -629,11 +629,16 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     key: mapping.mapping.column.clone(),
                 })
             })?;
-        if expected.declares_rejected(&field.data_type) {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedDuration {
+        if let nervix_models::MappedValueTypes::Columns(encodings) = types
+            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
+            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+        {
+            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
                 section: mapping.section,
                 key: mapping.mapping.column.clone(),
+                position,
                 entity: emitter.connector.kind(),
+                reason,
             }));
         }
         if !expected.admits(&field.data_type) {

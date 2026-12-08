@@ -487,7 +487,45 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "answers": external_answers(kind.external_answers()),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
         "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
+        "store_encodings": kind.store_encodings().map(store_encodings),
     })
+}
+
+/// How a row store holds each mapped value: every scalar type at the top level and as a list
+/// element, successive types with the same encoding stated once.
+fn store_encodings(declaration: &'static nervix_models::StoreEncodings) -> Value {
+    json!({
+        "top_level": scalar_encodings(declaration.top_levels()),
+        "list": declaration.list(),
+        "elements": scalar_encodings(declaration.elements()),
+    })
+}
+
+fn scalar_encodings(table: &[nervix_models::ScalarEncoding]) -> Vec<String> {
+    let mut lines: Vec<(Vec<String>, nervix_models::StoreEncoding)> = Vec::new();
+    for entry in table {
+        if let Some((scalars, encoding)) = lines.last_mut()
+            && *encoding == entry.encoding
+        {
+            scalars.push(format!("`{}`", entry.scalar));
+            continue;
+        }
+        lines.push((vec![format!("`{}`", entry.scalar)], entry.encoding));
+    }
+    let mut rendered = Vec::with_capacity(lines.len());
+    for (scalars, encoding) in lines {
+        let held = match encoding {
+            nervix_models::StoreEncoding::Native {
+                representation,
+                precision,
+            } => format!("{representation}; {}", precision.description()),
+            nervix_models::StoreEncoding::Rejected { reason } => {
+                format!("refused when the statement is created: {reason}")
+            }
+        };
+        rendered.push(format!("{}: {held}", scalars.join(", ")));
+    }
+    rendered
 }
 
 /// Where an emitter entity's transfers can break partway, so that its statements say with `ON LOST
