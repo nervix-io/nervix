@@ -824,7 +824,12 @@ mod tests {
             "broker",
             &["value"],
         ));
-        models.push(reingestor("reparametrize", "events", "by_value", &["value"]));
+        models.push(reingestor(
+            "reparametrize",
+            "events",
+            "by_value",
+            &["value"],
+        ));
         let plans = planned_entrypoints(models).assured("the fixture schedule plans");
 
         assert_eq!(plans.routes().count(), 3);
