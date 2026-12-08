@@ -526,9 +526,9 @@ ciborium = "0.2"
 ciborium-ll = "0.2"
 clap = "4.6.0"
 clap_complete = "4.6.0"
-# The maintained fork uploads external tables with a query. Query 07 tracks returning to a
-# released driver once the support lands upstream.
-clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "b31185dfac025735ffc312954b96ed4f421fd7d9", default-features = true }
+# The maintained fork uploads external tables with a query and reports when a formatted insert
+# starts uploading. Query 07 tracks returning to a released driver once it supports both.
+clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84", default-features = true }
 combine = { version = "4.6.8", features = ["tokio"] }
 concurrent-queue = "2.5.0"
 console_error_panic_hook = "0.1"
@@ -567,6 +567,8 @@ hickory-proto = { version = "0.26.3", default-features = false, features = [
 hickory-resolver = { version = "0.26.3", default-features = false, features = [
   "tokio",
 ] }
+# The lexer jaq's JSON reader reads with, which tells where the space before a value ends.
+hifijson = { version = "0.5.0", default-features = false, features = ["alloc"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

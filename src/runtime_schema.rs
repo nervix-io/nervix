@@ -44,7 +44,7 @@ use arrow_array::{
     },
     make_array, new_empty_array,
 };
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     TimeUnit as ArrowTimeUnit,
@@ -62,7 +62,7 @@ use nervix_approx_into::ApproxInto;
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_columnar_json::{FieldNulls, JsonColumnSpec, JsonColumns, NestedNulls};
 use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Written};
-use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError};
+use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError, JaqStreamingFormat};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
     DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
@@ -104,11 +104,16 @@ mod duration_codec_properties;
 pub(crate) mod generated_batches;
 mod ipc_stream;
 mod payload_decoding;
+mod representation_memory;
 mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-pub(crate) use arrow_body::ArrowBodyError;
+#[cfg(test)]
+pub(crate) use arrow_body::write_ipc_stream;
+pub(crate) use arrow_body::{
+    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
+};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
@@ -116,10 +121,15 @@ pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
-pub use payload_decoding::UnfoldPosition;
 pub(crate) use payload_decoding::{
-    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
-    UnfoldedSet,
+    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
+    SetLimit, SourcedStop, UnfoldedSet,
+};
+pub use payload_decoding::{UnfoldPosition, ValueLimit};
+pub(crate) use representation_memory::{
+    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY,
+    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding,
+    grown_text_capacity, inline_conversion_bound, json_string_length,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -582,6 +592,10 @@ pub enum CodecError {
     /// grant. The admission refusal beneath names the class and both sizes.
     #[error("codec '{codec}' cannot hold one value of its payload in memory")]
     ValueExceedsMemory { codec: String },
+    /// One value of a payload read value by value is larger than the most bytes one value may
+    /// take, which the statement that reads the payload declares.
+    #[error("codec '{codec}' read a value larger than {limit}")]
+    ValueExceedsLimit { codec: String, limit: ValueLimit },
     #[error("codec '{codec}' missing field '{field}'")]
     MissingField { codec: String, field: String },
     #[error("codec '{codec}' has unexpected field '{field}'")]
@@ -625,7 +639,8 @@ impl CodecError {
             | Self::JaqTransform { .. }
             | Self::JaqIngestionEvaluation { .. }
             | Self::Unfold { .. }
-            | Self::ValueExceedsMemory { .. } => None,
+            | Self::ValueExceedsMemory { .. }
+            | Self::ValueExceedsLimit { .. } => None,
         }
     }
 }
@@ -671,6 +686,9 @@ pub(crate) enum CodecContractError {
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
     DecodedValueByValue,
+    /// Only a codec that reads its payloads value by value reads one as it arrives.
+    #[error("a codec that reads a payload whole cannot read one as it arrives")]
+    ArrivingReadWhole,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
     #[error("SYSLOG schema field '{field}' is outside the fixed field contract")]
@@ -1038,15 +1056,23 @@ impl CompiledCodec {
     /// program, whose payload's messages move on as each value is decoded. Every other codec reads
     /// a payload whole.
     pub(crate) fn decodes_in_pieces(&self) -> bool {
+        self.piece_format().is_some()
+    }
+
+    /// The format of the values this codec reads a payload in pieces as, when it reads one so:
+    /// JSON values, which are text, or CBOR data items.
+    pub(crate) fn piece_format(&self) -> Option<JaqStreamingFormat> {
         match &self.wire_schema {
             CompiledWireSchema::JaqNative(native) => {
-                native.transformations.on_ingestion.is_some() && native.format.streaming().is_some()
+                // Only a codec with an ON INGESTION program reads a payload at all.
+                native.transformations.on_ingestion.as_ref()?;
+                native.format.streaming()
             }
             CompiledWireSchema::Json(_)
             | CompiledWireSchema::Cbor(_)
             | CompiledWireSchema::Avro(_)
             | CompiledWireSchema::Syslog(_)
-            | CompiledWireSchema::Protobuf(_) => false,
+            | CompiledWireSchema::Protobuf(_) => None,
         }
     }
 
@@ -1371,6 +1397,45 @@ impl RuntimeRecordBatch {
         expected_schema: StdArc<ArrowSchema>,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
     ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        Self::gather_rows(expected_schema, rows, None)
+    }
+
+    /// Projects `rows` as [`Self::from_rows`] does, into arrays allocated at exactly the sizes
+    /// `layout` counted for these rows, so the projection holds no more than the layout's charge
+    /// names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
+    pub(crate) fn from_rows_in_layout<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: &RowsLayout,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let counted: u64 = rows.len().arch_into();
+        debug_assert_eq!(
+            layout.rows(),
+            counted,
+            "a projection's layout counts the rows it projects"
+        );
+        Self::gather_rows(expected_schema, rows, Some(layout))
+    }
+
+    /// Gathers `rows` into one batch, each array sized for every row as it is, or exactly as
+    /// `layout` counted them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
+    fn gather_rows<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: Option<&RowsLayout>,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
         let row_count = rows.len();
         if row_count == 0 {
             let columns = expected_schema
@@ -1427,23 +1492,28 @@ impl RuntimeRecordBatch {
             }
         }
 
-        let columns = (0..expected_schema.fields().len())
-            .map(|column| {
-                let source_data = sources
-                    .iter()
-                    .map(|source| source.batch.column(column).to_data())
-                    .collect::<Vec<_>>();
-                let mut output =
-                    MutableArrayData::new(source_data.iter().collect(), false, row_count);
-                for (source, row) in &selections {
-                    let end = row
-                        .checked_add(1)
-                        .verified("the selection names a row of a batch held in memory");
-                    output.extend(*source, *row, end);
-                }
-                make_array(output.freeze())
-            })
-            .collect::<Vec<_>>();
+        let mut columns = Vec::with_capacity(expected_schema.fields().len());
+        for column in 0..expected_schema.fields().len() {
+            let capacities = match layout {
+                Some(layout) => layout
+                    .capacities(column)
+                    .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
+                None => Capacities::Array(row_count),
+            };
+            let source_data = sources
+                .iter()
+                .map(|source| source.batch.column(column).to_data())
+                .collect::<Vec<_>>();
+            let mut output =
+                MutableArrayData::with_capacities(source_data.iter().collect(), false, capacities);
+            for (source, row) in &selections {
+                let end = row
+                    .checked_add(1)
+                    .verified("the selection names a row of a batch held in memory");
+                output.extend(*source, *row, end);
+            }
+            columns.push(make_array(output.freeze()));
+        }
         let batch = if columns.is_empty() {
             RecordBatch::try_new_with_options(
                 expected_schema.clone(),
@@ -2504,6 +2574,10 @@ pub enum RuntimeSchemaError {
         code: nervix_vm::ErrorCode,
         span: nervix_vm::program::Span,
     },
+    #[error("Arrow type {data_type} is not a type Nervix carries")]
+    UnsupportedLayout { data_type: ArrowDataType },
+    #[error("a projection's buffers are past what u64 counts")]
+    LayoutUnaddressable,
     #[error("Arrow batch row {row} is outside batch with {rows} rows")]
     RowOutOfBounds { row: usize, rows: usize },
     #[error("Arrow column index {column} is outside collection with {columns} columns")]

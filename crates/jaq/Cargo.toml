@@ -12,6 +12,7 @@ workspace = true
 arch-into = { workspace = true }
 bytes = { workspace = true }
 error-stack = { workspace = true }
+hifijson = { workspace = true }
 jaq-core = { workspace = true }
 jaq-fmts = { workspace = true }
 jaq-json = { workspace = true, features = ["serde"] }

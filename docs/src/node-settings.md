@@ -319,9 +319,9 @@ describes the headroom it needs.
 A node keeps every peer it is given. Every member must reach every other member for consensus,
 health and relay delivery, so a node keeps a dial target, its connections and a relay owner for
 every peer, however many there are; the operator decides the cluster's size, which licensing never
-limits. Connections follow the peers: each peer gets the fixed
-[pool layout](interconnect.md#listener-and-peer-topology) of six connections in each direction, the five
-preconnected connections and the on-demand bulk connection, and at most
+limits. Each peer gets the fixed [pool layout](interconnect.md#listener-and-peer-topology) of six
+serving slots in each direction, the five preconnected slots and the on-demand bulk slot. A slot
+may also keep one draining predecessor during replacement. At most
 `interconnect-concurrent-handshakes` connections are in setup at once. One health round probes
 every peer together.
 
@@ -1281,8 +1281,10 @@ defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include
 that buffer in their bulk admission before encoding. Captured-section reads group sixteen
 bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. Existing operation working-set checks
-still apply. Peer receive limits derive from these final limits before transport construction.
+read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
+line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
+holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+limits derive from these final limits before transport construction.
 
 `--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
 memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.

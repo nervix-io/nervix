@@ -14,7 +14,7 @@ Feature: Emitter publishing modes
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_outgoing SCHEMA event PARAMETRIZED BY by_tenant;
 
       CREATE KAFKA CLIENT kafka_main CONFIG {
@@ -107,7 +107,7 @@ Feature: Emitter publishing modes
 
       CREATE RABBITMQ QUEUE EMITTER rabbit_no_ack FROM outgoing
         TO rabbit_main QUEUE 'rabbit_no_ack'
-          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s
+          MODE NO ACK RETRY POLICY BACKOFF 60ms MAX 6s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_ack_sequential FROM outgoing
@@ -177,7 +177,7 @@ Feature: Emitter publishing modes
 
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_ack FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
+          MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER postgres_ack FROM outgoing
         TO postgres_main TABLE 'postgres_events'
@@ -382,7 +382,7 @@ Feature: Emitter publishing modes
       """
     And the last command output contains
       """
-      MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s
+      MODE ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND
       """
     When these Plexus commands are executed on the leader node
       """
@@ -392,7 +392,7 @@ Feature: Emitter publishing modes
       """
       to: CLICKHOUSE TABLE clickhouse_main TABLE 'clickhouse_events'
       options: none
-      mode: ACK RETRY POLICY BACKOFF 180ms MAX 18s
+      mode: ACK RETRY POLICY BACKOFF 180ms MAX 18s ON LOST IN FLIGHT RESEND
       quiesce: none
       envelope: none
       batch: MAX MESSAGES 2 MAX SIZE 1MiB
@@ -474,7 +474,7 @@ Feature: Emitter publishing modes
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '127.0.0.1:9092'
@@ -605,7 +605,7 @@ Feature: Emitter publishing modes
       """
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_without_batch FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

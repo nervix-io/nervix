@@ -71,6 +71,27 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
 capability = "STALLED PEER timeout_ms"
 entity = "CLICKHOUSE TABLE EMITTER"
 scenarios = [
@@ -214,6 +235,7 @@ capability = "MAX BODY SIZE"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A response above MAX BODY SIZE fails its poll until ALTER raises the bound on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_poll_streaming.feature", scenario = "A value larger than MAX BODY SIZE ends the answer there as a decode rejection and keeps the messages before it on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -242,6 +264,13 @@ capability = "STALLED PEER timeout_ms"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/stalled_peers.feature", scenario = "An HTTP polling ingestor whose server never answers is reported within timeout_ms" },
+]
+
+[[capability]]
+capability = "STALLED PEER idle_timeout_ms"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_poll_streaming.feature", scenario = "A silent answer is ended by idle_timeout_ms and keeps the messages before the silence on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -1684,6 +1713,48 @@ capability = "MODE NO ACK"
 entity = "SYSLOG COLLECTOR EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/syslog_dns_resolution.feature", scenario = "Syslog UDP emitter reaches an endpoint named by the node DNS fixture" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
 ]
 
 [[capability]]

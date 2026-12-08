@@ -288,7 +288,10 @@ A receiving coordinator admits a page's memory one step ahead of what spends it:
 length first, then everything the bodies take, before it reads a body. Processor pages charge for
 the selected column buffers, the views and indices that gather them, and the stored run records that
 name their branches. Inferencer pages size their column builders for the accepted tensors and
-headers. Owner pages add the descriptor and Arrow body charges when they send the page to another
+headers. Materialized pages charge a requested key catalog by its representation and set aside,
+for each selected row, what encoding that row into the page's container adds; their receiver admits
+the container's length and what opening a container of the layout the descriptor declares takes,
+which bounds what its rows keep from its sections' lengths. Owner pages add the descriptor and Arrow body charges when they send the page to another
 node. The reader reports what its current bulk memory can hold with the bodies' decoding charge. The
 owner stops before an optional row that would exceed that room. The reader can wait for memory to
 receive the first row. Only a size the whole class could never hold is refused, at once, as

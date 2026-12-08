@@ -26,7 +26,8 @@ use crate::{
     ClientConfigEntry, ClientConfigSchemaError, ClientName, ConnectorKind, EmitterBatchLegality,
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, LocatorDeclaration, LocatorName,
+    EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding, StoreEncoding,
+    StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
@@ -75,56 +76,46 @@ pub fn validate_clickhouse_client_config(
     CLIENT_CONFIG.validate_rendered(entries)
 }
 
-/// The public encoding of one family of mapped Plexus values in ClickHouse `JSONEachRow`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClickHouseValueEncoding {
-    pub plexus_type: &'static str,
-    pub json_each_row: &'static str,
-}
-
-/// The types a `CLICKHOUSE TABLE` mapping admits and the bytes its row writer emits, and the one
-/// it declares rejected. `MappedValueType::Column` rejects any other inferred Arrow type before the
-/// emitter opens, including null-only, decimal, structured, dictionary, large-string and
-/// non-nanosecond timestamp values. A list is admitted only when its element type is admitted
-/// recursively.
-pub const CLICKHOUSE_VALUE_ENCODINGS: &[ClickHouseValueEncoding] = &[
-    ClickHouseValueEncoding {
-        plexus_type: "BOOL",
-        json_each_row: "JSON boolean",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "U8, I8, U16, I16, U32, I32, U64, I64",
-        json_each_row: "JSON integer number, including the full U64 range",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "F32",
-        json_each_row: "JSON number widened to F64; non-finite values are null",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "F64",
-        json_each_row: "JSON number; non-finite values are null",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "STRING",
-        json_each_row: "escaped JSON string",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "BYTES",
-        json_each_row: "raw octets in a JSON string, including inside lists",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "DATETIME",
-        json_each_row: "RFC 3339 JSON string",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "ARRAY<T>, VEC<T>",
-        json_each_row: "JSON array with recursive element encoding",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "DURATION, and a list of it",
-        json_each_row: "rejected: no ClickHouse column holds a DURATION losslessly",
-    },
-];
+/// How a `CLICKHOUSE TABLE` insert writes each mapped value in its `JSONEachRow` line, at the top
+/// level and inside a JSON array alike. The format carries no NaN or infinity, so such a float is
+/// refused, and no ClickHouse column holds a `DURATION` losslessly.
+pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const INTEGER: StoreEncoding = E::exact("JSON integer number, including the full U64 range");
+    const VALUES: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("JSON boolean")),
+        ScalarEncoding::new(S::U8, INTEGER),
+        ScalarEncoding::new(S::I8, INTEGER),
+        ScalarEncoding::new(S::U16, INTEGER),
+        ScalarEncoding::new(S::I16, INTEGER),
+        ScalarEncoding::new(S::U32, INTEGER),
+        ScalarEncoding::new(S::I32, INTEGER),
+        ScalarEncoding::new(S::U64, INTEGER),
+        ScalarEncoding::new(S::I64, INTEGER),
+        ScalarEncoding::new(
+            S::F32,
+            E::narrowed("JSON number, widened to F64 first", StorePrecision::Finite),
+        ),
+        ScalarEncoding::new(S::F64, E::narrowed("JSON number", StorePrecision::Finite)),
+        ScalarEncoding::new(S::String, E::exact("escaped JSON string")),
+        ScalarEncoding::new(S::Bytes, E::exact("raw octets in a JSON string")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::exact(
+                "RFC 3339 JSON string with every nanosecond digit; the column keeps its own \
+                 precision",
+            ),
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no ClickHouse column holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(VALUES, "JSON array", VALUES)
+};
 
 pub type ClickHouseValueMapping = EmitterValueMapping;
 
@@ -297,6 +288,8 @@ const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
 };
 
 impl EmitterDeclaration for ClickHouseTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&CLICKHOUSE_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -307,7 +300,11 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ClickHouseTablePublishingMode::KINDS,
-        lost_in_flight: crate::LostInFlightDeclaration::Refused,
+        lost_in_flight: crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+            unit: crate::TransferUnit::ClickHouseInsertRows,
+            modes: &[crate::EmitterPublishingModeKind::RequestAck],
+            transports: crate::LostInFlightTransports::Any,
+        }),
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(ClickHouseTableName::DECLARATION),
@@ -333,7 +330,7 @@ impl EmitterEntityBody for ClickHouseTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

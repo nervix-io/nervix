@@ -254,7 +254,7 @@ pub(in crate::registry) fn branch(name: &str, schema: &str) -> Model {
         schema: named(schema),
         ttl: "5m".to_string(),
         partitions: nervix_models::ParametrizerPartitions::ONE,
-        eviction: None,
+        max_branches: nonzero_ext::nonzero!(1024u64),
     })
 }
 
@@ -265,7 +265,7 @@ pub(in crate::registry) fn branch_for_relay(relay: &str, schema: &str) -> Model 
         schema: named(schema),
         ttl: "5m".to_string(),
         partitions: nervix_models::ParametrizerPartitions::ONE,
-        eviction: None,
+        max_branches: nonzero_ext::nonzero!(1024u64),
     })
 }
 
@@ -862,6 +862,21 @@ pub(in crate::registry) fn reingestor_statement(
     }
 }
 
+pub(in crate::registry) fn emitter_retry_policy(
+    backoff: &str,
+    max_backoff: &str,
+    lost_in_flight: Option<nervix_models::LostInFlightAction>,
+) -> nervix_models::EmitterRetryPolicy {
+    nervix_models::EmitterRetryPolicy {
+        pacing: RetryPolicy {
+            backoff: backoff.to_string(),
+            max_backoff: max_backoff.to_string(),
+        },
+        give_up_after: None,
+        lost_in_flight,
+    }
+}
+
 pub(in crate::registry) fn emitter(
     name: &str,
     from_relay: &str,
@@ -880,14 +895,7 @@ pub(in crate::registry) fn emitter(
         connector: Box::new(EmitterEntity::Kafka(KafkaEmitter::Topic(
             KafkaTopicEmitter {
                 mode: nervix_models::KafkaTopicPublishingMode::NoAck {
-                    retry_policy: nervix_models::EmitterRetryPolicy {
-                        pacing: RetryPolicy {
-                            backoff: "250ms".to_string(),
-                            max_backoff: "30s".to_string(),
-                        },
-                        give_up_after: None,
-                        lost_in_flight: None,
-                    },
+                    retry_policy: emitter_retry_policy("250ms", "30s", None),
                 },
                 client: ClientName::parse(client).expect("valid identifier"),
                 topic: KafkaTopicName::parse("topic").expect("valid topic identifier"),
