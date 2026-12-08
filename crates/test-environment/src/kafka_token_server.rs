@@ -228,11 +228,13 @@ async fn verify_signing_key(ca_pem: &[u8], gate_port: u16) -> io::Result<()> {
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(io::Error::other)?;
-    let key_set: serde_json::Value = client
+    let response = client
         .get(format!("https://localhost:{gate_port}{KEY_SET_PATH}"))
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
+        .map_err(io::Error::other)?;
+    let key_set: serde_json::Value = response
+        .error_for_status()
         .map_err(io::Error::other)?
         .json()
         .await
