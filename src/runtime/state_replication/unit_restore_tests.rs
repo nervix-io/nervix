@@ -35,7 +35,9 @@ use super::{tests::unchanged_schema_fingerprint, *};
 use crate::{
     runtime::{
         MaterializedGeneration, MaterializedGenerationRecord, RuntimeEnvironment, RuntimeSettings,
-        RuntimeState, named, string_branch_key, test_schema, unpaced_domain_state,
+        RuntimeState,
+        materialized_snapshot::{ContainerOpening, RestoredRows},
+        named, string_branch_key, test_schema, unpaced_domain_state,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -114,20 +116,22 @@ impl PartitionedRelay {
             .to_vec()
     }
 
-    /// What one opened unit keeps of the state-read class.
-    async fn kept_by_one_unit(&self) -> u64 {
-        let executor = Executor::default();
+    /// What opening one unit admits of the state-read class: the share its rows keep, which an
+    /// opening takes whole before it decodes a section. An opened unit then keeps less than that
+    /// share, so a class sized by what it keeps would refuse the opening itself, while two units
+    /// still keep more than one share.
+    async fn admitted_by_one_unit(&self) -> u64 {
         let payload = self.container(Unit::partition(0), 1).await;
-        let opened = RestoredMaterializedSnapshot::open_relay(
-            &executor,
+        let opening = ContainerOpening::of_container(
+            &Executor::default(),
             &self.rows,
-            RelayContainerSource::Transferred(payload),
+            &payload,
+            RestoredRows::Relay,
         )
-        .await
-        .assured("a stored unit opens");
-        let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
-        drop(opened);
-        kept
+        .assured("a sealed unit's frames declare its opening");
+        opening
+            .kept()
+            .assured("one small unit's share fits the counter")
     }
 
     /// The relay's schedule with each unit on the node `owners` names for it.
@@ -334,7 +338,7 @@ fn node(name: &str) -> ClusterNodeName {
 async fn a_relay_starts_in_a_class_that_holds_each_of_its_units_alone() {
     let relay = PartitionedRelay::new();
     let directory = tempdir().assured("the test can create a state directory");
-    let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+    let executor = executor_with_state_read(relay.admitted_by_one_unit().await);
     let runtime = relay.runtime(executor.clone(), &directory);
     let units = [Unit::partition(0), Unit::partition(1)];
     for unit in units {
@@ -494,7 +498,7 @@ async fn a_moved_snapshot_replaces_what_was_prepared_for_its_unit_before() {
 async fn a_relay_whose_later_unit_fails_holds_no_room_and_starts_on_the_next_attempt() {
     let relay = PartitionedRelay::new();
     let directory = tempdir().assured("the test can create a state directory");
-    let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+    let executor = executor_with_state_read(relay.admitted_by_one_unit().await);
     let runtime = relay.runtime(executor.clone(), &directory);
     let units = [Unit::partition(0), Unit::partition(1)];
     relay.store(&runtime, units[0], 7).await;
@@ -613,7 +617,7 @@ mod shuttle_checks {
     fn relays_prepared_beside_each_other() {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
-            let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+            let executor = executor_with_state_read(relay.admitted_by_one_unit().await);
             let runtime = Runtime::with_executor(executor.clone());
             let mut placements = Vec::new();
             for domain in ["first", "second"] {
