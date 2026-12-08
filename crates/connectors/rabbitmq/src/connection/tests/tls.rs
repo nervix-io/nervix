@@ -255,7 +255,7 @@ async fn amqps_connections_present_the_client_identity_their_broker_requires() {
     let broker = RabbitMqBroker::from_config(&entries, fixture.dns.clone())
         .assured("the client's identity files hold a certificate and its key");
     let connected = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await;
 
     let saw = broker_side
@@ -298,7 +298,7 @@ async fn amqps_connections_without_an_identity_present_no_certificate() {
     )
     .assured("a client that names no identity describes its broker");
     let connected = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await;
 
     let saw = broker_side
@@ -438,7 +438,7 @@ async fn a_broker_that_requires_a_client_certificate_refuses_a_connection_that_p
     )
     .assured("a client that names no identity describes its broker");
     let connected = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await;
 
     let saw = broker_side
@@ -512,7 +512,7 @@ async fn a_broker_certificate_the_client_does_not_trust_fails_the_handshake_rath
     )
     .assured("the client's identity files hold a certificate and its key");
     let connected = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await;
 
     let saw = broker_side
@@ -552,7 +552,7 @@ async fn a_tls12_broker_that_requires_a_client_certificate_refuses_the_handshake
     )
     .assured("a client that names no identity describes its broker");
     let connected = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await;
 
     let saw = broker_side
