@@ -706,7 +706,7 @@ Example:
 
 ```plexus
 CREATE PARAMETRIZER by_tenant
-  SCHEMA tenant_branch TTL 5m;
+  SCHEMA tenant_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE HTTP ENDPOINT INGESTOR notifications_in
   FROM ingress MODE NO ACK

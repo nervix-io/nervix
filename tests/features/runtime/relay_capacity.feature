@@ -104,7 +104,7 @@ Feature: Relay capacity
         tenant STRING
       );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_relay_capacity_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_relay_capacity_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_capacity_source CAPACITY 2;
 

@@ -1709,6 +1709,48 @@ scenarios = [
 
 [[capability]]
 capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
 entity = "SYSLOG COLLECTOR EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT RESEND writes the frames of a broken transfer again and loses none" },

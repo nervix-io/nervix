@@ -1448,10 +1448,10 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a parametrized window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
-extra pane is the merged sketch built at emission.
+extra pane is the merged sketch built at emission. The parametrizer's required `MAX BRANCHES`
+bounds how many live windows a partition can hold.
 
 At run time, `check_admission` charges a branch before any state changes. The charge covers:
 
