@@ -33,6 +33,21 @@ impl FaultInjection {
                 published.insert(node.clone(), live.clone());
                 true
             });
+        self.note_health_round_publication(node);
+    }
+
+    /// Whether the live set `observer` last published to its transport lists `peer`, or `None`
+    /// before it published one.
+    pub fn last_published_live_targets_list(
+        &self,
+        observer: &ClusterNodeName,
+        peer: &ClusterNodeName,
+    ) -> Option<bool> {
+        self.inner
+            .published_live_targets
+            .borrow()
+            .get(observer)
+            .map(|live| live.contains(peer))
     }
 
     /// Waits until `observer` has published a live set to its transport that leaves `peer` out,

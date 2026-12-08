@@ -1673,6 +1673,16 @@ impl Application {
                 if health_shutdown.is_cancelled() {
                     break;
                 }
+                #[cfg(feature = "testing")]
+                if health_shutdown
+                    .run_until_cancelled(
+                        fault_injection_for_health.hold_health_round_if_armed(&local_node_id),
+                    )
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 drop(health_topology.borrow_and_update());
                 let recorded_members = consensus_for_health.recorded_members();
                 cluster_for_health.follow_member_runs(
@@ -1690,6 +1700,12 @@ impl Application {
                     .collect::<BTreeMap<_, _>>();
                 let previous_health = cluster_for_health.peer_health_snapshot();
                 let known_nodes = cluster_for_health.known_nodes().await;
+                #[cfg(feature = "testing")]
+                let known_nodes = fault_injection_for_health.withhold_gossip_peers(
+                    &local_node_id,
+                    &mut probed_nodes,
+                    known_nodes,
+                );
                 // Members gossip gives no health target: each is probed at the endpoint gossip last
                 // knew for it, or the one the committed membership records.
                 let unlisted_members = UnlistedMembers::of(
