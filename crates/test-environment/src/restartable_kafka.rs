@@ -12,7 +12,7 @@
     nervix::layer(harness, reason = "owns the isolated broker fixture")
 )]
 
-use super::*;
+use super::{kafka_broker::KAFKA_CONTAINER_LISTENER, *};
 
 /// A few scenarios run on a broker of their own, so it takes far less memory than the shared one.
 const HEAP: &str = "-Xms256m -Xmx512m";
