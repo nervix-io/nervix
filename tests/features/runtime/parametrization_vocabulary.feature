@@ -133,7 +133,9 @@ Feature: The parametrization vocabulary on one revision
       parametrizer="by_tenant"
       physical_node_id="node-1"
       """
-    When these Plexus commands are executed on the leader node
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees deduplicator "unique_sequences" hold 5 rows
+    When client "reader" executes these Plexus commands
       """
       SHOW DEDUPLICATOR unique_sequences STATE FOR BRANCH KEY { tenant = 'eta' } FORMAT JSON;
       """
