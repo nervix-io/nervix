@@ -29,7 +29,7 @@ Feature: State copies larger than a node's restore pool
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
@@ -108,7 +108,7 @@ Feature: State copies larger than a node's restore pool
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
@@ -210,7 +210,7 @@ Feature: State copies larger than a node's restore pool
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
@@ -299,7 +299,7 @@ Feature: State copies larger than a node's restore pool
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA accepted_event ( tenant STRING, seq I64, note_bytes I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA accepted_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge large-state-{{test_id}}.example.com;
