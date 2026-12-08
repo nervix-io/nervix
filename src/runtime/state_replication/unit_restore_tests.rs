@@ -120,6 +120,7 @@ impl PartitionedRelay {
         let payload = self.container(Unit::partition(0), 1).await;
         crate::runtime::materialized_snapshot::ContainerOpening::of_container(
             &executor,
+            &self.rows,
             &payload,
             crate::runtime::materialized_snapshot::RestoredRows::Relay,
         )

@@ -1073,10 +1073,18 @@ apply throughout the transition.
 - Domains are explicit and must already exist: there is no implicit, default or auto-created runtime
   domain. All entities are domain-owned; a globally scoped legacy lookup is technical debt, not
   desired behavior.
-- Nervix never creates broker topics, queues, streams, database objects, object-store objects,
-  catalogs, namespaces, tables, buckets or collections as a side effect of node startup or data
-  processing. External entities are provisioned explicitly by test setup, deployment policy or
-  operator action, and a missing one surfaces as an initialization or publish error.
+- Nervix never creates an external entity explicitly: it sends no create command, administrative
+  call or declaration that creates a topic, queue, stream, subscription, exchange, table or other
+  database object, collection, catalog, namespace or bucket.
+- A driver's or server's implicit creation of an entity as part of its own semantics is that
+  system's decision, as when a Kafka or Pulsar broker creates a topic a producer opens or MongoDB
+  creates a collection on the first insert into it. Nervix never overrides it with a forced setting
+  or with a check that refuses the entity.
+- An entity the external system does not create is provisioned by test setup, deployment policy or
+  operator action. A connector looks it up where a read-only lookup exists, and a missing one
+  surfaces by kind and name as an initialization or publish error in the misconfiguration class.
+  [Verification of provisioned
+  entities](docs/src/connector-contract.md#verification-of-provisioned-entities) owns the lookups.
 
 ### Planned operations cost backpressure, never data
 

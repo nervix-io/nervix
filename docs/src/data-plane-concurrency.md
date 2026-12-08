@@ -1716,7 +1716,32 @@ Sealing retains bounded identity and Arrow pieces on quota-owned staging disk an
 through one 64 KiB read buffer. Row projection and its IPC result share one bulk admission and
 one CPU job; projected columns never wait for a second grant while holding the first. Typed
 identity conversion is charged before it allocates. The sealed cache holds the immutable file and descriptor, so its
-memory does not grow with container size. Periodic writers select their namespace before executor
+memory does not grow with container size.
+
+Every step of encoding or opening a sealed container charges what that step builds, by one rule
+both the pool and a page's set-aside memory use, and a debug build asserts the rule where the step
+allocates, so an underestimate fails its owner's test rather than a node:
+
+- A group's identity seal charges its records' remote keys with their heap and the string a
+  datetime's text writer frees as it grows, the one arena block whose capacity holds the
+  serializer's resolvers for every identity beside the most one key's archive holds at once, and
+  the section the keys archive to at most, counted from the keys.
+- A group's column seal projects its rows into arrays allocated at exactly the sizes the rows'
+  layout counts, and charges those buffers, the gather's working memory for every source batch,
+  Arrow's IPC writer, whose copy of the body grows as a vector does and holds up to three times what
+  it writes while it moves, and the section: the framing of the schema's empty section, one
+  alignment more for the lengths a non-empty batch's messages carry, and the padded body.
+- The header takes exactly its archive.
+- Opening an identity section charges, from its length, its aligned copy and the remote identities
+  it decodes into, which the expansion of the remote form's representation bounds, and keeps what
+  the branch keys it converts into hold, counted from the decoded keys, within the bound a reader
+  admits from the section's length alone. Opening a column section keeps its bytes, which the
+  decoded batch reads in place, beside the decoded schema and arrays, and borrows the array data
+  each array is built from.
+
+Groups fill by the same section bounds the seals charge, so a page's plan and its container agree.
+The owner tests hold every rule against the most its step holds at once, which the test build's
+allocator measures on the step's thread. Periodic writers select their namespace before executor
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
 replacement checkpoint header. A queued writer whose namespace was replaced is inert, and a
 pinned reader continues through the same database snapshot. Replica installation rejects a lower
@@ -4446,8 +4471,9 @@ again within the share it needed, so a full class holds the read back and never 
 bulk share starts from the room the class has free, up to the most the page can take. The capture
 counts the unit's records first, then takes everything capturing and selecting them requires: the
 views it copies, its states' identities, the largest state's own capture, the selected views, the
-requested key catalog and, for a page another node reads, the reply's descriptor and stream
-framing; records added after the count grow those charges as required. A capture the whole bulk
+requested key catalog, charged by its representation (the B-tree of the unit's key fingerprints,
+and of their origins when the relay's parametrization is inherited), and, for a page another node
+reads, the reply's descriptor and stream framing; records added after the count grow those charges as required. A capture the whole bulk
 class could never hold is refused at once as too large. A page another node reads also sets aside,
 for every row it selects, what encoding that row into its container adds, by the container
 encoder's own charges: its first row is required, and every later row is optional, taken only

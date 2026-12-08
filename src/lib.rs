@@ -38,16 +38,17 @@ compile_error!(
 );
 
 /// The process allocator for the whole crate: jemalloc, wrapped in tests by `alloc_count`'s counter
-/// so the allocation-counting tests of every module measure the same allocator.
+/// and the test allocator's high-water mark, so the allocation-counting tests of every module
+/// measure the same allocator.
 #[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The test build's counting wrapper around the same allocator.
+/// The test build's counting wrappers around the same allocator.
 #[cfg(test)]
 #[global_allocator]
-static GLOBAL: alloc_count::AllocCounter<tikv_jemallocator::Jemalloc> =
-    alloc_count::AllocCounter(tikv_jemallocator::Jemalloc);
+static GLOBAL: test_allocator::PeakCounter<alloc_count::AllocCounter<tikv_jemallocator::Jemalloc>> =
+    test_allocator::PeakCounter(alloc_count::AllocCounter(tikv_jemallocator::Jemalloc));
 
 pub mod application;
 #[cfg(test)]
@@ -75,9 +76,12 @@ pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;
 mod state_inspection_cursor;
+mod std_collection_memory;
 #[doc(hidden)]
 pub mod subscription_row;
 pub(crate) mod task_shutdown;
+#[cfg(test)]
+mod test_allocator;
 
 #[cfg(feature = "testing")]
 pub use fault_injection::{
