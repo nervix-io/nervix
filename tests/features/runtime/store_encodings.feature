@@ -98,7 +98,7 @@ Feature: Row emitters store each value exactly or refuse its row
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>;
       CREATE <entity> EMITTER to_store FROM readings TO store_client TABLE 'floats_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        <mode>
         VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = input.ratio AS F64 }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
@@ -140,11 +140,11 @@ Feature: Row emitters store each value exactly or refuse its row
       """
 
     Examples:
-      | cluster_size | store      | entity           | label      | columns                                 | client                                                                                                                                            |
-      | 1            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       |
-      | 3            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       |
-      | 1            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } |
-      | 3            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } |
+      | cluster_size | store      | entity           | label      | columns                                 | client                                                                                                                                            | mode                                                                |
+      | 1            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s                          |
+      | 3            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s                          |
+      | 1            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND |
 
   # A BSON Date holds whole milliseconds, so an instant with finer digits refuses its row instead of
   # being rounded down; an instant on a whole millisecond is stored exactly.
