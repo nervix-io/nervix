@@ -508,10 +508,9 @@ shows how a generator, window and inferencer use these fields.
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
 fail, is refused before it changes the window: the refusal is logged and the row is not
-acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A parametrized sketch
-also requires its parametrizer to declare `MAX BRANCHES ... EVICT LRU`. That bounds live
-sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one
-state.
+acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. The parametrizer's
+required `MAX BRANCHES` bounds live sketch state in each partition to
+`MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.

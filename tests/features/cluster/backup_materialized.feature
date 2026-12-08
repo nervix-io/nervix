@@ -162,7 +162,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge backup-materialized-{{test_id}}.example.com;
@@ -318,7 +318,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-materialized-stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
@@ -675,7 +675,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE occurred_at AS RFC3339;
       CREATE SCHEMA sequence_key ( sequence I64 );
-      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m;
+      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_sequence WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-paced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';

@@ -96,7 +96,8 @@ unless it yields exactly the committed models.
 Wire schemas in those records use each format's current Plexus vocabulary, and codec text carries
 its explicit `RFC3339` or `BASE64` rules. Restore parses and validates that text through the current
 language and registry boundaries. A vocabulary change needs no archive-owned Model encoding or
-format change; text that cannot form a current Model fails restore preparation.
+format change. Each archived parametrizer carries its positive `MAX BRANCHES` value in its
+canonical declaration. Text that cannot form a current Model fails restore preparation.
 
 Every record section opens with a twelve-byte header: the magic `NVXBKREC`, then the record kind
 and its format version as little-endian 16-bit integers. A reader checks the magic, then the kind,

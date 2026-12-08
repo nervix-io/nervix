@@ -245,15 +245,15 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unparametrized or a branch key, the parametrizer's branch TTL, optional branch
-  limit, and partition count when one relay owner per parametrizer would funnel too much traffic
-  (see [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external
-  partition inheritance and producer eligibility, read [Inherited
-  Partitions](../../../docs/src/partitioning.md). Check `DESCRIBE PARAMETRIZER` before another
-  recount. Decide an ingestor's `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET
-  BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`, which deals the topic's partitions among
-  one reader per parametrizer partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport
-  partitions, so they take a count; read [Ingestors →
+- Isolation: unparametrized or a branch key, the parametrizer's branch TTL and required positive
+  `MAX BRANCHES <n> EVICT LRU` per partition, and partition count when one relay owner would
+  funnel too much traffic (see
+  [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
+  inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
+  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
+  which deals the topic's partitions among one reader per parametrizer partition. NATS, RabbitMQ,
+  SQS, MQTT and Redis have no transport partitions, so they take a count; read [Ingestors →
   Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel a
   partitioned parametrizer back into one node, decide its `INSTANCES` (a count or `PER PARTITION`);
   read [Emitters → Emitter instances](../../../docs/src/emitters.md#emitter-instances) for the

@@ -18,21 +18,25 @@ External feeds commonly contain records for many tenants, users, devices, or acc
 Parametrization lets one Nervix graph process those groups independently. A parametrizer names the
 schema for the key that identifies a group. Each distinct key gets its own branch of the graph.
 
-- `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m` isolates each user
-- `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m` isolates each tenant
-- `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m` isolates each tenant/user pair
+- `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m MAX BRANCHES 1000 EVICT LRU` isolates each user
+- `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 100 EVICT LRU` isolates each tenant
+- `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1000 EVICT LRU`
+  isolates each tenant/user pair
 - `PARTITIONS <n>` divides the parametrizer's concrete keys into partitions that each have their own
   relay owners; see [Relay Partitions](#relay-partitions)
 - `PARTITIONS INHERITED` and `PARTITIONS <n> INHERITED` follow enumerable external partitions;
   see [Inherited Partitions](partitioning.md)
-- `MAX BRANCHES <n> EVICT LRU` can cap active branches for that parametrizer
+- Every parametrizer requires `MAX BRANCHES <n> EVICT LRU` with a positive count. The limit
+  applies independently to each partition. Each empty partition starts with zero live branches,
+  and branch state is created as keys arrive.
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL, starts its partition count at 1, and accepts the optional positive LRU
-branch limit. Registry validation remains authoritative for whether the selected schema can
-serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the stored parametrizer's
-canonical declaration.
+form requires a TTL and a positive branch limit, and starts its partition count at 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER
+<name>` returns the canonical declaration and `DESCRIBE PARAMETRIZER <name>` reports its
+configured maximum. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
+report how many branches are live.
 
 The same menu has a relay form. It selects the relay's schema and parametrizer from server-backed lists
 of the captured domain, including models staged earlier in the attached transaction, and requires
@@ -54,7 +58,7 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 A parametrizer declares how many partitions its concrete keys are divided into:
 
 ```plexus
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 ```
 
 The count is a whole number from 1 through 65535. A declaration that writes no count has one

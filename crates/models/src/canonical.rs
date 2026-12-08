@@ -52,7 +52,7 @@ use crate::{
     InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
     InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerEviction, ParametrizerName,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
     ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
     RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
@@ -2177,14 +2177,7 @@ impl CreateParametrizer {
         if self.partitions != ParametrizerPartitions::ONE {
             rendered.push_str(&format!(" PARTITIONS {}", self.partitions));
         }
-        if let Some(eviction) = &self.eviction {
-            match eviction {
-                ParametrizerEviction::Lru { max_branches } => {
-                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
-                }
-            }
-        }
-        rendered.push(';');
+        rendered.push_str(&format!(" MAX BRANCHES {} EVICT LRU;", self.max_branches));
         Ok(rendered)
     }
 }

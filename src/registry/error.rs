@@ -671,15 +671,6 @@ pub(crate) enum RegistryError {
         route: RelayName,
     },
     #[error(
-        "window processor '{processor}' in domain '{domain}' route '{route}' uses a sketch and \
-         requires its parametrizer to declare MAX BRANCHES"
-    )]
-    WindowSketchRequiresBranchLimit {
-        domain: DomainName,
-        processor: ModelName,
-        route: RelayName,
-    },
-    #[error(
         "window processor '{processor}' in domain '{domain}' route '{route}' requires {required} \
          bytes for {panes} sketch panes, above MAX STATE SIZE {limit} bytes"
     )]

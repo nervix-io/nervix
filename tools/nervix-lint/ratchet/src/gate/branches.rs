@@ -146,9 +146,10 @@ pub(super) fn verify(sites: &BTreeMap<String, Site>, pinned: &BTreeSet<String>) 
 ///
 /// A rename keeps the pin of a declaration whose identity changed only because the item holding it
 /// was renamed: the change removes the accepted identity and declares the new one in its place, so
-/// the set neither grows nor keeps both. A rename applies while the accepted baseline still pins its
-/// old identity. Once it has merged, the accepted baseline no longer names the old identity and the
-/// rename applies to nothing. Identities are matched by their stable form, as `added` counts them.
+/// the set neither grows nor keeps both. A rename applies while the accepted baseline still pins
+/// its old identity. Once it has merged, the accepted baseline no longer names the old identity and
+/// the rename applies to nothing. Identities are matched by their stable form, as `added` counts
+/// them.
 pub(super) fn renamed(
     accepted: &BTreeSet<String>,
     current: &BTreeSet<String>,

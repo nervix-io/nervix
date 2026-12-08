@@ -23,7 +23,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA ratio <ratios>;
       CREATE RELAY stored SCHEMA failure PARAMETRIZED BY by_tenant;
@@ -210,7 +210,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY ratios SCHEMA ratio PARAMETRIZED BY by_tenant;
       CREATE RELAY stored SCHEMA failure UNPARAMETRIZED;
       CREATE VHOST edge error-arms-{{test_id}}.example.com;
@@ -346,7 +346,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY stored SCHEMA failure PARAMETRIZED BY by_tenant;
       CREATE VHOST edge error-arms-{{test_id}}.example.com;
@@ -490,7 +490,7 @@ Feature: Error arms
       CREATE WIRE JSON CODEC left_codec FROM WIRE SCHEMA left_wire TO SCHEMA left_reading;
       CREATE WIRE JSON CODEC right_codec FROM WIRE SCHEMA right_wire TO SCHEMA right_reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_readings SCHEMA left_reading PARAMETRIZED BY by_tenant;
       CREATE RELAY right_readings SCHEMA right_reading PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA ratio PARAMETRIZED BY by_tenant;
@@ -671,7 +671,7 @@ Feature: Error arms
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA ratio PARAMETRIZED BY by_tenant;
       CREATE RELAY stored SCHEMA failure PARAMETRIZED BY by_tenant;
@@ -818,7 +818,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered SCHEMA filtered PARAMETRIZED BY by_tenant;
       CREATE RELAY stored SCHEMA failure PARAMETRIZED BY by_tenant;
@@ -950,7 +950,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY results SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE RELAY stored SCHEMA failure PARAMETRIZED BY by_tenant;
@@ -1089,7 +1089,7 @@ Feature: Error arms
       CREATE SCHEMA ratio_result (ratio I64);
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant STRING, value INTEGER);
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY totals SCHEMA total_result PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA ratio_result PARAMETRIZED BY by_tenant;
@@ -1323,7 +1323,7 @@ Feature: Error arms
       );
       CREATE WIRE JSON CODEC source_codec FROM WIRE SCHEMA source_wire TO SCHEMA source;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY sources SCHEMA source PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY ratios SCHEMA ratio PARAMETRIZED BY by_tenant;

@@ -75,10 +75,10 @@ pub(crate) enum DomainActivationPlanError {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlannedRelayRetention {
-    pub(crate) branch_ttl: Option<Duration>,
-    pub(crate) branch_capacity: Option<NonZeroUsize>,
+    pub(crate) ttl: Duration,
+    pub(crate) max_branches: NonZeroUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +87,7 @@ pub(crate) struct PlannedRelay {
     pub(crate) schema: Arc<CompiledSchema>,
     pub(crate) capacity: NonZeroUsize,
     pub(crate) parametrization: ResolvedParametrization,
-    pub(crate) retention: PlannedRelayRetention,
+    pub(crate) retention: Option<PlannedRelayRetention>,
     pub(crate) materialized: bool,
 }
 
@@ -283,7 +283,7 @@ impl DomainActivationPlan {
                             })
                         })?;
                     let retention = match parametrization.parametrizer() {
-                        None => PlannedRelayRetention::default(),
+                        None => None,
                         Some(parametrizer_name) => {
                             let parametrizer =
                                 parametrizers.get(parametrizer_name).ok_or_else(|| {
@@ -301,17 +301,16 @@ impl DomainActivationPlan {
                                         parametrizer: parametrizer_name.clone(),
                                     }
                                 })?;
-                            let branch_capacity = parametrizer.eviction.as_ref().map(|eviction| {
-                                NonZeroUsize::new(eviction.max_branches().get().arch_into())
+                            let max_branches =
+                                NonZeroUsize::new(parametrizer.max_branches.get().arch_into())
                                     .assured(
                                         "non-zero configured branch counts fit the supported \
                                          pointer width",
-                                    )
-                            });
-                            PlannedRelayRetention {
-                                branch_ttl: Some(branch_ttl),
-                                branch_capacity,
-                            }
+                                    );
+                            Some(PlannedRelayRetention {
+                                ttl: branch_ttl,
+                                max_branches,
+                            })
                         }
                     };
                     plan.relays.insert(
@@ -456,10 +455,10 @@ mod tests {
     use nervix_models::{
         AvroType, CborType, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateParametrizer, CreateVhost,
-        CreateWireSchema, FieldName, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
-        ParametrizerName, RelayParametrization, ResolvedParametrization, ScheduledNode,
-        ScheduledNodes, SchemaFingerprint, SignalingWaitStep, SignalingWireFormat,
-        VhostTlsResource, WireSchemaField,
+        CreateWireSchema, FieldName, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
+        RelayParametrization, ResolvedParametrization, ScheduledNode, ScheduledNodes,
+        SchemaFingerprint, SignalingWaitStep, SignalingWireFormat, VhostTlsResource,
+        WireSchemaField,
     };
     use nonzero_ext::nonzero;
 
@@ -520,9 +519,7 @@ mod tests {
                 schema: branch_schema.name.clone(),
                 ttl: "7m".to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
-                eviction: Some(ParametrizerEviction::Lru {
-                    max_branches: nonzero!(19u64),
-                }),
+                max_branches: nonzero!(19u64),
             }),
             relay("plain", "payload"),
             Model::Relay(parametrized),
@@ -654,19 +651,15 @@ mod tests {
             plan.codecs["jaq"].wire_format,
             PlannedCodecWireFormat::JaqNative { .. }
         ));
-        assert_eq!(
-            plan.relays["plain"].retention,
-            PlannedRelayRetention::default()
-        );
+        assert_eq!(plan.relays["plain"].retention, None);
         let parametrized = &plan.relays["parametrized"];
         assert_eq!(parametrized.capacity, nonzero!(17usize));
         assert_eq!(
-            parametrized.retention.branch_ttl,
-            Some(Duration::from_secs(420))
-        );
-        assert_eq!(
-            parametrized.retention.branch_capacity,
-            Some(nonzero!(19usize))
+            parametrized.retention,
+            Some(PlannedRelayRetention {
+                ttl: Duration::from_secs(420),
+                max_branches: nonzero!(19usize),
+            })
         );
         assert!(parametrized.materialized);
         assert_eq!(
@@ -762,7 +755,7 @@ mod tests {
                 schema: branch_schema.name.clone(),
                 ttl: ttl.to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
-                eviction: None,
+                max_branches: nonzero_ext::nonzero!(1024u64),
             })]));
             let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
                 .expect_err("the branch TTL must be a duration");

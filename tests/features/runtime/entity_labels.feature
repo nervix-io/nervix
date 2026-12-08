@@ -113,7 +113,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
@@ -190,7 +190,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id STRING, tenant STRING );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE DEDUPLICATOR dedup FROM received
@@ -313,7 +313,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY distinct_orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
@@ -1198,7 +1198,7 @@ Feature: Domain entity labels
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU
         LABELS { 'kind' = 'parametrizer' };
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
         LABELS { 'kind' = 'relay' };

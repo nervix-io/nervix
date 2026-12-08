@@ -29,9 +29,7 @@ use nervix_primitives::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParametrizedProcessorNodeSpec {
     pub(crate) spec: ParametrizedProcessorSpec,
-    pub(crate) parametrizer: Option<ParametrizerName>,
-    pub(crate) branch_ttl: Option<String>,
-    pub(crate) branch_max_branches: Option<NonZeroU64>,
+    pub(crate) branch_policy: Option<BranchPolicy>,
     pub(crate) binding: ProcessorPlanBinding,
 }
 
@@ -337,34 +335,11 @@ fn processor_input_collect_policies(
         .collect()
 }
 
-struct BranchPolicy {
-    parametrizer: Option<ParametrizerName>,
-    ttl: Option<String>,
-    max_branches: Option<NonZeroU64>,
-}
-
-fn branch_policy(
-    parametrizer_ref: Option<&ParametrizerName>,
-    parametrizers: &HashMap<ParametrizerName, CreateParametrizer>,
-) -> BranchPolicy {
-    let Some(parametrizer) = parametrizer_ref else {
-        return BranchPolicy {
-            parametrizer: None,
-            ttl: None,
-            max_branches: None,
-        };
-    };
-    let declaration = parametrizers.get(parametrizer).verified(
-        "the registry resolved every parametrizer reference before the schedule reached planning",
-    );
-    BranchPolicy {
-        parametrizer: Some(parametrizer.clone()),
-        ttl: Some(declaration.ttl.clone()),
-        max_branches: declaration
-            .eviction
-            .as_ref()
-            .map(|eviction| eviction.max_branches()),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchPolicy {
+    pub(crate) parametrizer: ParametrizerName,
+    pub(crate) ttl: String,
+    pub(crate) max_branches: NonZeroU64,
 }
 
 fn processor_node_spec(
@@ -372,12 +347,23 @@ fn processor_node_spec(
     parametrized_by: &nervix_models::NodeParametrization,
     parametrizers: &HashMap<ParametrizerName, CreateParametrizer>,
 ) -> ParametrizedProcessorNodeSpec {
-    let policy = branch_policy(parametrized_by.parametrizer(), parametrizers);
+    let branch_policy = match parametrized_by.parametrizer() {
+        None => None,
+        Some(parametrizer) => {
+            let declaration = parametrizers.get(parametrizer).verified(
+                "the registry resolved every parametrizer reference before the schedule reached \
+                 planning",
+            );
+            Some(BranchPolicy {
+                parametrizer: parametrizer.clone(),
+                ttl: declaration.ttl.clone(),
+                max_branches: declaration.max_branches,
+            })
+        }
+    };
     ParametrizedProcessorNodeSpec {
         spec,
-        parametrizer: policy.parametrizer,
-        branch_ttl: policy.ttl,
-        branch_max_branches: policy.max_branches,
+        branch_policy,
         binding: ProcessorPlanBinding::default(),
     }
 }
@@ -644,8 +630,8 @@ pub(crate) fn parametrized_node_specs_from_models(
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        CreateJunction, CreateSchema, NodeParametrization, ParametrizerEviction, ParseAsType,
-        ProcessorOutput, ProcessorOutputs, ScheduledNode, SchemaField,
+        CreateJunction, CreateSchema, NodeParametrization, ParseAsType, ProcessorOutput,
+        ProcessorOutputs, ScheduledNode, SchemaField,
     };
 
     use super::*;
@@ -677,10 +663,8 @@ mod tests {
                 schema: branch_schema.name.clone(),
                 ttl: branch_ttl.to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
-                eviction: Some(ParametrizerEviction::Lru {
-                    max_branches: NonZeroU64::new(8)
-                        .assured("the fixture's branch capacity is a nonzero literal"),
-                }),
+                max_branches: NonZeroU64::new(8)
+                    .assured("the fixture's branch capacity is a nonzero literal"),
             }),
             SchemaFingerprint::from_digest([schema_byte; 32]),
         );
@@ -738,9 +722,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![named("primary_events"), named("audit_events")]
         );
-        assert_eq!(plan.parametrizer.as_ref(), Some(&named("by_tenant")));
-        assert_eq!(plan.branch_ttl.as_deref(), Some("5m"));
-        assert_eq!(plan.branch_max_branches, NonZeroU64::new(8));
+        let policy = plan
+            .branch_policy
+            .as_ref()
+            .verified("the fixture processor is parametrized");
+        assert_eq!(policy.parametrizer, named("by_tenant"));
+        assert_eq!(policy.ttl, "5m");
+        assert_eq!(policy.max_branches, nonzero_ext::nonzero!(8u64));
         assert_eq!(
             plan.binding.schema_fingerprint,
             Some(SchemaFingerprint::from_digest([7; 32]))

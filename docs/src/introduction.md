@@ -38,9 +38,10 @@ The connections between nodes are expressed through `RELAY`s.
 
 Input data often mixes tenants, users, devices, accounts, or other business groups in the same
 external feed. Nervix uses explicit `CREATE PARAMETRIZER` declarations to process those groups
-independently. A parametrizer names the key schema, such as `CREATE PARAMETRIZER by_tenant_user SCHEMA
-tenant_user_branch TTL 5m`; ingestor and reingestor routes construct concrete keys with `PARAMETRIZED
-BY by_tenant_user SET ...`.
+independently. A parametrizer names the key schema, idle lifetime and maximum live branches per
+partition. For example, `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m MAX
+BRANCHES 100 EVICT LRU` permits 100 tenant and user pairs per partition. Ingestor and reingestor
+routes construct concrete keys with `PARAMETRIZED BY by_tenant_user SET ...`.
 
 `RELAY`s are scheduled runtime nodes between producers and consumers. Each has one owner that holds
 its buffer, branch presence, fan-out, and metrics. Relays are declared as `PARAMETRIZED BY
