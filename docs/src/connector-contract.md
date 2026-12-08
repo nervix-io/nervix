@@ -1754,14 +1754,16 @@ and tombstone flag. A Kafka client
 requires `bootstrap.servers`, without which no consumer or producer reaches a broker. Every other
 property is librdkafka's, checked offline before commit, except the keys Nervix sets itself on the
 consumers and producers it runs, which the client refuses: `group.id`, `auto.offset.reset`,
-`enable.auto.commit`, `enable.partition.eof`, `allow.auto.create.topics` and
-`delivery.report.only.error`. The ingestor's offset and delivery modes own its group and automatic
-commits. The consumer group's `START AT`
+`enable.auto.commit`, `enable.partition.eof` and `delivery.report.only.error`.
+`allow.auto.create.topics` belongs to librdkafka and may be set in the client. The ingestor's
+offset and delivery modes own its group and automatic commits. The consumer group's `START AT`
 sets `auto.offset.reset`, and domain-offset consumers set it to `earliest`; a client that writes
 that key is refused with the statement clause to use. Consumers disable EOF events and
-topic auto-creation. Producers also disable topic auto-creation and request every delivery report
-so retained records can be released. The operator provisions input and output topics. Offline validation creates only a
-native configuration object; broker reachability, authentication and topic availability remain
+use librdkafka's default of no topic auto-creation when the client does not set the key. Producers
+use librdkafka's default of allowing it and request every delivery report so retained records can
+be released. If the broker allows implicit creation, a producer's topic lookup may cause it;
+otherwise the operator provisions the topic. Nervix sends no topic-creation request. Offline
+validation creates only a native configuration object; broker reachability, authentication and topic availability remain
 runtime checks.
 
 A Kafka fetch failure ends the batch being gathered. The ingestor hands any gathered records to
@@ -3238,11 +3240,12 @@ batch they came from rather than copying it, and a retained payload keeps it wit
 emitter that writes no envelope carries nothing beside its batches or in its payloads.
 
 Kafka verifies the topic on its retained producer before marking the emitter ready. The
-read-only metadata call runs under a connector permit, and the native call is bounded by the
+metadata request runs under a connector permit, and the native call is bounded by the
 client's effective `socket.timeout.ms`. Kafka also reads the destination partition count per
 publish attempt for `PARTITION FROM BRANCH`. Queue retries within that attempt reuse the discovered
-count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks disable
-automatic topic creation.
+count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks use the
+producer's `allow.auto.create.topics` setting; with librdkafka's default, the broker may create a
+missing topic when its own policy permits it.
 
 A record emitter reads its record's `write_header` writes in the form its entity's header model
 declares. `EmitterRecord::headers` holds them, name and text, where the model's values are text,
@@ -4134,14 +4137,14 @@ scheduled, so a capped hint reads shorter there.
   retirement from `PartitionInspectorHost`. Nervix commits the partition changes it observes
   and uses them to plan ingestor units. The ingestor follows the committed partition plan.
 
-- **Kafka ingestor.** The connector sets `allow.auto.create.topics` to `false` on the ingestor's
-  consumer and both partition inspectors after applying the client's pass-through entries. The
-  registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
-  ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
-  subscription's error or from the topic's metadata. The host shows it as `misconfigured` until
-  the topic is provisioned.
+- **Kafka ingestor.** The ingestor's consumer and both partition inspectors use the client's
+  `allow.auto.create.topics` entry when provided; otherwise librdkafka's consumer default is
+  `false`. A broker that permits implicit creation may create a missing topic when the client sets
+  the entry to `true`. A topic the broker still does not have is the typed missing-topic failure,
+  from the subscription's error or from the topic's metadata. The host shows it as
+  `misconfigured` until the topic becomes available. Nervix issues no topic-creation request.
   Partition inspectors preserve that typed outcome across their admitted control call so their
-  watches observe an empty topology until provisioning, then publish the available partitions.
+  watches observe an empty topology until the topic becomes available, then publish its partitions.
   The consumer settings Nervix owns are reserved in client `CONFIG`. They select the statement's
   `group.id`, disable partition EOF events and enable auto-commit only for consumer-group
   `MODE NO ACK`. `auto.offset.reset` follows the group's declared `START AT`, the client schema
@@ -5293,24 +5296,22 @@ database object, collection, catalog, namespace or bucket. Some drivers and serv
 entity implicitly as part of their own semantics: a Kafka or Pulsar broker can create a topic a
 producer opens, and MongoDB creates a collection on the first insert into it. That creation is the
 driver's or server's decision under its own configuration, and no connector switches it off with a
-setting it forces. A lookup never creates an entity, and never refuses one the external system
-would create as part of its semantics. An entity the external system does not create is
-provisioned by test setup, deployment policy or operator action, and the lookups this section
-describes check it.
+setting it forces. A connector lookup sends no explicit create request, but the external system
+may still create an entity in response under its own policy, as a Kafka broker can when a producer
+asks for topic metadata. A lookup never refuses an entity the external system would create as part
+of its semantics. An entity the external system does not create is provisioned by test setup,
+deployment policy or operator action, and the lookups this section describes check it.
 
-[Kafka Rules 03](https://app.clickup.com/t/86bd91ebn) and [MongoDB Rules
-05](https://app.clickup.com/t/86bd91ebq) remove the enforcement the Kafka and MongoDB connectors
-still have: Kafka's forced and reserved `allow.auto.create.topics=false` and its refusal of a topic
-the broker would create, and MongoDB's refusal at open of a collection MongoDB would create on the
-first insert. Until each lands, this chapter's passages on that enforcement, its connector's row in
-the table below included, describe the code as it stands. [Pulsar Rules
-01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
+[MongoDB Rules 05](https://app.clickup.com/t/86bd91ebq) removes MongoDB's refusal at open of a
+collection MongoDB would create on the first insert. Until it lands, this chapter's MongoDB
+passages, including the connector's row in the table below, describe the code as it stands.
+[Pulsar Rules 01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
 
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
-and before marking the instance ready. A connector that has a separate check uses a read-only
-lookup through its retained transport and existing deadline. Each readiness attempt records one
-connector outcome.
+and before marking the instance ready. A connector that has a separate check uses a lookup through
+its retained transport and existing deadline, without an explicit creation call. Each readiness
+attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
@@ -5342,7 +5343,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 
 | Entity | Lookup | Permission for the lookup |
 | --- | --- | --- |
-| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
+| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. A broker that allows implicit creation may create a missing topic during either lookup when the client's `allow.auto.create.topics` setting permits it. Nervix sends no CreateTopics request. | `Describe` on an existing topic; broker policy and `Create` permission may also matter for implicit creation. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
 | `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
 | `NATS STREAM` | The ingestor's resume reads its durable pull consumer, including its stream and pull configuration, and performs no separate lookup. The emitter reads its destination stream after each connection, and again after an answer that no stream of its takes its subject. A lookup the server refuses is refused access. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |

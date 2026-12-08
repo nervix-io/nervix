@@ -6,7 +6,16 @@ use nervix_models::{
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 
 use super::*;
-use crate::runtime_schema::RuntimeValueTypeError;
+use crate::{
+    runtime_schema::{
+        JSON_ESCAPED_BYTE_MAX, RemoteFootprint, RuntimeValueTypeError, alignment_padding,
+        grown_text_capacity, inline_conversion_bound, json_string_length,
+    },
+    std_collection_memory::{
+        btree_entry_share, btree_map_bytes, hash_set_bytes, hash_table_buckets,
+        shared_allocation_bytes,
+    },
+};
 
 /// A branch key: its typed fields, the canonical text they render to, and the fingerprint
 /// of that text, which also gives the key's partition seed. The text and the fingerprint are
@@ -22,6 +31,55 @@ struct BranchKeyInner {
 struct InheritedBranchKeyInner {
     key: BranchKeyInner,
     origin: InheritedPartitionOrigin,
+}
+
+/// What converting one remote key into a branch key takes at most: what the key keeps, and what
+/// the conversion holds beside it until the key is built.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KeyConversion {
+    pub(crate) kept: u64,
+    pub(crate) transient: u64,
+}
+
+/// What a field name of `length` bytes holds: the shared string its text lives in, and the text,
+/// which parsing the name copies exactly. Nothing when that does not fit a `u64`.
+fn field_name_bytes(length: usize) -> Option<u64> {
+    u64::try_from(shared_allocation_bytes::<String>()?.checked_add(length)?).ok()
+}
+
+/// What the JSON object a key of `fields` fields renders its canonical text through holds at most:
+/// serde_json's ordered map, whose entries and the table that indexes them each hold their previous
+/// allocation beside the new one while they grow to the table's buckets; or, in a build without
+/// that order, its B-tree of the fields. Nothing when that does not fit a `u64`.
+fn json_object_bytes(fields: usize) -> Option<u64> {
+    type Entry = (usize, String, serde_json::Value);
+    let entries = hash_table_buckets(fields)?.checked_mul(std::mem::size_of::<Entry>())?;
+    let ordered = u64::try_from(entries)
+        .ok()?
+        .checked_add(hash_set_bytes::<usize>(fields)?)?
+        .checked_mul(2)?;
+    let sorted = btree_map_bytes::<String, serde_json::Value>(fields)?;
+    Some(ordered.max(sorted))
+}
+
+/// What a branch key converted from its remote form keeps at most for each part of that form, by
+/// the representation [`BranchKey::conversion_bound`] counts it in. Each part's text counts twice,
+/// as the canonical text's capacity holds at most twice its length beyond the least a text grows
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedKeyParts {
+    /// A key beyond its fields: its shared allocation, inherited or not; the first leaf of its
+    /// fields' B-tree; and its canonical text's braces within the least capacity a text grows to.
+    pub(crate) key: u64,
+    /// One field whose name and value text sit inline in the archive: its name's shared string and
+    /// its value's text on the heap; its share of the B-tree beyond the first leaf; and its quoted
+    /// name, colon, value text and comma.
+    pub(crate) field: u64,
+    /// One list element whose text sits inline: its runtime value and its text on the heap, and
+    /// its text and comma.
+    pub(crate) element: u64,
+    /// One byte of a text out of line: the byte on the heap, and its escaped form.
+    pub(crate) text_byte: u64,
 }
 
 /// A one-word shared handle. Direct keys retain their field-only allocation.
@@ -318,6 +376,169 @@ impl BranchKey {
                 RemoteBranchKey::Inherited(Box::new(InheritedRemoteBranchKey { fields, origin }))
             }
         }
+    }
+
+    /// What a branch key converted from its remote form keeps at most for each part of that form,
+    /// for remote texts that sit inline in an archive up to rkyv's inline capacity. A field's name
+    /// is a field name, which JSON never escapes. Nothing when that does not fit a `u64`.
+    pub(crate) fn decoded_parts() -> Option<DecodedKeyParts> {
+        let inline: u64 = rkyv::string::repr::INLINE_CAPACITY.arch_into();
+        let shared = shared_allocation_bytes::<BranchKeyInner>()?
+            .max(shared_allocation_bytes::<InheritedBranchKeyInner>()?);
+        let leaf = btree_map_bytes::<FieldName, RuntimeValue>(1)?;
+        // The braces, twice, within the least capacity a text grows to.
+        let key = u64::try_from(shared)
+            .ok()?
+            .checked_add(leaf)?
+            .checked_add(grown_text_capacity(0)?)?
+            .checked_add(4)?;
+        let value = inline_conversion_bound(inline)?;
+        // The quoted name, its colon, the value's text and a comma.
+        let field_text = inline
+            .checked_add(2)?
+            .checked_add(1)?
+            .checked_add(value.json_text)?
+            .checked_add(1)?;
+        let field = field_name_bytes(usize::try_from(inline).ok()?)?
+            .checked_add(value.decoded_heap)?
+            .checked_add(btree_entry_share::<FieldName, RuntimeValue>()?)?
+            .checked_add(field_text.checked_mul(2)?)?;
+        let element_size: u64 = std::mem::size_of::<RuntimeValue>().arch_into();
+        let element = element_size
+            .checked_add(value.decoded_heap)?
+            .checked_add(value.json_text.checked_add(1)?.checked_mul(2)?)?;
+        let text_byte = JSON_ESCAPED_BYTE_MAX.checked_mul(2)?.checked_add(1)?;
+        Some(DecodedKeyParts {
+            key,
+            field,
+            element,
+            text_byte,
+        })
+    }
+
+    /// What `key`'s remote form ([`Self::to_remote_key`]) takes, by the representation of remote
+    /// keys: the heap of its field list, of every field's name and value, and of an inherited
+    /// key's boxed origin; what archiving it writes beyond the record that holds the archived key
+    /// inline; and the serializer resolvers that writing holds at once. The unparametrized record's
+    /// key takes nothing. Nothing when that does not fit a `u64`.
+    pub(crate) fn remote_footprint(key: &Option<Self>) -> Option<RemoteFootprint> {
+        type Field = RemoteRuntimeField;
+        let Some(key) = key else {
+            return Some(RemoteFootprint::default());
+        };
+        let fields = key.inner().fields.len();
+        // The field list is collected from an exactly sized iterator, so it holds its fields and no
+        // more; the archive writes it after the padding that aligns it.
+        let mut heap = fields.checked_mul(std::mem::size_of::<Field>())?;
+        let mut archived = fields
+            .checked_mul(std::mem::size_of::<rkyv::Archived<Field>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<Field>>())?;
+        let resolvers = fields
+            .checked_mul(std::mem::size_of::<rkyv::Resolver<Field>>())?
+            .checked_add(alignment_padding::<rkyv::Resolver<Field>>())?;
+        if key.inherited_origin().is_some() {
+            heap = heap.checked_add(std::mem::size_of::<InheritedRemoteBranchKey>())?;
+            archived = archived
+                .checked_add(std::mem::size_of::<rkyv::Archived<InheritedRemoteBranchKey>>())?
+                .checked_add(alignment_padding::<rkyv::Archived<InheritedRemoteBranchKey>>())?;
+        }
+        let mut footprint = RemoteFootprint {
+            heap: u64::try_from(heap).ok()?,
+            archived: u64::try_from(archived).ok()?,
+            resolvers: u64::try_from(resolvers).ok()?,
+            growing: 0,
+        };
+        let mut nested = 0_u64;
+        for (name, value) in &key.inner().fields {
+            // A field's name is copied into a string exactly as long as it, which its archive
+            // writes at most once beyond the archived field.
+            let name: u64 = name.as_str().len().arch_into();
+            let value = value.remote_footprint()?;
+            footprint.heap = footprint.heap.checked_add(name)?.checked_add(value.heap)?;
+            footprint.archived = footprint
+                .archived
+                .checked_add(name)?
+                .checked_add(value.archived)?;
+            footprint.growing = footprint.growing.max(value.growing);
+            nested = nested.max(value.resolvers);
+        }
+        footprint.resolvers = footprint.resolvers.checked_add(nested)?;
+        Some(footprint)
+    }
+
+    /// What this key holds, by its representation: its shared allocation, the B-tree of its fields,
+    /// every field name's shared string and every value's heap, and its canonical text's capacity.
+    /// Exact for a key of up to eleven fields, whose B-tree is one leaf, and an upper bound beyond.
+    /// Nothing when that does not fit a `u64`.
+    pub(crate) fn retained_bytes(&self) -> Option<u64> {
+        let (shared, key) = match self.0.borrow() {
+            ArcUnionBorrow::First(key) => (shared_allocation_bytes::<BranchKeyInner>()?, key.get()),
+            ArcUnionBorrow::Second(key) => (
+                shared_allocation_bytes::<InheritedBranchKeyInner>()?,
+                &key.get().key,
+            ),
+        };
+        let mut bytes = u64::try_from(shared)
+            .ok()?
+            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(
+                key.fields.len(),
+            )?)?
+            .checked_add(key.json.capacity().arch_into())?;
+        for (name, value) in &key.fields {
+            bytes = bytes
+                .checked_add(field_name_bytes(name.as_str().len())?)?
+                .checked_add(value.heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// What converting `remote` into a branch key ([`Self::from_remote_key`]) takes at most, from
+    /// the remote key itself: what the key keeps, by the representation [`Self::retained_bytes`]
+    /// measures, with its canonical text's capacity bounded by the length of the text it renders
+    /// to; and what the conversion holds beside that while it renders the text and lets go once the
+    /// key is built: the JSON object of the key's fields, the copies of their names and values it
+    /// holds, and the text's previous buffer while it grows. The unparametrized record's key takes
+    /// nothing. Nothing when that does not fit a `u64`.
+    pub(crate) fn conversion_bound(remote: &RemoteBranchKey) -> Option<KeyConversion> {
+        let Some(fields) = remote.fields() else {
+            return Some(KeyConversion::default());
+        };
+        let shared = match remote {
+            RemoteBranchKey::Inherited(_) => shared_allocation_bytes::<InheritedBranchKeyInner>()?,
+            RemoteBranchKey::Direct(_) | RemoteBranchKey::Unparametrized => {
+                shared_allocation_bytes::<BranchKeyInner>()?
+            }
+        };
+        let mut kept = u64::try_from(shared)
+            .ok()?
+            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(fields.len())?)?;
+        // The braces, and a comma between each two fields.
+        let separators = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a key of one field renders no comma",
+            fields.len().saturating_sub(1)
+        );
+        let mut text = u64::try_from(separators.checked_add(2)?).ok()?;
+        let mut copies = 0_u64;
+        for field in fields {
+            let value = RuntimeValue::conversion_from_remote(&field.value)?;
+            kept = kept
+                .checked_add(field_name_bytes(field.name.len())?)?
+                .checked_add(value.decoded_heap)?;
+            // The quoted name, its colon and the value's text.
+            text = text
+                .checked_add(json_string_length(&field.name)?)?
+                .checked_add(1)?
+                .checked_add(value.json_text)?;
+            copies = copies
+                .checked_add(field.name.len().arch_into())?
+                .checked_add(value.json_heap)?;
+        }
+        kept = kept.checked_add(grown_text_capacity(text)?)?;
+        let transient = json_object_bytes(fields.len())?
+            .checked_add(copies)?
+            .checked_add(text)?;
+        Some(KeyConversion { kept, transient })
     }
 
     #[inline]
