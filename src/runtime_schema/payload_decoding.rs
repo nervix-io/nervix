@@ -84,7 +84,16 @@ impl ValueLimit {
     /// than the limit allows. A size past the address space caps nothing, so it saturates.
     fn judging_piece(self, space: usize) -> usize {
         let limit: usize = self.size.bytes().get().arch_into();
-        space.saturating_add(limit).saturating_add(1)
+        let value_end = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a value's end past the address space caps nothing, since no payload is that large",
+            space.saturating_add(limit)
+        );
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a piece size past the address space caps nothing, since no payload is that large",
+            value_end.saturating_add(1)
+        )
     }
 }
 

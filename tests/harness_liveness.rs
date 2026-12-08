@@ -6566,7 +6566,8 @@ mod http_receiver_tests {
             .await
             .assured("the head arrives before any part");
         assert_eq!(response.status(), 200);
-        assert_eq!(response.content_length(), Some(20));
+        // The head declares the bytes of every part: "first\n", "second\n" and "third\n".
+        assert_eq!(response.content_length(), Some(19));
         let mut received = Vec::new();
         while received.len() < b"first\nsecond\n".len() {
             let chunk = nervix_primitives::time::timeout(WITHIN, response.chunk())

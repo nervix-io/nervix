@@ -504,7 +504,12 @@ impl IngestorPollBody for ArrivingResponseBody {
         // What is left of the silence the body may keep: the waits before this one, which the host
         // stopped awaiting before bytes arrived, already spent part of it. Spent in full, it is
         // zero, and the wait ends at once.
-        let left = idle.bound().saturating_sub(*silent_for);
+        let left = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "what is left of a silence the body already spent in full is nothing, so the next \
+             wait ends at once",
+            idle.bound().saturating_sub(*silent_for)
+        );
         let mut silence = SilenceWait::start(silent_for);
         let read = nervix_primitives::time::timeout(left, response.chunk()).await;
         let Ok(read) = read else {
@@ -551,7 +556,11 @@ impl Drop for SilenceWait<'_> {
         };
         // Saturating: the silence a body kept never matters beyond its whole idle deadline, which
         // a later wait then finds spent.
-        *self.silent_for = self.silent_for.saturating_add(started.elapsed());
+        *self.silent_for = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "silence past the whole idle deadline matters no more, as a later wait finds it spent",
+            self.silent_for.saturating_add(started.elapsed())
+        );
     }
 }
 
