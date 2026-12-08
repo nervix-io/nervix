@@ -1445,6 +1445,52 @@ async fn given_kafka_is_running(world: &mut ScenarioWorld) {
     refresh_dependency_configuration(world);
 }
 
+/// Starts the token server whose tokens the broker's OAUTHBEARER listener accepts, and names its
+/// token endpoint `{{kafka_token_url}}`, its token endpoint that refuses without a reason
+/// `{{kafka_unexplained_token_url}}`, and the scope of an accepted token `{{kafka_token_scope}}`.
+#[given("the Kafka token server is running")]
+async fn given_the_kafka_token_server_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_kafka_token_server(&world.test_id)
+        .await
+        .expect("the Kafka token server's containers should start");
+    refresh_dependency_configuration(world);
+}
+
+/// Gives a user a SCRAM-SHA-512 credential on the suite's broker, as an operator does before a
+/// client signs in as that user on `{{kafka_scram_addr}}`.
+#[given(expr = "Kafka SCRAM user {string} exists with password {string}")]
+async fn given_kafka_scram_user_exists(world: &mut ScenarioWorld, user: String, password: String) {
+    let user = expand_placeholders(world, &user);
+    let password = expand_placeholders(world, &password);
+    world
+        .dependencies
+        .create_kafka_scram_user(&user, &password)
+        .await
+        .expect("the Kafka broker should give the user a SCRAM credential");
+}
+
+/// Registers a client with the token server, as an operator registers a confidential client, so
+/// that its token endpoints issue it a token for its secret and refuse any other secret. Admitted
+/// while a client already runs, it lets that client sign in at its next token request.
+#[given(expr = "the Kafka token server admits client {string} with secret {string}")]
+#[when(expr = "the Kafka token server admits client {string} with secret {string}")]
+async fn given_the_kafka_token_server_admits_client(
+    world: &mut ScenarioWorld,
+    client: String,
+    secret: String,
+) {
+    let client = expand_placeholders(world, &client);
+    let secret = expand_placeholders(world, &secret);
+    world
+        .dependencies
+        .admit_kafka_token_client(&client, &secret)
+        .await
+        .expect("the Kafka token server should admit the client");
+}
+
 #[given("Pulsar is running")]
 async fn given_pulsar_is_running(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
