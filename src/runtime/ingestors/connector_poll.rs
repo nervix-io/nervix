@@ -89,16 +89,15 @@ impl RuntimeIngestorHost {
             dropped_header_values,
             observed_at,
         } = poll;
-        // Messages read whole are held, undecoded, until every intake batch of them is taken in.
-        // An answer read as it arrives counts what it holds as it reads it.
-        let _payloads = if let IngestorPollAnswer::Messages(messages) = &answer {
+        // Messages read whole are held, undecoded, until the intake batch each belongs to is taken
+        // in. An answer read as it arrives counts what it holds as it reads it.
+        let mut held = self.held_payloads.hold(0);
+        if let IngestorPollAnswer::Messages(messages) = &answer {
             let bytes =
                 raw_payload_bytes(messages.iter().map(|message| message.payload.as_slice()));
             self.interactions.reads.payloads(messages.len(), bytes);
-            Some(self.held_payloads.hold(bytes))
-        } else {
-            None
-        };
+            held.resize(bytes);
+        }
         if dropped_header_values > 0 {
             self.interactions
                 .header_values_dropped
@@ -130,10 +129,17 @@ impl RuntimeIngestorHost {
             if entered {
                 self.flush().await?;
             }
+            let taken: u64 = payload.byte_len().arch_into();
             // A paced ingestor's transport needs no service between polls.
             if self.intake_unacknowledged_payload(payload, None).await? {
                 entered = true;
             }
+            // The batch is taken in: its rows are decoded and its payloads freed, the pause buffer
+            // holds and counts them, or a drop policy freed them.
+            let left = held.bytes().checked_sub(taken).verified(
+                "the poll's hold counted every message, and each batch takes its messages once",
+            );
+            held.resize(left);
         }
         Ok(PollIntake {
             entered,

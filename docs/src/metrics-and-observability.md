@@ -472,7 +472,8 @@ lifetimes when a broker stops answering.
 
 - `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
   every Arrow buffer that batches share counted once: the batches in relays, route and collect
-  buffers, ingest groups and their payloads before decoding, batches waiting for room in a relay
+  buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
+  the bytes it has not decoded yet), batches waiting for room in a relay
   and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
   receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
   what they prepared from them, and generators' output. A buffer counts from the moment its batch
