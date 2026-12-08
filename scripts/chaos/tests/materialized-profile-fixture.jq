@@ -11,8 +11,8 @@ def schema:
     {fields: ([field("branch_name"; "String"), field("profile_version"; "I64")]
               + (if $lifetime then [field("label"; "String"), field("updated_at"; "Datetime")] else [] end)
               + [field("ingested_at_low_watermark"; "Datetime"), field("ingested_at_high_watermark"; "Datetime")]),
-     branch: {name: (if $lifetime then "chaos_life_branch" else "chaos_state_branch" end),
-              fields: [field("branch_name"; "String")]}};
+     parametrization: {parametrizer: (if $lifetime then "chaos_life_branch" else "chaos_state_branch" end),
+                       fields: [field("branch_name"; "String")]}};
 
 {entity: {domain: "chaos_baseline", kind: "Relay", name: $relay}, outcome: "page",
  counts: counts($branches | length), unit_count: $partitions, continuation: null,
