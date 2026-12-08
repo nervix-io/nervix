@@ -237,6 +237,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/models/src/connector/store_encoding/__fuzz__/connector__store_encoding__tests__bolero_every_type_resolves_to_its_innermost_scalars_one_encoding_in_every_store/corpus"
+domain_version = 1
+features = []
+id = "store-encoding-declarations"
+invariant = "Every Nervix scalar type, alone or nested in ARRAY and VEC lists to depth six, resolves in each of the five row stores to exactly the one encoding the store declares for its innermost scalar at the top level or as a list element, and every narrowing value domain names the type it narrows."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/src/connector/store_encoding/tests.rs"
+test = "connector::store_encoding::tests::bolero_every_type_resolves_to_its_innermost_scalars_one_encoding_in_every_store"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/src/cluster_parameters/__fuzz__/cluster_parameters__tests__bolero_cluster_parameter_records_preserve_every_value/corpus"
 domain_version = 17
 features = []
