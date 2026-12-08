@@ -4734,7 +4734,8 @@ scheduled, so a capped hint reads shorter there.
   once it was dropped or replaced instead of creating it again. The field is outside MongoDB's
   Stable API, and the 3.10.1 driver cannot send it, so the workspace pins the nervix-io fork of
   the driver that adds it. A time-series collection or a view, whose lookup gives no UUID, is
-  written by its name alone.
+  incompatible: the check fails as a misconfiguration naming why, and nothing is written by the
+  collection's name alone.
   `finish` answers that it holds nothing, because each publish awaits the driver's write result.
 
   A write maps each carrier's columns to BSON once and goes directly to MongoDB. It encodes each
@@ -4763,8 +4764,8 @@ scheduled, so a capped hint reads shorter there.
   `POOL SIZE MAX`, and three waits: a connection's name resolution, TCP and TLS, which the driver's
   `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
   handshake, a pool wait, collection verification and a write, which have no overall command
-  deadline. A write never creates a collection that was dropped after verification, except a
-  time-series collection or a view, which a write cannot name by UUID.
+  deadline. A write never creates a collection that was dropped after verification. The check
+  refuses a time-series collection or a view, which a write cannot name by UUID.
   [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no

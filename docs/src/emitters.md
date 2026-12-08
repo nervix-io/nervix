@@ -4422,9 +4422,9 @@ the collection once it was dropped, or dropped and created again, with `Collecti
 write, as it does after a `NamespaceNotFound` (26) answer, and learns the new UUID once the
 collection exists again. [MongoDB answers and outcomes](#mongodb-answers-and-outcomes) says what
 the emitter does with each answer and what `DESCRIBE EMITTER` shows. MongoDB gives no UUID for a
-time-series collection or a view, so a write to one names it by its name alone, and MongoDB still
-creates a dropped time-series collection again, as an ordinary collection, when it accepts a write
-into it.
+time-series collection or a view, so a `MONGODB COLLECTION` emitter cannot write into one without
+MongoDB creating it again after a drop: the check refuses it as a misconfiguration and the
+instance stays unready.
 
 If an emitter must wait for a connection during the collection check or a write, `DESCRIBE EMITTER`
 shows `WAITING` and names the shared client. When the driver hands over a connection, the wait
@@ -4624,6 +4624,7 @@ Every other code, and every failure without an answer from MongoDB, is transient
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
 | A collection check that finds no collection of the configured name in the client's database | Misconfigured | Stays unready, shows the collection on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `collection 'orders' does not exist`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A collection check that finds a time-series collection or a view, which MongoDB gives no UUID | Misconfigured | Stays unready and shows why on its `misconfigured:` line, such as `collection 'readings' cannot be used as configured: it is a time-series collection, which MongoDB gives no UUID a write can name, so a write could create it again after a drop`, or `…: it is a view, which takes no writes`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A write MongoDB answers with `NamespaceNotFound` (26) | Misconfigured | Keeps the records the write did not settle, shows `collection 'orders' does not exist` on its `misconfigured:` line, and checks the collection again before it writes them again after its `RETRY POLICY`'s `MAX` |
 | A document MongoDB refuses with `CollectionUUIDMismatch` (361), because the collection was dropped, or dropped and created again, after the check | Misconfigured | Creates no collection, keeps the records the write did not settle, shows `collection 'orders' does not exist` on its `misconfigured:` line, and checks the collection again, learning the UUID of a collection created again, before it writes them again after its `RETRY POLICY`'s `MAX` |
 | A login MongoDB refuses while the client opens, such as for a wrong password | Misconfigured | Keeps its records, shows `failed to open client 'mongodb'` on its `misconfigured:` line, and opens the client again after its `RETRY POLICY`'s `MAX`, from the first failure |

@@ -75,7 +75,7 @@ use mongodb::{
     options::{
         CollectionUuids, UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel,
     },
-    results::CollectionSpecification,
+    results::{CollectionSpecification, CollectionType},
 };
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
@@ -193,38 +193,28 @@ pub struct MongoDbCollectionEmitter {
     collection: MongoDbCollectionName,
     /// What the host's verification found before readiness. A write that finds the collection
     /// missing or replaced invalidates it, so the next attempt verifies again.
-    verified: Option<VerifiedCollection>,
+    verified: Option<CollectionUuid>,
     conflict_action: MongoDbConflictAction,
     limits: RowRequestLimits,
     /// The measured write an oversized row names in its `MAX SIZE` rejection.
     measured_write_label: String,
 }
 
-/// The collection a verification found, as every later write names it.
-#[derive(Debug, Clone, PartialEq)]
-enum VerifiedCollection {
-    /// The collection's UUID. Every write carries it, so MongoDB refuses a write into the
-    /// collection once it is dropped or replaced, with code 361, instead of creating it again.
-    Identified(Binary),
-    /// The lookup gave no UUID, as MongoDB answers for a time-series collection or a view, so
-    /// writes name the collection by its name alone.
-    Unidentified,
-}
+/// The UUID a verification read for the collection. Every write carries it, so MongoDB refuses a
+/// write into the collection once it is dropped or replaced, with code 361, instead of creating it
+/// again.
+type CollectionUuid = Binary;
 
-impl VerifiedCollection {
-    fn of(specification: CollectionSpecification) -> Self {
-        match specification.info.uuid {
-            Some(uuid) => Self::Identified(uuid),
-            None => Self::Unidentified,
+/// Why a collection the lookup found gives no UUID to write by, as MongoDB answers for a
+/// time-series collection and a view.
+fn unidentified_reason(specification: &CollectionSpecification) -> &'static str {
+    match specification.collection_type {
+        CollectionType::Timeseries => {
+            "it is a time-series collection, which MongoDB gives no UUID a write can name, so a \
+             write could create it again after a drop"
         }
-    }
-
-    /// The UUID a write names the collection by, if the lookup gave one.
-    fn uuid(&self) -> Option<&Binary> {
-        match self {
-            Self::Identified(uuid) => Some(uuid),
-            Self::Unidentified => None,
-        }
+        CollectionType::View => "it is a view, which takes no writes",
+        _ => "MongoDB gave no UUID a write can name, so a write could create it again after a drop",
     }
 }
 
@@ -575,7 +565,7 @@ impl MongoDbCollectionEmitter {
     /// UUID takes the `listCollections` action on the database.
     async fn check_collection(
         &self,
-    ) -> error_stack::Result<VerifiedCollection, EntityVerificationError> {
+    ) -> error_stack::Result<CollectionUuid, EntityVerificationError> {
         let client = self.client.client();
         let database = client.0.driver.database(&self.database);
         let lookup = database
@@ -599,7 +589,14 @@ impl MongoDbCollectionEmitter {
         let specification = specifications
             .deserialize_current()
             .map_err(lookup_failure)?;
-        Ok(VerifiedCollection::of(specification))
+        let reason = unidentified_reason(&specification);
+        specification.info.uuid.ok_or_else(|| {
+            Report::new(EntityVerificationError::Incompatible {
+                kind: COLLECTION,
+                name: self.collection.as_str().to_owned(),
+            })
+            .attach_printable(reason)
+        })
     }
 
     /// Inserts `documents` in bulk inserts under this emitter's limits, each measured as the
@@ -607,7 +604,7 @@ impl MongoDbCollectionEmitter {
     async fn insert_documents(
         &mut self,
         collection: &Collection<RawDocumentBuf>,
-        verified: &VerifiedCollection,
+        uuid: &CollectionUuid,
         documents: Vec<StorableDocument>,
         outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
     ) {
@@ -661,12 +658,10 @@ impl MongoDbCollectionEmitter {
                 .iter()
                 .map(|document| document.row)
                 .collect::<Vec<_>>();
-            let mut insert = collection
+            let insert = collection
                 .insert_many(carried.iter().map(|document| &document.raw))
-                .ordered(false);
-            if let Some(uuid) = verified.uuid() {
-                insert = insert.collection_uuid(uuid.clone());
-            }
+                .ordered(false)
+                .collection_uuid(uuid.clone());
             let inserted = checkout_wait::observe(&self.client, insert).await;
             match inserted {
                 Ok(_) => {
@@ -688,7 +683,7 @@ impl MongoDbCollectionEmitter {
     /// and update documents it carries for every row.
     async fn upsert_documents(
         &mut self,
-        verified: &VerifiedCollection,
+        uuid: &CollectionUuid,
         documents: Vec<StorableDocument>,
         outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
     ) {
@@ -759,20 +754,18 @@ impl MongoDbCollectionEmitter {
                 rows.push(upsert.row);
                 models.push(upsert.into_model(&namespace));
             }
-            let mut write = self
+            let write = self
                 .client
                 .client()
                 .0
                 .driver
                 .bulk_write(models)
-                .ordered(false);
-            if let Some(uuid) = verified.uuid() {
-                write = write.collection_uuids(CollectionUuids::from_iter([(
+                .ordered(false)
+                .collection_uuids(CollectionUuids::from_iter([(
                     namespace.clone(),
                     uuid.clone(),
-                )]));
-            }
-            let write = write.verbose_results();
+                )]))
+                .verbose_results();
             let written = checkout_wait::observe(&self.client, write).await;
             match written {
                 Ok(_) => {
@@ -1435,7 +1428,7 @@ impl RowEmitter for MongoDbCollectionEmitter {
         }
         // The host verifies before an attempt whenever a write invalidated the last verification.
         // Without one, nothing names the collection a write may not create, so nothing is written.
-        let Some(verified) = self.verified.clone() else {
+        let Some(uuid) = self.verified.clone() else {
             outcome.fail(safe_infrastructure_error(
                 "write before the collection was verified",
             ));
@@ -1445,11 +1438,11 @@ impl RowEmitter for MongoDbCollectionEmitter {
             MongoDbConflictAction::None => {
                 let database = self.client.client().0.driver.database(&self.database);
                 let collection = database.collection::<RawDocumentBuf>(self.collection.as_str());
-                self.insert_documents(&collection, &verified, documents, &mut outcome)
+                self.insert_documents(&collection, &uuid, documents, &mut outcome)
                     .await;
             }
             MongoDbConflictAction::DoNothing { .. } | MongoDbConflictAction::DoUpdate { .. } => {
-                self.upsert_documents(&verified, documents, &mut outcome)
+                self.upsert_documents(&uuid, documents, &mut outcome)
                     .await;
             }
         }

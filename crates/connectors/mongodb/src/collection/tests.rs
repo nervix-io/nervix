@@ -1156,7 +1156,7 @@ async fn an_emitter_uses_the_leased_client_without_reporting_server_selection_as
     )
     .await
     .expect("the host leased this connector's client");
-    connector.verified = Some(VerifiedCollection::Identified(fixture_uuid()));
+    connector.verified = Some(fixture_uuid());
     let batch = RecordBatch::try_new(
         StdArc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)])),
         vec![StdArc::new(Int64Array::from(vec![1]))],
@@ -1199,6 +1199,27 @@ async fn an_emitter_uses_the_leased_client_without_reporting_server_selection_as
     let published = waits.observations();
     assert_eq!((published.begun, published.ended), (0, 0));
     assert_eq!(published.waiting_since, None);
+}
+
+/// A collection the lookup gives no UUID cannot be written by UUID, so the check refuses it and
+/// says why, from the type `listCollections` reports, in the answer shape mongo:8.2 gives.
+#[test]
+fn a_collection_without_a_uuid_is_refused_with_its_kind() {
+    let specification = |kind: &str| -> CollectionSpecification {
+        from_document(doc! {
+            "name": "readings",
+            "type": kind,
+            "options": {},
+            "info": { "readOnly": kind == "view" },
+        })
+        .assured("the lookup answer deserializes")
+    };
+    assert!(unidentified_reason(&specification("timeseries")).starts_with("it is a time-series"));
+    assert_eq!(
+        unidentified_reason(&specification("view")),
+        "it is a view, which takes no writes"
+    );
+    assert!(unidentified_reason(&specification("collection")).starts_with("MongoDB gave no UUID"));
 }
 
 fn fixture_uuid() -> Binary {
@@ -1345,7 +1366,7 @@ async fn a_missing_namespace_invalidates_the_collection_check() {
     )
     .await
     .assured("the host leased the fixture's pooled client");
-    connector.verified = Some(VerifiedCollection::Unidentified);
+    connector.verified = Some(fixture_uuid());
     let rows = [written_row(0)];
     let mut outcome = PerRecordOutcome::empty();
 

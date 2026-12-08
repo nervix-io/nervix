@@ -32585,6 +32585,33 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
         Some(mongodb_lookup_log::Collector::start(client, prepared.name.clone()).await);
 }
 
+#[given(expr = "MongoDB time-series collection {string} with time field {string} exists")]
+async fn given_mongodb_time_series_collection_exists(
+    world: &mut ScenarioWorld,
+    collection: String,
+    time_field: String,
+) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    let database = client.database("nervix");
+    database
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .assured("the fixture drops any earlier collection of the name");
+    database
+        .run_command(mongodb_doc! {
+            "create": &prepared.name,
+            "timeseries": { "timeField": &time_field },
+        })
+        .await
+        .assured("the fixture creates the time-series collection");
+    world.mongodb_collection = Some(prepared);
+}
+
 #[given(expr = "MongoDB TLS collection {string} exists")]
 async fn given_mongodb_tls_collection_exists(world: &mut ScenarioWorld, collection: String) {
     prepare_mongodb_collection(world, collection, MongoDbServer::StandaloneTls).await;

@@ -390,8 +390,8 @@ current connection, retry and deadline limits.
   becomes ready, and a missing collection, or a user without the `listCollections` action on the
   database (`read` and `readWrite` include it), shows the emitter as misconfigured and is checked
   again after `RETRY POLICY`'s `MAX`. Writes name the collection by the UUID that check read, so a
-  collection dropped later is never created again by a write, except a time-series collection or a
-  view, which has no UUID. `ON CONFLICT`
+  collection dropped later is never created again by a write. A time-series collection or a view
+  has no UUID, so the check refuses it and the emitter is misconfigured. `ON CONFLICT`
   names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
   Both forms upsert by equality with the target values, so back them with a unique index on
   exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
