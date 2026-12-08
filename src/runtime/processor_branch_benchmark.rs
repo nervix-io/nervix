@@ -207,21 +207,13 @@ impl FixtureProcessor {
     }
 }
 
-/// How a fixture's runtime runs the programs of the processor it plans.
-#[derive(Clone)]
+/// How a fixture's runtime runs the programs of the processor it plans. By default a program runs
+/// on a data worker only once it reads enough rows.
+#[derive(Clone, Default)]
 pub(in crate::runtime) struct FixtureExecution {
     pub(in crate::runtime) executor: nervix_execution::Executor,
     /// Whether every program runs on a data worker, however few rows it reads.
     pub(in crate::runtime) on_workers: bool,
-}
-
-impl Default for FixtureExecution {
-    fn default() -> Self {
-        Self {
-            executor: nervix_execution::Executor::default(),
-            on_workers: false,
-        }
-    }
 }
 
 /// One branch of a planned processor run by its production branch task, with the relay owners of

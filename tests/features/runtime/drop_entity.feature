@@ -551,7 +551,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge drop-waiting-{{test_id}}.example.com;

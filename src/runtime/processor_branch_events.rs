@@ -25,10 +25,19 @@ use super::{
     *,
 };
 
-/// How many commands a branch task keeps for the end of the event it runs. The unit asks a branch
-/// for one checkpoint at a time and waits for its answer, and stops it once, so the queue never
-/// fills; a full queue only leaves further commands in the channel until the event ends.
-const DEFERRED_COMMAND_CAPACITY: usize = 4;
+/// How many commands a branch task keeps for the end of the event it runs: a checkpoint, a stop and
+/// the end of the command channel. The unit asks a branch for one checkpoint at a time and waits for
+/// its answer, and stops it once, so the queue never fills; a full queue would only leave further
+/// commands in the channel until the event ends.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a processor unit keeps one checkpoint outstanding per branch and stops a branch \
+                  once, so a branch keeps at most a checkpoint, a stop and its channel's end"
+    )
+)]
+const DEFERRED_COMMAND_CAPACITY: usize = 3;
 
 /// Which checkpoints a branch answers from what it has already published, without its live state,
 /// so it answers them at once while one of its events runs.
@@ -372,6 +381,12 @@ impl BranchCommands {
     /// puts the processor back: an event a drop throws away leaves the processor, with everything
     /// it holds, to the branch. A branch whose processor is not instantiated runs the event without
     /// one, which refuses a batch and finds nothing to tick, retry, flush or checkpoint.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "drives the one event its branch task hands it: a batch, \
+                                   tick, retry, flush or checkpoint of the branch's own \
+                                   processor")
+    )]
     async fn drive<T>(
         &mut self,
         branch: &mut BranchRuntime,

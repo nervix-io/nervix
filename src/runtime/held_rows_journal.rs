@@ -16,15 +16,6 @@ use ahash::HashSet;
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::Arc;
 
-/// Releases since the base was built that start a rebuild even when the holder holds fewer entries,
-/// so a holder of a few entries rebuilds once per this many releases rather than on every one.
-const REBUILD_SLACK: usize = 64;
-
-/// The room for changes a journal keeps from one event to the next. An event that recorded more
-/// gives its room back, so one large event, such as a sweep of timed-out records, leaves no lasting
-/// allocation behind.
-const PENDING_ROOM_KEPT: usize = 256;
-
 /// Where a journal lists one entry it holds: entries are listed in the order they were held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct HeldEntry(u64);
@@ -35,12 +26,11 @@ pub(super) struct HeldEntry(u64);
 /// The journal is a base, the entries it held when the base was built, and the groups of changes
 /// made since, newest first. A snapshot shares both, so taking one copies nothing, and the holder's
 /// later changes never reach a snapshot taken before them. Taking or releasing an entry records one
-/// change, and the next snapshot commits every change recorded since the last one as one group: a
-/// holder that changes many entries in one event, as a correlator does, allocates once for all of
-/// them. Once the releases since the base reach the larger of [`REBUILD_SLACK`] and the entries
-/// held, the snapshot rebuilds the base from what is held: the changes a reader walks stay
-/// proportional to what is held, and a rebuild costs a constant amortized over the releases that
-/// start it.
+/// change, and the next snapshot commits every change recorded since the last one as one group,
+/// which takes the list they were recorded in. Once the entries released since the base outnumber
+/// the entries held, the snapshot rebuilds the base from what is held: a reader then walks at most
+/// three entries or changes for each entry held, and a rebuild costs a constant amortized over the
+/// releases that start it.
 ///
 /// An entry is a view of what is held, never the holding itself: a journal keeps no
 /// acknowledgement, so what it keeps alive changes no outcome.
@@ -140,17 +130,14 @@ impl<E: Clone> HeldRowsJournal<E> {
     /// recorded since the last snapshot as one group first.
     pub(super) fn snapshot(&mut self) -> HeldRowsSnapshot<E> {
         if !self.pending.is_empty() {
-            // The group takes exactly the changes recorded, and the room they were recorded in stays
-            // for the next event's changes.
-            let changes = self.pending.drain(..).collect::<Vec<_>>();
-            if self.pending.capacity() > PENDING_ROOM_KEPT {
-                self.pending = Vec::new();
-            }
             self.committed = Some(Arc::new(ChangeGroup {
-                changes,
+                changes: std::mem::take(&mut self.pending),
                 older: self.committed.take(),
             }));
-            if self.released_since_base >= REBUILD_SLACK.max(self.held) {
+            // Releases since the base at most the entries held leave a reader at most three entries
+            // or changes to walk for each entry held: the base, the holds since it and as many
+            // releases.
+            if self.released_since_base > self.held {
                 self.rebuild();
             }
         }
@@ -168,6 +155,13 @@ impl<E: Clone> HeldRowsJournal<E> {
     }
 
     /// Rebuilds the base from the base and the committed groups, which hold every change.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "clones the entries this journal's own base and change groups hold, bounded \
+                      by the entries held"
+        )
+    )]
     fn rebuild(&mut self) {
         if self.held == 0 {
             // Everything held was released: the rebuilt base holds nothing, whatever the changes.

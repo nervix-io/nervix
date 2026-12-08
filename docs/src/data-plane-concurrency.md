@@ -1060,9 +1060,10 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
 - A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
   state of the branch, so the branch takes that request between two events.
 
-The branch keeps at most four commands for the end of its event. The unit asks a branch for one
-checkpoint at a time and waits for its answer, and stops a branch once, so the bound is never
-reached; a full queue would only leave further commands in the channel until the event ends.
+The branch keeps at most three commands for the end of its event: a checkpoint, a stop and the end
+of its command channel. The unit asks a branch for one checkpoint at a time and waits for its
+answer, and stops a branch once, so the bound is never exceeded; a full queue would only leave
+further commands in the channel until the event ends.
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -4621,14 +4622,14 @@ A journal is the base of entries it held when the base was built and the groups 
 since, newest first. A route records a change for each batch it takes and empties its journal when
 it releases what it holds; a side records one for each record that starts or stops waiting and
 empties its journal when the drop releases it. The copy taken as the next event begins commits every
-change recorded since the last copy as one group, so an event allocates once for all its changes,
-and later groups share the earlier ones. Once the records a side released since its base reach the
-larger of 64 and the records it holds, that copy rebuilds the base from what is held, so the
-changes a reader walks stay proportional to what is held and a rebuild costs a constant amortized
-over the releases that start it. An entry is a row view and its arrival time, never an
-acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views a reader
-still copies from alive. `just bench-processor-branches` measures what a branch task spends on each
-batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch alone.
+change recorded since the last copy as one group, which takes the list the changes were recorded in,
+and later groups share the earlier ones. Once what a route or a side released since its base
+outnumbers what it holds, that copy rebuilds the base from what is held, so a reader walks at most
+three entries or changes for each one held, and a rebuild costs a constant amortized over the
+releases that start it. An entry is a row view and its arrival time, never an acknowledgement, so
+what a copy keeps alive changes no outcome; a copy keeps only the views a reader still copies from
+alive. `just bench-processor-branches` measures what a branch task spends on each batch, a
+reorderer's and a correlator's included, and what the ready copy adds to a batch alone.
 
 The request adds no lock or shared map on the record path. The journal is owned by the branch task
 like the buffers it follows, and its snapshots are shared only by reference count. The branch

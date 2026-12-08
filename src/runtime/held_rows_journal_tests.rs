@@ -6,8 +6,6 @@
 //! - **Depends on.** The production journal and its snapshots.
 //! - **Must not know.** Processors or inspections.
 
-use meticulous::ResultExt as _;
-
 use super::*;
 
 /// A journal and the list of what it holds, kept side by side.
@@ -105,8 +103,7 @@ fn later_holds_releases_clears_and_rebuilds_never_reach_an_earlier_snapshot() {
 #[test]
 fn releasing_every_entry_leaves_nothing_held_and_holding_again_starts_after_it() {
     let mut holder = Holder::default();
-    let entries = u64::try_from(REBUILD_SLACK * 3).assured("the slack is a small count");
-    for value in 0..entries {
+    for value in 0..200 {
         holder.hold(value);
     }
     while !holder.held.is_empty() {
@@ -120,27 +117,48 @@ fn releasing_every_entry_leaves_nothing_held_and_holding_again_starts_after_it()
     assert_eq!(values(&holder.journal.snapshot()), vec![7, 8]);
 }
 
-#[test]
-fn a_holder_of_few_entries_keeps_its_changes_bounded_by_the_rebuild_slack() {
-    let mut holder = Holder::default();
-    for value in 0..10_000 {
-        holder.hold(value);
-        holder.release(0);
-        // The branch task takes a snapshot as each event begins, which commits the changes since.
-        drop(holder.journal.snapshot());
-        let mut changes = 0_usize;
-        let mut group = holder.journal.committed.as_deref();
-        while let Some(current) = group {
-            changes += current.changes.len();
-            group = current.older.as_deref();
-        }
-        assert!(
-            changes <= 2 * REBUILD_SLACK,
-            "a holder holding one entry at a time walks at most {} changes, walked {changes}",
-            2 * REBUILD_SLACK
-        );
+/// The entries and changes a reader walks to list what `journal` holds.
+fn walked(journal: &HeldRowsJournal<u64>) -> usize {
+    let mut walked = match journal.base.as_deref() {
+        Some(base) => base.len(),
+        None => 0,
+    };
+    let mut group = journal.committed.as_deref();
+    while let Some(current) = group {
+        walked += current.changes.len();
+        group = current.older.as_deref();
     }
-    assert!(holder.journal.snapshot().is_empty());
+    walked
+}
+
+#[test]
+fn a_holder_keeps_what_a_reader_walks_within_three_times_what_it_holds() {
+    for kept in [1, 10, 100] {
+        let mut holder = Holder::default();
+        for value in 0..kept {
+            holder.hold(value);
+        }
+        for step in 0..2_000 {
+            // Each event takes one entry and releases one, from the front, the middle or the back.
+            holder.hold(kept + step);
+            let position = match step % 3 {
+                0 => 0,
+                1 => holder.held.len() / 2,
+                _ => holder.held.len() - 1,
+            };
+            holder.release(position);
+            // The branch task takes a snapshot as each event begins, which commits the changes since.
+            let (snapshot, expected) = holder.snapshot();
+            assert_eq!(values(&snapshot), expected);
+            let held = holder.held.len();
+            assert!(
+                walked(&holder.journal) <= 3 * held,
+                "a holder of {held} entries leaves at most {} to walk, left {}",
+                3 * held,
+                walked(&holder.journal)
+            );
+        }
+    }
 }
 
 #[test]
@@ -190,28 +208,6 @@ fn dropping_a_long_journal_and_its_snapshots_does_not_recurse_per_change() {
     drop(journal);
     assert_eq!(snapshot.len(), 500_000);
     drop(snapshot);
-}
-
-#[test]
-fn a_small_event_keeps_its_room_for_the_next_and_a_large_one_gives_it_back() {
-    let mut journal = HeldRowsJournal::default();
-    for value in 0..10_u64 {
-        journal.hold(value);
-    }
-    drop(journal.snapshot());
-    assert!(
-        journal.pending.capacity() >= 10,
-        "the room ten changes took stays for the next event"
-    );
-    for value in 0..1_000_u64 {
-        journal.hold(value);
-    }
-    drop(journal.snapshot());
-    assert!(
-        journal.pending.capacity() <= PENDING_ROOM_KEPT,
-        "one large event leaves no lasting room behind"
-    );
-    assert_eq!(journal.snapshot().len(), 1_010);
 }
 
 #[test]
