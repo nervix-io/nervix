@@ -21,7 +21,7 @@ Feature: Junction metrics
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_junction_metrics SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_junction_metrics SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_junction_metrics;
       CREATE RELAY routed SCHEMA notification PARAMETRIZED BY by_junction_metrics;
       CREATE VHOST edge http-{{test_id}}.example.com;

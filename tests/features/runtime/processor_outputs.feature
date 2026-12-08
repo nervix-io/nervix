@@ -442,7 +442,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs_a SCHEMA id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs_a SCHEMA id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_logs_a SCHEMA notification PARAMETRIZED BY by_source_logs_a;
         CREATE RELAY incoming_logs_b SCHEMA notification PARAMETRIZED BY by_source_logs_a;
         CREATE RELAY errors_ss SCHEMA notification PARAMETRIZED BY by_source_logs_a;
@@ -566,7 +566,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification_in PARAMETRIZED BY by_http_notifications;
         CREATE RELAY projected_notifications SCHEMA notification_out PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-output-route-{{test_id}}.example.com;
@@ -656,7 +656,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs SCHEMA id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs SCHEMA id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_logs SCHEMA notification_in PARAMETRIZED BY by_source_logs;
         CREATE RELAY errors_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
         CREATE RELAY warnings_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
@@ -774,7 +774,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA preference_wire
         TO SCHEMA preference;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_branch_state SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_branch_state SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_preferences
         SCHEMA preference PARAMETRIZED BY by_branch_state
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;

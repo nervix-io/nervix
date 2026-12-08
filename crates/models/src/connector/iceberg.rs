@@ -38,7 +38,8 @@ use crate::{
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
     EmitterValueMappings, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     ExternalResponseCode, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PayloadSizeLimit,
+    OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding, StoreEncoding, StoreEncodings,
+    StorePrecision, StoreScalar,
 };
 
 configured_client!(S3: unpooled, config CLIENT_CONFIG_S3, CreateClientS3 => S3ConfigEntry);
@@ -158,6 +159,51 @@ const CLIENT_CONFIG_ICEBERGREST: crate::ClientConfigSchema = {
 };
 
 pub type IcebergValueMapping = EmitterValueMapping;
+
+/// How an Iceberg data file holds each mapped value, at the top level and as the element of a list
+/// alike. A narrower integer keeps its value in a wider Iceberg integer, a `timestamptz` column
+/// holds whole microseconds, and Iceberg has no unsigned 64-bit type and no type that holds a
+/// `DURATION` losslessly.
+pub const ICEBERG_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const INT: StoreEncoding = E::exact("int");
+    const LONG: StoreEncoding = E::exact("long");
+    const VALUES: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("boolean")),
+        ScalarEncoding::new(S::U8, INT),
+        ScalarEncoding::new(S::I8, INT),
+        ScalarEncoding::new(S::U16, INT),
+        ScalarEncoding::new(S::I16, INT),
+        ScalarEncoding::new(S::U32, LONG),
+        ScalarEncoding::new(S::I32, INT),
+        ScalarEncoding::new(
+            S::U64,
+            E::Rejected {
+                reason: "Iceberg has no unsigned 64-bit type",
+            },
+        ),
+        ScalarEncoding::new(S::I64, LONG),
+        ScalarEncoding::new(S::F32, E::exact("float, including NaN and infinities")),
+        ScalarEncoding::new(S::F64, E::exact("double, including NaN and infinities")),
+        ScalarEncoding::new(S::String, E::exact("string")),
+        ScalarEncoding::new(S::Bytes, E::exact("binary")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::narrowed(
+                "timestamptz, in microseconds",
+                StorePrecision::WholeMicroseconds,
+            ),
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no Iceberg type holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(VALUES, "list", VALUES)
+};
 
 /// One Iceberg table, whose data files an object-store client writes and whose snapshots a
 /// catalog client commits.
@@ -553,6 +599,8 @@ const ICEBERG_EXTERNAL_CODES: ExternalCodeDeclaration = {
 };
 
 impl EmitterDeclaration for IcebergTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&ICEBERG_STORE_ENCODINGS);
+
     // The catalog answers a table check or a commit, and the object store a file operation of a
     // commit: each answer applies alike to every row the operation covers, so none rejects a row.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::WholeOperation;
@@ -634,7 +682,7 @@ impl EmitterEntityBody for IcebergTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

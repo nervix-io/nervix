@@ -1470,7 +1470,7 @@ impl RelayRuntimeFanIn {
 }
 
 /// A relay owner consumes the retention decision made with the rest of its domain plan.
-pub(super) use crate::registry::PlannedRelayRetention as RelayRetention;
+pub(super) type RelayRetention = Option<crate::registry::PlannedRelayRetention>;
 
 impl RelayBoundaryServices {
     fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
@@ -2741,10 +2741,8 @@ impl Runtime {
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
-        let RelayRetention {
-            branch_ttl,
-            branch_capacity,
-        } = retention;
+        let branch_ttl = retention.map(|policy| policy.ttl);
+        let branch_capacity = retention.map(|policy| policy.max_branches);
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.

@@ -1719,10 +1719,10 @@ impl<'a> MappedTextColumn<'a> {
             Self::I32(values) => values.value(row).to_string(),
             Self::U64(values) => values.value(row).to_string(),
             Self::I64(values) => values.value(row).to_string(),
-            // A float binds in the shortest form that reads back as the same value, and a value
-            // no decimal form represents binds as NULL rather than as a word Postgres rejects.
-            Self::F32(values) => return float_text(f64::from(values.value(row))),
-            Self::F64(values) => return float_text(values.value(row)),
+            // A float binds in the shortest form that reads back as the same value, and a
+            // non-finite one as the word a Postgres float column reads it from.
+            Self::F32(values) => float_text(f64::from(values.value(row))),
+            Self::F64(values) => float_text(values.value(row)),
             Self::String(values) => values.value(row).to_string(),
             Self::Bytes(values) => format!("\\x{}", faster_hex::hex_string(values.value(row))),
             Self::Datetime(values) => DateTime::from_timestamp_nanos(values.value(row))
@@ -1816,10 +1816,20 @@ impl<'a> MappedTextColumn<'a> {
     }
 }
 
-/// The decimal text of a float, or nothing for a value no decimal form represents.
-fn float_text(value: f64) -> Option<String> {
-    let number = serde_json::Number::from_f64(value)?;
-    Some(number.to_string())
+/// The text a Postgres float column reads `value` from: the shortest decimal text that reads back
+/// as the same value, or `NaN`, `Infinity` or `-Infinity`, the words Postgres spells a non-finite
+/// float with.
+fn float_text(value: f64) -> String {
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        if value.is_nan() {
+            return "NaN".to_owned();
+        }
+        if value.is_sign_negative() {
+            return "-Infinity".to_owned();
+        }
+        return "Infinity".to_owned();
+    };
+    number.to_string()
 }
 
 impl nervix_connector::EmitterConnector for PostgresTableEmitter {

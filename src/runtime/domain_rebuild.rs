@@ -51,7 +51,7 @@ pub(super) fn branch_relays_from_plans(
         }
     }
     for node_spec in &specs.processors {
-        if node_spec.branch_ttl.is_some() {
+        if node_spec.branch_policy.is_some() {
             relays.extend(node_spec.spec.relay_ids());
         }
     }
