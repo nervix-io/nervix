@@ -288,11 +288,11 @@ impl UnfoldingDomain {
 /// instant the poll was observed at decides nothing here.
 fn poll_of(user_id: i64) -> IngestorPoll {
     IngestorPoll {
-        messages: vec![IngestorPollMessage {
+        answer: nervix_connector::IngestorPollAnswer::Messages(vec![IngestorPollMessage {
             payload: format!(r#"{{"user_id":{user_id}}}"#).into_bytes(),
             headers: RetainedIngestHeaders::none(),
             metadata: nervix_connector::RetainedIngestMetadata::none(0),
-        }],
+        }]),
         undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: Timestamp::from_unix_nanos(1),
@@ -346,7 +346,7 @@ async fn a_poll_waits_for_a_data_path_permit_when_the_node_cannot_unfold_it() {
         .expect("the poll is unfolded once a data-path permit frees")
         .expect("the polling task does not panic");
     assert!(
-        matches!(intake, Ok(true)),
+        matches!(intake, Ok(PollIntake { entered: true, .. })),
         "the poll's messages enter the ingest group: {intake:?}"
     );
     host.flush()
@@ -394,7 +394,7 @@ async fn a_polls_payloads_count_in_the_ingest_line_until_they_are_taken_in() {
         .expect("the poll is unfolded once a data-path permit frees")
         .expect("the polling task does not panic");
     assert!(
-        matches!(intake, Ok(true)),
+        matches!(intake, Ok(PollIntake { entered: true, .. })),
         "the poll's messages enter the ingest group: {intake:?}"
     );
     host.flush()
@@ -741,7 +741,10 @@ async fn a_poll_waiting_for_a_data_path_permit_waits_on_through_a_suspending_qui
         .await
         .expect("the poll is unfolded once a data-path permit frees")
         .expect("the polling task does not panic");
-    assert!(matches!(intake, Ok(true)), "{intake:?}");
+    assert!(
+        matches!(intake, Ok(PollIntake { entered: true, .. })),
+        "{intake:?}"
+    );
     host.flush()
         .await
         .expect("the group holding the poll flushes");
@@ -781,7 +784,10 @@ async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_a_data_path_permit()
         .await
         .expect("the new quiesce ends the wait while every data-path permit is still held")
         .expect("the polling task does not panic");
-    assert!(matches!(intake, Ok(false)), "{intake:?}");
+    assert!(
+        matches!(intake, Ok(PollIntake { entered: false, .. })),
+        "{intake:?}"
+    );
     assert_eq!(quiesce.counters().buffered_records, 1);
 
     quiesce.release(IngestorQuiesceCause::EntityHold);
@@ -811,6 +817,7 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
             IngestorIntakePolicy {
                 quiesced: QuiescedIntake::Dispatched,
                 flushes_each: true,
+                value_limit: None,
             },
         )
         .await;

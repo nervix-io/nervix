@@ -14,8 +14,8 @@
 )]
 
 use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
-use nervix_connector_http::{HttpRequestIngestor, HttpRequestIngestorPlan};
-use nervix_models::DomainClockPeriod;
+use nervix_connector_http::{HttpPollResponse, HttpRequestIngestor, HttpRequestIngestorPlan};
+use nervix_models::{DomainClockPeriod, HTTP_MAX_BODY_SIZE_CLAUSE, HttpBodyReading};
 
 use super::{
     super::*,
@@ -28,6 +28,15 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request)
 ));
 
+/// How the connector reads a poll's response body that `reading` describes: whole within
+/// `MAX BODY SIZE`, or as it arrives, for the host to decode value by value.
+fn connector_reading(reading: HttpBodyReading) -> HttpPollResponse {
+    match reading {
+        HttpBodyReading::Whole { max_body_size } => HttpPollResponse::Whole { max_body_size },
+        HttpBodyReading::ValueByValue { .. } => HttpPollResponse::ValueByValue,
+    }
+}
+
 impl PolledIngestor for HttpRequestIngestorStartPlan {
     fn every(&self) -> DomainClockPeriod {
         self.every
@@ -38,6 +47,17 @@ impl IngestorComposition for HttpRequestIngestorStartPlan {
     type Connector = HttpRequestIngestor;
     type Loop = PacedLoop;
     type Client = ResolvedClientConfig;
+
+    /// A codec that reads the answer value by value bounds each value by `MAX BODY SIZE`.
+    fn value_limit(&self) -> Option<ValueLimit> {
+        match self.response {
+            HttpBodyReading::Whole { .. } => None,
+            HttpBodyReading::ValueByValue { max_value_size } => Some(ValueLimit {
+                clause: HTTP_MAX_BODY_SIZE_CLAUSE,
+                size: max_value_size,
+            }),
+        }
+    }
 
     async fn connector_plan(
         self,
@@ -50,7 +70,7 @@ impl IngestorComposition for HttpRequestIngestorStartPlan {
             method: self.method,
             headers: self.headers,
             header_limits: unit.runtime.cluster_parameters().http_header_limits(),
-            max_body_size: self.max_body_size,
+            response: connector_reading(self.response),
         })
     }
 }

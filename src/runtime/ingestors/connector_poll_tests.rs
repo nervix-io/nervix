@@ -13,10 +13,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_connector::{IngestorPollMessage, RetainedIngestHeaders};
+use async_trait::async_trait;
+use nervix_connector::{IngestorPollAnswer, IngestorPollMessage, RetainedIngestHeaders};
+use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
 
 use super::{
-    data_path_tests::{PACED_INTAKE, UnfoldingDomain},
+    data_path_tests::{PACED_INTAKE, UnfoldingDomain, quiesce_control},
     poll::PollIntakeBatches,
     *,
 };
@@ -42,7 +44,7 @@ fn messages_of_users(count: i64) -> Vec<IngestorPollMessage> {
 /// One poll that returned [`messages_of_users`] of `count`.
 fn poll_of_users(count: i64) -> IngestorPoll {
     IngestorPoll {
-        messages: messages_of_users(count),
+        answer: IngestorPollAnswer::Messages(messages_of_users(count)),
         undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: observed_at(),
@@ -115,7 +117,13 @@ async fn a_poll_larger_than_its_bound_leaves_only_its_last_batch_for_the_caller(
 
     let entered = host.intake_poll(poll_of_users(5), bound).await;
     assert!(
-        matches!(entered, Ok(true)),
+        matches!(
+            entered,
+            Ok(PollIntake {
+                entered: true,
+                arriving: None
+            })
+        ),
         "the poll's messages enter their groups: {entered:?}"
     );
     assert_eq!(
@@ -143,7 +151,13 @@ async fn a_poll_within_its_bound_waits_whole_in_one_group() {
 
     let entered = host.intake_poll(poll_of_users(3), bound).await;
     assert!(
-        matches!(entered, Ok(true)),
+        matches!(
+            entered,
+            Ok(PollIntake {
+                entered: true,
+                arriving: None
+            })
+        ),
         "the poll's messages enter their group: {entered:?}"
     );
     assert_eq!(host.collector.len(), 3);
@@ -165,9 +179,245 @@ async fn an_empty_poll_enters_nothing() {
 
     let entered = host.intake_poll(poll_of_users(0), NonZeroUsize::MIN).await;
     assert!(
-        matches!(entered, Ok(false)),
+        matches!(
+            entered,
+            Ok(PollIntake {
+                entered: false,
+                arriving: None
+            })
+        ),
         "an empty poll enters no group: {entered:?}"
     );
     assert_eq!(host.collector.len(), 0);
+    fixture.finish().await;
+}
+
+/// The body of an arriving answer under test: its parts in order, then what ends it.
+struct ScriptedBody {
+    parts: std::collections::VecDeque<&'static [u8]>,
+    /// The failure that ends the body after its parts, or nothing for a body that ends cleanly.
+    failure: Option<Report<nervix_connector::IngestorError>>,
+}
+
+#[async_trait]
+impl nervix_connector::IngestorPollBody for ScriptedBody {
+    async fn next_bytes(&mut self) -> nervix_connector::IngestorResult<Option<bytes::Bytes>> {
+        if let Some(part) = self.parts.pop_front() {
+            return Ok(Some(bytes::Bytes::from_static(part)));
+        }
+        match self.failure.take() {
+            Some(failure) => Err(failure),
+            None => Ok(None),
+        }
+    }
+}
+
+/// One poll whose answer arrives in `parts`, and ends with `failure` when one is given.
+fn arriving_poll(
+    parts: &[&'static [u8]],
+    failure: Option<Report<nervix_connector::IngestorError>>,
+) -> IngestorPoll {
+    IngestorPoll {
+        answer: IngestorPollAnswer::Arriving(nervix_connector::ArrivingPollMessage {
+            headers: RetainedIngestHeaders::none(),
+            metadata: nervix_connector::ArrivingIngestMetadata::from_values(Vec::new()),
+            body: Box::new(ScriptedBody {
+                parts: parts.iter().copied().collect(),
+                failure,
+            }),
+        }),
+        undecodable: Vec::new(),
+        dropped_header_values: 0,
+        observed_at: observed_at(),
+    }
+}
+
+/// The intake of a paced ingestor whose codec reads each answer value by value, with each value
+/// bounded by `size`.
+fn arriving_intake(size: &str) -> IngestorIntakePolicy {
+    PACED_INTAKE.bounding_values(Some(ValueLimit {
+        clause: nervix_models::HTTP_MAX_BODY_SIZE_CLAUSE,
+        size: size
+            .parse()
+            .verified("every limit these tests use is a valid size"),
+    }))
+}
+
+/// An answer whose values arrive split across its parts enters the graph value by value, and the
+/// poll ends once the answer was read to its end.
+#[nervix_primitives::test]
+async fn an_arriving_answer_enters_the_graph_value_by_value() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture
+        .host(quiesce, shutdown, arriving_intake("1KiB"))
+        .await;
+    let parts: [&'static [u8]; 3] = [
+        b"{\"user_id\":1}\n{\"user",
+        b"_id\":2}\n",
+        b"{\"user_id\":3}",
+    ];
+
+    let intake = host
+        .intake_poll(arriving_poll(&parts, None), NonZeroUsize::MIN)
+        .await
+        .expect("the answer is taken in");
+
+    assert!(intake.entered);
+    assert!(
+        matches!(intake.arriving, Some(ArrivingAnswerEnd::Read { bytes: 41 })),
+        "{intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the last values flushes");
+    assert_eq!(fixture.delivered_user_ids(3).await, user_ids(1..=3));
+    fixture.finish().await;
+}
+
+/// A transport that fails before its answer ends fails the poll, and what was decoded before the
+/// failure was taken in.
+#[nervix_primitives::test]
+async fn an_arriving_answer_that_breaks_keeps_what_arrived_before() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture
+        .host(quiesce, shutdown, arriving_intake("1KiB"))
+        .await;
+    let broken = Report::new(nervix_connector::IngestorError::Read {
+        connector: "fixture",
+    });
+
+    let intake = host
+        .intake_poll(
+            arriving_poll(&[b"{\"user_id\":1}\n{\"user_id\":"], Some(broken)),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("the answer is taken in");
+
+    assert!(intake.entered);
+    assert!(
+        matches!(
+            intake.arriving,
+            Some(ArrivingAnswerEnd::Failed { bytes: 25, .. })
+        ),
+        "{intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the value before the failure flushes");
+    assert_eq!(fixture.delivered_user_ids(1).await, user_ids(1..=1));
+    fixture.finish().await;
+}
+
+/// A value larger than its limit ends the answer there as a decode rejection, after the values
+/// before it, and the poll itself was read.
+#[nervix_primitives::test]
+async fn an_arriving_value_larger_than_its_limit_is_a_decode_rejection_of_the_answer() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let mut errors = fixture.runtime.events().subscribe();
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture
+        .host(quiesce, shutdown, arriving_intake("16B"))
+        .await;
+
+    let intake = host
+        .intake_poll(
+            arriving_poll(
+                &[b"{\"user_id\":1}\n{\"user_id\":12345678901}\n{\"user_id\":3}\n"],
+                None,
+            ),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("the answer is taken in");
+
+    assert!(intake.entered);
+    assert!(
+        matches!(intake.arriving, Some(ArrivingAnswerEnd::Read { .. })),
+        "a refused value does not fail the poll: {intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the value before the refusal flushes");
+    assert_eq!(fixture.delivered_user_ids(1).await, user_ids(1..=1));
+    let event = nervix_primitives::time::timeout(Duration::from_secs(10), errors.recv())
+        .await
+        .expect("the runtime reports the rejection")
+        .expect("the event bus keeps its subscriber");
+    let RuntimeEvent::Error(event) = event;
+    assert!(
+        event
+            .message
+            .contains("read a value larger than MAX BODY SIZE 16B (input value 1)"),
+        "{}",
+        event.message
+    );
+    fixture.finish().await;
+}
+
+/// While a pause that retains payloads holds the ingestor, an arriving answer is read whole into
+/// its buffer when it fits, and one that could never fit is dropped and counted.
+#[nervix_primitives::test]
+async fn a_buffer_pause_retains_an_arriving_answer_whole_or_drops_one_that_cannot_fit() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = quiesce_control(
+        &fixture,
+        IngestQuiesceMode::Buffer {
+            max_size: "32B".to_string(),
+            overflow: IngestQuiesceOverflow::DropNewest,
+        },
+    );
+    quiesce.engage(IngestorQuiesceCause::EntityHold);
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, arriving_intake("1KiB"))
+        .await;
+
+    let kept = host
+        .intake_poll(
+            arriving_poll(&[b"{\"user_id\":1}\n", b"{\"user_id\":2}"], None),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("the answer is taken in");
+    assert!(!kept.entered);
+    assert!(
+        matches!(kept.arriving, Some(ArrivingAnswerEnd::Read { bytes: 27 })),
+        "{kept:?}"
+    );
+    assert_eq!(quiesce.counters().buffered_records, 1);
+
+    let too_large = host
+        .intake_poll(
+            arriving_poll(
+                &[b"{\"user_id\":3}\n{\"user_id\":4}\n", b"{\"user_id\":5}"],
+                None,
+            ),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("the answer is taken in");
+    assert!(
+        matches!(
+            too_large.arriving,
+            Some(ArrivingAnswerEnd::NotTaken { bytes: 41 })
+        ),
+        "{too_large:?}"
+    );
+    assert_eq!(quiesce.counters().dropped_total, 1);
+    assert_eq!(quiesce.counters().buffered_records, 1);
+
+    quiesce.release(IngestorQuiesceCause::EntityHold);
+    let replayed = host.replay_buffered().await;
+    assert!(matches!(replayed, Ok(true)), "{replayed:?}");
+    host.flush()
+        .await
+        .expect("the group holding the retained answer flushes");
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
     fixture.finish().await;
 }

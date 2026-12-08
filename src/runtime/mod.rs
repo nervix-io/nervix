@@ -201,8 +201,8 @@ use crate::{
         ProtobufDescriptorPool, RuntimeProjectionComponent, RuntimeRecordBatch,
         RuntimeRecordBatchBuilder, RuntimeRecordMetadata, RuntimeRow, RuntimeSchemaError,
         RuntimeSchemaOperation, RuntimeValue, RuntimeValueColumn, RuntimeValueLocation,
-        RuntimeVmOperation, compile_codec_spec_with_protobuf, compile_schema, decode_with_codec,
-        parse_as_type_from_arrow, runtime_value_from_arrow_array,
+        RuntimeVmOperation, ValueLimit, compile_codec_spec_with_protobuf, compile_schema,
+        decode_with_codec, parse_as_type_from_arrow, runtime_value_from_arrow_array,
     },
     task_shutdown::JoinShutdown as _,
 };
