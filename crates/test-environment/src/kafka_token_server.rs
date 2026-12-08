@@ -18,7 +18,7 @@ use testcontainers::{
 
 use crate::{
     ContainerReadiness, DependencyEnvironment, KAFKA_TOKEN_SCOPE, KAFKA_TOKEN_URL,
-    RunningContainer, STARTUP_TIMEOUT, execute_in, mapped_port,
+    KAFKA_UNEXPLAINED_TOKEN_URL, RunningContainer, STARTUP_TIMEOUT, execute_in, mapped_port,
 };
 
 /// The issuer the token server signs the broker's tokens as, one spelling for each use below.
@@ -38,6 +38,15 @@ const ISSUER: &str = issuer!();
 const TOKEN_PATH: &str = concat!("/", issuer!(), "/token");
 /// The issuer's public key set, which every client may read.
 const KEY_SET_PATH: &str = concat!("/", issuer!(), "/jwks");
+/// A second token endpoint for the same clients, whose refusal gives no reason. It issues an
+/// admitted client the token [`TOKEN_PATH`] would, and answers any other client with
+/// [`UNEXPLAINED_REFUSAL`].
+const UNEXPLAINED_TOKEN_PATH: &str = concat!("/", issuer!(), "/unexplained/token");
+/// The body of each refusal at [`UNEXPLAINED_TOKEN_PATH`]. Its first byte ends its text, so a client
+/// that reads the body as the refusal's reason reads an empty one.
+const UNEXPLAINED_REFUSAL: &[u8] = b"\0refused";
+/// Where the front keeps [`UNEXPLAINED_REFUSAL`].
+const UNEXPLAINED_REFUSAL_PATH: &str = "/etc/nginx/kafka-token-unexplained-refusal";
 
 /// The coordinates of the P-256 key the token server signs every token with, in a JSON Web Key's
 /// base64url form. The key protects nothing outside the suite's own containers.
@@ -94,9 +103,10 @@ fn issuer_configuration() -> String {
 
 impl DependencyEnvironment {
     /// The token server whose tokens the OAUTH listener at [`crate::KAFKA_OAUTH_ADDR`] accepts:
-    /// its token endpoint at [`KAFKA_TOKEN_URL`] answers over HTTPS with the scenario certificate
-    /// authority's certificate for `localhost`, and issues a token only to a client admitted with
-    /// [`Self::admit_kafka_token_client`]. The broker verifies tokens with a key set it was given
+    /// its token endpoints at [`KAFKA_TOKEN_URL`] and [`KAFKA_UNEXPLAINED_TOKEN_URL`] answer over
+    /// HTTPS with the scenario certificate authority's certificate for `localhost`, and issue a
+    /// token only to a client admitted with [`Self::admit_kafka_token_client`]. The second refuses
+    /// any other client without a reason. The broker verifies tokens with a key set it was given
     /// when it started, so it never needs this server, and only a scenario that signs in with a
     /// token starts it.
     pub async fn start_kafka_token_server(&mut self) -> io::Result<()> {
@@ -129,16 +139,23 @@ impl DependencyEnvironment {
             .await?;
 
         // The mock issues a token to any client, so the front authenticates each one as RFC 6749
-        // `client_secret_basic` before its token request reaches the mock. Only the token
-        // endpoint and the key set are served.
+        // `client_secret_basic` before its token request reaches the mock. Only the two token
+        // endpoints and the key set are served. The second token endpoint passes an admitted
+        // client's request to the mock's own token endpoint, and answers a refused one with the
+        // unexplained refusal's body under the refusal's own status.
         let gate_configuration = format!(
             "server {{\n  listen 8443 ssl;\n  server_name localhost;\n  ssl_certificate \
              /etc/nginx/certs/node.pem;\n  ssl_certificate_key /etc/nginx/certs/node-key.pem;\n  \
              location = {TOKEN_PATH} {{\n    auth_basic \"Kafka token clients\";\n    \
              auth_basic_user_file {ADMITTED_CLIENTS_PATH};\n    proxy_pass \
              http://{issuer_name}:8080;\n    proxy_set_header Host $http_host;\n  }}\n  location \
-             = {KEY_SET_PATH} {{\n    proxy_pass http://{issuer_name}:8080;\n    proxy_set_header \
-             Host $http_host;\n  }}\n}}\n"
+             = {UNEXPLAINED_TOKEN_PATH} {{\n    auth_basic \"Kafka token clients\";\n    \
+             auth_basic_user_file {ADMITTED_CLIENTS_PATH};\n    error_page 401 \
+             /unexplained-refusal;\n    proxy_pass http://{issuer_name}:8080{TOKEN_PATH};\n    \
+             proxy_set_header Host $http_host;\n  }}\n  location = /unexplained-refusal {{\n    \
+             internal;\n    default_type application/octet-stream;\n    alias \
+             {UNEXPLAINED_REFUSAL_PATH};\n  }}\n  location = {KEY_SET_PATH} {{\n    proxy_pass \
+             http://{issuer_name}:8080;\n    proxy_set_header Host $http_host;\n  }}\n}}\n"
         );
         let gate = self
             .start_container("kafka-token-gate", 8443.tcp(), "Kafka token gate", || {
@@ -154,6 +171,10 @@ impl DependencyEnvironment {
                         CopyTargetOptions::new(ADMITTED_CLIENTS_PATH).with_mode(0o644),
                         Vec::new(),
                     )
+                    .with_copy_to(
+                        CopyTargetOptions::new(UNEXPLAINED_REFUSAL_PATH).with_mode(0o644),
+                        UNEXPLAINED_REFUSAL.to_vec(),
+                    )
                     .with_copy_to("/etc/nginx/certs/node.pem", tls.node_pem.clone())
                     .with_copy_to(
                         CopyTargetOptions::new("/etc/nginx/certs/node-key.pem").with_mode(0o600),
@@ -168,6 +189,10 @@ impl DependencyEnvironment {
             KAFKA_TOKEN_URL,
             format!("https://localhost:{gate_port}{TOKEN_PATH}"),
         );
+        self.endpoints.insert(
+            KAFKA_UNEXPLAINED_TOKEN_URL,
+            format!("https://localhost:{gate_port}{UNEXPLAINED_TOKEN_PATH}"),
+        );
         self.endpoints
             .insert(KAFKA_TOKEN_SCOPE, AUDIENCE.to_string());
         self.containers.push(RunningContainer::Generic(issuer));
@@ -175,9 +200,10 @@ impl DependencyEnvironment {
         Ok(())
     }
 
-    /// Admits `client` to the token endpoint at [`KAFKA_TOKEN_URL`] with `secret`, as an operator
-    /// registers a confidential client: the endpoint issues a token to a request that
-    /// authenticates as `client` with `secret` and refuses every other secret.
+    /// Admits `client` to the token endpoints at [`KAFKA_TOKEN_URL`] and
+    /// [`KAFKA_UNEXPLAINED_TOKEN_URL`] with `secret`, as an operator registers a confidential
+    /// client: each endpoint issues a token to a request that authenticates as `client` with
+    /// `secret` and refuses every other secret.
     pub async fn admit_kafka_token_client(&self, client: &str, secret: &str) -> io::Result<()> {
         // A line of the file names one client, then its secret after the first ':'.
         if client.is_empty()
@@ -260,7 +286,10 @@ async fn verify_signing_key(ca_pem: &[u8], gate_port: u16) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUDIENCE, ISSUER, KEY_SET_PATH, TOKEN_PATH, broker_key_set, issuer_configuration};
+    use super::{
+        AUDIENCE, ISSUER, KEY_SET_PATH, TOKEN_PATH, UNEXPLAINED_REFUSAL, UNEXPLAINED_TOKEN_PATH,
+        broker_key_set, issuer_configuration,
+    };
     use crate::{ContainerMode, DependencyEnvironment};
 
     #[test]
@@ -298,8 +327,21 @@ mod tests {
     #[test]
     fn the_token_server_serves_its_endpoints_as_the_issuer_the_key_names() {
         assert_eq!(TOKEN_PATH, format!("/{ISSUER}/token"));
+        assert_eq!(
+            UNEXPLAINED_TOKEN_PATH,
+            format!("/{ISSUER}/unexplained/token")
+        );
         assert_eq!(KEY_SET_PATH, format!("/{ISSUER}/jwks"));
         assert!(!AUDIENCE.is_empty());
+    }
+
+    #[test]
+    fn an_unexplained_refusal_has_a_body_whose_text_is_empty() {
+        let [first, rest @ ..] = UNEXPLAINED_REFUSAL else {
+            panic!("the refusal has a body");
+        };
+        assert_eq!(*first, 0, "the body's first byte ends its text");
+        assert!(!rest.is_empty(), "the body is more than its empty text");
     }
 
     #[nervix_primitives::test]

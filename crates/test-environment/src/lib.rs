@@ -180,6 +180,10 @@ pub const KAFKA_OAUTH_ADDR: &str = "kafka_oauth_addr";
 /// scenario admitted with its secret through [`DependencyEnvironment::admit_kafka_token_client`],
 /// authenticated as RFC 6749 `client_secret_basic`.
 pub const KAFKA_TOKEN_URL: &str = "kafka_token_url";
+/// A second token endpoint of the same token server, for the same admitted clients, whose refusal
+/// gives no reason: it refuses a client it has not admitted with an error body whose text is empty.
+/// A token it issues to an admitted client is one [`KAFKA_TOKEN_URL`] would issue.
+pub const KAFKA_UNEXPLAINED_TOKEN_URL: &str = "kafka_unexplained_token_url";
 /// The scope a client asks [`KAFKA_TOKEN_URL`] for to get a token the OAUTH listener accepts: the
 /// token server issues the token for the audience of that name. A token for any other scope is
 /// refused by the broker.

@@ -1445,7 +1445,8 @@ async fn given_kafka_is_running(world: &mut ScenarioWorld) {
 }
 
 /// Starts the token server whose tokens the broker's OAUTHBEARER listener accepts, and names its
-/// token endpoint `{{kafka_token_url}}` and the scope of an accepted token `{{kafka_token_scope}}`.
+/// token endpoint `{{kafka_token_url}}`, its token endpoint that refuses without a reason
+/// `{{kafka_unexplained_token_url}}`, and the scope of an accepted token `{{kafka_token_scope}}`.
 #[given("the Kafka token server is running")]
 async fn given_the_kafka_token_server_is_running(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
@@ -1471,8 +1472,10 @@ async fn given_kafka_scram_user_exists(world: &mut ScenarioWorld, user: String, 
 }
 
 /// Registers a client with the token server, as an operator registers a confidential client, so
-/// that the token endpoint issues it a token for its secret and refuses any other secret.
+/// that its token endpoints issue it a token for its secret and refuse any other secret. Admitted
+/// while a client already runs, it lets that client sign in at its next token request.
 #[given(expr = "the Kafka token server admits client {string} with secret {string}")]
+#[when(expr = "the Kafka token server admits client {string} with secret {string}")]
 async fn given_the_kafka_token_server_admits_client(
     world: &mut ScenarioWorld,
     client: String,

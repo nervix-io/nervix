@@ -1810,6 +1810,11 @@ exists, `DESCRIBE INGESTOR` reports `misconfigured: KAFKA topic '<topic>' does n
 ingestor starts reading once the topic is created. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
 [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
+`sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
+fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
+for a token again ten seconds later, so the client also signs in by itself once the endpoint admits
+it.
 The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
 exact driver codes for these setup problems.
 
