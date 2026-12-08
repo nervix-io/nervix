@@ -1442,8 +1442,7 @@ impl RowEmitter for MongoDbCollectionEmitter {
                     .await;
             }
             MongoDbConflictAction::DoNothing { .. } | MongoDbConflictAction::DoUpdate { .. } => {
-                self.upsert_documents(&uuid, documents, &mut outcome)
-                    .await;
+                self.upsert_documents(&uuid, documents, &mut outcome).await;
             }
         }
         trace!(
