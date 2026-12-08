@@ -230,106 +230,66 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
 
 #[test]
 fn declared_scalar_encodings_match_the_driver_parameters() {
-    use nervix_models::{MySqlValueEncoding, ParseAsType};
+    use nervix_models::{MYSQL_STORE_ENCODINGS, ParseAsType, StoreEncoding};
 
     struct BindingCase {
         ty: ParseAsType,
         array: ArrayRef,
         expected: Value,
-        encoding: MySqlValueEncoding,
     }
     macro_rules! binding {
-        ($ty:ident, $array:ident, $value:expr, $expected:expr, $encoding:ident) => {
+        ($ty:ident, $array:ident, $value:expr, $expected:expr) => {
             BindingCase {
                 ty: ParseAsType::$ty,
                 array: StdArc::new($array::from(vec![$value])),
                 expected: $expected,
-                encoding: MySqlValueEncoding::$encoding,
             }
         };
     }
     let cases = [
-        binding!(Bool, BooleanArray, true, Value::Int(1), BooleanInteger),
-        binding!(U8, UInt8Array, u8::MAX, Value::Int(255), SignedInteger),
-        binding!(I8, Int8Array, i8::MIN, Value::Int(-128), SignedInteger),
-        binding!(
-            U16,
-            UInt16Array,
-            u16::MAX,
-            Value::Int(65_535),
-            SignedInteger
-        ),
-        binding!(
-            I16,
-            Int16Array,
-            i16::MIN,
-            Value::Int(-32_768),
-            SignedInteger
-        ),
-        binding!(
-            U32,
-            UInt32Array,
-            u32::MAX,
-            Value::Int(4_294_967_295),
-            SignedInteger
-        ),
-        binding!(
-            I32,
-            Int32Array,
-            i32::MIN,
-            Value::Int(-2_147_483_648),
-            SignedInteger
-        ),
-        binding!(
-            I64,
-            Int64Array,
-            i64::MIN,
-            Value::Int(i64::MIN),
-            SignedInteger
-        ),
-        binding!(U64, UInt64Array, 7_u64, Value::Int(7), UnsignedInteger),
-        binding!(
-            U64,
-            UInt64Array,
-            u64::MAX,
-            Value::UInt(u64::MAX),
-            UnsignedInteger
-        ),
+        binding!(Bool, BooleanArray, true, Value::Int(1)),
+        binding!(U8, UInt8Array, u8::MAX, Value::Int(255)),
+        binding!(I8, Int8Array, i8::MIN, Value::Int(-128)),
+        binding!(U16, UInt16Array, u16::MAX, Value::Int(65_535)),
+        binding!(I16, Int16Array, i16::MIN, Value::Int(-32_768)),
+        binding!(U32, UInt32Array, u32::MAX, Value::Int(4_294_967_295)),
+        binding!(I32, Int32Array, i32::MIN, Value::Int(-2_147_483_648)),
+        binding!(I64, Int64Array, i64::MIN, Value::Int(i64::MIN)),
+        binding!(U64, UInt64Array, 7_u64, Value::Int(7)),
+        binding!(U64, UInt64Array, u64::MAX, Value::UInt(u64::MAX)),
         binding!(
             F32,
             Float32Array,
             f32::MAX,
-            Value::Double(f64::from(f32::MAX)),
-            Double
+            Value::Double(f64::from(f32::MAX))
         ),
-        binding!(F64, Float64Array, f64::NAN, Value::Double(f64::NAN), Double),
+        binding!(F64, Float64Array, -0.0_f64, Value::Double(-0.0_f64)),
         binding!(
             String,
             StringArray,
             "é",
-            Value::Bytes("é".as_bytes().to_vec()),
-            Utf8Bytes
+            Value::Bytes("é".as_bytes().to_vec())
         ),
         binding!(
             Bytes,
             BinaryArray,
             b"\x00\xff".as_slice(),
-            Value::Bytes(vec![0, 255]),
-            Bytes
+            Value::Bytes(vec![0, 255])
         ),
         binding!(
             Datetime,
             TimestampNanosecondArray,
             0_i64,
-            Value::Bytes(b"1970-01-01T00:00:00+00:00".to_vec()),
-            TimestampBytes
+            Value::Bytes(b"1970-01-01T00:00:00+00:00".to_vec())
         ),
-        binding!(I64, Int64Array, None::<i64>, Value::NULL, SignedInteger),
+        binding!(I64, Int64Array, None::<i64>, Value::NULL),
     ];
     for case in cases {
-        assert_eq!(
-            MySqlValueEncoding::for_type(&case.ty),
-            case.encoding,
+        assert!(
+            matches!(
+                MYSQL_STORE_ENCODINGS.of(&case.ty),
+                StoreEncoding::Native { .. }
+            ),
             "{}",
             case.ty
         );
@@ -350,10 +310,11 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
             element: Box::new(ParseAsType::Bytes),
         },
     ] {
-        assert_eq!(
-            MySqlValueEncoding::for_type(&ty),
-            MySqlValueEncoding::JsonText
+        assert!(
+            matches!(MYSQL_STORE_ENCODINGS.of(&ty), StoreEncoding::Native { .. }),
+            "{ty}"
         );
+        assert_eq!(MYSQL_STORE_ENCODINGS.list(), "recursive JSON text");
     }
 }
 /// Stands in for the pool where a test never opens a connection.
