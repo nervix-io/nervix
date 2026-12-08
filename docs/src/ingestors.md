@@ -874,6 +874,15 @@ bodies count after decompression. A Prometheus poll's samples share the size of 
 response body. A `CLIENT PRODUCER` counts the exact submitted Arrow IPC batch body and alone
 also declares `payload.rows: U64`, the original batch's row count.
 
+An `HTTP REQUEST` ingestor whose codec reads each answer value by value as it arrives, `JAQ JSON`
+or `JAQ CBOR` with an `ON INGESTION` program, sends an answer's messages on before the answer has
+ended, so its size is not known while they flow. `CREATE` and `ALTER` refuse `payload.bytes` in
+such an ingestor's `FILTER WHERE` and routes, naming the site and the codec, as in
+`ingestor 'feed_reader' in domain 'shop' reads payload.bytes in its route to 'sized_events', but
+codec 'tenant_event_codec' reads each payload value by value as it arrives, so its size is not
+known while its messages flow`. A codec change that would leave such a read behind is refused the
+same way.
+
 These facts are available in `FILTER WHERE`, route construction and route `WHERE`. A payload that
 decodes into several rows repeats its byte count on every row; filtering and construction do not
 change the count, and client rows retain their whole batch's row count. The host builds only the
@@ -1054,7 +1063,9 @@ from it. Each value is a positive whole number of milliseconds.
 `HTTP` and `PROMETHEUS` clients read `timeout_ms`. `RABBITMQ`, `REDIS` and `WEBSOCKETS` clients read
 `connect_timeout_ms`, and allow 30 seconds when it is left out. A `WEBSOCKETS` client also reads
 `idle_timeout_ms`: where it is left out, three `ping_interval_ms` intervals bound the silence, or 30
-seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-connection). A `ZEROMQ PULL` ingestor reads
+seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-connection). An `HTTP`
+client's `idle_timeout_ms` bounds each silence of an answer an `HTTP REQUEST` ingestor reads value
+by value, which requires it; see [`HTTP CLIENT`](#http-client). A `ZEROMQ PULL` ingestor reads
 none of these keys, so nothing bounds its connection; see [ZeroMQ](#zeromq). A `RABBITMQ` client's
 deadline covers resolving the broker, the address attempts, TLS, the AMQP handshake, opening the
 ingestor's channel, setting its prefetch window and starting its consumer. A request or connection
@@ -1392,24 +1403,27 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST |
 | RATE LIMIT | Refused: the entity reads on its `EVERY` cadence. |
 | Metadata | metadata.status: U16 OPTIONAL<br>metadata.polled_at: DATETIME OPTIONAL |
-| Payload facts | payload.bytes: U64 |
+| Payload facts | payload.bytes: U64; refused with a codec that reads the payload value by value |
 | Every live node | no; scheduled owner |
 | How the host runs it | the host polls once for each occurrence of the domain cadence `EVERY` names<br>the first poll is due as soon as the cadence binds<br>a poll answers at most one message<br>input taken in while paused passes through the ingestor's quiesce control |
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | the response body: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again |
-| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response: `timeout_ms`; required |
+| Buffers | the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
+| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
-| Stalled-peer checks | `STALLED PEER timeout_ms` |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
 
 See the [HTTP REQUEST capability and mirror reference](connector-capabilities.md#http-request-ingest).
 <!-- connector-matrix:ingest-http-request:end -->
 
 An `HTTP REQUEST` ingestor sends one request through an `HTTP CLIENT` on a cadence of domain time
-and delivers the body of each successful response as one payload. One scheduled node runs it. Every
-poll asks the endpoint again, so `NO ACK` is its only mode: nothing acknowledges a response, and an
-instant whose poll failed or was skipped delivers nothing.
+and delivers the body of each successful response as one payload. A codec that reads its payloads
+value by value, `JAQ JSON` or `JAQ CBOR` with an `ON INGESTION` program, decodes the body as it
+arrives, so the messages of a long or endless answer, such as a JSON Lines feed, move on while the
+rest of it is still on its way; every other codec decodes the body once all of it was read. One
+scheduled node runs it. Every poll asks the endpoint again, so `NO ACK` is its only mode: nothing
+acknowledges a response, and an instant whose poll failed or was skipped delivers nothing.
 
 ```plexus
 CREATE SCHEMA order_status ( order_id I64, state STRING );
@@ -1501,7 +1515,11 @@ The final response of a poll decides what it delivers:
 
 - A `2xx` status other than `204 No Content` delivers the response body as one payload, which the
   ingestor's codec decodes. An empty body is an empty payload, which the codec decodes or refuses
-  like any other; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
+  like any other; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload). A
+  codec that reads value by value decodes each value of the body as soon as it arrived whole and
+  sends its messages on: a value that is malformed, or larger than `MAX BODY SIZE`, ends the answer
+  there as a decode rejection naming its position, the messages of the values before it stay sent,
+  and nothing after it is read. The poll itself succeeded.
 - `204 No Content` delivers nothing. The poll still succeeded.
 - Every other status fails the poll, a redirect the client does not follow included; see
   [When An HTTP Poll Fails](#when-an-http-poll-fails).
@@ -1553,9 +1571,14 @@ defers nothing.
 | --- | --- |
 | A status that is neither `2xx` nor a redirect its client follows | `HTTP ingestor returned status 503 Service Unavailable` |
 | A redirect its client does not follow | `HTTP ingestor returned status 302 Found` |
-| A response above `MAX BODY SIZE` | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
+| A response above `MAX BODY SIZE`, with a codec that reads the body whole | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
 | A request that could not be sent: a name that did not resolve, a connection or TLS session that failed, or a response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request: error sending request`, then the transport's causes, such as `client error (Connect): dns error: error resolving DNS: resolving 'api.example.com' failed: the name does not exist`, `client error (Connect): tcp connect error: Connection refused (os error 111)` or `operation timed out` |
-| A response body that ended early or outlasted `timeout_ms` | `failed to read HTTP ingestor response body`, then the transport's causes, such as `error decoding response body: request or response body error: operation timed out` |
+| With a codec that reads the body value by value, a final response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request`, then `receiving the final response head did not finish within timeout_ms 5s` |
+| A response body that ended early or outlasted `timeout_ms`, with a codec that reads it whole | `failed to read HTTP ingestor response body`, then the transport's causes, such as `error decoding response body: request or response body error: operation timed out` |
+| A response body read value by value that ended early, or sent nothing for `idle_timeout_ms` while Nervix waited for it | `failed to read HTTP ingestor response body`, then the transport's causes or `waiting for the next bytes of the response body did not finish within idle_timeout_ms 1s` |
+
+An answer read value by value that fails this way keeps what was decoded before the failure: those
+messages were already sent on.
 
 A lookup failure names the endpoint's host, as the node's resolver reports it; see
 [Lookup Outcomes](name-resolution.md#lookup-outcomes). No failure names the request's URL, its path
@@ -1563,18 +1586,30 @@ or query, a header value or a client secret.
 
 #### HTTP Polling Response Bound
 
-`MAX BODY SIZE <bytes>`, written between `HEADERS` and `EVERY`, bounds how many bytes of one
-response body a poll reads; a statement that leaves it out reads at most `16MiB`. The size is a
-whole number greater than zero followed by `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB` or
-`TiB`, and `SHOW CREATE` renders it in the unit it was written in. The bound counts the body Nervix
-reads, after the decompression above, so it limits the payload rather than the size of its transfer.
-A response whose `content-length` announces more than the bound fails before its body is read, and
-one whose body exceeds the bound fails when it does.
+`MAX BODY SIZE <bytes>`, written between `HEADERS` and `EVERY`, bounds what a poll reads of one
+response body; a statement that leaves it out sets `16MiB`. The size is a whole number greater
+than zero followed by `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB` or `TiB`, and `SHOW CREATE`
+renders it in the unit it was written in. The bound counts the body Nervix reads, after the
+decompression above, so it limits the payload rather than the size of its transfer. What it bounds
+depends on the codec:
+
+- A codec that reads the body whole bounds the whole response. A response whose `content-length`
+  announces more than the bound fails before its body is read, and one whose body exceeds the bound
+  fails when it does.
+- A codec that reads the body value by value bounds each value: the bytes of one JSON value or CBOR
+  data item, without the space between values. An answer may be far longer than the bound, or never
+  end. A value larger than the bound ends the answer there as a decode rejection, such as
+  `codec 'tenant_event_codec' read a value larger than MAX BODY SIZE 64KiB (input value 2)`, which
+  the ingestor's `ON GENERAL ERROR` handles, as it does any
+  [payload its codec refuses](#when-the-codec-refuses-a-payload). Nervix holds no more of the
+  answer than one value and the bytes that arrived with its last part.
 
 `DESCRIBE INGESTOR` prints the bound in effect, whether the statement wrote it or not, in
-`options: METHOD 'GET' MAX BODY SIZE 16MiB EVERY 1s`. `DROP MAX BODY SIZE` restores that bound,
-and so does a `SET FROM` whose new body leaves `MAX BODY SIZE` out, because it replaces the whole
-body.
+`options: METHOD 'GET' MAX BODY SIZE 16MiB EVERY 1s`, and says what it bounds on its `body:` line:
+`body: read whole, MAX BODY SIZE 16MiB for the whole response` or
+`body: read value by value, MAX BODY SIZE 16MiB for each value`. `DROP MAX BODY SIZE` restores
+that bound, and so does a `SET FROM` whose new body leaves `MAX BODY SIZE` out, because it replaces
+the whole body.
 
 #### HTTP Polling Intake And Quiesce
 
@@ -1584,14 +1619,30 @@ has been handed to its buffer. If every data-path permit is held, the payload wa
 before its `ON INGESTION` transformation can run. See
 [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
+An answer read value by value enters the graph as it is decoded: its messages join ingest groups of
+the normal size, and the group that holds them is sent on whenever its route's `FLUSH` is due while
+Nervix waits for the answer's next bytes, so a quiet answer does not hold back what already
+arrived. Nervix reads the body only as fast as the graph takes its messages, and the time it spends
+not reading does not count toward `idle_timeout_ms`. The next poll waits until the answer has
+ended.
+
 `SUSPEND` skips polls and leaves a gap. `BUFFER` keeps polling on the declared cadence and delivers
 retained payloads in order after resume. It retains each payload whole: `MAX SIZE` counts the bytes
-of the response bodies it holds, and `ON OVERFLOW` drops whole payloads. Memory-pressure quiesce
-skips polls under either mode; see [Quiesce Modes](#quiesce-modes).
+of the response bodies it holds, and `ON OVERFLOW` drops whole payloads. An answer read value by
+value that is polled while `BUFFER` holds the ingestor is read whole into the buffer, at most
+`MAX SIZE` bytes and under the same `timeout_ms` and `idle_timeout_ms`; an answer larger than that
+could never be retained, so it is dropped and counted in `nervix_ingestor_quiesce_dropped_total`
+once that many bytes arrived, and the rest of it is not read. A retained answer is decoded value by
+value after resume, and `MAX BODY SIZE` bounds each of its values. Memory-pressure quiesce skips
+polls under either mode; see [Quiesce Modes](#quiesce-modes).
 
-A quiesce change or a stop that meets a poll in flight abandons that poll and keeps nothing of its
-response. A hold that begins or ends during a poll therefore leaves a gap of one occurrence, under
-`BUFFER` too.
+A quiesce change or a stop that meets a poll before its response arrived, or while a codec that
+reads the body whole is reading it, abandons that poll and keeps nothing of its response. A hold
+that begins or ends then leaves a gap of one occurrence, under `BUFFER` too. An answer read value by
+value whose final response head arrived is work in motion instead: a quiesce, an alteration or a
+stop that meets it waits for it to end, and its messages flow into the graph meanwhile. Only the
+ingestor's own end, such as its node shutting down, cuts it short; the messages decoded and not
+sent on yet are then dropped, and the next poll asks again.
 
 #### `HTTP CLIENT`
 
@@ -1605,7 +1656,8 @@ ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 | Key | Required | Value |
 | --- | --- | --- |
 | `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which each record's `PATH` names its target. |
-| `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll it covers name resolution, connection setup, TLS, the request and the whole response body, and for an emitted request everything up to its complete final response headers. |
+| `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll whose codec reads the body whole it covers name resolution, connection setup, TLS, the request and the whole response body; for one whose codec reads the body value by value, and for an emitted request, everything up to the complete final response headers. |
+| `idle_timeout_ms` | For value by value | A positive whole number of milliseconds that bounds each silence of an answer a polling ingestor reads value by value: how long the body may send nothing while Nervix waits for its next bytes, as [Client Deadlines](#client-deadlines) defines. Time Nervix spends not reading, while its graph takes the answer's messages, does not count. An `HTTP REQUEST` ingestor whose codec reads its answers value by value requires it, and `CREATE` and `ALTER` refuse one whose client leaves it out, naming the client and the codec, as in `client 'feed' does not set idle_timeout_ms`. Other ingestors and emitters do not read it. |
 | `follow_redirects` | No | `true` follows a redirect to the client's own origin; `false`, or leaving the key out, makes a redirect the response. See [HTTP client transport](emitters.md#http-client-transport). |
 | `proxy` | No | An `http` or `https` URL with a host, naming the proxy that every request of the client goes through. User information in it is sent to the proxy alone, as `Basic` proxy credentials. |
 | `tls_ca_file` | No | PEM certificate authorities that HTTPS trusts in addition to the Mozilla roots Nervix ships and the host's native roots, for polling and emitting alike. |
@@ -1615,8 +1667,9 @@ ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 `CREATE HTTP CLIENT` refuses a configuration that cannot configure the client, and names the key: a
 key the client does not declare, a key written twice or not in lowercase, a missing `endpoint` or
 `timeout_ms`, a URL of another scheme or without a host, a `follow_redirects` that is not a boolean,
-a `timeout_ms` that is not a positive whole number of milliseconds, or one of `tls_cert_file` and
-`tls_key_file` without the other. For example,
+a `timeout_ms` or `idle_timeout_ms` that is not a positive whole number of milliseconds, or one of
+`tls_cert_file` and `tls_key_file` without the other. A client change that would leave an
+`HTTP REQUEST` ingestor reading value by value without `idle_timeout_ms` is refused too. For example,
 `client 'orders_api' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
 A value can name a file of the client's `MOUNT`, as in `'tls_ca_file' = '{{ api_tls }}/ca.pem'`.
 The rendered configuration must satisfy these rules before commitment, and a poll checks it again
@@ -3708,7 +3761,9 @@ Both endpoints use the node's [Listener Bounds](node-settings.md#listener-bounds
 admission, HTTP parsing, and TLS. The tables below give each endpoint's input bounds. If a
 WebSocket frame or assembled message is too large, or the socket runs out of idle time while
 waiting for input, Nervix ends that session without sending a WebSocket Close frame. Other
-sessions keep running.
+sessions keep running. An HTTP request never runs out of idle time while its endpoint prepares
+the answer, from its complete body until the graph's outcome or the end of a pause: its client is
+waiting for Nervix, and that wait ends only as the table's network waits declare.
 
 #### HTTP ENDPOINT
 

@@ -572,6 +572,8 @@ hickory-proto = { version = "0.26.3", default-features = false, features = [
 hickory-resolver = { version = "0.26.3", default-features = false, features = [
   "tokio",
 ] }
+# The lexer jaq's JSON reader reads with, which tells where the space before a value ends.
+hifijson = { version = "0.5.0", default-features = false, features = ["alloc"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

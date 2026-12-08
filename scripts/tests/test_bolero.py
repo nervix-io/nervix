@@ -438,6 +438,7 @@ class InventoryTests(unittest.TestCase):
             "client-producer-batches-malformed",
             "codec-schemaful-rows",
             "codec-schemaful-payload-groups",
+            "payload-decoding-arriving-chunks",
             "codec-json-non-finite-floats",
             "codec-duration-rules",
             "codec-transforming-numbers",

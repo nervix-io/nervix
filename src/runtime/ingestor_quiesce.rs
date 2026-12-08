@@ -570,6 +570,10 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
     Rejected,
 }
 
+#[path = "ingestor_quiesce_arriving.rs"]
+mod arriving;
+pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
+
 pub(super) enum EndpointPauseIntake<'a> {
     Live,
     Buffered,

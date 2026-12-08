@@ -12,6 +12,7 @@
 )]
 
 mod codec_encoding;
+mod codec_reading;
 mod parametrization;
 
 use std::{
