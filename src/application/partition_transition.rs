@@ -167,6 +167,105 @@ struct GatheredUnit {
     counts: Option<Result<UnitPartitionCounts, StateInspectionRejection>>,
 }
 
+/// The counts of a transition's units while their owners answer: which owners to ask, and how
+/// each answer, or its failure, becomes every unit's counts or typed refusal.
+struct MovesGathering {
+    units: BTreeMap<NodeUnitRef, GatheredUnit>,
+    failure: Option<Report<TransitionHoldingsError>>,
+}
+
+impl MovesGathering {
+    /// Starts from every unit with the node that owns it, if any. A unit no node owns is refused
+    /// as `owner_unavailable` at once.
+    fn new(placed: impl IntoIterator<Item = (NodeUnitRef, Option<ClusterNodeName>)>) -> Self {
+        let mut gathering = Self {
+            units: BTreeMap::new(),
+            failure: None,
+        };
+        for (unit, owner) in placed {
+            let counts = match &owner {
+                Some(_) => None,
+                None => {
+                    gathering.failure.get_or_insert_with(|| {
+                        Report::new(TransitionHoldingsError::Unowned {
+                            entity: unit.node.clone(),
+                            unit: unit.unit,
+                        })
+                    });
+                    Some(Err(StateInspectionRejection::OwnerUnavailable))
+                }
+            };
+            gathering.units.insert(unit, GatheredUnit { owner, counts });
+        }
+        gathering
+    }
+
+    /// The nodes to ask, each once.
+    fn owners(&self) -> BTreeSet<ClusterNodeName> {
+        let mut owners = BTreeSet::new();
+        for gathered in self.units.values() {
+            if let Some(owner) = &gathered.owner {
+                owners.insert(owner.clone());
+            }
+        }
+        owners
+    }
+
+    /// Takes `owner`'s answer. Counts of a unit it does not own are ignored; a failed answer
+    /// refuses every unit it owns as `owner_unavailable`.
+    fn answer(&mut self, answer: OwnerAnswer) {
+        let OwnerAnswer { owner, answered } = answer;
+        match answered {
+            Ok(holdings) => {
+                for holdings in holdings {
+                    let unit = NodeUnitRef::new(holdings.entity, holdings.unit);
+                    if let Some(gathered) = self.units.get_mut(&unit)
+                        && gathered.owner.as_ref() == Some(&owner)
+                    {
+                        gathered.counts = Some(Ok(holdings.counts));
+                    }
+                }
+            }
+            Err(error) => {
+                for gathered in self.units.values_mut() {
+                    if gathered.owner.as_ref() == Some(&owner) {
+                        gathered.counts = Some(Err(StateInspectionRejection::OwnerUnavailable));
+                    }
+                }
+                self.failure.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Every unit with its counts or refusal. A unit its owner answered without is refused as
+    /// `not_ready`: it has published nothing for `epoch` yet.
+    fn finish(self, epoch: PartitionEpochNumber) -> BranchTransitionMoves {
+        let mut failure = self.failure;
+        let mut units = Vec::with_capacity(self.units.len());
+        for (unit, gathered) in self.units {
+            let counts = match gathered.counts {
+                Some(counts) => counts,
+                None => {
+                    failure.get_or_insert_with(|| {
+                        Report::new(TransitionHoldingsError::Unpublished {
+                            entity: unit.node.clone(),
+                            unit: unit.unit,
+                            epoch,
+                        })
+                    });
+                    Err(StateInspectionRejection::NotReady)
+                }
+            };
+            units.push(UnitTransitionMoves {
+                unit,
+                owner: gathered.owner,
+                counts,
+            });
+        }
+        BranchTransitionMoves { units, failure }
+    }
+}
+
 impl SessionServiceImpl {
     /// Every unit of the entities of `scheduled` that keep state per key for `parametrizer`.
     fn keyed_units(
@@ -209,36 +308,20 @@ impl SessionServiceImpl {
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> BranchTransitionMoves {
-        let mut failure = None;
-        let mut gathered = BTreeMap::new();
-        let mut owners = BTreeSet::new();
+        let mut placed = Vec::new();
         for unit in Self::keyed_units(scheduled, parametrizer) {
             let owner = scheduled
                 .placement
                 .unit(&unit)
                 .and_then(|placed| placed.primary_node.clone());
-            let counts = match &owner {
-                Some(owner) => {
-                    owners.insert(owner.clone());
-                    None
-                }
-                None => {
-                    failure.get_or_insert_with(|| {
-                        Report::new(TransitionHoldingsError::Unowned {
-                            entity: unit.node.clone(),
-                            unit: unit.unit,
-                        })
-                    });
-                    Some(Err(StateInspectionRejection::OwnerUnavailable))
-                }
-            };
-            gathered.insert(unit, GatheredUnit { owner, counts });
+            placed.push((unit, owner));
         }
+        let mut gathering = MovesGathering::new(placed);
         let local = self.inner.consensus.local_node_id().clone();
         // Every owner is asked at once and none has a time limit: an owner that stays alive is
         // waited for, and one failure detection judges gone answers as unavailable.
         let mut asked = FuturesUnordered::new();
-        for owner in owners {
+        for owner in gathering.owners() {
             let local = &local;
             asked.push(async move {
                 let answered = if &owner == local {
@@ -254,51 +337,11 @@ impl SessionServiceImpl {
                 OwnerAnswer { owner, answered }
             });
         }
-        while let Some(OwnerAnswer { owner, answered }) = asked.next().await {
+        while let Some(answer) = asked.next().await {
             nervix_primitives::task::consume_budget().await;
-            match answered {
-                Ok(holdings) => {
-                    for holdings in holdings {
-                        let unit = NodeUnitRef::new(holdings.entity, holdings.unit);
-                        if let Some(gathered) = gathered.get_mut(&unit)
-                            && gathered.owner.as_ref() == Some(&owner)
-                        {
-                            gathered.counts = Some(Ok(holdings.counts));
-                        }
-                    }
-                }
-                Err(error) => {
-                    for gathered in gathered.values_mut() {
-                        if gathered.owner.as_ref() == Some(&owner) {
-                            gathered.counts = Some(Err(StateInspectionRejection::OwnerUnavailable));
-                        }
-                    }
-                    failure.get_or_insert(error);
-                }
-            }
+            gathering.answer(answer);
         }
-        let mut units = Vec::with_capacity(gathered.len());
-        for (unit, gathered) in gathered {
-            let counts = match gathered.counts {
-                Some(counts) => counts,
-                None => {
-                    failure.get_or_insert_with(|| {
-                        Report::new(TransitionHoldingsError::Unpublished {
-                            entity: unit.node.clone(),
-                            unit: unit.unit,
-                            epoch,
-                        })
-                    });
-                    Err(StateInspectionRejection::NotReady)
-                }
-            };
-            units.push(UnitTransitionMoves {
-                unit,
-                owner: gathered.owner,
-                counts,
-            });
-        }
-        BranchTransitionMoves { units, failure }
+        gathering.finish(epoch)
     }
 
     /// The holdings every unit of `parametrizer`'s keyed entities that `owner` runs publishes in
@@ -702,5 +745,144 @@ mod tests {
             report.complete().is_err(),
             "a sum without every unit does not count"
         );
+    }
+
+    fn node(name: &str) -> ClusterNodeName {
+        ClusterNodeName::parse(name).assured("the fixture node name is valid")
+    }
+
+    fn unit(name: &str, partition: u32) -> NodeUnitRef {
+        let identifier = ModelName::parse(name).assured("the fixture name is valid");
+        NodeUnitRef::new(
+            NodeRef::new(ModelKind::Deduplicator, identifier),
+            Unit::partition(partition),
+        )
+    }
+
+    fn holdings(unit: &NodeUnitRef, counts: UnitPartitionCounts) -> UnitPartitionHoldings {
+        UnitPartitionHoldings {
+            entity: unit.node.clone(),
+            unit: unit.unit,
+            counts,
+        }
+    }
+
+    #[test]
+    fn every_owner_is_asked_once_and_each_unit_takes_only_its_own_owners_counts() {
+        let first = unit("seen", 0);
+        let second = unit("seen", 1);
+        let third = unit("seen", 2);
+        let mut gathering = MovesGathering::new([
+            (first.clone(), Some(node("node-1"))),
+            (second.clone(), Some(node("node-2"))),
+            (third.clone(), Some(node("node-1"))),
+        ]);
+        assert_eq!(
+            gathering.owners(),
+            BTreeSet::from([node("node-1"), node("node-2")])
+        );
+
+        // node-1 also reports a unit node-2 owns; the schedule's owner decides whose counts count.
+        gathering.answer(OwnerAnswer {
+            owner: node("node-1"),
+            answered: Ok(vec![
+                holdings(&first, counts(1, 0, 0, 0)),
+                holdings(&second, counts(9, 9, 9, 9)),
+                holdings(&third, counts(0, 1, 1, 0)),
+            ]),
+        });
+        gathering.answer(OwnerAnswer {
+            owner: node("node-2"),
+            answered: Ok(vec![holdings(&second, counts(0, 0, 0, 2))]),
+        });
+        let moves = gathering.finish(PartitionEpochNumber::FIRST);
+
+        assert!(moves.failure.is_none(), "every unit answered");
+        let expected = vec![
+            UnitTransitionMoves {
+                unit: first,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(1, 0, 0, 0)),
+            },
+            UnitTransitionMoves {
+                unit: second,
+                owner: Some(node("node-2")),
+                counts: Ok(counts(0, 0, 0, 2)),
+            },
+            UnitTransitionMoves {
+                unit: third,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(0, 1, 1, 0)),
+            },
+        ];
+        assert_eq!(moves.units, expected);
+    }
+
+    #[test]
+    fn an_unowned_unit_a_failed_owner_and_an_unpublished_unit_each_report_their_refusal() {
+        let unowned = unit("seen", 0);
+        let failed = unit("seen", 1);
+        let unpublished = unit("seen", 2);
+        let answered = unit("seen", 3);
+        let mut gathering = MovesGathering::new([
+            (unowned.clone(), None),
+            (failed.clone(), Some(node("node-2"))),
+            (unpublished.clone(), Some(node("node-1"))),
+            (answered.clone(), Some(node("node-1"))),
+        ]);
+        assert_eq!(
+            gathering.owners(),
+            BTreeSet::from([node("node-1"), node("node-2")]),
+            "a unit without an owner asks no node"
+        );
+        gathering.answer(OwnerAnswer {
+            owner: node("node-2"),
+            answered: Err(Report::new(TransitionHoldingsError::Unanswered {
+                node: node("node-2"),
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the fixture name is valid"),
+            })),
+        });
+        gathering.answer(OwnerAnswer {
+            owner: node("node-1"),
+            answered: Ok(vec![holdings(&answered, counts(0, 0, 0, 3))]),
+        });
+        let moves = gathering.finish(PartitionEpochNumber::FIRST);
+
+        let expected = vec![
+            UnitTransitionMoves {
+                unit: unowned,
+                owner: None,
+                counts: Err(StateInspectionRejection::OwnerUnavailable),
+            },
+            UnitTransitionMoves {
+                unit: failed,
+                owner: Some(node("node-2")),
+                counts: Err(StateInspectionRejection::OwnerUnavailable),
+            },
+            UnitTransitionMoves {
+                unit: unpublished,
+                owner: Some(node("node-1")),
+                counts: Err(StateInspectionRejection::NotReady),
+            },
+            UnitTransitionMoves {
+                unit: answered,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(0, 0, 0, 3)),
+            },
+        ];
+        assert_eq!(moves.units, expected);
+        let failure = moves
+            .failure
+            .as_ref()
+            .assured("a refused unit records why");
+        assert!(
+            matches!(
+                failure.current_context(),
+                TransitionHoldingsError::Unowned { .. }
+            ),
+            "the first failure met is kept: the unit without an owner"
+        );
+        assert!(moves.complete().is_err(), "retirement never counts a refused unit");
     }
 }
