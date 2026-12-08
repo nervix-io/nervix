@@ -59,6 +59,16 @@ impl FaultInjection {
     /// What the host of `ingestor` does with its entity hold at this turn of its loop, if anything.
     /// Each change is handed out once: an engaged hold stays engaged until it is released, and a
     /// released one is forgotten.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the ingestor's host applies the one entity hold a scenario armed for it",
+            key = "one test ingestor",
+            bound = "one keyed update, then at most one keyed removal after its guard ends; no \
+                     guard survives the synchronous turn"
+        )
+    )]
     pub(crate) fn ingestor_hold_turn(&self, ingestor: &DomainNodeRef) -> Option<IngestorHoldTurn> {
         let mut state = self.inner.ingestor_holds.get_mut(ingestor)?;
         match *state {
