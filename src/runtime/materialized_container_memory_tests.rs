@@ -249,8 +249,7 @@ fn a_branch_key_holds_what_its_representation_counts() {
         for key in keys.into_iter().flatten() {
             let remote = BranchKey::to_remote_key(&Some(key.clone()));
             let bound = BranchKey::conversion_bound(&remote).assured("a test key is counted");
-            let (peak, converted) =
-                peak_of(|| { BranchKey::from_remote_key(remote.clone()) });
+            let (peak, converted) = peak_of(|| BranchKey::from_remote_key(remote.clone()));
             let converted = converted
                 .assured("a test key converts")
                 .assured("a branched key converts to a key");
@@ -307,33 +306,23 @@ fn nested_batch(rows: usize) -> StdArc<RuntimeRecordBatch> {
             values.push((index % 2 == 0).then(|| format!("tag-{row}-{index}")));
         }
     }
-    let tags = ListArray::new(
-        item,
-        OffsetBuffer::from_lengths(lengths),
-        StdArc::new(values.into_iter().collect::<StringArray>()) as ArrayRef,
-        None,
+    let tag_values: ArrayRef = StdArc::new(values.into_iter().collect::<StringArray>());
+    let tags = ListArray::new(item, OffsetBuffer::from_lengths(lengths), tag_values, None);
+    let coordinates: ArrayRef = StdArc::new(
+        (0..rows * 3)
+            .map(|value| i32::try_from(value).assured("a small value"))
+            .collect::<Int32Array>(),
     );
-    let points = FixedSizeListArray::new(
-        element,
-        3,
-        StdArc::new(
-            (0..rows * 3)
-                .map(|value| i32::try_from(value).assured("a small value"))
-                .collect::<Int32Array>(),
-        ) as ArrayRef,
-        None,
-    );
-    let batch = RecordBatch::try_new(
-        StdArc::clone(&schema),
-        vec![
-            StdArc::new(ids) as ArrayRef,
-            StdArc::new(flags) as ArrayRef,
-            StdArc::new(texts) as ArrayRef,
-            StdArc::new(tags) as ArrayRef,
-            StdArc::new(points) as ArrayRef,
-        ],
-    )
-    .assured("the nested test batch is well formed");
+    let points = FixedSizeListArray::new(element, 3, coordinates, None);
+    let columns: Vec<ArrayRef> = vec![
+        StdArc::new(ids),
+        StdArc::new(flags),
+        StdArc::new(texts),
+        StdArc::new(tags),
+        StdArc::new(points),
+    ];
+    let batch = RecordBatch::try_new(StdArc::clone(&schema), columns)
+        .assured("the nested test batch is well formed");
     StdArc::new(
         RuntimeRecordBatch::from_record_batch(schema, batch)
             .assured("the nested test batch is a runtime batch"),
@@ -343,17 +332,14 @@ fn nested_batch(rows: usize) -> StdArc<RuntimeRecordBatch> {
 /// The groups of rows a relay's records hold: rows that each arrived in a batch of their own,
 /// rows of one batch taken in order and out of order, and nested and nullable columns.
 fn row_groups() -> Vec<Vec<RuntimeRow>> {
-    let own_batches = (0..300)
+    let own_batches = (0..300_i64)
         .map(|index| {
             test_runtime_row([
                 (
                     "tenant".to_string(),
                     RuntimeValue::String(format!("tenant-{index}")),
                 ),
-                (
-                    "value".to_string(),
-                    RuntimeValue::I64(i64::try_from(index).assured("a small index")),
-                ),
+                ("value".to_string(), RuntimeValue::I64(index)),
                 ("flag".to_string(), RuntimeValue::Bool(index % 2 == 0)),
             ])
         })

@@ -45,8 +45,7 @@ use super::{
 use crate::{
     runtime_schema::{
         ARROW_BUFFER_ALIGNMENT, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
-        RowsLayout, RuntimeRecordBatch,
-        SectionDecoding, SectionEncoding, alignment_padding,
+        RowsLayout, RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
     },
     std_collection_memory::{grown_vector_peak, hash_set_bytes, shared_allocation_bytes},
 };
@@ -64,6 +63,14 @@ const ARENA_BLOCK_HEADER_BYTES: usize = 2 * size_of::<usize>();
 
 /// The bytes an archived string holds inline: a name or a text of up to this many bytes takes
 /// nothing out of line.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "rkyv's archived string holds up to its own inline capacity inside the archived \
+                  value"
+    )
+)]
 const INLINE_TEXT_BYTES: usize = rkyv::string::repr::INLINE_CAPACITY;
 
 /// What a container header's archive takes: the archived header alone, which holds nothing out of
@@ -107,83 +114,113 @@ impl IdentityExpansion {
     /// The expansion of the identity section's representation. Nothing when a ratio does not fit
     /// a `u64`.
     fn of_representation() -> Option<Self> {
-        let identity = size_of::<rkyv::Archived<SealedRecordIdentity>>();
-        let field = size_of::<rkyv::Archived<RemoteRuntimeField>>();
-        let element = size_of::<rkyv::Archived<RemoteRuntimeElementValue>>();
-        let origin = size_of::<rkyv::Archived<InheritedRemoteBranchKey>>();
-        // A field's name and its value's text, and an element's text, sit inline in the archive
-        // up to the inline capacity, and on the heap once decoded.
-        let decoded = per_archived_byte(size_of::<SealedRecordIdentity>(), identity)?
+        let archived = ArchivedParts::of_representation();
+        Some(Self {
+            decoded: archived.decoded()?,
+            archived_from: archived.archived_from()?,
+            resolvers: archived.resolvers()?,
+            kept: archived.kept()?,
+        })
+    }
+}
+
+/// The archived size of each part of an identity section: an identity, a field, a list element
+/// and an inherited key's origin.
+#[derive(Debug, Clone, Copy)]
+struct ArchivedParts {
+    identity: usize,
+    field: usize,
+    element: usize,
+    origin: usize,
+}
+
+impl ArchivedParts {
+    fn of_representation() -> Self {
+        Self {
+            identity: size_of::<rkyv::Archived<SealedRecordIdentity>>(),
+            field: size_of::<rkyv::Archived<RemoteRuntimeField>>(),
+            element: size_of::<rkyv::Archived<RemoteRuntimeElementValue>>(),
+            origin: size_of::<rkyv::Archived<InheritedRemoteBranchKey>>(),
+        }
+    }
+
+    /// What the remote identities a section decodes into take for each archived byte. A field's
+    /// name and its value's text, and an element's text, sit inline in the archive up to the inline
+    /// capacity, and on the heap once decoded.
+    fn decoded(&self) -> Option<u64> {
+        let most = per_archived_byte(size_of::<SealedRecordIdentity>(), self.identity)?
             .max(per_archived_byte(
                 size_of::<RemoteRuntimeField>().checked_add(INLINE_TEXT_BYTES.checked_mul(2)?)?,
-                field,
+                self.field,
             )?)
             .max(per_archived_byte(
                 size_of::<RemoteRuntimeElementValue>().checked_add(INLINE_TEXT_BYTES)?,
-                element,
+                self.element,
             )?)
             .max(per_archived_byte(
                 size_of::<InheritedRemoteBranchKey>(),
-                origin,
-            )?)
-            .max(1);
+                self.origin,
+            )?);
+        Some(most.max(1))
+    }
+
+    /// What the remote identities a section is archived from take for each archived byte: as
+    /// [`Self::decoded`], with a datetime's text at the capacity its RFC 3339 writer holds.
+    fn archived_from(&self) -> Option<u64> {
         let datetime = usize::try_from(REMOTE_DATETIME_TEXT_CAPACITY).ok()?;
-        let archived_from = per_archived_byte(size_of::<SealedRecordIdentity>(), identity)?
+        let text = datetime.max(INLINE_TEXT_BYTES);
+        let most = per_archived_byte(size_of::<SealedRecordIdentity>(), self.identity)?
             .max(per_archived_byte(
                 size_of::<RemoteRuntimeField>()
                     .checked_add(INLINE_TEXT_BYTES)?
-                    .checked_add(datetime.max(INLINE_TEXT_BYTES))?,
-                field,
+                    .checked_add(text)?,
+                self.field,
             )?)
             .max(per_archived_byte(
-                size_of::<RemoteRuntimeElementValue>()
-                    .checked_add(datetime.max(INLINE_TEXT_BYTES))?,
-                element,
+                size_of::<RemoteRuntimeElementValue>().checked_add(text)?,
+                self.element,
             )?)
             .max(per_archived_byte(
                 size_of::<InheritedRemoteBranchKey>(),
-                origin,
-            )?)
-            .max(1);
-        let resolvers = per_archived_byte(
+                self.origin,
+            )?);
+        Some(most.max(1))
+    }
+
+    /// The serializer resolvers archiving a section holds for each archived byte: one for each
+    /// identity, field and list element, behind the padding that aligns each list of them.
+    fn resolvers(&self) -> Option<u64> {
+        let identity = per_archived_byte(
             size_of::<rkyv::Resolver<SealedRecordIdentity>>()
                 .checked_add(alignment_padding::<rkyv::Resolver<SealedRecordIdentity>>())?,
-            identity,
-        )?
-        .max(per_archived_byte(
+            self.identity,
+        )?;
+        let field = per_archived_byte(
             size_of::<rkyv::Resolver<RemoteRuntimeField>>()
                 .checked_add(alignment_padding::<rkyv::Resolver<RemoteRuntimeField>>())?,
-            field,
-        )?)
-        .max(per_archived_byte(
+            self.field,
+        )?;
+        let element = per_archived_byte(
             size_of::<rkyv::Resolver<RemoteRuntimeElementValue>>()
                 .checked_add(alignment_padding::<rkyv::Resolver<RemoteRuntimeElementValue>>())?,
-            element,
-        )?);
+            self.element,
+        )?;
+        Some(identity.max(field).max(element))
+    }
+
+    /// What the branch keys a section's identities convert into keep for each archived byte, by
+    /// [`BranchKey::decoded_parts`].
+    fn kept(&self) -> Option<u64> {
         let parts = BranchKey::decoded_parts()?;
         // Every parametrized key has at least one field, so its own part is counted with its first
         // field's archive; an unparametrized identity keeps nothing.
         let key = per_archived_byte(
             usize::try_from(parts.key.checked_add(parts.field)?).ok()?,
-            identity.checked_add(field)?,
+            self.identity.checked_add(self.field)?,
         )?;
-        let kept = key
-            .max(per_archived_byte(
-                usize::try_from(parts.field).ok()?,
-                field,
-            )?)
-            .max(per_archived_byte(
-                usize::try_from(parts.element).ok()?,
-                element,
-            )?)
-            .max(parts.text_byte)
-            .max(1);
-        Some(Self {
-            decoded,
-            archived_from,
-            resolvers,
-            kept,
-        })
+        let field = per_archived_byte(usize::try_from(parts.field).ok()?, self.field)?;
+        let element = per_archived_byte(usize::try_from(parts.element).ok()?, self.element)?;
+        Some(key.max(field).max(element).max(parts.text_byte).max(1))
     }
 }
 
@@ -286,10 +323,11 @@ impl IdentitySeal {
 /// The block an arena of capacity `arena` allocates: the power of two that holds the capacity
 /// beside the block's header.
 fn arena_block_bytes(arena: usize) -> Result<u64, Report<MaterializedSnapshotError>> {
-    let block = arena
+    let too_large = || Report::new(MaterializedSnapshotError::Admission);
+    let headed = arena
         .checked_add(ARENA_BLOCK_HEADER_BYTES)
-        .and_then(usize::checked_next_power_of_two)
-        .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
+        .ok_or_else(too_large)?;
+    let block = headed.checked_next_power_of_two().ok_or_else(too_large)?;
     Ok(block.arch_into())
 }
 

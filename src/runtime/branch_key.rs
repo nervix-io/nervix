@@ -513,10 +513,11 @@ impl BranchKey {
             .ok()?
             .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(fields.len())?)?;
         // The braces, and a comma between each two fields.
-        let separators = match fields.len().checked_sub(1) {
-            Some(commas) => commas,
-            None => 0,
-        };
+        let separators = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a key of one field renders no comma",
+            fields.len().saturating_sub(1)
+        );
         let mut text = u64::try_from(separators.checked_add(2)?).ok()?;
         let mut copies = 0_u64;
         for field in fields {

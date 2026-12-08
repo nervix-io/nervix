@@ -49,6 +49,14 @@ pub(crate) const REMOTE_DATETIME_WRITER_CAPACITY: u64 = 32;
 /// archived value: the longest datetime chrono represents, six-digit year, nanoseconds and offset
 /// included, stays within one doubling of the string its writer starts from, which it frees as it
 /// grows ([`REMOTE_DATETIME_WRITER_CAPACITY`]).
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "chrono's longest RFC 3339 text fits one doubling of the 32-byte string its \
+                  writer starts from"
+    )
+)]
 pub(crate) const REMOTE_DATETIME_TEXT_CAPACITY: u64 = REMOTE_DATETIME_WRITER_CAPACITY * 2;
 
 /// What one value's remote form takes and what archiving it writes, by the representation of the
@@ -236,10 +244,11 @@ impl<'a> RemoteValuePart<'a> {
             Self::List(elements) => {
                 let count = elements.len();
                 // The brackets, and a comma between each two elements.
-                let separators = match count.checked_sub(1) {
-                    Some(commas) => commas,
-                    None => 0,
-                };
+                let separators = nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "an empty or one-element list renders no comma",
+                    count.saturating_sub(1)
+                );
                 let mut conversion = ValueConversion {
                     decoded_heap: u64::try_from(
                         count.checked_mul(std::mem::size_of::<RuntimeValue>())?,
@@ -591,6 +600,12 @@ impl RowsLayout {
 
     /// Counts the elements `start..end` of `array`, the array of node `node`, and the elements of
     /// the arrays they nest.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
     fn count(
         &mut self,
         node: usize,
@@ -695,10 +710,27 @@ impl RowsLayout {
     /// Nothing when that does not fit a `u64`.
     pub(crate) fn gather_working(&self) -> Option<u64> {
         let rows = usize::try_from(self.rows).ok()?;
+        self.row_bookkeeping(rows)?
+            .checked_add(self.column_working(rows)?.arch_into())?
+            .checked_add(self.gathered_arrays()?)
+    }
+
+    /// What a gather of `rows` rows keeps for the rows themselves: their selections, the list of
+    /// their sources and the table that finds a source by its batch.
+    fn row_bookkeeping(&self, rows: usize) -> Option<u64> {
         let selections = rows.checked_mul(std::mem::size_of::<(usize, usize)>())?;
         let sources =
             grown_vector_peak(rows.checked_mul(std::mem::size_of::<&RuntimeRecordBatch>())?)?;
         let lookup = hash_table_peak(hash_set_bytes::<(usize, usize)>(rows)?)?;
+        u64::try_from(selections.checked_add(sources)?)
+            .ok()?
+            .checked_add(lookup)
+    }
+
+    /// The most gathering one column of `rows` rows, each from a source of its own, holds while it
+    /// builds that column: every source's array data and the closures that copy its values and
+    /// validity, for every array of the column, and every array's builder.
+    fn column_working(&self, rows: usize) -> Option<usize> {
         let data = std::mem::size_of::<arrow_data::ArrayData>();
         let data_buffers = arrow_body::ARRAY_DATA_BUFFERS
             .checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?;
@@ -712,7 +744,7 @@ impl RowsLayout {
             .checked_add(closure)?
             .checked_add(data)?
             .checked_add(data_buffers)?;
-        let mut column_working = 0_usize;
+        let mut most = 0_usize;
         for (index, start) in self.columns.iter().enumerate() {
             let end = match self.columns.get(index.checked_add(1)?) {
                 Some(next) => *next,
@@ -721,8 +753,14 @@ impl RowsLayout {
             let nodes = end.checked_sub(*start)?;
             let sources = rows.checked_mul(nodes)?.checked_mul(per_source_node)?;
             let builders = nodes.checked_mul(per_node)?;
-            column_working = column_working.max(sources.checked_add(builders)?);
+            most = most.max(sources.checked_add(builders)?);
         }
+        Some(most)
+    }
+
+    /// What the gathered arrays hold beside their buffers: every array's own shared allocation,
+    /// the shared handle of each of its buffers, and the batch's list of columns.
+    fn gathered_arrays(&self) -> Option<u64> {
         let array: u64 = arrow_body::decoded_array_bytes()?.arch_into();
         let mut arrays = 0_u64;
         for node in &self.nodes {
@@ -735,14 +773,7 @@ impl RowsLayout {
             .columns
             .len()
             .checked_mul(std::mem::size_of::<ArrayRef>())?;
-        let working = selections
-            .checked_add(sources)?
-            .checked_add(column_working)?
-            .checked_add(columns)?;
-        u64::try_from(working)
-            .ok()?
-            .checked_add(lookup)?
-            .checked_add(arrays)
+        arrays.checked_add(columns.arch_into())
     }
 
     /// Makes this layout's counts those of `other`, a layout of the same schema, keeping this

@@ -946,7 +946,7 @@ fn decode_sections(
     // Arrow's reader sizes what it allocates from the lengths a stream declares, and
     // panics on a stream that declares what it does not expect. The stream is
     // therefore scanned first, and its sections counted, before any column is read.
-    let scanned = IpcMessages::new(body.as_ref())
+    let scanned = IpcMessages::new(body)
         .scan(None)
         .map_err(ArrowBodyError::refused)?;
     if scanned.record_batches > contract.max_sections.get() {
@@ -1536,22 +1536,16 @@ mod decoding_charge_tests {
                     values.push((index % 2 == 0).then(|| format!("tag-{row}-{index}")));
                 }
             }
-            let tags = ListArray::new(
-                item,
-                OffsetBuffer::from_lengths(lengths),
-                StdArc::new(values.into_iter().collect::<StringArray>()) as ArrayRef,
-                None,
-            );
-            let batch = RecordBatch::try_new(
-                schema,
-                vec![
-                    StdArc::new(ids) as ArrayRef,
-                    StdArc::new(flags) as ArrayRef,
-                    StdArc::new(texts) as ArrayRef,
-                    StdArc::new(tags) as ArrayRef,
-                ],
-            )
-            .assured("the test batch is well formed");
+            let tag_values: ArrayRef = StdArc::new(values.into_iter().collect::<StringArray>());
+            let tags = ListArray::new(item, OffsetBuffer::from_lengths(lengths), tag_values, None);
+            let columns: Vec<ArrayRef> = vec![
+                StdArc::new(ids),
+                StdArc::new(flags),
+                StdArc::new(texts),
+                StdArc::new(tags),
+            ];
+            let batch =
+                RecordBatch::try_new(schema, columns).assured("the test batch is well formed");
             batches.push(batch);
         }
         batches

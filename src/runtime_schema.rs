@@ -124,10 +124,9 @@ pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub use jaq_unfold::UnfoldPosition;
 pub(crate) use representation_memory::{
-    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
-    RemoteFootprint,
-    RowsLayout, alignment_padding, grown_text_capacity, inline_conversion_bound,
-    json_string_length,
+    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY,
+    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding,
+    grown_text_capacity, inline_conversion_bound, json_string_length,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1362,6 +1361,12 @@ impl RuntimeRecordBatch {
     /// Projects `rows` as [`Self::from_rows`] does, into arrays allocated at exactly the sizes
     /// `layout` counted for these rows, so the projection holds no more than the layout's charge
     /// names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
     pub(crate) fn from_rows_in_layout<'a>(
         expected_schema: StdArc<ArrowSchema>,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
@@ -1378,6 +1383,12 @@ impl RuntimeRecordBatch {
 
     /// Gathers `rows` into one batch, each array sized for every row as it is, or exactly as
     /// `layout` counted them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
     fn gather_rows<'a>(
         expected_schema: StdArc<ArrowSchema>,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,

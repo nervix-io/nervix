@@ -53,8 +53,6 @@ static GLOBAL: test_allocator::PeakCounter<alloc_count::AllocCounter<tikv_jemall
 pub mod application;
 #[cfg(test)]
 mod archive_allocation_tests;
-#[cfg(test)]
-mod test_allocator;
 pub mod capacity;
 #[cfg(test)]
 mod captured_logs;
@@ -82,6 +80,8 @@ mod std_collection_memory;
 #[doc(hidden)]
 pub mod subscription_row;
 pub(crate) mod task_shutdown;
+#[cfg(test)]
+mod test_allocator;
 
 #[cfg(feature = "testing")]
 pub use fault_injection::{

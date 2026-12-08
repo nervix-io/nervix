@@ -677,10 +677,7 @@ impl PageReply {
             .checked_add(1)
             .assured("one encoded byte has a bounded read charge");
         // A preference past what the request carries prefers every body length it can name.
-        match u32::try_from(available / per_byte) {
-            Ok(preferred) => preferred,
-            Err(_past_the_field) => u32::MAX,
-        }
+        u32::try_from(available / per_byte).unwrap_or(u32::MAX)
     }
 
     pub(super) fn optional_bodies_fit(self, bytes: u64) -> bool {
