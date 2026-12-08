@@ -18,7 +18,7 @@
 //! - a generation whose secret is missing or denied is unavailable with that class.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
 
@@ -48,7 +48,43 @@ use crate::{
     secrets::resolve,
 };
 
-pub(crate) type Material = std::result::Result<Arc<SecretBytes<32>>, Unavailability>;
+/// One secret as a key set holds it: its bytes, or why it is unavailable.
+#[derive(Clone)]
+pub(crate) enum Material {
+    Available(Arc<SecretBytes<32>>),
+    Unavailable(Unavailability),
+}
+
+impl Material {
+    /// Read one secret reference; a failure keeps only its class, which is what the set reports.
+    async fn read(source: SecretSource) -> Self {
+        match resolve(source).await {
+            Ok(secret) => Self::Available(Arc::new(secret)),
+            Err(report) => Self::Unavailable(*report.current_context()),
+        }
+    }
+
+    pub(crate) fn available(&self) -> Option<&Arc<SecretBytes<32>>> {
+        match self {
+            Self::Available(secret) => Some(secret),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    pub(crate) fn class(&self) -> Option<Unavailability> {
+        match self {
+            Self::Available(_) => None,
+            Self::Unavailable(class) => Some(*class),
+        }
+    }
+}
+
+/// The metadata authority as a key set holds it.
+enum Authority {
+    // Boxed so a set's unavailable authority does not occupy the authority's whole width.
+    Available(Box<MetadataAuthority>),
+    Unavailable(Unavailability),
+}
 
 /// A document whose secrets have been read.
 pub struct Resolved {
@@ -80,7 +116,7 @@ impl Resolved {
                 if let Some(path) = file_of(&source) {
                     files.insert(path);
                 }
-                Some(resolve(source).await.map(Arc::new))
+                Some(Material::read(source).await)
             }
         };
         let mut keys = BTreeMap::new();
@@ -91,7 +127,7 @@ impl Resolved {
                 if let Some(path) = file_of(&source) {
                     files.insert(path);
                 }
-                generations.insert(generation, resolve(source).await.map(Arc::new));
+                generations.insert(generation, Material::read(source).await);
             }
             keys.insert(
                 address,
@@ -148,16 +184,19 @@ struct Changed;
 
 fn merge(new: Material, current: Option<&Material>) -> std::result::Result<Material, Changed> {
     match (new, current) {
-        (Ok(bytes), Some(Ok(held))) => {
+        (Material::Available(bytes), Some(Material::Available(held))) => {
             if bytes.constant_time_eq(held) {
-                Ok(Ok(Arc::clone(held)))
+                Ok(Material::Available(Arc::clone(held)))
             } else {
                 Err(Changed)
             }
         }
-        (Ok(bytes), _) => Ok(Ok(bytes)),
-        (Err(Unavailability::InvalidMaterial), Some(Ok(held))) => Ok(Ok(Arc::clone(held))),
-        (Err(class), _) => Ok(Err(class)),
+        (Material::Available(bytes), _) => Ok(Material::Available(bytes)),
+        (
+            Material::Unavailable(Unavailability::InvalidMaterial),
+            Some(Material::Available(held)),
+        ) => Ok(Material::Available(Arc::clone(held))),
+        (Material::Unavailable(class), _) => Ok(Material::Unavailable(class)),
     }
 }
 
@@ -190,9 +229,9 @@ pub struct Summary {
 /// One adopted, immutable key set.
 pub struct KeySet {
     scope: Name,
-    metadata: Option<std::result::Result<MetadataAuthority, Unavailability>>,
+    metadata: Option<Authority>,
     keys: BTreeMap<KeyAddress, AdoptedKey>,
-    identities: HashMap<ConfigurationIdentity, IdentityOwner>,
+    identities: BTreeMap<ConfigurationIdentity, IdentityOwner>,
     files: BTreeSet<PathBuf>,
 }
 
@@ -217,27 +256,36 @@ impl KeySet {
                 replacement: resolved.scope,
             }));
         }
-        let current_metadata = current.and_then(Self::metadata_material);
-        let metadata_material = match resolved.metadata {
+        let current_metadata = match current {
+            Some(current) => current.metadata_material(),
             None => None,
-            Some(material) => Some(
-                merge(material, current_metadata.as_ref())
-                    .map_err(|_| Report::new(Refusal::MetadataChanged))?,
-            ),
         };
-        let metadata = metadata_material.map(|material| {
-            material.map(|secret| MetadataAuthority::new(resolved.scope.clone(), secret))
-        });
+        let metadata = match resolved.metadata {
+            None => None,
+            Some(material) => {
+                let Ok(merged) = merge(material, current_metadata.as_ref()) else {
+                    return Err(Report::new(Refusal::MetadataChanged));
+                };
+                match merged {
+                    Material::Available(secret) => Some(Authority::Available(Box::new(
+                        MetadataAuthority::new(resolved.scope.clone(), secret),
+                    ))),
+                    Material::Unavailable(class) => Some(Authority::Unavailable(class)),
+                }
+            }
+        };
 
         let mut keys = BTreeMap::new();
-        let mut identities = HashMap::new();
+        let mut identities = BTreeMap::new();
         for (address, key) in resolved.keys {
             let held = current.and_then(|current| current.keys.get(&address));
             let mut generations = BTreeMap::new();
             for (generation, material) in key.generations {
-                let held_material = held
-                    .and_then(|held| held.generations.get(&generation))
-                    .map(|held| &held.material);
+                let held_generation = match held {
+                    Some(held) => held.generations.get(&generation),
+                    None => None,
+                };
+                let held_material = held_generation.map(|held| &held.material);
                 let Ok(material) = merge(material, held_material) else {
                     return Err(Report::new(Refusal::GenerationChanged {
                         kind: address.kind,
@@ -246,7 +294,7 @@ impl KeySet {
                     }));
                 };
                 let identity = match &metadata {
-                    Some(Ok(authority)) => {
+                    Some(Authority::Available(authority)) => {
                         let identity = authority.identity(address.kind, &address.name, &generation);
                         identities.insert(
                             identity,
@@ -257,7 +305,7 @@ impl KeySet {
                         );
                         Some(identity)
                     }
-                    Some(Err(_)) | None => None,
+                    Some(Authority::Unavailable(_)) | None => None,
                 };
                 generations.insert(generation, AdoptedGeneration { material, identity });
             }
@@ -284,7 +332,10 @@ impl KeySet {
             kind: KeyKind::Dictionary,
             name: entry.clone(),
         };
-        let key = self.keys.get(&address).assured("the test adopted this entry");
+        let key = self
+            .keys
+            .get(&address)
+            .assured("the test adopted this entry");
         let adopted = key
             .generations
             .get(generation)
@@ -295,8 +346,10 @@ impl KeySet {
     fn metadata_material(&self) -> Option<Material> {
         match &self.metadata {
             None => None,
-            Some(Ok(authority)) => Some(Ok(Arc::clone(authority.secret()))),
-            Some(Err(class)) => Some(Err(*class)),
+            Some(Authority::Available(authority)) => {
+                Some(Material::Available(Arc::clone(authority.secret())))
+            }
+            Some(Authority::Unavailable(class)) => Some(Material::Unavailable(*class)),
         }
     }
 
@@ -304,7 +357,8 @@ impl KeySet {
     #[must_use]
     pub fn losses(&self, resolved: &Resolved) -> BTreeSet<Loss> {
         let mut losses = BTreeSet::new();
-        if let (Some(Ok(_)), Some(Err(class))) = (&self.metadata, &resolved.metadata)
+        if let (Some(Authority::Available(_)), Some(Material::Unavailable(class))) =
+            (&self.metadata, &resolved.metadata)
             && class.is_absence()
         {
             losses.insert(Loss::Metadata(*class));
@@ -314,13 +368,13 @@ impl KeySet {
                 continue;
             };
             for (generation, material) in &key.generations {
-                let Err(class) = material else {
+                let Material::Unavailable(class) = material else {
                     continue;
                 };
-                let was_available = held
-                    .generations
-                    .get(generation)
-                    .is_some_and(|held| held.material.is_ok());
+                let was_available = match held.generations.get(generation) {
+                    Some(held) => held.material.available().is_some(),
+                    None => false,
+                };
                 if was_available && class.is_absence() {
                     losses.insert(Loss::Generation {
                         address: address.clone(),
@@ -347,7 +401,7 @@ impl KeySet {
     #[must_use]
     pub fn summary(&self) -> Summary {
         let mut summary = Summary {
-            metadata: matches!(self.metadata, Some(Ok(_))),
+            metadata: matches!(self.metadata, Some(Authority::Available(_))),
             ..Summary::default()
         };
         for (address, key) in &self.keys {
@@ -361,7 +415,7 @@ impl KeySet {
             let unavailable = key
                 .generations
                 .values()
-                .filter(|generation| generation.material.is_err())
+                .filter(|generation| generation.material.class().is_some())
                 .count();
             add(&mut summary.unavailable_generations, count(unavailable));
         }
@@ -372,12 +426,12 @@ impl KeySet {
     #[must_use]
     pub fn unavailable(&self) -> Vec<(Subject, Unavailability)> {
         let mut unavailable = Vec::new();
-        if let Some(Err(class)) = &self.metadata {
+        if let Some(Authority::Unavailable(class)) = &self.metadata {
             unavailable.push((Subject::Metadata, *class));
         }
         for (address, key) in &self.keys {
             for (generation, adopted) in &key.generations {
-                if let Err(class) = &adopted.material {
+                if let Material::Unavailable(class) = &adopted.material {
                     unavailable.push((
                         Subject::Generation {
                             kind: address.kind,
@@ -395,9 +449,12 @@ impl KeySet {
     /// The adopted metadata authority.
     pub fn metadata(&self) -> Result<&MetadataAuthority, KeyError> {
         match &self.metadata {
-            Some(Ok(authority)) => Ok(authority),
-            Some(Err(class)) => Err(unavailable(Subject::Metadata, *class)),
-            None => Err(unavailable(Subject::Metadata, Unavailability::NotConfigured)),
+            Some(Authority::Available(authority)) => Ok(authority),
+            Some(Authority::Unavailable(class)) => Err(unavailable(Subject::Metadata, *class)),
+            None => Err(unavailable(
+                Subject::Metadata,
+                Unavailability::NotConfigured,
+            )),
         }
     }
 
@@ -427,8 +484,8 @@ impl KeySet {
         adopted: &AdoptedGeneration,
     ) -> Result<WrappingKey, KeyError> {
         let secret = match &adopted.material {
-            Ok(secret) => secret,
-            Err(class) => {
+            Material::Available(secret) => secret,
+            Material::Unavailable(class) => {
                 return Err(unavailable(
                     Subject::Generation {
                         kind: address.kind,
@@ -468,7 +525,8 @@ impl KeySet {
             .get(&key.active)
             .assured("validation requires the active generation to be defined");
         let identity = adopted.identity.assured(
-            "every generation has an identity while the metadata authority is available, checked above",
+            "every generation has an identity while the metadata authority is available, checked \
+             above",
         );
         let kek = self.wrapping_key(&selection, &address, &key.active, adopted)?;
         let data_key = SecretBytes::<32>::random();
@@ -572,6 +630,21 @@ impl std::ops::Deref for KeyLease {
 
     fn deref(&self) -> &ProviderState {
         &self.0
+    }
+}
+
+impl std::fmt::Debug for StorageKeys {
+    /// Names what the source provides, never a key name or a secret.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &*self.0.load_full() {
+            ProviderState::NoSource => "no source",
+            ProviderState::Unavailable(_) => "unavailable",
+            ProviderState::Adopted { refused: None, .. } => "adopted",
+            ProviderState::Adopted {
+                refused: Some(_), ..
+            } => "kept",
+        };
+        formatter.debug_tuple("StorageKeys").field(&state).finish()
     }
 }
 

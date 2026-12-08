@@ -133,8 +133,15 @@ struct RawKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     Scope,
-    Key { kind: KeyKind, name: String },
-    Generation { kind: KeyKind, key: String, generation: String },
+    Key {
+        kind: KeyKind,
+        name: String,
+    },
+    Generation {
+        kind: KeyKind,
+        key: String,
+        generation: String,
+    },
 }
 
 impl fmt::Display for Location {
@@ -220,21 +227,24 @@ impl Document {
                 limit: limits.max_document_bytes,
             }));
         }
-        let raw: RawDocument = serde_json::from_slice(bytes).map_err(|error| {
-            let category = match error.classify() {
-                serde_json::error::Category::Eof => SyntaxCategory::Truncated,
-                serde_json::error::Category::Data => SyntaxCategory::Shape,
-                serde_json::error::Category::Syntax | serde_json::error::Category::Io => {
-                    SyntaxCategory::Syntax
-                }
-            };
-            Report::new(DocumentError::Syntax {
-                category,
-                line: error.line(),
-                column: error.column(),
-            })
-        })?;
-        raw.validate(limits)
+        let error = match serde_json::from_slice::<RawDocument>(bytes) {
+            Ok(raw) => return raw.validate(limits),
+            Err(error) => error,
+        };
+        // serde_json's message can quote the document, whose text may hold secrets, so the
+        // refusal keeps only the category and position.
+        let category = match error.classify() {
+            serde_json::error::Category::Eof => SyntaxCategory::Truncated,
+            serde_json::error::Category::Data => SyntaxCategory::Shape,
+            serde_json::error::Category::Syntax | serde_json::error::Category::Io => {
+                SyntaxCategory::Syntax
+            }
+        };
+        Err(Report::new(DocumentError::Syntax {
+            category,
+            line: error.line(),
+            column: error.column(),
+        }))
     }
 }
 
@@ -247,8 +257,8 @@ impl RawDocument {
                 limit: limits.max_entries,
             }));
         }
-        let scope = Name::new(&self.scope).map_err(|_| {
-            Report::new(DocumentError::InvalidName {
+        let scope = Name::new(&self.scope).map_err(|report| {
+            report.change_context(DocumentError::InvalidName {
                 location: Location::Scope,
             })
         })?;
@@ -263,9 +273,11 @@ impl RawDocument {
                     kind,
                     name: name.clone(),
                 };
-                let Ok(validated) = Name::new(&name) else {
-                    return Err(Report::new(DocumentError::InvalidName { location }));
-                };
+                let validated = Name::new(&name).map_err(|report| {
+                    report.change_context(DocumentError::InvalidName {
+                        location: location.clone(),
+                    })
+                })?;
                 let definition = key.validate(kind, &name)?;
                 let address = KeyAddress {
                     kind,
@@ -289,9 +301,9 @@ impl RawDocument {
             for (_, key) in &section.0 {
                 let generations = u64::try_from(key.generations.0.len())
                     .assured("every supported target addresses memory with at most 64 bits");
-                count = count.checked_add(generations).assured(
-                    "a parsed document's members each occupy memory, far fewer than 2^64",
-                );
+                count = count
+                    .checked_add(generations)
+                    .assured("a parsed document's members each occupy memory, far fewer than 2^64");
             }
         }
         count
@@ -316,9 +328,11 @@ impl RawKey {
                 key: key.to_owned(),
                 generation: generation.clone(),
             };
-            let Ok(name) = Name::new(&generation) else {
-                return Err(Report::new(DocumentError::InvalidName { location }));
-            };
+            let name = Name::new(&generation).map_err(|report| {
+                report.change_context(DocumentError::InvalidName {
+                    location: location.clone(),
+                })
+            })?;
             if generations.insert(name, holder.secret).is_some() {
                 return Err(Report::new(DocumentError::Duplicate { location }));
             }

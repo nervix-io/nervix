@@ -8,8 +8,8 @@ use nervix_crypto::secret::SecretBytes;
 use nervix_primitives::sync::Arc;
 
 use crate::{
-    DocumentError, DocumentLimits, KeyKind, Name, Selector, SelectorComponent,
-    SelectorValue, Unavailability,
+    DocumentError, DocumentLimits, KeyKind, Name, Selector, SelectorComponent, SelectorValue,
+    Unavailability,
     document::{Document, KeyAddress},
     keyset::{KeySet, Material, Refusal, Resolved, ResolvedKey},
 };
@@ -64,7 +64,9 @@ fn decode(mut encoded: &[u8]) -> Option<Vec<SelectorComponent>> {
                 }
             }
             3 => SelectorValue::Signed(i64::from_be_bytes(take(&mut encoded, 8)?.try_into().ok()?)),
-            4 => SelectorValue::Unsigned(u64::from_be_bytes(take(&mut encoded, 8)?.try_into().ok()?)),
+            4 => {
+                SelectorValue::Unsigned(u64::from_be_bytes(take(&mut encoded, 8)?.try_into().ok()?))
+            }
             5 => match take(&mut encoded, 1)?.first()? {
                 0 => SelectorValue::Boolean(false),
                 1 => SelectorValue::Boolean(true),
@@ -187,15 +189,17 @@ struct GenerationCase {
 }
 
 fn material(secret: bool) -> Material {
-    Ok(Arc::new(SecretBytes::copy_from(&[if secret { 0xb } else { 0xa }; 32])))
+    Material::Available(Arc::new(SecretBytes::copy_from(
+        &[if secret { 0xb } else { 0xa }; 32],
+    )))
 }
 
 fn read_material(read: Read) -> Material {
     match read {
         Read::Secret(secret) => material(secret),
-        Read::Missing => Err(Unavailability::SourceUnreachable),
-        Read::Denied => Err(Unavailability::AccessDenied),
-        Read::Invalid => Err(Unavailability::InvalidMaterial),
+        Read::Missing => Material::Unavailable(Unavailability::SourceUnreachable),
+        Read::Denied => Material::Unavailable(Unavailability::AccessDenied),
+        Read::Invalid => Material::Unavailable(Unavailability::InvalidMaterial),
     }
 }
 
@@ -218,7 +222,9 @@ fn resolved(generations: BTreeMap<Name, Material>) -> Resolved {
     );
     Resolved {
         scope: Name::new("scope").assured("valid"),
-        metadata: Some(Ok(Arc::new(SecretBytes::copy_from(&[1; 32])))),
+        metadata: Some(Material::Available(Arc::new(SecretBytes::copy_from(
+            &[1; 32],
+        )))),
         keys,
         files: BTreeSet::new(),
     }
@@ -255,7 +261,7 @@ fn bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class() {
             for (name, case) in names.iter().zip(cases) {
                 let held_material = match case.held {
                     Some(secret) => material(secret),
-                    None => Err(Unavailability::InvalidMaterial),
+                    None => Material::Unavailable(Unavailability::InvalidMaterial),
                 };
                 held.insert(name.clone(), held_material);
             }
@@ -268,7 +274,9 @@ fn bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class() {
             let expected: Option<Vec<_>> = cases.iter().copied().map(model).collect();
             let Some(expected) = expected else {
                 assert!(matches!(
-                    adopted.map(|_| ()).map_err(|report| report.current_context().clone()),
+                    adopted
+                        .map(|_| ())
+                        .map_err(|report| report.current_context().clone()),
                     Err(Refusal::GenerationChanged { .. })
                 ));
                 return;
@@ -279,12 +287,14 @@ fn bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class() {
                 let observed = adopted.generation_material(&entry, name);
                 match outcome {
                     Ok(secret) => {
-                        let bytes = observed.assured("the model keeps or reads the bytes");
-                        assert!(bytes.constant_time_eq(
-                            &material(secret).assured("constructed")
-                        ));
+                        let bytes = observed
+                            .available()
+                            .assured("the model keeps or reads the bytes");
+                        let expected = material(secret);
+                        let expected = expected.available().assured("constructed available");
+                        assert!(bytes.constant_time_eq(expected));
                     }
-                    Err(class) => assert_eq!(observed.map(|_| ()).err(), Some(class)),
+                    Err(class) => assert_eq!(observed.class(), Some(class)),
                 }
             }
         });

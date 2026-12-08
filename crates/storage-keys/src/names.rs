@@ -19,7 +19,8 @@ use thiserror::Error;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the storage keys chapter's derivation input prefixes each name with one length byte"
+        reason = "the storage keys chapter's derivation input prefixes each name with one length \
+                  byte"
     )
 )]
 pub const MAX_NAME_BYTES: usize = 255;
@@ -60,7 +61,8 @@ impl Name {
 
     /// The name's length, which [`MAX_NAME_BYTES`] bounds to one byte.
     pub(crate) fn length_byte(&self) -> u8 {
-        u8::try_from(self.0.len()).assured("Name::new refuses a name longer than MAX_NAME_BYTES, one byte's range")
+        u8::try_from(self.0.len())
+            .assured("Name::new refuses a name longer than MAX_NAME_BYTES, one byte's range")
     }
 }
 
@@ -88,7 +90,9 @@ mod tests {
             Some(u8::MAX)
         );
         assert_eq!(
-            Name::new("billing-default").map(|name| name.to_string()).ok(),
+            Name::new("billing-default")
+                .map(|name| name.to_string())
+                .ok(),
             Some("billing-default".to_owned())
         );
         let refusals = [

@@ -129,7 +129,9 @@ pub struct SelectorComponent {
 pub enum SelectorError {
     #[error("a selector needs at least one component")]
     Empty,
-    #[error("a selector of {count} components exceeds the {MAX_SELECTOR_COMPONENTS}-component limit")]
+    #[error(
+        "a selector of {count} components exceeds the {MAX_SELECTOR_COMPONENTS}-component limit"
+    )]
     TooManyComponents { count: usize },
     #[error("a selector value of {length} bytes exceeds the two-byte length of its encoding")]
     ValueTooLong { length: usize },

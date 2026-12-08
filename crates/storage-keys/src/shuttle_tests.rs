@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::secret::SecretBytes;
 use nervix_model_harness::shuttle::check_dfs;
 use nervix_primitives::{sync::Arc, thread};
@@ -16,7 +16,7 @@ use nervix_primitives::{sync::Arc, thread};
 use crate::{
     KeyKind, Name, ProviderState, StorageKeys,
     document::KeyAddress,
-    keyset::{KeySet, Resolved, ResolvedKey},
+    keyset::{KeySet, Material, Resolved, ResolvedKey},
 };
 
 fn name(text: &str) -> Name {
@@ -30,7 +30,7 @@ fn set(entries: &[&str], byte: u8) -> KeySet {
         let mut generations = BTreeMap::new();
         generations.insert(
             name("g"),
-            Ok(Arc::new(SecretBytes::copy_from(&[byte; 32]))),
+            Material::Available(Arc::new(SecretBytes::copy_from(&[byte; 32]))),
         );
         keys.insert(
             KeyAddress {
@@ -45,7 +45,9 @@ fn set(entries: &[&str], byte: u8) -> KeySet {
     }
     let resolved = Resolved {
         scope: name("scope"),
-        metadata: Some(Ok(Arc::new(SecretBytes::copy_from(&[1; 32])))),
+        metadata: Some(Material::Available(Arc::new(SecretBytes::copy_from(
+            &[1; 32],
+        )))),
         keys,
         files: BTreeSet::new(),
     };
@@ -56,11 +58,12 @@ fn set(entries: &[&str], byte: u8) -> KeySet {
 /// set's bytes the kept entry holds.
 fn observe(keys: &StorageKeys) -> (bool, u8) {
     let lease = keys.lease();
-    let set = lease.keys().assured("a set is always adopted in this check");
+    let set = lease
+        .keys()
+        .assured("a set is always adopted in this check");
     let removed_present = set.summary().dictionary == 2;
-    let kept = set
-        .generation_material(&name("kept"), &name("g"))
-        .assured("both sets hold the kept entry");
+    let kept = set.generation_material(&name("kept"), &name("g"));
+    let kept = kept.available().assured("both sets hold the kept entry");
     (removed_present, kept.expose()[0])
 }
 

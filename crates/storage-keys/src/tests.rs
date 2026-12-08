@@ -98,7 +98,11 @@ async fn three_nodes_derive_the_same_keys_tokens_and_identities_from_one_documen
             .assured("every node derives the same wrapping key");
         assert!(unwrapped.constant_time_eq(&generated.data_key));
         let lease = keys.lease();
-        let metadata = lease.keys().assured("adopted").metadata().assured("configured");
+        let metadata = lease
+            .keys()
+            .assured("adopted")
+            .metadata()
+            .assured("configured");
         tokens.push(metadata.lookup_token(&selector));
     }
     assert!(tokens.windows(2).all(|pair| pair[0] == pair[1]));
@@ -116,7 +120,11 @@ async fn three_nodes_derive_the_same_keys_tokens_and_identities_from_one_documen
         "another selector derives another wrapping key"
     );
     let lease = nodes[2].lease();
-    let metadata = lease.keys().assured("adopted").metadata().assured("configured");
+    let metadata = lease
+        .keys()
+        .assured("adopted")
+        .metadata()
+        .assured("configured");
     assert_ne!(metadata.lookup_token(&other_customer), tokens[0]);
 
     let other_scope = node(&document("acme-staging", "v2")).await;
@@ -128,7 +136,11 @@ async fn three_nodes_derive_the_same_keys_tokens_and_identities_from_one_documen
         "another scope names other identities and derives other keys"
     );
     let lease = other_scope.lease();
-    let metadata = lease.keys().assured("adopted").metadata().assured("configured");
+    let metadata = lease
+        .keys()
+        .assured("adopted")
+        .metadata()
+        .assured("configured");
     assert_ne!(metadata.lookup_token(&selector), tokens[0]);
 }
 
@@ -213,7 +225,9 @@ async fn historical_generations_stay_readable_and_the_active_one_writes() {
         .unwrap_data_key(KeySelection::Single(&single), &written_under_v1.wrapped)
         .await;
     assert!(matches!(
-        mismatch.map(|_| ()).map_err(|report| report.current_context().clone()),
+        mismatch
+            .map(|_| ())
+            .map_err(|report| report.current_context().clone()),
         Err(KeyError::IdentityMismatch { .. })
     ));
 }
@@ -333,11 +347,7 @@ async fn file_sources_follow_the_replacement_rules() {
     let document_path = directory.path().join("keys.json");
     std::fs::write(&metadata, secret_text(1)).assured("write");
     std::fs::write(&generation, format!("{}\n", secret_text(3))).assured("write");
-    std::fs::write(
-        &document_path,
-        file_document(&metadata, &generation),
-    )
-    .assured("write");
+    std::fs::write(&document_path, file_document(&metadata, &generation)).assured("write");
 
     let keys = StorageKeys::new(ProviderState::NoSource);
     let mut loader = Loader::new(KeySource::File(document_path.clone()), LIMITS);
@@ -372,11 +382,7 @@ async fn file_sources_follow_the_replacement_rules() {
     );
 
     // A secret file holding invalid material keeps the generation's held bytes.
-    std::fs::write(
-        &document_path,
-        file_document(&metadata, &generation),
-    )
-    .assured("write");
+    std::fs::write(&document_path, file_document(&metadata, &generation)).assured("write");
     std::fs::write(&generation, "garbage").assured("write");
     assert!(matches!(
         loader.check(&keys).await,
@@ -461,7 +467,10 @@ async fn a_node_without_a_source_or_document_reports_why() {
     assert_eq!(none, Err(Some(Unavailability::NoKeySource)));
 
     let directory = tempfile::tempdir().assured("a temporary directory");
-    let mut loader = Loader::new(KeySource::File(directory.path().join("absent.json")), LIMITS);
+    let mut loader = Loader::new(
+        KeySource::File(directory.path().join("absent.json")),
+        LIMITS,
+    );
     let keys = StorageKeys::new(loader.initial_state());
     assert_eq!(
         loader.check(&keys).await,
@@ -494,37 +503,47 @@ fn documents_refuse_duplicates_unknown_fields_and_undefined_active_generations()
         s = secret_text(1)
     );
     let unknown_field = r#"{"scope": "s", "keys": {}}"#.to_owned();
-    let undefined_active = format!(
-        r#"{{"scope": "s", "roots": {{"r": {{"active": "missing", "generations": {{"g": {{"secret": {{"env": "X"}}}}}}}}}}}}"#
-    );
-    let no_generations = r#"{"scope": "s", "roots": {"r": {"active": "g", "generations": {}}}}"#.to_owned();
+    let undefined_active =
+        r#"{"scope": "s", "roots": {"r": {"active": "missing", "generations": {"g": {"secret": {"env": "X"}}}}}}"#
+            .to_owned();
+    let no_generations =
+        r#"{"scope": "s", "roots": {"r": {"active": "g", "generations": {}}}}"#.to_owned();
     let bad_scope = r#"{"scope": ""}"#.to_owned();
-    for (text, matches) in [
-        (
-            duplicate,
-            (|error: &DocumentError| matches!(error, DocumentError::Duplicate { .. }))
-                as fn(&DocumentError) -> bool,
-        ),
-        (unknown_field, |error| {
-            matches!(error, DocumentError::Syntax { .. })
-        }),
-        (undefined_active, |error| {
-            matches!(error, DocumentError::UnknownActive { .. })
-        }),
-        (no_generations, |error| {
-            matches!(error, DocumentError::NoGenerations { .. })
-        }),
-        (bad_scope, |error| {
-            matches!(error, DocumentError::InvalidName { .. })
-        }),
-    ] {
+    /// One refused document and the refusal it must produce.
+    struct Case {
+        text: String,
+        refusal: fn(&DocumentError) -> bool,
+    }
+    let cases = [
+        Case {
+            text: duplicate,
+            refusal: |error| matches!(error, DocumentError::Duplicate { .. }),
+        },
+        Case {
+            text: unknown_field,
+            refusal: |error| matches!(error, DocumentError::Syntax { .. }),
+        },
+        Case {
+            text: undefined_active,
+            refusal: |error| matches!(error, DocumentError::UnknownActive { .. }),
+        },
+        Case {
+            text: no_generations,
+            refusal: |error| matches!(error, DocumentError::NoGenerations { .. }),
+        },
+        Case {
+            text: bad_scope,
+            refusal: |error| matches!(error, DocumentError::InvalidName { .. }),
+        },
+    ];
+    for Case { text, refusal } in cases {
         let refused = crate::document::Document::parse(text.as_bytes(), &LIMITS)
             .map(|_| ())
             .map_err(|report| report.current_context().clone());
         let Err(error) = refused else {
             panic!("{text} was accepted");
         };
-        assert!(matches(&error), "{text}: {error:?}");
+        assert!(refusal(&error), "{text}: {error:?}");
     }
 }
 
@@ -546,4 +565,62 @@ fn debug_output_of_a_secret_source_hides_inline_secrets() {
     assert!(!format!("{source:?}{source}").contains(&secret));
     let held = SecretBytes::copy_from(&[6; 32]);
     assert!(!format!("{held:?}").contains('6'));
+}
+
+#[test]
+fn failures_name_their_subject_and_an_identity_shows_only_its_prefix() {
+    let mut bytes = [0xee; 32];
+    bytes[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    let identity = crate::ConfigurationIdentity::from_bytes(bytes);
+    assert_eq!(identity.to_bytes(), bytes);
+    assert_eq!(identity.to_string(), "0123456789abcdef");
+    assert_eq!(
+        format!("{identity:?}"),
+        "ConfigurationIdentity(0123456789abcdef)"
+    );
+
+    let cases = [
+        (
+            Subject::Source,
+            "the key source is unavailable: source unreachable",
+        ),
+        (
+            Subject::Metadata,
+            "the metadata authority is unavailable: source unreachable",
+        ),
+        (
+            Subject::Key {
+                kind: crate::KeyKind::Dictionary,
+                name: name("billing"),
+            },
+            "dictionary key \"billing\" is unavailable: source unreachable",
+        ),
+        (
+            Subject::Generation {
+                kind: crate::KeyKind::Root,
+                name: name("customers"),
+                generation: name("g1"),
+            },
+            "root key \"customers\" generation \"g1\" is unavailable: source unreachable",
+        ),
+        (
+            Subject::Identity(identity),
+            "generation 0123456789abcdef is unavailable: source unreachable",
+        ),
+    ];
+    for (subject, expected) in cases {
+        let error = KeyError::Unavailable {
+            subject,
+            class: Unavailability::SourceUnreachable,
+        };
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            error.unavailability(),
+            Some(Unavailability::SourceUnreachable)
+        );
+    }
+    let refused = KeyError::UnwrapRefused {
+        subject: Subject::Identity(identity),
+    };
+    assert_eq!(refused.unavailability(), None);
 }

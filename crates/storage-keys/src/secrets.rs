@@ -10,6 +10,7 @@
 use std::{io, path::Path};
 
 use base64::Engine as _;
+use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::secret::SecretBytes;
 use tokio::io::AsyncReadExt as _;
@@ -45,22 +46,24 @@ const SECRET_FILE_READ_BYTES: usize = 47;
 )]
 const DECODE_SCRATCH_LEN: usize = 48;
 
-fn classify(error: &io::Error) -> Unavailability {
-    match error.kind() {
+/// Why a secret or the document could not be read, with the I/O failure beneath its class.
+fn unreadable(error: io::Error) -> Report<Unavailability> {
+    let class = match error.kind() {
         io::ErrorKind::PermissionDenied => Unavailability::AccessDenied,
         _ => Unavailability::SourceUnreachable,
-    }
+    };
+    Report::new(error).change_context(class)
 }
 
 /// Decode standard base64 holding exactly one 32-byte secret.
 fn decode(text: &[u8]) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     let mut scratch = Zeroizing::new([0_u8; DECODE_SCRATCH_LEN]);
-    let Ok(length) = base64::engine::general_purpose::STANDARD.decode_slice(text, &mut *scratch)
-    else {
-        return Err(Unavailability::InvalidMaterial);
-    };
+    let length = base64::engine::general_purpose::STANDARD
+        .decode_slice(text, &mut *scratch)
+        .map_err(|error| Report::new(error).change_context(Unavailability::InvalidMaterial))?;
     if length != SECRET_LEN {
-        return Err(Unavailability::InvalidMaterial);
+        return Err(Report::new(Unavailability::InvalidMaterial)
+            .attach_printable(format!("decodes to {length} bytes, not {SECRET_LEN}")));
     }
     Ok(SecretBytes::fill_with(|secret| {
         secret.copy_from_slice(&scratch[..SECRET_LEN]);
@@ -79,7 +82,9 @@ fn without_line_ending(text: &[u8]) -> &[u8] {
 }
 
 /// Resolve one secret reference into its bytes, clearing every intermediate buffer.
-pub(crate) async fn resolve(source: SecretSource) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
+pub(crate) async fn resolve(
+    source: SecretSource,
+) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     match source {
         SecretSource::Base64(mut text) => {
             let decoded = decode(text.as_bytes());
@@ -88,7 +93,8 @@ pub(crate) async fn resolve(source: SecretSource) -> Result<SecretBytes<SECRET_L
         }
         SecretSource::Env(name) => {
             let Some(value) = std::env::var_os(&name) else {
-                return Err(Unavailability::SourceUnreachable);
+                return Err(Report::new(Unavailability::SourceUnreachable)
+                    .attach_printable(format!("environment variable {name} is unset")));
             };
             let mut value = value.into_encoded_bytes();
             let decoded = decode(&value);
@@ -102,17 +108,14 @@ pub(crate) async fn resolve(source: SecretSource) -> Result<SecretBytes<SECRET_L
 async fn read_secret_file(path: &Path) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     let file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
-        Err(error) => return Err(classify(&error)),
+        Err(error) => return Err(unreadable(error)),
     };
     let mut text = Zeroizing::new([0_u8; SECRET_FILE_READ_BYTES]);
     let mut filled = 0;
     let read_limit = u64::try_from(SECRET_FILE_READ_BYTES)
         .assured("the 47-byte secret file read fits every integer width");
     let mut bounded = file.take(read_limit);
-    loop {
-        let Some(remaining) = text.get_mut(filled..) else {
-            break;
-        };
+    while let Some(remaining) = text.get_mut(filled..) {
         if remaining.is_empty() {
             break;
         }
@@ -123,19 +126,23 @@ async fn read_secret_file(path: &Path) -> Result<SecretBytes<SECRET_LEN>, Unavai
                     .checked_add(read)
                     .assured("a read fills at most the remaining slice of a 47-byte buffer");
             }
-            Err(error) => return Err(classify(&error)),
+            Err(error) => return Err(unreadable(error)),
         }
     }
     if filled == SECRET_FILE_READ_BYTES {
-        return Err(Unavailability::InvalidMaterial);
+        return Err(
+            Report::new(Unavailability::InvalidMaterial).attach_printable(format!(
+                "the file holds more than {SECRET_FILE_READ_BYTES} bytes"
+            )),
+        );
     }
     decode(without_line_ending(&text[..filled]))
 }
 
-/// Why a document could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocumentReadFailure {
-    Unavailable(Unavailability),
+/// What reading the document file gave: its bytes, the length that exceeds the limit, or why it
+/// could not be read.
+pub(crate) enum DocumentRead {
+    Read(Zeroizing<Vec<u8>>),
     TooLarge { length: u64, limit: u64 },
 }
 
@@ -143,24 +150,24 @@ pub enum DocumentReadFailure {
 pub(crate) async fn read_document_file(
     path: &Path,
     limit: u64,
-) -> Result<Zeroizing<Vec<u8>>, DocumentReadFailure> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| DocumentReadFailure::Unavailable(classify(&error)))?;
+) -> Result<DocumentRead, Unavailability> {
+    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
     let mut bytes = Zeroizing::new(Vec::new());
-    // Saturation: one byte past the limit tells a larger file apart, and a limit of u64::MAX
-    // already reads everything.
-    let read_limit = limit.saturating_add(1);
+    let read_limit = nervix_primitives::expect_lint!(
+        nervix::clamped_arithmetic,
+        "one byte past the limit tells a larger file apart, and a limit of u64::MAX reads all",
+        limit.saturating_add(1)
+    );
     file.take(read_limit)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|error| DocumentReadFailure::Unavailable(classify(&error)))?;
+        .map_err(unreadable)?;
     let length = u64::try_from(bytes.len())
         .assured("every supported target addresses memory with at most 64 bits");
     if length > limit {
-        return Err(DocumentReadFailure::TooLarge { length, limit });
+        return Ok(DocumentRead::TooLarge { length, limit });
     }
-    Ok(bytes)
+    Ok(DocumentRead::Read(bytes))
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -169,20 +176,35 @@ mod tests {
 
     use super::*;
 
+    fn class<T>(result: Result<T, Unavailability>) -> Option<Unavailability> {
+        match result {
+            Ok(_) => None,
+            Err(report) => Some(*report.current_context()),
+        }
+    }
+
+    fn bytes(result: Result<SecretBytes<SECRET_LEN>, Unavailability>) -> Option<[u8; 32]> {
+        match result {
+            Ok(secret) => Some(*secret.expose()),
+            Err(_) => None,
+        }
+    }
+
     const SECRET_TEXT: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     #[nervix_primitives::test]
     async fn every_source_decodes_the_same_secret() {
         let directory = tempfile::tempdir().assured("a temporary directory");
-        let expected: [u8; 32] = std::array::from_fn(|index| u8::try_from(index).assured("32 indexes fit a byte"));
+        let expected: [u8; 32] =
+            std::array::from_fn(|index| u8::try_from(index).assured("32 indexes fit a byte"));
         let inline = resolve(SecretSource::Base64(SECRET_TEXT.to_owned())).await;
-        assert_eq!(inline.map(|secret| *secret.expose()), Ok(expected));
+        assert_eq!(bytes(inline), Some(expected));
 
         for ending in ["", "\n", "\r\n"] {
             let path = directory.path().join(format!("secret{}", ending.len()));
             std::fs::write(&path, format!("{SECRET_TEXT}{ending}")).assured("write");
             let read = resolve(SecretSource::File(path)).await;
-            assert_eq!(read.map(|secret| *secret.expose()), Ok(expected));
+            assert_eq!(bytes(read), Some(expected));
         }
     }
 
@@ -191,14 +213,17 @@ mod tests {
         let directory = tempfile::tempdir().assured("a temporary directory");
         let missing = directory.path().join("missing");
         assert_eq!(
-            resolve(SecretSource::File(missing)).await.map(|_| ()),
-            Err(Unavailability::SourceUnreachable)
+            class(resolve(SecretSource::File(missing)).await),
+            Some(Unavailability::SourceUnreachable)
         );
         assert_eq!(
-            resolve(SecretSource::Env("NERVIX_STORAGE_KEYS_TEST_UNSET_VARIABLE".to_owned()))
+            class(
+                resolve(SecretSource::Env(
+                    "NERVIX_STORAGE_KEYS_TEST_UNSET_VARIABLE".to_owned()
+                ))
                 .await
-                .map(|_| ()),
-            Err(Unavailability::SourceUnreachable)
+            ),
+            Some(Unavailability::SourceUnreachable)
         );
         for invalid in [
             "not base64!",
@@ -207,18 +232,16 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                resolve(SecretSource::Base64(invalid.to_owned()))
-                    .await
-                    .map(|_| ()),
-                Err(Unavailability::InvalidMaterial),
+                class(resolve(SecretSource::Base64(invalid.to_owned())).await),
+                Some(Unavailability::InvalidMaterial),
                 "{invalid:?}"
             );
         }
         let long = directory.path().join("long");
         std::fs::write(&long, format!("{SECRET_TEXT}\n\n\n")).assured("write");
         assert_eq!(
-            resolve(SecretSource::File(long)).await.map(|_| ()),
-            Err(Unavailability::InvalidMaterial)
+            class(resolve(SecretSource::File(long)).await),
+            Some(Unavailability::InvalidMaterial)
         );
 
         // A root process reads every file, so permission is only meaningful for other users.
@@ -228,8 +251,8 @@ mod tests {
             .assured("set permissions");
         if std::fs::read(&denied).is_err() {
             assert_eq!(
-                resolve(SecretSource::File(denied)).await.map(|_| ()),
-                Err(Unavailability::AccessDenied)
+                class(resolve(SecretSource::File(denied)).await),
+                Some(Unavailability::AccessDenied)
             );
         }
     }
@@ -239,16 +262,22 @@ mod tests {
         let directory = tempfile::tempdir().assured("a temporary directory");
         let path = directory.path().join("keys.json");
         std::fs::write(&path, vec![b' '; 11]).assured("write");
-        assert_eq!(
-            read_document_file(&path, 10).await.map(|bytes| bytes.len()),
-            Err(DocumentReadFailure::TooLarge {
+        let over = read_document_file(&path, 10)
+            .await
+            .assured("the file is readable");
+        assert!(matches!(
+            over,
+            DocumentRead::TooLarge {
                 length: 11,
                 limit: 10
-            })
-        );
-        assert_eq!(
-            read_document_file(&path, 11).await.map(|bytes| bytes.len()),
-            Ok(11)
-        );
+            }
+        ));
+        let within = read_document_file(&path, 11)
+            .await
+            .assured("the file is readable");
+        let DocumentRead::Read(read) = within else {
+            panic!("a document at its limit is read");
+        };
+        assert_eq!(read.len(), 11);
     }
 }

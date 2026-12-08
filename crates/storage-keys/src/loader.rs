@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use error_stack::Report;
 use nervix_primitives::{sync::Arc, task::consume_budget};
 use zeroize::Zeroizing;
 
@@ -26,7 +27,7 @@ use crate::{
     document::{Document, DocumentError, DocumentLimits},
     keyset::{KeySet, Loss, ProviderState, Refusal, Resolved, StorageKeys, Summary},
     provider::{Subject, Unavailability},
-    secrets::{DocumentReadFailure, read_document_file},
+    secrets::{DocumentRead, read_document_file},
 };
 
 /// Where a node's key document comes from.
@@ -200,15 +201,17 @@ impl Loader {
 
     async fn read_document(&self) -> Result<Document, DocumentReadOutcome> {
         let bytes = match &self.source {
-            KeySource::None => return Err(DocumentReadOutcome::Unavailable(Unavailability::NoKeySource)),
+            KeySource::None => {
+                return Err(DocumentReadOutcome::Unavailable(Report::new(
+                    Unavailability::NoKeySource,
+                )));
+            }
             KeySource::Inline(text) => Zeroizing::new(text.as_bytes().to_vec()),
             KeySource::File(path) => {
                 match read_document_file(path, self.limits.max_document_bytes).await {
-                    Ok(bytes) => bytes,
-                    Err(DocumentReadFailure::Unavailable(class)) => {
-                        return Err(DocumentReadOutcome::Unavailable(class));
-                    }
-                    Err(DocumentReadFailure::TooLarge { length, limit }) => {
+                    Ok(DocumentRead::Read(bytes)) => bytes,
+                    Err(report) => return Err(DocumentReadOutcome::Unavailable(report)),
+                    Ok(DocumentRead::TooLarge { length, limit }) => {
                         return Err(DocumentReadOutcome::Invalid(DocumentError::TooLarge {
                             length,
                             limit,
@@ -229,7 +232,9 @@ impl Loader {
         };
         let document = match self.read_document().await {
             Ok(document) => document,
-            Err(DocumentReadOutcome::Unavailable(class)) => {
+            Err(DocumentReadOutcome::Unavailable(report)) => {
+                // The outcome reports the class; the read's cause beneath it ends with this check.
+                let class = *report.current_context();
                 self.pending_losses = None;
                 if current.is_some() && self.pending_source_loss != Some(class) {
                     self.pending_source_loss = Some(class);
@@ -283,7 +288,7 @@ impl Loader {
 }
 
 enum DocumentReadOutcome {
-    Unavailable(Unavailability),
+    Unavailable(Report<Unavailability>),
     Invalid(DocumentError),
 }
 
