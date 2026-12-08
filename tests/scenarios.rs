@@ -1561,38 +1561,58 @@ async fn given_stallable_mqtt_endpoint(world: &mut ScenarioWorld) {
 /// `{{nats_controlled_addr}}`.
 #[given("a NATS endpoint the scenario controls is configured")]
 async fn given_controlled_nats_endpoint(world: &mut ScenarioWorld) {
-    let endpoint = world
-        .dependencies
-        .endpoints()
-        .get(NATS_ADDR)
-        .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
-    let mut endpoint_url = url::Url::parse(endpoint)
-        .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
-    // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
-    let server_ip = match endpoint_url.host() {
-        Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
-        Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
-        Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
-            panic!("NATS endpoint '{endpoint}' does not name the server by its IP address: {error}")
-        }),
-        None => panic!("NATS endpoint '{endpoint}' has no host"),
-    };
-    let server_port = endpoint_url
-        .port()
-        .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
-    let controlled = NatsEndpoint::start(std::net::SocketAddr::new(server_ip, server_port))
+    world.configure_controlled_nats_endpoint(None).await;
+}
+
+/// The receive window is small enough that the padded burst cannot finish its local write while
+/// the endpoint holds a publish. This is used only by the connection-loss scenario.
+#[given("a NATS endpoint with a 16KiB receive window the scenario controls is configured")]
+async fn given_bounded_controlled_nats_endpoint(world: &mut ScenarioWorld) {
+    world
+        .configure_controlled_nats_endpoint(Some(16 * 1024))
+        .await;
+}
+
+impl ScenarioWorld {
+    async fn configure_controlled_nats_endpoint(&mut self, receive_window: Option<u32>) {
+        let endpoint = self
+            .dependencies
+            .endpoints()
+            .get(NATS_ADDR)
+            .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
+        let mut endpoint_url = url::Url::parse(endpoint)
+            .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
+        // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
+        let server_ip = match endpoint_url.host() {
+            Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
+            Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
+            Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
+                panic!(
+                    "NATS endpoint '{endpoint}' does not name the server by its IP address: \
+                     {error}"
+                )
+            }),
+            None => panic!("NATS endpoint '{endpoint}' has no host"),
+        };
+        let server_port = endpoint_url
+            .port()
+            .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
+        let controlled = NatsEndpoint::start(
+            std::net::SocketAddr::new(server_ip, server_port),
+            receive_window,
+        )
         .await
         .unwrap_or_else(|error| panic!("failed to start the controlled NATS endpoint: {error}"));
-    endpoint_url
-        .set_host(Some("127.0.0.1"))
-        .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
-    endpoint_url
-        .set_port(Some(controlled.local_port()))
-        .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
-    world
-        .placeholders
-        .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
-    world.nats_endpoint = Some(controlled);
+        endpoint_url
+            .set_host(Some("127.0.0.1"))
+            .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
+        endpoint_url
+            .set_port(Some(controlled.local_port()))
+            .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
+        self.placeholders
+            .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
+        self.nats_endpoint = Some(controlled);
+    }
 }
 
 fn controlled_nats_endpoint(world: &ScenarioWorld) -> &NatsEndpoint {
@@ -11619,6 +11639,89 @@ async fn given_node_has_resource_directory_containing(
     world
         .placeholders
         .insert(placeholder, resource_dir.display().to_string());
+}
+
+/// An empty fixture directory under `node_id`'s base directory, named by `placeholder`, which the
+/// scenario's commands read as `{{placeholder}}`.
+fn fresh_resource_directory(
+    world: &mut ScenarioWorld,
+    node_id: &str,
+    placeholder: &str,
+) -> PathBuf {
+    let base_dir = world
+        .cluster()
+        .node_base_dir(node_id)
+        .expect("node base dir should exist");
+    let resource_dir = base_dir.join("fixtures").join(placeholder);
+    if resource_dir.exists() {
+        std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
+    }
+    std::fs::create_dir_all(&resource_dir).expect("fixture directory should be created");
+    world
+        .placeholders
+        .insert(placeholder.to_string(), resource_dir.display().to_string());
+    resource_dir
+}
+
+/// Writes one file of values in `format`: the docstring as it is for `JSON`, so a value may span
+/// lines, and for `CBOR` each JSON value of the docstring encoded as one item of a CBOR sequence.
+#[given(
+    expr = "node {string} has resource directory {string} with {word} file {string} holding these \
+            values"
+)]
+async fn given_node_has_resource_file_of_values(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    format: String,
+    file: String,
+    #[step] step: &Step,
+) {
+    // The docstring starts after the line of its opening delimiter, whose line end it keeps.
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let contents = match format.as_str() {
+        "JSON" => text.as_bytes().to_vec(),
+        "CBOR" => {
+            let mut encoded = Vec::new();
+            for value in serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>() {
+                let value = value.expect("fixture values must be JSON");
+                ciborium::into_writer(&value, &mut encoded)
+                    .expect("every JSON fixture value encodes as a CBOR item");
+            }
+            encoded
+        }
+        other => panic!("a lookup fixture is written as JSON or CBOR, not {other}"),
+    };
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
+}
+
+/// Writes the docstring's lines to one file, with every `marker` written as `kibibytes` KiB of
+/// padding, for a line longer than a reader's buffer.
+#[given(
+    expr = "node {string} has resource directory {string} with file {string} holding these lines, \
+            {string} written as {int} KiB of padding"
+)]
+async fn given_node_has_resource_file_with_padded_lines(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    file: String,
+    marker: String,
+    kibibytes: usize,
+    #[step] step: &Step,
+) {
+    let padding_bytes = kibibytes
+        .checked_mul(1024)
+        .expect("the padding fits the target pointer width");
+    let padding = "x".repeat(padding_bytes);
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let mut contents = text.replace(&marker, &padding);
+    contents.push('\n');
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
 }
 
 #[given(expr = "resource directory {string} additionally contains")]

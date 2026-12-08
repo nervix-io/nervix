@@ -13,7 +13,8 @@
 //!   refused insert one row at a time; verifying with `EXISTS TABLE` that the table exists before
 //!   the emitter first writes, and again after an answer that says it is gone; and reading what
 //!   ClickHouse's answer means from the exception it names, by the outcomes the entity declares,
-//!   keeping none of the answer's text, which can quote a row.
+//!   keeping none of the answer's text, which can quote a row. If an insert loses its result after
+//!   its upload starts, it reports that insert's rows to the host.
 //! - **Depends on.** The connector contract's row emitter, host handle, division of a write into
 //!   requests, deadlines, reading of client entries and shared Rustls client configuration; the
 //!   node's DNS resolver and outward TLS policy and the recorders of prepared payloads, which the
@@ -66,7 +67,10 @@
 
 use std::{ops::Range, time::Duration};
 
-use ::clickhouse::{Client as ClickHouseClient, error::Error as ClickHouseError, sql::Identifier};
+use ::clickhouse::{
+    Client as ClickHouseClient, error::Error as ClickHouseError, insert_formatted::UploadStatus,
+    sql::Identifier,
+};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use hyper_util::{
@@ -157,6 +161,11 @@ enum ClickHouseWriteError {
     #[error("ClickHouse insert failed")]
     Driver(#[source] ClickHouseError),
 }
+
+/// The HTTP client took the insert's body for upload before the connection or result was lost.
+#[derive(Debug, thiserror::Error)]
+#[error("ClickHouse did not confirm the insert after its upload started")]
+struct UnconfirmedInsert;
 
 /// One answer the entity declares in [`CLICKHOUSE_EXCEPTION_NAMES`], as ClickHouse's answer to a
 /// request named it, and what it means for the request's rows.
@@ -327,7 +336,7 @@ impl ClickHouseWriteError {
         DnsLookupError::find_in(error.as_ref())
     }
 
-    /// A request that never reached ClickHouse, described by the error and every cause under it.
+    /// The request's transport failure, described by the error and every cause under it.
     ///
     /// Those causes describe the connection, never a row, and carry no credentials. A response from
     /// ClickHouse is not described this way, because its text can repeat values of the rows.
@@ -605,13 +614,24 @@ impl ClickHouseTableEmitter {
             .collect()
     }
 
-    /// The failure that ends a write with `error`. An answer that says the table is gone makes the
-    /// emitter verify its table again before it writes more.
-    fn failed_write(&mut self, error: Report<ClickHouseWriteError>) -> Report<EmitterWriteError> {
+    /// Record the failure and the rows whose insert began uploading without a final answer. An
+    /// answer that says the table is gone makes the emitter verify it before it writes more.
+    fn fail_insert(
+        &mut self,
+        error: Report<ClickHouseWriteError>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+        positions: impl IntoIterator<Item = EmitterRecordPosition>,
+    ) {
         if error.current_context().names_missing_table() {
             self.verified = false;
         }
-        ClickHouseWriteError::into_report(error, &self.table)
+        let unconfirmed = error.contains::<UnconfirmedInsert>();
+        let error = ClickHouseWriteError::into_report(error, &self.table);
+        if unconfirmed {
+            outcome.fail_in_flight(error, positions);
+        } else {
+            outcome.fail(error);
+        }
     }
 
     /// Holds one place under the client's `MAX REQUESTS` while `request` runs, for each actual
@@ -681,14 +701,27 @@ impl ClickHouseTableEmitter {
         body: Bytes,
         request_timeout: Duration,
     ) -> error_stack::Result<(), ClickHouseWriteError> {
-        let mut insert = client
+        let (mut insert, upload) = client
             .insert_formatted_with(statement)
-            .with_timeouts(Some(request_timeout), Some(request_timeout));
-        insert
-            .send(body)
-            .await
-            .map_err(ClickHouseWriteError::report)?;
-        insert.end().await.map_err(ClickHouseWriteError::report)
+            .with_timeouts(Some(request_timeout), Some(request_timeout))
+            .with_upload_tracking();
+        let result = match insert.send(body).await {
+            Ok(()) => insert.end().await,
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let possibly_written = upload.finish() == UploadStatus::Started;
+        let missing_answer = matches!(
+            error,
+            ClickHouseError::Network(_) | ClickHouseError::TimedOut
+        );
+        let report = ClickHouseWriteError::report(error);
+        if possibly_written && missing_answer {
+            return Err(report.attach(UnconfirmedInsert));
+        }
+        Err(report)
     }
 
     /// Asks ClickHouse whether the emitter's table exists, with `EXISTS TABLE` and within the
@@ -923,7 +956,11 @@ impl RowEmitter for ClickHouseTableEmitter {
                                 ));
                             }
                             Err(error) => {
-                                outcome.fail(self.failed_write(error));
+                                self.fail_insert(
+                                    error,
+                                    &mut outcome,
+                                    std::iter::once(rows.position(member)),
+                                );
                                 return outcome;
                             }
                         }
@@ -938,7 +975,8 @@ impl RowEmitter for ClickHouseTableEmitter {
                     );
                 }
                 Err(error) => {
-                    outcome.fail(self.failed_write(error));
+                    let positions = written.map(|index| rows.position(members[index]));
+                    self.fail_insert(error, &mut outcome, positions);
                     return outcome;
                 }
             }

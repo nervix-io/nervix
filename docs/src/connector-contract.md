@@ -3341,9 +3341,11 @@ that mode and refuses it by name elsewhere; the registry requires it where the m
 client's literal transport can break a transfer partway and refuses it everywhere else, on the
 complete result of every change; the console, the generated capability matrix and the capability
 inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO ACK` over `tcp` or
-`tls`, its transfer unit being the frames of one write on one connection. Both `RABBITMQ` emitters
-declare it in `MODE NO ACK` over either transport. Their unit is the messages of one write whose
-round-trip answer was lost or late.
+`tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
+one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
+NATS write handed to its client before the same connection finished flushing them.
+Both `RABBITMQ` emitters declare it in `MODE NO ACK` over either transport. Their unit is the
+messages of one write whose round-trip answer was lost or late.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -3380,10 +3382,11 @@ delivered at the completion point its mode declares, and for `NO ACK` on Kafka, 
 QoS 0 that point is the client taking the record, so the client can still hold delivered records
 when the emitter stops. A Core NATS write delivers only after its queued bytes drain and flush on
 the same connection. A failed or timed-out write retains its pending count and connection
-expectation; its records stay unresolved for the host's retry. That count includes records the
-client may still send and records a failed connection may have discarded, until a later flush
-settles the client's buffer. A replacement connection cannot certify the preceding connection's
-unwritten bytes.
+expectation; it reports the records it handed to the client as lost in flight for the host's
+declared action, while records it had not handed over stay unresolved for retry. The pending count
+still includes records the client may send and records a failed connection may have discarded,
+until a later flush settles the client's buffer. A replacement connection cannot certify the
+preceding connection's unwritten bytes.
 `finish` sends what the client still holds by the deadline the host gives it and answers with one
 of two outcomes:
 
@@ -4349,7 +4352,10 @@ scheduled, so a capped hint reads shorter there.
   provisions. A write completes once the connection's local flush has drained the records it handed
   over, within `timeout_ms` when the client sets it, and `finish` flushes on their connection the
   records a cut-short write left with the client, as [Finishing an emitter](#finishing-an-emitter)
-  describes. The client's refusal of a payload above the server's `max_payload` rejects its record
+  describes. A failed or timed-out write reports precisely the records it handed to the client as
+  lost in flight; the host applies the emitter's required `ON LOST IN FLIGHT` action, as
+  [Transfers that break partway](#transfers-that-break-partway) describes. The client's refusal of
+  a payload above the server's `max_payload` rejects its record
   as `destination_limit`, and a reply subject the publication rule refuses rejects its record. The
   server's notice that it refused a publish on the emitter's subject fails the next write as a
   misconfiguration, so its records wait, as [NATS server refusals](#nats-server-refusals)
@@ -4475,13 +4481,18 @@ scheduled, so a capped hint reads shorter there.
   OpenDAL error across Iceberg's storage interface.
 
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
-  store's permission, signing credential or configuration failure as misconfiguration. The
+  store's permission, signing credential or configuration answer as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store, a store
-  that reaches its deadline and every answer the declaration does not name use the transient
-  class. The emitter keeps the typed driver
-  cause beneath its report and leaves the retry schedule to the host. A commit failure applies
-  to the staged work it covers. It has no per-record rejection.
+  with the response diagnostics still attached. A commit conflict, an unavailable store and every
+  answer the declaration does not name use the transient class. The entity declares
+  `ExternalAnswers::WholeOperation`: every answer judges a table check or a commit as a whole, so
+  a commit failure applies to the staged work it covers and no answer rejects a record. Only an
+  answer the declaration names carries an external code. A failure the drivers name only
+  `Unexpected` carries none and is transient: a request that got no answer, one past its
+  deadline, a server error whose status the drivers do not keep, or an answer they could not read.
+  A storage configuration OpenDAL refuses before it sends a request carries none either, and is a
+  misconfiguration. The emitter keeps the typed driver cause beneath its report and leaves the
+  retry schedule to the host.
 
   The emitter stages its writes and commits them later through the staged-commit hooks of the
   shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
@@ -5236,8 +5247,15 @@ Such an entity has nothing to classify, so it declares no outcome and no externa
 declaration checks when it compiles. Every failed send or receive is transient, no record is
 rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
 it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm. Every other entity keeps the default,
-`ExternalAnswers::Classified`.
+table that a lookup could confirm.
+
+An entity whose outside system answers, but whose every answer judges a whole operation, never a
+single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
+they name, none of them a record rejection, which its declaration checks when it compiles, and
+every answer they do not name is transient. The capability matrix states it in the same `External
+outcomes` row, after the declared outcomes. `ICEBERG TABLE` declares it: the catalog answers a table
+check or a commit, and the object store a file operation of a commit, so each answer applies to
+every row the operation covers. Every other entity keeps the default, `ExternalAnswers::Classified`.
 
 ### NATS server refusals
 

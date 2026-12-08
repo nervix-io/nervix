@@ -654,8 +654,9 @@ impl Arbitrary<'_> {
     }
 }
 
-/// Each entity's publishing policies, one picked per draw. The declaration says which modes draw
-/// an `ON LOST IN FLIGHT` action and which of those modes can omit it for a client's transport.
+/// Each entity's publishing policies, one picked per draw. A policy whose mode the entity declares
+/// can break a transfer partway always draws an action when every transport requires it. A client
+/// whose transport can avoid partial transfers can still draw no clause.
 macro_rules! publication_generators {
     ($($method:ident($arbitrary:ident) -> $Mode:ident for $Entity:ident = [$($policy:expr),+ $(,)?];)+) => {
         impl Arbitrary<'_> {
@@ -664,12 +665,16 @@ macro_rules! publication_generators {
                 let policies = [$($policy,)+];
                 let mut policy = $arbitrary.entropy.pick(policies);
                 let declaration = <$Entity as EmitterDeclaration>::CAPABILITIES.lost_in_flight;
-                let mode = policy.publishing().kind();
-                if declaration.requires_in_every_transport(mode) {
-                    let action = $arbitrary.entropy.pick(LostInFlightAction::ALL);
-                    policy.retry_policy_mut().lost_in_flight = Some(action);
-                } else if declaration.offered_in(mode) {
-                    policy.retry_policy_mut().lost_in_flight = $arbitrary.lost_in_flight();
+                if let LostInFlightDeclaration::Partial(partial) = declaration
+                    && partial.modes.contains(&policy.publishing().kind())
+                {
+                    let action = match partial.transports {
+                        LostInFlightTransports::Any => {
+                            Some($arbitrary.entropy.pick(LostInFlightAction::ALL))
+                        }
+                        LostInFlightTransports::Choice { .. } => $arbitrary.lost_in_flight(),
+                    };
+                    policy.retry_policy_mut().lost_in_flight = action;
                 }
                 policy
             })+

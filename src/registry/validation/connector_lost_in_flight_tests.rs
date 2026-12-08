@@ -151,7 +151,7 @@ fn the_publishing_contract_refuses_the_clause_where_the_entity_declares_no_parti
         unreachable!("the emitter fixture builds a Kafka topic emitter")
     };
     topic.mode = nervix_models::KafkaTopicPublishingMode::NoAck {
-        retry_policy: retry_policy(Some(LostInFlightAction::Fail)),
+        retry_policy: emitter_retry_policy("250ms", "30s", Some(LostInFlightAction::Fail)),
     };
     let error = validate_emitter_publishing_contract(
         &domain,

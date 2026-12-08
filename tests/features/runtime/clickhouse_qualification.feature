@@ -16,7 +16,7 @@ Feature: ClickHouse admission and case-preserving delivery
       };
       CREATE CLICKHOUSE TABLE EMITTER accepted FROM events
         TO checked TABLE 'Accepted_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { 'clickhouse_user_id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -24,7 +24,7 @@ Feature: ClickHouse admission and case-preserving delivery
     When these Plexus commands fail with "<diagnostic>"
       """
       <change> checked TABLE 'Refused_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { <values> } <finish>;
       """
     And these Plexus commands are executed
@@ -109,7 +109,7 @@ Feature: ClickHouse admission and case-preserving delivery
         'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' <trust>
       };
       CREATE CLICKHOUSE TABLE EMITTER outgoing FROM events
-        TO checked TABLE '<table>' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        TO checked TABLE '<table>' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { 'clickhouse_user_id' = input.user_id,
           'clickhouse_action' = input.action, 'clickhouse_now' = 'qualified' }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;

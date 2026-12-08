@@ -48,7 +48,7 @@ Feature: NATS TLS resource mounts
         ON GENERAL ERROR LOG;
         CREATE NATS SUBJECT EMITTER forwarded FROM notifications
         TO nats_tls SUBJECT 'tls_forwarded_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         CREATE NATS SUBJECT INGESTOR returning
         FROM nats_tls SUBJECT 'tls_forwarded_{{test_id}}' QUEUE GROUP 'tls_return_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec

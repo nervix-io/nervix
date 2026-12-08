@@ -27,9 +27,11 @@ peer Close diagnostics during signaling, which refusals and closes are shown as 
 how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
-For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures
-reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
-reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
+Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
+ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
+answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
+each action does, which answers reject rows, and client connection settings.
+`DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
@@ -66,11 +68,13 @@ published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream 
 pull consumer an operator provisioned, which acknowledges each delivery. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
 keys, the consumer checks, redelivery and what a stream keeps.
-For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` for Core NATS, or
-`NATS STREAM EMITTER` with a provisioned `STREAM`, a literal `SUBJECT` captured by that stream,
-and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a JetStream PubAck. The stream
-emitter may set `MESSAGE ID <expression>`, which JetStream deduplicates across retries within the
-stream's duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
+For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
+`ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
+`ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
+`SUBJECT` captured by that stream, and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a
+JetStream PubAck. The stream emitter refuses `ON LOST IN FLIGHT` and may set
+`MESSAGE ID <expression>`, which JetStream deduplicates across retries within the stream's
+duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
 entities' complete clause order, failure outcomes and retry boundary.
 
 For RabbitMQ consumption, read [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq)
@@ -170,6 +174,8 @@ For activation, refresh, `ROTATE LICENSE CLUSTER KEY`, `RELEASE LICENSE`, `DESCR
 effective policy, capabilities and credential handling, read
 [Node Settings → Cluster Licensing](../../../docs/src/node-settings.md#cluster-licensing) and
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
+Use `DESCRIBE LICENSE` on the node you want to inspect and read reported policy, capabilities
+and transitions together.
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
@@ -177,9 +183,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
-Plexus supplies no service-address or trust-anchor override. The same section owns ephemeral
-expiry and the stop gate: an expired ephemeral cluster refuses `START` until a new
-`ACTIVATE LICENSE`, and the domains licensing stopped still need an explicit `START` afterwards.
+Plexus supplies no service-address or trust-anchor override. With the ephemeral stop gate closed,
+use `RESTORE` without `RESUME` to restore stopped domains. After a new `ACTIVATE LICENSE`, use
+an explicit `START` for each domain that should run.
 For source UUID inspection and restore behavior, read
 [Backup And Restore](../../../docs/src/backup-and-restore.md#what-a-restore-recreates).
 For authentication refusals and retry behavior, follow
@@ -918,6 +924,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Give every hash map an explicit `FROM RESOURCE <resource> VERSION <u64>|LATEST` clause. `LATEST`
   is resolved when the statement is applied, and the stored hash map and `SHOW CREATE HASH MAP`
   contain the resulting number.
+- Pick a hash map's codec by how its file is written: a `JAQ JSON` or `JAQ CBOR` codec reads the
+  file value by value (pretty-printed JSON, values over several lines, CBOR sequences), every other
+  codec one non-blank line per payload. See
+  [Lookups](../../../docs/src/lookups.md).
 - Declare connection-pool bounds on every `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` client, after
   the client name and before an optional `MOUNT`: `POOL SIZE MIN <u32> MAX <positive_u32>`, in that order,
   with the minimum no greater than the maximum. The clause is required even when only ingestors

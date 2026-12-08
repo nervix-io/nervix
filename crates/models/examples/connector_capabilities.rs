@@ -621,9 +621,24 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
         }
         EmitterBatchLegality::Unavailable { .. } => "",
     };
+    let lost_in_flight = match declared.lost_in_flight {
+        LostInFlightDeclaration::Refused => "",
+        LostInFlightDeclaration::Partial(partial) => {
+            let every_mode = declared
+                .publishing_modes
+                .iter()
+                .all(|mode| partial.modes.contains(&mode.kind));
+            if every_mode && partial.transports == LostInFlightTransports::Any {
+                "\n    ON LOST IN FLIGHT <action>"
+            } else {
+                "\n    [ON LOST IN FLIGHT <action>]"
+            }
+        }
+    };
     format!(
         "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
+         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON \
+         GENERAL ERROR LOG;",
         kind.phrase()
     )
 }

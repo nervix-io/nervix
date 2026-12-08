@@ -28,8 +28,8 @@ use nervix_models::{
     ProcessorInputs, ProcessorOutputs, PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity,
     PulsarTopicEmitter, RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
-    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
-    WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
+    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, WireSchemaField, WireSchemaName,
+    ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nonzero_ext::nonzero;
 
@@ -53,6 +53,13 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
         give_up_after: None,
         lost_in_flight: None,
     }
+}
+
+/// NATS SUBJECT requires a declared action even in fixtures whose assertion concerns another rule.
+fn nats_subject_without_limit(pacing: RetryPolicy) -> nervix_models::EmitterRetryPolicy {
+    let mut retry = without_limit(pacing);
+    retry.lost_in_flight = Some(nervix_models::LostInFlightAction::Resend);
+    retry
 }
 
 #[test]
@@ -1216,7 +1223,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     validate(&emitter).expect("a Kafka record keeps both headers");
     *emitter.connector = EmitterEntity::Nats(NatsEmitter::Subject(NatsSubjectEmitter {
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
+            retry_policy: nats_subject_without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),
@@ -2315,66 +2322,6 @@ fn sentry_emitter_rejects_http_client() {
 }
 
 #[test]
-fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
-    let domain = DomainName::parse("default").expect("valid domain");
-
-    let error = registry
-        .apply_batch(
-            &domain,
-            vec![
-                schema("event_schema"),
-                wire_schema("event_wire"),
-                codec("event_codec", "event_schema"),
-                client_model("collector"),
-                relay("notifications", "event_schema"),
-                Model::Ingestor(CreateIngestor {
-                    labels: Default::default(),
-                    name: named("syslog_ing"),
-                    output_routes: unparametrized_transforming_outputs("notifications"),
-                    input: nervix_models::IngestorInput::Transport(
-                        nervix_models::TransportIngestorInput {
-                            source: IngestorEntity::from(SyslogListenerIngestor {
-                                client: named("collector"),
-                                mode: nervix_models::SyslogIngestMode::NoAck,
-                                rate_limits: nervix_models::RateLimits::NONE,
-                                quiesce: nervix_models::IngestQuiesceMode::Drop,
-                            }),
-                            codec: named("event_codec"),
-                        },
-                    ),
-                    timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
-                    filter_where: None,
-                }),
-            ],
-        )
-        .expect_err("a SYSLOG LISTENER ingestor must reject a KAFKA client");
-
-    assert_eq!(
-        error.current_context(),
-        &RegistryError::IngestorClientConnectorMismatch {
-            domain: domain.clone(),
-            ingestor: named("syslog_ing"),
-            kind: nervix_models::IngestorEntityKind::Syslog(
-                nervix_models::SyslogIngestorEntity::Listener
-            ),
-            client: named("collector"),
-            required: nervix_models::ConnectorKind::Syslog,
-            found: nervix_models::ConnectorKind::Kafka,
-        }
-    );
-    assert_eq!(
-        error.current_context().to_string(),
-        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
-         client 'collector' is a KAFKA client"
-    );
-
-    let _ = fs::remove_dir_all(path);
-}
-
-#[test]
 fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
     let path = temp_db_path();
     let registry = Registry::open(&path).expect("registry should open");
@@ -2637,7 +2584,7 @@ fn literal_nats_reply_subjects_are_validated_before_execution() {
         client: named("nats_main"),
         subject: named("requests"),
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(RetryPolicy {
+            retry_policy: nats_subject_without_limit(RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),

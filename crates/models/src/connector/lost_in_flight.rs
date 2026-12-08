@@ -96,6 +96,11 @@ pub enum TransferUnit {
     /// The frames of the current batch written on a connection that then broke, a partly written
     /// frame included. The destination answers none of them.
     StreamedFrames,
+    /// The records one Core NATS write handed to its client before the connection was replaced
+    /// ahead of its flush, or before the write ran out of its configured deadline.
+    CoreNatsWriteRecords,
+    /// The rows of one ClickHouse insert whose upload began before its connection or reply was lost.
+    ClickHouseInsertRows,
     /// The messages written before the broker's round-trip answer, including a partly written
     /// message whose disposition remains unknown.
     RoundTripMessages,
@@ -108,6 +113,14 @@ impl TransferUnit {
             Self::StreamedFrames => {
                 "the frames of the current batch written on the broken connection, a partly \
                  written frame included"
+            }
+            Self::CoreNatsWriteRecords => {
+                "the records one Core NATS write handed to its client before its connection \
+                 changed or its timeout_ms expired, with no completed flush"
+            }
+            Self::ClickHouseInsertRows => {
+                "the rows of one insert whose upload began before its connection broke or its \
+                 timeout_ms expired without an answer"
             }
             Self::RoundTripMessages => {
                 "the messages of one write whose channel was lost or whose round-trip answer \
