@@ -29,7 +29,7 @@ use nervix_interconnect::{
     EntityDrainStatusEnvelope, EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
     EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
-    RemoteOperationSubject,
+    RemoteOperationSubject, RequestError,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind,
@@ -645,6 +645,16 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Whether a drain-status query failed because the interconnect's membership found that its
+    /// node left the cluster, the one decision of liveness that ends a peer, rather than for a
+    /// reason that leaves the node a participant, such as a broken stream it will retry.
+    fn drain_status_target_left(error: &Report<EntityGateControlError>) -> bool {
+        matches!(
+            error.downcast_ref::<RequestError>(),
+            Some(RequestError::TargetLeft { .. })
+        )
+    }
+
     async fn entity_drain_status_on_node(
         &self,
         node_id: &ClusterNodeName,
@@ -1153,6 +1163,11 @@ impl SessionServiceImpl {
         let mut polling = interval(self.cluster_parameters().entity_gate_poll_interval());
         polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
         let mut last_status = None::<(ClusterNodeName, EntityDrainStatusEnvelope)>;
+        // Gated nodes that left the cluster while the gate drained. A gate's participants are the
+        // live nodes, and a node that left admits nothing more and has nothing in motion that the
+        // gate could still wait for, so it is not asked again, as a node that had already left
+        // when the gate engaged was never asked.
+        let mut departed = BTreeSet::<ClusterNodeName>::new();
         loop {
             nervix_primitives::task::consume_budget().await;
             polling.tick().await;
@@ -1184,6 +1199,9 @@ impl SessionServiceImpl {
             let mut all_drained = true;
             for node in &gate.nodes {
                 nervix_primitives::task::consume_budget().await;
+                if departed.contains(node) {
+                    continue;
+                }
                 match self
                     .entity_drain_status_on_node(
                         node,
@@ -1216,6 +1234,15 @@ impl SessionServiceImpl {
                                      handoff: {error}"
                                 ),
                             }));
+                        }
+                        if Self::drain_status_target_left(&error) {
+                            debug!(
+                                domain = domain.as_str(),
+                                %node,
+                                "a gated node left the cluster, so the gate no longer waits for it"
+                            );
+                            departed.insert(node.clone());
+                            continue;
                         }
                         all_drained = false;
                         if nervix_primitives::time::Instant::now() >= deadline {
@@ -1800,6 +1827,74 @@ mod tests {
                 .runtime
                 .entity_gate_operation_is_held(&gate.coordination)
         );
+        service
+            .release_cluster_entity_gates_and_wait_recording(gate, None)
+            .await
+            .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// A participant that left the cluster while the hold drained, as a peer that stops and leaves
+    /// during a whole-cluster stop does, is not waited for until the gate's deadline: the gate is
+    /// drained once every node that stays a member is.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_gated_participant_that_left_the_cluster_is_not_waited_for() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let coordinator = service.inner.consensus.local_node_id().clone();
+        let departed_peer: ClusterNodeName = named("departed_peer");
+        let started = nervix_primitives::time::Instant::now();
+        let deadline = started + Duration::from_secs(30);
+
+        let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
+        let mut gate = service
+            .engage_cluster_entity_gates(
+                ClusterEntityGateScope {
+                    domain: &domain,
+                    relays: &[],
+                    targets: &EntityGateTargets::default(),
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                },
+                deadline,
+                None,
+            )
+            .await
+            .assured("the coordinator engages the empty scope on itself");
+        // The peer was engaged while it was a member, and then left: membership now lists the
+        // coordinator alone, so every exchange with the peer ends as one with a node that left.
+        gate.nodes.insert(departed_peer.clone());
+        super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
+
+        service
+            .wait_for_cluster_entity_drain(
+                &gate,
+                &[],
+                &EntityGateTargets::default(),
+                EntityGatePurpose::OwnershipHandoff,
+                std::slice::from_ref(&coordinator),
+                deadline,
+            )
+            .await
+            .assured("a gate whose only other participant left is drained once the rest is");
+        assert!(
+            nervix_primitives::time::Instant::now() < deadline,
+            "the drain waited out the gate's deadline for a participant that left"
+        );
+
+        // The departed peer's hold ended with it; the coordinator releases its own.
+        gate.nodes.remove(&departed_peer);
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await

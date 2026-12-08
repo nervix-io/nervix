@@ -1517,13 +1517,38 @@ Bare fields, `message.field`, and `input.field` read the source row. Direct emit
 
 Nervix checks these mappings against the source schema during `CREATE` and `ALTER`, before opening
 the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
-`DURATION`, alone or as a list element, which each of them declares rejected: `VALUES key 'wait' is
-a DURATION, which POSTGRES TABLE declares rejected`. OTEL fields require their documented exact
+type the store declares rejected, alone or as a list element: every store refuses a `DURATION`, and
+Iceberg also a `U64`, with a message such as `VALUES key 'wait' is a DURATION, which POSTGRES TABLE
+declares rejected: no PostgreSQL column holds a DURATION losslessly`. OTEL fields require their documented exact
 types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
 is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
 arrays or vectors of those values; no OTEL field or attribute takes a `DURATION`. `RESOURCE` entries
 must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
 preserves the emitter's accepted configuration.
+
+### Values a store does not hold
+
+Each database and Iceberg emitter declares, for every Plexus type at the top level and as a list
+element, the representation it writes and the values that representation holds exactly; the
+emitter's capability table below shows the declaration. A store either holds a value exactly or
+refuses its row, and never writes another value in its place. A mapped value outside what its store
+holds, at the top level or anywhere in a list, refuses its row before the write: the row follows the
+emitter's error arms with a `validation` error of operation `values`, whose message names the
+mapping and what the store does not hold, never the value, such as `MONGODB VALUES key 'at' holds a
+DATETIME finer than whole milliseconds, which the store does not hold`, and whose affected field is
+`<connector>.<column>`. Every other row of the write is unaffected, and the refusal is permanent, so
+the row does not retry. A null is stored as the null it is.
+
+| Store | Values it refuses |
+| --- | --- |
+| `POSTGRES TABLE` | A NaN or infinite element of an `ARRAY` or `VEC`, which JSON cannot carry |
+| `MYSQL TABLE` | A NaN or infinite float, at the top level or as a list element |
+| `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
+| `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
+| `ICEBERG TABLE` | A `DATETIME` finer than whole microseconds |
+
+To store a value a store would refuse, write the conversion in `VALUES`, such as
+`date_trunc('millisecond', input.at)`; the converted value is then stored exactly.
 
 ## Header invocations
 
@@ -3810,6 +3835,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
+| VALUES held at the top level | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
+| VALUES held in a list (JSON array) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
 
 See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilities.md#clickhouse-table-emit).
 <!-- connector-matrix:emit-clickhouse-table:end -->
@@ -3930,7 +3957,7 @@ The ClickHouse `VALUES` encoding contract is:
 | --- | --- |
 | `BOOL` | JSON boolean |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | JSON integer number, including the full `U64` range |
-| `F32`, `F64` | JSON number; `F32` is widened to `F64`; NaN and infinities become `null` |
+| `F32`, `F64` | JSON number; `F32` is widened to `F64`; a NaN or infinite value, which `JSONEachRow` cannot carry, refuses its row |
 | `STRING` | JSON string with escaped quotes, backslashes, and control characters |
 | `BYTES` | Raw octets in a JSON string, escaping quote, backslash, and control octets; no base64 conversion |
 | `DATETIME` | RFC 3339 JSON string |
@@ -4046,15 +4073,15 @@ it to the column's declared type:
 | --- | --- |
 | `BOOL` | `true` or `false` |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Decimal integer text, through the full `U64` range |
-| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; a non-finite value binds `NULL` |
+| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; NaN, `+Inf` and `-Inf` bind as `NaN`, `Infinity` and `-Infinity` |
 | `STRING` | The UTF-8 text |
 | `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
 | `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64 and non-finite floats are `null` |
+| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64; a NaN or infinite element, which JSON cannot carry, refuses its row |
 
-A typed null binds as a `NULL` element, and so does a non-finite float, which a `NOT NULL` column
-then refuses. A mapping without a supported concrete column type is refused at `CREATE` and
+A typed null binds as a `NULL` element. A `real` or `double precision` column stores NaN and the
+infinities as they are; a column of another type reads the words as its own type would. A mapping without a supported concrete column type is refused at `CREATE` and
 `ALTER`; an untyped `NULL` cannot infer one.
 
 The cast names the column's type without its modifiers, and storing the cast value applies them as
@@ -4106,6 +4133,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
+| VALUES held at the top level | `BOOL`: text true or false; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: decimal integer text, through the full U64 range; every value<br>`F32`: the shortest decimal text that reads back as the same value, widened to F64 first; NaN, Infinity or -Infinity for a non-finite value; every value<br>`F64`: the shortest decimal text that reads back as the same value; NaN, Infinity or -Infinity for a non-finite value; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea hex text: \x, then two hex digits per octet; every value<br>`DATETIME`: RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
+| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
 
 See the [POSTGRES TABLE capability and mirror reference](connector-capabilities.md#postgres-table-emit).
 <!-- connector-matrix:emit-postgres-table:end -->
@@ -4303,6 +4332,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
+| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: RFC 3339 timestamp bytes with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
+| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
 
 See the [MYSQL TABLE capability and mirror reference](connector-capabilities.md#mysql-table-emit).
 <!-- connector-matrix:emit-mysql-table:end -->
@@ -4363,12 +4394,12 @@ values bind as SQL `NULL`. The target table must already exist and provide compa
 | `BOOL` | Integer `0` or `1` |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `I64` | Signed 64-bit integer |
 | `U64` | Signed integer through `i64::MAX`; unsigned integer above it |
-| `F32`, `F64` | Double, including non-finite values; the server decides whether its column accepts the value |
+| `F32`, `F64` | Double; MySQL holds no NaN or infinite double, so such a value refuses its row |
 | `STRING` | UTF-8 bytes |
 | `BYTES` | The original octets |
 | `DATETIME` | RFC 3339 timestamp bytes with nanosecond precision where needed |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements and non-finite floating-point elements become JSON `null` |
+| `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements become JSON `null`, and a NaN or infinite element, which JSON cannot carry, refuses its row |
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
 are checked at `CREATE` and `ALTER`; duplicate `VALUES` keys are refused before execution.
@@ -4503,11 +4534,11 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `BOOL` | Boolean |
 | `I8`, `I16`, `I32`, `U8`, `U16` | Int32 |
 | `I64`, `U32` | Int64 |
-| `U64` | Int64 when at most `i64::MAX`; otherwise a record rejection |
+| `U64` | Int64 when at most `i64::MAX`; a larger value refuses its row |
 | `F32`, `F64` | Double, including non-finite values |
 | `STRING` | String |
 | `BYTES` | Binary with the Generic subtype |
-| `DATETIME` | Date, rounded down to whole Unix milliseconds |
+| `DATETIME` | Date in whole Unix milliseconds; an instant with finer digits refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
@@ -4517,9 +4548,12 @@ conversion of existing documents. Unsupported mapped types, repeated `VALUES` ke
 containing a NUL byte are refused at `CREATE` and `ALTER`, before a graph starts. BSON keys retain
 their spelling, including dots, dollar signs and Unicode; Nervix does not rewrite them.
 
-A `U64` value above the signed 64-bit range has no BSON integer. Such a record is rejected before its document is written: it follows
-the error arms with a `validation` error whose affected field is `mongodb.<column>`, it is never
-inserted, and its value is never used as an `ON CONFLICT` target. The rejection is permanent, so the
+A `U64` value above the signed 64-bit range has no BSON integer, and a BSON Date holds no digit
+finer than a millisecond. Such a record is refused before its document is written, at the top level
+or anywhere in a list, as [every row store refuses a value it does not hold](#values-a-store-does-not-hold):
+it follows the error arms with a `validation` error whose affected field is `mongodb.<column>`, it
+is never inserted, and its value is never used as an `ON CONFLICT` target. Write
+`date_trunc('millisecond', <instant>)` in `VALUES` to store an instant at a whole millisecond. The rejection is permanent, so the
 record does not retry. Every other record in the same write is unaffected, and a mapped value that
 is genuinely NULL is still written as BSON null.
 
@@ -4563,6 +4597,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after a missing namespace answer, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
+| VALUES held at the top level | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly |
+| VALUES held in a list (Array) | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly |
 
 See the [MONGODB COLLECTION capability and mirror reference](connector-capabilities.md#mongodb-collection-emit).
 <!-- connector-matrix:emit-mongodb-collection:end -->
@@ -4706,6 +4742,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly |
+| VALUES held in a list (list) | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly |
 
 See the [ICEBERG TABLE capability and mirror reference](connector-capabilities.md#iceberg-table-emit).
 <!-- connector-matrix:emit-iceberg-table:end -->
@@ -4931,13 +4969,15 @@ cause, and the emitter checks the table again at the maximum delay of its policy
 | A column with required nested values mapped from an expression whose nested values can be null | `table column 'tags' requires every value nested in it, but the VALUES expression mapped into it can produce a null one` |
 
 The comparison uses the types the emitter writes. An Iceberg `timestamptz` column stores
-microseconds, so Nervix narrows every UTC `DATETIME` from nanoseconds to the microsecond that
-contains it, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<DATETIME>>`,
-including values before the Unix epoch. A `DATETIME` therefore maps to a `timestamptz` column, at
-the top level or as a list element, and a `timestamptz_ns` column is refused at open. An integer
-that Iceberg holds in a wider integer keeps its value: `I8`, `U8`, `I16` and `U16` write an `int`
-column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open. A
-`DURATION` is refused when the emitter is created or altered.
+microseconds, so a `DATETIME` maps to a `timestamptz` column, at the top level or as a list element,
+and a `timestamptz_ns` column is refused at open. An instant that falls on a whole microsecond is
+written exactly, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<DATETIME>>`,
+including before the Unix epoch; one with finer digits refuses its row, as [every row store refuses
+a value it does not hold](#values-a-store-does-not-hold). Write `date_trunc('microsecond', <instant>)`
+in `VALUES` to store it at a whole microsecond. An integer that Iceberg holds in a wider integer keeps
+its value: `I8`, `U8`, `I16` and `U16` write an `int` column and `U32` writes a `long` column. Iceberg
+has no unsigned 64-bit type, so a `U64`, alone or as a list element, is refused when the emitter is
+created or altered, and so is a `DURATION`.
 An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the

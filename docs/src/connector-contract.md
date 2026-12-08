@@ -434,9 +434,15 @@ not change the applicability of the lifecycle Deloxide lanes.
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
 also declare their mapped-value types there: destination columns accept the current Plexus scalar,
-array and vector types except `DURATION`, which every native store binding declares rejected
-because no column type holds it losslessly, while OTEL protocol fields require their declared exact
-types and refuse a `DURATION` as well. The OTEL
+array and vector types, and each row store declares its `StoreEncodings` (`EmitterDeclaration::
+STORE_ENCODINGS`): for every scalar type, at the top level and as a list element, either the
+representation it writes with the domain of values that representation holds exactly, or a
+refusal. A type the store refuses, such as `DURATION` in every store or `U64` in Iceberg, is
+refused when the statement is created or altered; a value outside its representation's domain,
+such as a NaN where JSON carries the value or a `DATETIME` finer than a BSON Date, refuses its row in
+the host's row projection before the write, as a `validation` error naming the field, so no driver
+ever converts a value into another one. OTEL protocol fields require their declared exact types and
+refuse a `DURATION` as well. The OTEL
 connector verifies its prepared input schema against that same type table as an internal plan
 guarantee. An impossible mapped type is not a retryable connector initialization failure.
 
