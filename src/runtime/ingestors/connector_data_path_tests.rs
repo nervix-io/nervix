@@ -359,6 +359,59 @@ async fn a_poll_waits_for_a_data_path_permit_when_the_node_cannot_unfold_it() {
     fixture.finish().await;
 }
 
+/// A poll's payloads count in the node's line for ingest, as the node's own bytes, while they wait
+/// undecoded for a data-path permit, and leave it once the poll is taken in and its rows delivered.
+#[nervix_primitives::test]
+async fn a_polls_payloads_count_in_the_ingest_line_until_they_are_taken_in() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.executor.held_memory().clone();
+    let ingest = move || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+            .assured("a report lists every kind of holder")
+    };
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    assert_eq!(ingest(), 0);
+
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
+    let polled = nervix_primitives::task::spawn(async move {
+        let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
+        (host, intake)
+    });
+    fixture.reach_unfolding().await;
+    assert_eq!(
+        ingest(),
+        13,
+        "the poll's 13 undecoded bytes count while they wait for a permit"
+    );
+
+    filled.release().await;
+    let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
+        .await
+        .expect("the poll is unfolded once a data-path permit frees")
+        .expect("the polling task does not panic");
+    assert!(
+        matches!(intake, Ok(true)),
+        "the poll's messages enter the ingest group: {intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the poll flushes");
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(7))]
+    );
+    assert_eq!(
+        ingest(),
+        0,
+        "the poll's payloads, and the rows decoded from them, leave the line once delivered"
+    );
+    fixture.finish().await;
+}
+
 /// An ingestor hands the host an unacknowledged batch it cannot present again, so when every
 /// data-path permit is held, the batch's unfolding waits for one instead of the batch being refused
 /// and lost, and the batch counts meanwhile as work its unit admitted.

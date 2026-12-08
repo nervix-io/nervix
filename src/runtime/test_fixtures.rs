@@ -912,6 +912,10 @@ pub(super) fn validate_wasm_test_output_groups(
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
+                held: super::held_batches::HeldBatchLine::detached(
+                    nervix_models::HeldMemoryHolder::Buffers,
+                )
+                .buffer(),
             })
             .collect(),
     };

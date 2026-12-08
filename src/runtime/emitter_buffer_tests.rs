@@ -1708,3 +1708,60 @@ fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
         "rows that are their own source rows keep only the state"
     );
 }
+
+/// The buffer counts what each batch it holds carries in the node's line for emitters, and every
+/// batch leaving the buffer, by a drain or a clear, takes its count with it.
+#[nervix_primitives::test]
+async fn a_buffered_batch_counts_in_the_emitters_line_until_it_leaves_the_buffer() {
+    let context = emitter_context();
+    let memory = context.runtime.executor().held_memory().clone();
+    let emitters = || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Emitters)
+            .assured("a report lists every kind of holder")
+    };
+    let mut buffer = EmitterBatchBuffer::new(
+        &context,
+        &FlushPolicy::Immediate,
+        Arc::new(EmitterBufferedMessages::default()),
+    );
+    let first = input_batch_with(1, 0, AckSet::empty());
+    let carried = first.held_bytes();
+    buffer
+        .retain_without_cadence(EmitterPublishBatch::from_input(
+            named("events"),
+            first,
+            Timestamp::from_unix_nanos(0),
+        ))
+        .assured("the fixture buffer has an initialized immediate flush policy");
+    assert_eq!(emitters(), carried);
+    assert!(
+        memory.report().total_bytes >= carried,
+        "the buffer claims what it holds"
+    );
+    let drained = buffer.drain_pending();
+    let copies = drained.clone();
+    drop(drained);
+    assert_eq!(
+        emitters(),
+        0,
+        "a drained batch leaves the line, and a copy counts nowhere"
+    );
+    drop(copies);
+    buffer
+        .retain_without_cadence(EmitterPublishBatch::from_input(
+            named("events"),
+            input_batch_with(2, 0, AckSet::empty()),
+            Timestamp::from_unix_nanos(0),
+        ))
+        .assured("the fixture buffer has an initialized immediate flush policy");
+    assert!(emitters() > 0);
+    buffer.clear();
+    assert_eq!(emitters(), 0);
+    assert_eq!(
+        memory.report().total_bytes,
+        0,
+        "the cleared batch's buffers are freed"
+    );
+}

@@ -34,9 +34,12 @@ fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
     check_dfs(
         || {
             shuttle::future::block_on(async {
-                let held = Arc::new(RelayHeldMessages::new());
+                let held = Arc::new(RelayHeldMessages::new(
+                    &super::relay_boundary::test_held_memory(),
+                ));
                 held.capture_departures();
-                let hold = RelayHeldMessages::admit_local(&held, 3).expect("the relay is active");
+                let hold =
+                    RelayHeldMessages::admit_local(&held, 3, 0).expect("the relay is active");
                 let expected = hold.first().span(3).expect("the test span fits");
                 let consumer = nervix_primitives::task::spawn(async move {
                     hold.record_departure();

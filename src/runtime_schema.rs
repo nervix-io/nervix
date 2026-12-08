@@ -102,6 +102,7 @@ mod duration;
 mod duration_codec_properties;
 #[cfg(test)]
 pub(crate) mod generated_batches;
+mod held_claims;
 mod ipc_stream;
 mod payload_decoding;
 mod syslog;
@@ -114,6 +115,8 @@ pub(crate) use batch_container::{
 };
 pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
+pub(crate) use held_claims::HeldArrowPool;
+use held_claims::HeldMeasure;
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub use payload_decoding::UnfoldPosition;
@@ -340,9 +343,18 @@ struct CompiledAvroWireField {
 /// The batch carries its own schema, so there is no second description of these columns that
 /// could disagree with them. [`RuntimeRecordBatch::from_record_batch`] is where a batch decoded
 /// from outside is checked against the schema its relay expects.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RuntimeRecordBatch {
     batch: RecordBatch,
+    /// [`Self::held_bytes`], measured once for every holder of this batch.
+    held: HeldMeasure,
+}
+
+/// A copy shares the columns and measures them again if a holder asks.
+impl Clone for RuntimeRecordBatch {
+    fn clone(&self) -> Self {
+        Self::of(self.batch.clone())
+    }
 }
 
 /// The Arrow columns one batch is built into, one row at a time.
@@ -1315,6 +1327,127 @@ impl fmt::Display for PayloadLimitExceeded {
     }
 }
 
+/// Two byte counts of what memory holds, which together still fit memory.
+fn add_held_bytes(sum: u64, bytes: u64) -> u64 {
+    sum.checked_add(bytes)
+        .assured("the bytes one batch holds in memory fit in u64")
+}
+
+/// The bytes `slice` occupies.
+fn slice_bytes<T>(slice: &[T]) -> u64 {
+    std::mem::size_of_val(slice).arch_into()
+}
+
+/// The bytes a builder's offsets carry once finished, as Arrow measures a column's visible part:
+/// one offset for each row, not the leading one every offsets buffer opens with.
+fn offsets_bytes<T>(offsets: &[T]) -> u64 {
+    slice_bytes(offsets.get(1..).unwrap_or_default())
+}
+
+/// The bytes a column builder of `data_type` holds for the rows appended to it: its values, its
+/// offsets and its validity bits, recursing into a list's values. A runtime schema's columns are
+/// the types `ParseAsType::arrow_data_type` names, which `make_builder` builds; a builder of
+/// another type holds nothing this measure knows of.
+fn column_builder_bytes(builder: &mut dyn ArrayBuilder, data_type: &ArrowDataType) -> u64 {
+    fn validity(bits: Option<&[u8]>) -> u64 {
+        bits.map_or(0, slice_bytes)
+    }
+    fn primitive<T: arrow_array::ArrowPrimitiveType>(builder: &mut dyn ArrayBuilder) -> u64 {
+        builder
+            .as_any_mut()
+            .downcast_mut::<arrow_array::builder::PrimitiveBuilder<T>>()
+            .map_or(0, |builder| {
+                add_held_bytes(
+                    slice_bytes(builder.values_slice()),
+                    validity(builder.validity_slice()),
+                )
+            })
+    }
+    use arrow_array::types::{
+        DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    match data_type {
+        ArrowDataType::UInt8 => primitive::<UInt8Type>(builder),
+        ArrowDataType::Int8 => primitive::<Int8Type>(builder),
+        ArrowDataType::UInt16 => primitive::<UInt16Type>(builder),
+        ArrowDataType::Int16 => primitive::<Int16Type>(builder),
+        ArrowDataType::UInt32 => primitive::<UInt32Type>(builder),
+        ArrowDataType::Int32 => primitive::<Int32Type>(builder),
+        ArrowDataType::UInt64 => primitive::<UInt64Type>(builder),
+        ArrowDataType::Int64 => primitive::<Int64Type>(builder),
+        ArrowDataType::Float32 => primitive::<Float32Type>(builder),
+        ArrowDataType::Float64 => primitive::<Float64Type>(builder),
+        ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => {
+            primitive::<TimestampNanosecondType>(builder)
+        }
+        ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => {
+            primitive::<DurationNanosecondType>(builder)
+        }
+        ArrowDataType::Boolean => builder
+            .as_any_mut()
+            .downcast_mut::<BooleanBuilder>()
+            .map_or(0, |builder| {
+                add_held_bytes(
+                    slice_bytes(builder.values_slice()),
+                    validity(builder.validity_slice()),
+                )
+            }),
+        ArrowDataType::Utf8 => {
+            builder
+                .as_any_mut()
+                .downcast_mut::<StringBuilder>()
+                .map_or(0, |builder| {
+                    [
+                        slice_bytes(builder.values_slice()),
+                        offsets_bytes(builder.offsets_slice()),
+                        validity(builder.validity_slice()),
+                    ]
+                    .into_iter()
+                    .fold(0, add_held_bytes)
+                })
+        }
+        ArrowDataType::Binary => {
+            builder
+                .as_any_mut()
+                .downcast_mut::<BinaryBuilder>()
+                .map_or(0, |builder| {
+                    [
+                        slice_bytes(builder.values_slice()),
+                        offsets_bytes(builder.offsets_slice()),
+                        validity(builder.validity_slice()),
+                    ]
+                    .into_iter()
+                    .fold(0, add_held_bytes)
+                })
+        }
+        ArrowDataType::FixedSizeList(element, _) => builder
+            .as_any_mut()
+            .downcast_mut::<FixedSizeListBuilder<Box<dyn ArrayBuilder>>>()
+            .map_or(0, |builder| {
+                let bits = validity(builder.validity_slice());
+                add_held_bytes(
+                    bits,
+                    column_builder_bytes(builder.values().as_mut(), element.data_type()),
+                )
+            }),
+        ArrowDataType::List(element) => builder
+            .as_any_mut()
+            .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
+            .map_or(0, |builder| {
+                let own = add_held_bytes(
+                    offsets_bytes(builder.offsets_slice()),
+                    validity(builder.validity_slice()),
+                );
+                add_held_bytes(
+                    own,
+                    column_builder_bytes(builder.values().as_mut(), element.data_type()),
+                )
+            }),
+        _ => 0,
+    }
+}
+
 /// The bytes a batch's columns actually hold.
 ///
 /// Every relay size limit is written in these terms: `MAX BATCH SIZE`, the relay metrics, and the
@@ -1340,6 +1473,14 @@ pub(crate) fn batch_payload_bytes(batch: &RecordBatch) -> u64 {
 }
 
 impl RuntimeRecordBatch {
+    /// The batch of `batch`'s columns, not measured yet.
+    fn of(batch: RecordBatch) -> Self {
+        Self {
+            batch,
+            held: HeldMeasure::new(),
+        }
+    }
+
     pub(crate) fn from_record_batch(
         expected_schema: StdArc<ArrowSchema>,
         batch: RecordBatch,
@@ -1350,7 +1491,7 @@ impl RuntimeRecordBatch {
                 found: batch.schema(),
             }));
         }
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub fn schema(&self) -> StdArc<ArrowSchema> {
@@ -1367,6 +1508,38 @@ impl RuntimeRecordBatch {
 
     pub(crate) fn estimated_bytes(&self) -> u64 {
         batch_payload_bytes(&self.batch)
+    }
+
+    /// The bytes this batch's columns carry, as a holder's line of the node's held memory counts
+    /// them: the visible part of each column, or the memory of a column whose visible part Arrow
+    /// cannot measure. Unlike [`Self::estimated_bytes`] it never stands above every limit, since it
+    /// is added to a count rather than compared with one.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held.get_or_measure(|| self.measure_held_bytes())
+    }
+
+    fn measure_held_bytes(&self) -> u64 {
+        self.batch
+            .columns()
+            .iter()
+            .map(|column| {
+                let data = column.to_data();
+                let bytes = data
+                    .get_slice_memory_size()
+                    .unwrap_or_else(|_| column.get_array_memory_size());
+                let bytes: u64 = bytes.arch_into();
+                bytes
+            })
+            .fold(0_u64, |sum, bytes| {
+                sum.checked_add(bytes)
+                    .assured("the columns of one batch in memory fit in u64")
+            })
+    }
+
+    /// Count this batch's Arrow buffers once in the node's held memory, until they are freed. The
+    /// holder that makes the batch claims it; one that shares or slices it later needs no claim.
+    pub(crate) fn claim(&self, pool: &HeldArrowPool) {
+        self.batch.claim(pool);
     }
 
     #[cfg_attr(
@@ -1390,7 +1563,7 @@ impl RuntimeRecordBatch {
                 RecordBatch::try_new(expected_schema.clone(), columns).map_err(|source| {
                     RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildEmptyBatch, source)
                 })?;
-            return Ok(Self { batch });
+            return Ok(Self::of(batch));
         }
 
         let mut source_indices = HashMap::default();
@@ -1464,7 +1637,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildSelectedBatch, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn shared_from_rows(
@@ -1589,9 +1762,7 @@ impl RuntimeRecordBatch {
                 rows: self.batch.num_rows(),
             }));
         }
-        Ok(Self {
-            batch: self.batch.slice(offset, length),
-        })
+        Ok(Self::of(self.batch.slice(offset, length)))
     }
 
     pub(crate) fn take(&self, rows: &[usize]) -> error_stack::Result<Self, RuntimeSchemaError> {
@@ -1628,7 +1799,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildSelectedBatch, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn runtime_row(
@@ -1683,7 +1854,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::ProjectColumns, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn filter(
@@ -1699,7 +1870,7 @@ impl RuntimeRecordBatch {
         let batch = filter_record_batch(&self.batch, predicate).map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::FilterRows, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub fn concat(batches: &[&Self]) -> error_stack::Result<Self, RuntimeSchemaError> {
@@ -1757,7 +1928,7 @@ impl RuntimeRecordBatch {
         }
         .map_err(|source| RuntimeSchemaError::arrow(RuntimeSchemaOperation::FinishBatch, source))?;
 
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 }
 
@@ -1889,9 +2060,7 @@ impl RuntimeRow {
     }
 
     pub(crate) fn one_row_batch(&self) -> RuntimeRecordBatch {
-        RuntimeRecordBatch {
-            batch: self.batch.batch.slice(self.row, 1),
-        }
+        RuntimeRecordBatch::of(self.batch.batch.slice(self.row, 1))
     }
 }
 
@@ -2093,6 +2262,18 @@ impl RuntimeRecordBatchBuilder {
             .assured("`abandoned` counts entries of `keep`, so it never exceeds their number")
     }
 
+    /// The bytes the rows appended so far carry in the columns `finish` builds, abandoned rows
+    /// included until `finish` drops them: each column's values, offsets and validity, as a
+    /// holder's line of the node's held memory counts a batch.
+    pub(crate) fn held_bytes(&mut self) -> u64 {
+        let schema = StdArc::clone(&self.schema);
+        self.builders
+            .iter_mut()
+            .zip(schema.fields().iter())
+            .map(|(builder, field)| column_builder_bytes(builder.as_mut(), field.data_type()))
+            .fold(0_u64, add_held_bytes)
+    }
+
     pub(crate) fn finish(mut self) -> error_stack::Result<RuntimeRecordBatch, RuntimeSchemaError> {
         if self.next_column != 0 {
             return Err(Report::new(RuntimeSchemaError::BuilderArity {
@@ -2133,7 +2314,7 @@ impl RuntimeRecordBatchBuilder {
             RecordBatch::try_new(self.schema.clone(), columns)
         }
         .map_err(|source| RuntimeSchemaError::arrow(RuntimeSchemaOperation::FinishBatch, source))?;
-        Ok(RuntimeRecordBatch { batch })
+        Ok(RuntimeRecordBatch::of(batch))
     }
 }
 

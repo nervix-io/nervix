@@ -77,6 +77,8 @@ impl RuntimeIngestorHost {
                 .map(|message| message.payload.as_slice()),
         );
         self.interactions.reads.payloads(poll.messages.len(), bytes);
+        // The poll's payloads are held, undecoded, until every intake batch of them is taken in.
+        let _payloads = self.held_payloads.hold(bytes);
         if poll.dropped_header_values > 0 {
             self.interactions
                 .header_values_dropped

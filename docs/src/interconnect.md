@@ -3219,6 +3219,18 @@ revision at each stage is the highest observed branch-local revision, not a comm
 This request uses the ordinary bounded control-request transport and deadline. It neither requests
 publication nor changes replication progress or gossip.
 
+## Held Memory Observation
+
+`DESCRIBE CLUSTER` and `SHOW NODES` show every live node's held memory, the bytes its graphs hold
+with every shared buffer counted once and a line for each kind of holder. The node that answers the
+command reads its own figures from its executor and sends every other live node a
+`describe_held_memory` request at once, in the Commands class. The answer is the node's report as it
+read it on arrival: a total and its lines. Gossip never carries these figures. Like every typed
+request, it has no timer of its own: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
+`held-memory-wire` Bolero target checks the request and every answer through the production
+typed-request codec.
+
 ## Cluster Parameter Observations
 
 The existing authenticated gossip exchange publishes a coherent `cluster_parameters` value: the

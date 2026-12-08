@@ -498,6 +498,9 @@ pub(super) struct RuntimeIngestorHost {
     work: Arc<NodeQuiesceCounters>,
     /// Retained ingestor host counters, also handed to endpoint bindings where needed.
     interactions: IngestorInteractionMetrics,
+    /// The node's line for ingest, which the raw payloads this host reads count in until they are
+    /// decoded. Resolved when the host was built.
+    held_payloads: nervix_execution::HeldLine,
     /// Consumes the payloads the ingestor's codec refuses, for this host and the endpoint bindings
     /// it hands out, and the messages a paced poll of its connector could not decode.
     decode_rejections: DecodeRejections,
@@ -542,7 +545,8 @@ impl RuntimeIngestorHost {
                 .arch_into(),
             spec.metrics.clone(),
             spec.runtime.inner.data_plane.ingest_group_idle_flush(),
-        );
+        )
+        .held_in(spec.runtime.executor());
         let quiesce_observation = spec.quiesce.observation();
         let dispatcher = spec.runtime.inner.remote_dispatcher.load();
         let (interactions, decode_rejections_counter) =
@@ -603,7 +607,13 @@ impl RuntimeIngestorHost {
             .inner
             .fault_injection
             .ingestor_confirmation_delay(&status_key.entity);
+        let held_payloads = spec
+            .runtime
+            .executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Ingest);
         Self {
+            held_payloads,
             handles: spec.handles,
             status,
             runtime: spec.runtime,
@@ -1094,7 +1104,8 @@ impl RuntimeIngestorHost {
                 messages.len(),
                 self.metrics.clone(),
                 self.runtime.inner.data_plane.ingest_group_idle_flush(),
-            );
+            )
+            .held_in(self.runtime.executor());
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
@@ -1703,6 +1714,10 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn record_read_payloads(&self, payloads: usize, bytes: u64) {
         self.interactions.reads.payloads(payloads, bytes);
+    }
+
+    fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        Some(self.held_payloads.hold(bytes))
     }
 
     async fn intake_unacknowledged(
@@ -2710,6 +2725,8 @@ where
 {
     let bytes = raw_payload_bytes(messages.iter().map(|message| message.payload()));
     host.record_read_payloads(messages.len(), bytes);
+    // The batch's payloads are held, undecoded, until this batch is settled.
+    let _payloads = host.hold_read_payloads(bytes);
     let settlement = BatchSettlement {
         position_class: policy.position_class,
         retry,
