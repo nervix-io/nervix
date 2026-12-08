@@ -199,14 +199,14 @@ impl Runtime {
         }
     }
 
+    /// Count a restore of `window` in which branches continued from running copies.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one branch lifetime registers its metric identity"
+            reason = "one processor restore or partition claim reports its window recoveries once"
         )
     )]
-    /// Count a restore of `window` in which branches continued from running copies.
     pub(super) fn observe_window_state_recovery(&self, domain: &DomainName, window: &ModelName) {
         let dispatcher = self.inner.remote_dispatcher.load();
         self.inner.metrics.record_window_state_recovery(
@@ -216,6 +216,13 @@ impl Runtime {
         );
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one branch lifetime registers its metric identity"
+        )
+    )]
     pub(super) fn observe_branch_created(
         &self,
         domain: &DomainName,
