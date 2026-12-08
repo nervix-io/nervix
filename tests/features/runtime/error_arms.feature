@@ -933,7 +933,8 @@ Feature: Error arms
       | 3            |
 
   # A window's result has no single input row, so its arms read what the window built before the
-  # route's WHERE failed for it.
+  # route's WHERE failed for it. The window confirmed each reading when it admitted it, so every
+  # request completes, and how an arm ends a failed result never reaches the readings' source.
   @error_arms
   Scenario Outline: A window processor resolves each failed result as the first arm that fits it decides
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -1023,7 +1024,7 @@ Feature: Error arms
       """
     Then endpoint request "healthy" answers HTTP 200 with "completed" cause "none"
     And endpoint request "stored beta" answers HTTP 200 with "completed" cause "none"
-    And endpoint request "rethrown alpha" answers HTTP 503 with "processing_failed" cause "rejected"
+    And endpoint request "rethrown alpha" answers HTTP 200 with "completed" cause "none"
     And endpoint request "dropped beta" answers HTTP 200 with "completed" cause "none"
     And endpoint request "stored alpha" answers HTTP 200 with "completed" cause "none"
     And within "10s" the relay subscription receives exactly one payload for each fragment set
@@ -1046,7 +1047,7 @@ Feature: Error arms
       """
       {"tenant":"alpha","id":"failing-alpha","handling":"failing","divisor":0}
       """
-    Then endpoint request "failing alpha" answers HTTP 503 with "processing_failed" cause "rejected"
+    Then endpoint request "failing alpha" answers HTTP 200 with "completed" cause "none"
     And within "10s" the active session observes a server error containing
       """
       window_processor 'handling' error arm 6 failed to send to relay 'stored' for message error
@@ -1055,7 +1056,7 @@ Feature: Error arms
       """
       {"tenant":"beta","id":"unhandled-beta","handling":"unhandled","divisor":0}
       """
-    Then endpoint request "unhandled beta" answers HTTP 503 with "processing_failed" cause "rejected"
+    Then endpoint request "unhandled beta" answers HTTP 200 with "completed" cause "none"
     And within "10s" the active session observes a server error containing
       """
       window_processor 'handling' message error in domain '{{domain}}'
