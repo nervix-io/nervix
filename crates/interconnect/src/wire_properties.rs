@@ -377,6 +377,8 @@ impl WireCase {
             RelayPayloadKind::Ingress,
         ]);
         let class = arbitrary.entropy().pick(PoolClass::ALL);
+        let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
+        let binding_sequence = arbitrary.entropy().any_u64();
         let key = branch_key(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
@@ -467,6 +469,8 @@ impl WireCase {
         let resolution = registration(arbitrary).resolution(outcome);
         let hello = ConnectionHello {
             class,
+            slot,
+            binding_sequence,
             process_epoch: arbitrary.entropy().any_u64(),
             node_id: arbitrary.rule_name::<ClusterNodeName>(),
             advertised_host: arbitrary.string(),

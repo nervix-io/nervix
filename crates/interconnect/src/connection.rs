@@ -25,7 +25,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::poll_fn,
+    future::{Future, poll_fn},
     hash::RandomState,
     net::SocketAddr,
     ops::Deref,
@@ -59,10 +59,11 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
-use tracing::{debug, warn};
+use tracing::{Instrument as _, debug, warn};
 
 pub(crate) use self::control::PeerProcessFence;
 use self::{
+    inbound_slots::{InboundConnectionRegistration, InboundSlot, InboundSlotKey},
     join::InboundBindingAnswer,
     published_tls::{ActiveTls, PublishedTls},
     stream_releases::StreamReleases,
@@ -94,6 +95,7 @@ mod control;
 mod dial;
 mod duplex;
 mod inbound_control;
+mod inbound_slots;
 mod join;
 mod published_tls;
 mod receive_window;
@@ -241,12 +243,6 @@ struct ConnectionSlotKey {
     endpoint: NodeEndpoint,
     class: PoolClass,
     slot: usize,
-}
-
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct InboundPoolKey {
-    node_id: ClusterNodeName,
-    class: PoolClass,
 }
 
 #[derive(Clone)]
@@ -431,9 +427,33 @@ struct ClientConnection {
     peer_epoch: u64,
     /// The authenticated connection retains the peer's protocol owner for all of its frames.
     relay_owner: Option<StdArc<RelayPeerOwner>>,
+    /// A relay lease signals this when the retained binding can no longer take a delivery.
+    relay_rebind: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
+}
+
+/// A kept connection still carries health probes. Refresh its relay binding once a delivery
+/// needs it and membership lists the peer again.
+async fn wait_for_outbound_connection_end(
+    relay_rebind: &CancellationToken,
+    peer_returned: impl Future<Output = ()>,
+    slot_retired: &CancellationToken,
+    admission_closed: &CancellationToken,
+    connection_closed: &CancellationToken,
+) {
+    let relay_binding_ended = async {
+        relay_rebind.cancelled().await;
+        peer_returned.await;
+    };
+    nervix_primitives::select! {
+        biased;
+        () = relay_binding_ended => {}
+        _ = slot_retired.cancelled() => {}
+        _ = admission_closed.cancelled() => {}
+        _ = connection_closed.cancelled() => {}
+    }
 }
 
 /// Add one bounded count to a running total of connections, streams or slots. Every operand is
@@ -518,11 +538,6 @@ struct PeerConnections {
     count: usize,
 }
 
-struct InboundConnectionRegistration {
-    state: TransportState,
-    key: InboundPoolKey,
-}
-
 struct InboundBinding {
     peer_addr: SocketAddr,
     peer_identity: CertificateIdentity,
@@ -533,13 +548,6 @@ struct InboundBinding {
 struct BoundInboundConnection {
     peer: InboundPeer,
     _registration: InboundConnectionRegistration,
-}
-
-impl Drop for InboundConnectionRegistration {
-    fn drop(&mut self) {
-        self.state.decrement_inbound_pool(&self.key);
-        self.state.decrement_peer(&self.key.node_id);
-    }
 }
 
 struct RelayGrant {
@@ -997,7 +1005,7 @@ pub(crate) struct TransportStateInner {
     kept_targets: ArcSwap<BTreeSet<ClusterNodeName>>,
     connections: DashMap<ConnectionSlotKey, StdArc<ClientConnection>, RandomState>,
     peer_connections: DashMap<ClusterNodeName, PeerConnections, RandomState>,
-    inbound_pool_connections: DashMap<InboundPoolKey, usize, RandomState>,
+    inbound_slots: DashMap<InboundSlotKey, InboundSlot, RandomState>,
     next_connection: AtomicUsize,
     connection_changed: Notify,
     handshake_permits: StdArc<Semaphore>,
@@ -1098,7 +1106,7 @@ impl TransportState {
                 kept_targets: ArcSwap::from_pointee(BTreeSet::new()),
                 connections: DashMap::default(),
                 peer_connections: DashMap::default(),
-                inbound_pool_connections: DashMap::default(),
+                inbound_slots: DashMap::default(),
                 next_connection: AtomicUsize::new(0),
                 connection_changed: Notify::new(),
                 handshake_permits: StdArc::new(Semaphore::new(options.max_concurrent_handshakes)),
@@ -1207,10 +1215,12 @@ impl TransportState {
             );
         }
         let inbound = ConnectionDirection::Inbound.index();
-        for entry in self.inbound_pool_connections.iter() {
+        for entry in self.inbound_slots.iter() {
             let class = entry.key().class;
-            connections[inbound][class.index()] =
-                increment(connections[inbound][class.index()], *entry.value());
+            connections[inbound][class.index()] = increment(
+                connections[inbound][class.index()],
+                entry.value().connection_count(),
+            );
         }
 
         let mut oldest_unresolved_outcome = Duration::ZERO;
@@ -1407,11 +1417,14 @@ impl TransportState {
                         Ok(()) => {
                             self.observations.connection_established(key.class);
                             self.note_joined(&key.node_id);
-                            nervix_primitives::select! {
-                                _ = slot_cancel.cancelled() => {}
-                                _ = self.admission_closed.cancelled() => {}
-                                _ = connection.closed.cancelled() => {}
-                            }
+                            wait_for_outbound_connection_end(
+                                &connection.relay_rebind,
+                                self.requests().target_returned(&key.node_id),
+                                &slot_cancel,
+                                &self.admission_closed,
+                                &connection.closed,
+                            )
+                            .await;
                             self.observations
                                 .connection_failed(key.class, ConnectionFailureReason::Closed);
                             slot.connection.store(None);
@@ -1565,9 +1578,16 @@ impl TransportState {
         if connection.closed.is_cancelled() {
             return;
         }
-        let drained = connection.stream_slots.drain();
+        let drain_span = tracing::debug_span!(
+            "interconnect_connection_drain",
+            node = %connection.key.node_id,
+            class = ?connection.key.class,
+            slot = connection.key.slot,
+        );
+        let drained = connection.stream_slots.drain().instrument(drain_span);
         nervix_primitives::select! {
             _ = self.force_close.cancelled() => {}
+            _ = connection.closed.cancelled() => {}
             _ = drained => {}
         }
     }
@@ -1655,6 +1675,7 @@ impl TransportState {
                 stream_slots: StreamSlotQuotas::new(key.class),
                 peer_epoch: 0,
                 relay_owner: None,
+                relay_rebind: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1662,6 +1683,8 @@ impl TransportState {
             let local_prerequisites = self.prerequisites_with(&tls);
             let hello = ConnectionHello {
                 class: key.class,
+                slot: key.slot,
+                binding_sequence,
                 process_epoch: self.process_epoch,
                 node_id: self.node_id.clone(),
                 advertised_host: self.advertised_host.clone(),
@@ -1726,6 +1749,7 @@ impl TransportState {
                     accepted.process_epoch,
                     binding_sequence,
                 )?),
+                relay_rebind: connection.relay_rebind.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -1857,6 +1881,8 @@ impl TransportState {
         let Some(target) = targets.get(node_id) else {
             return StreamLeaseAttempt::NoTarget;
         };
+        let requires_relay_owner =
+            class == PoolClass::Relay || subquota == RequestSubquota::Admission;
         let slots = target.slots(class);
         let start = self.next_connection.fetch_add(1, Ordering::Relaxed) % slots.len();
         let (before_start, from_start) = slots.split_at(start);
@@ -1869,6 +1895,15 @@ impl TransportState {
                 continue;
             };
             if connection.closed.is_cancelled() || connection.retiring.is_cancelled() {
+                continue;
+            }
+            if requires_relay_owner
+                && connection
+                    .relay_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.closed.is_cancelled())
+            {
+                connection.relay_rebind.cancel();
                 continue;
             }
             return StreamLeaseAttempt::Leased(StreamLease {
@@ -2233,9 +2268,8 @@ impl TransportState {
                     .refuse_binding(respond, &peer_identity.node_id, mismatch)
                     .await;
             }
+            let registration = self.register_inbound_slot(&hello)?;
             drop(handshake_permit);
-            let registration =
-                self.register_inbound_pool(peer_identity.node_id.clone(), hello.class)?;
             let accepted = ConnectionAnswer::Accepted(ConnectionAccepted {
                 process_epoch: self.process_epoch,
                 node_id: self.node_id.clone(),
@@ -2575,48 +2609,6 @@ impl TransportState {
             }
         }
         self.connection_changed.notify_waiters();
-    }
-
-    fn register_inbound_pool(
-        &self,
-        node_id: ClusterNodeName,
-        class: PoolClass,
-    ) -> Result<InboundConnectionRegistration, Report<TransportError>> {
-        let key = InboundPoolKey { node_id, class };
-        match self.inbound_pool_connections.entry(key.clone()) {
-            Entry::Occupied(mut entry) => {
-                if *entry.get() >= class.connections_per_peer() {
-                    return Err(Report::new(TransportError::PoolExhausted));
-                }
-                *entry.get_mut() = entry
-                    .get()
-                    .checked_add(1)
-                    .assured("an inbound class pool is capped by its declared slot count");
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(1);
-            }
-        }
-        self.increment_peer(&key.node_id);
-        Ok(InboundConnectionRegistration {
-            state: self.clone(),
-            key,
-        })
-    }
-
-    /// Counts one connection of `key`'s pool fewer. The count and its removal change under one
-    /// entry, so a connection registering meanwhile is never dropped from the pool's count.
-    fn decrement_inbound_pool(&self, key: &InboundPoolKey) {
-        if let Entry::Occupied(mut entry) = self.inbound_pool_connections.entry(key.clone()) {
-            if *entry.get() <= 1 {
-                entry.remove();
-            } else {
-                *entry.get_mut() = entry
-                    .get()
-                    .checked_sub(1)
-                    .verified("the branch above handled the final inbound class connection");
-            }
-        }
     }
 
     /// Counts one connection of `node_id` fewer. The count and its removal change under one entry,

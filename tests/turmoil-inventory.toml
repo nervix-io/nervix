@@ -96,6 +96,7 @@ tests = [
   "transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out",
   "transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval",
   "transport::entity_drop::a_drop_report_reaches_a_node_partitioned_across_the_drop_after_repair",
+  "transport::connection_replacement::a_replacement_carries_new_exchanges_while_its_predecessor_drains",
   "transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport",
   "transport::production_transport_exchanges_typed_arrow_batch_and_state_frames_over_simulated_tcp",
   "transport::relay::partitioned_relay_deliveries_keep_their_units_across_lost_replies_and_reconnect",
