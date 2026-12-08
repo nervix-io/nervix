@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], PulsarTopicPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(PulsarTopicPublishingMode)
+    broker_mode!(PulsarTopicPublishingMode, PulsarTopicEmitter)
 }
 
 pub(super) fn topic_body<'src>(

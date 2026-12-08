@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Resolving every ingestor's source and every reingestor's inputs, validating each
 //!   node's source, codec and route identities together, deciding how each route branches and
-//!   where its ACK ends, and lowering its filters, route constructions and branch constructions
+//!   where its ACK ends, and lowering its filters, route constructions and parametrizations
 //!   into expression VM programs.
 //! - **Depends on.** Validated schedule Models, the relays of the domain activation plan and the
 //!   VM frontend.
@@ -30,7 +30,7 @@ use nervix_models::{
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
-    FrontendResult, SemanticScopePolicy, lower_branch_construction, lower_route_construction,
+    FrontendResult, SemanticScopePolicy, lower_parametrization, lower_route_construction,
     lower_transforming_route,
     program::{Program, SpannedNode},
 };
@@ -161,8 +161,8 @@ pub(crate) enum EntrypointPlanError {
         node: ModelName,
         relay: RelayName,
     },
-    #[error("{kind:?} '{node}' route to '{relay}' has an invalid branch construction")]
-    InvalidBranchConstruction {
+    #[error("{kind:?} '{node}' route to '{relay}' has an invalid parametrization")]
+    InvalidParametrization {
         kind: ModelKind,
         node: ModelName,
         relay: RelayName,
@@ -263,18 +263,18 @@ impl LoweredConstruction {
 /// The ordered branch-key assignments of one route, lowered into a VM program that writes the
 /// route's outgoing branch key.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LoweredBranchConstruction {
+pub(crate) struct LoweredParametrization {
     program: SpannedNode<Program>,
 }
 
-impl LoweredBranchConstruction {
+impl LoweredParametrization {
     pub(crate) fn new(
         assignments: &[Assignment],
         branch: &Schema,
         output: &Schema,
         input: &Schema,
     ) -> FrontendResult<Self> {
-        let program = lower_branch_construction(assignments, branch, output, input)?;
+        let program = lower_parametrization(assignments, branch, output, input)?;
         Ok(Self { program })
     }
 
@@ -365,7 +365,7 @@ pub(crate) enum PlannedRouteParametrization {
     /// The records receive the branch key this program constructs.
     Constructed {
         retention: RouteBranchRetention,
-        program: LoweredBranchConstruction,
+        program: LoweredParametrization,
     },
     Inherited(Box<PlannedInheritedParametrization>),
 }
@@ -381,7 +381,7 @@ pub(crate) struct InheritedBranchProjection {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlannedInheritedParametrization {
     pub(crate) retention: RouteBranchRetention,
-    pub(crate) program: LoweredBranchConstruction,
+    pub(crate) program: LoweredParametrization,
     pub(crate) projection: InheritedBranchProjection,
 }
 
@@ -482,19 +482,17 @@ impl EntrypointRouteContext<'_> {
             ) if parametrizer == relay_branch => {
                 let retention = RouteBranchRetention::of(relay, parametrizer);
                 let branch_schema = compile_schema(branch_schema).arrow_schema();
-                let program = LoweredBranchConstruction::new(
+                let program = LoweredParametrization::new(
                     assignments,
                     branch_schema.as_ref(),
                     output_schema.as_ref(),
                     input,
                 )
-                .change_context(
-                    EntrypointPlanError::InvalidBranchConstruction {
-                        kind: owner.kind(),
-                        node: owner.identifier().clone(),
-                        relay: output.relay.clone(),
-                    },
-                )?;
+                .change_context(EntrypointPlanError::InvalidParametrization {
+                    kind: owner.kind(),
+                    node: owner.identifier().clone(),
+                    relay: output.relay.clone(),
+                })?;
                 PlannedRouteParametrization::Constructed { retention, program }
             }
             _ => {
@@ -971,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_branch_construction_toward_an_unparametrized_relay() {
+    fn rejects_parametrization_toward_an_unparametrized_relay() {
         let mut models = domain_models();
         let mut source = ingestor_statement("source", "by_value", "json", "broker", &["value"]);
         source.output_routes.routes[0].relay = named("events");

@@ -147,7 +147,7 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
     ));
 }
 
-/// A processor task ended before it stopped its branches, as a shutdown grace ends one, drops
+/// A processor task ended before it stopped its branches, as an enforced stop ends one, drops
 /// the handles of every branch it still holds. Each of those branches ends with its handle, so
 /// none keeps running, holding the node's state store or settling acknowledgements, after the
 /// processor that owned it is gone.
@@ -237,7 +237,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
         &None,
         &entry,
         ProcessorBranchStopMode::Evict,
-        TaskStopWait::UntilStopped {
+        TaskStopWait::Finish {
             report_after: Duration::from_millis(50),
         },
     );
@@ -258,9 +258,11 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     assert_eq!(executor.snapshot().data_cpu.waiting, 0);
 }
 
+/// An enforced stop ends a branch at once, also a branch that waits for a worker with its command
+/// queue full: it sends the branch no command and takes nothing from it, and nothing the branch
+/// held stays charged.
 #[nervix_primitives::test]
-async fn accepted_work_stop_bounds_a_full_command_queue_while_the_branch_waits() {
-    let grace = Duration::from_secs(2);
+async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_once() {
     let executor = single_worker_executor();
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
@@ -272,34 +274,28 @@ async fn accepted_work_stop_bounds_a_full_command_queue_while_the_branch_waits()
             response,
         })
         .assured("one pending checkpoint fills the branch's command queue");
-    let stopped = timeout(
-        grace * 3,
+    timeout(
+        Duration::from_secs(5),
         stop_processor_branch_task(
             &domain("accepted"),
             named::<ModelName>("node"),
             &None,
             &entry,
             ProcessorBranchStopMode::Evict,
-            TaskStopWait::Teardown { grace },
+            TaskStopWait::Now,
         ),
     )
-    .await;
-    // Clean up the old implementation too: its send waits before it ever takes this handle.
-    let unfinished = entry.task.lock().take();
-    if let Some(task) = unfinished {
-        task.abort();
-        task.await
-            .discarded("the old unbounded stop is cancelled after its red oracle");
-    }
+    .await
+    .expect("an enforced stop ends the branch without waiting for its full command queue");
+    assert!(
+        entry.task.lock().is_none(),
+        "the stop took the branch's task"
+    );
     ended
         .await
         .expect_err("ending the task drops its unsent completion guard");
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
     filled.release().await;
-    assert!(
-        stopped.is_ok(),
-        "a teardown grace must include waiting to send STOP"
-    );
     assert_eq!(executor.snapshot().data_cpu.waiting, 0);
 }
 
@@ -309,20 +305,25 @@ mod accepted_work_shuttle {
 
     #[derive(Clone, Copy)]
     enum End {
-        StopGrace,
+        EnforcedStop,
         TtlEviction,
         MaxBranchesEviction,
     }
 
     /// The CPU future and branch task handle are production owners. Ending the registry
     /// races the worker-place wake, including transfer to an already admitted job. The
-    /// ordinary stop test separately proves the grace includes command admission; here the
-    /// stop grace has expired and its owner drops the registry, as a parent task's abort does.
+    /// ordinary stop test separately proves an enforced stop ends the branch without its command
+    /// queue; here an enforced stop ends the owner, which drops the registry, as a parent task's
+    /// abort does.
     #[test]
     fn shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             shuttle::future::block_on(async {
-                for end in [End::StopGrace, End::TtlEviction, End::MaxBranchesEviction] {
+                for end in [
+                    End::EnforcedStop,
+                    End::TtlEviction,
+                    End::MaxBranchesEviction,
+                ] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
                     let filled = FilledCpuPlace::fill_with_bulk_charge(
@@ -337,7 +338,7 @@ mod accepted_work_shuttle {
                     drop(instances.insert_restored(None, at, 1, ProcessorBranchSlot::Live(entry)));
                     let ending = nervix_primitives::task::spawn(async move {
                         match end {
-                            End::StopGrace => drop(instances),
+                            End::EnforcedStop => drop(instances),
                             End::TtlEviction => {
                                 let expired = instances.expire(
                                     Timestamp::from_unix_nanos(1_000_000_000),
@@ -834,8 +835,8 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
         .expect("the live relay owner keeps the output relay open");
     assert_eq!(published.message_count(), 1);
     owner
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("the fixture relay owner stops");
@@ -986,8 +987,8 @@ async fn a_drained_branch_ends_without_its_clock_and_reports_nothing() {
         "a drained branch reported an error as it ended"
     );
     owner
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("the fixture relay owner stops");
@@ -1018,8 +1019,8 @@ async fn a_branch_holding_output_reports_what_it_cannot_publish_without_its_cloc
         "unexpected report: {message}"
     );
     owner
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("the fixture relay owner stops");
@@ -1068,6 +1069,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
+    let (_reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
     let (response, handoffs) = nervix_primitives::sync::oneshot::channel();
     commands
         .send(ProcessorNodeCommand::Handoff { response })
@@ -1080,6 +1082,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         shutdown_rx,
         ProcessorNodeChannels {
             commands: command_rx,
+            reads: read_rx,
             claim_reports: None,
         },
         Vec::new(),
@@ -1107,13 +1110,11 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn scheduled_processor_handoff_waits_for_a_handover_longer_than_any_stop_grace() {
-    // A processor holding many branches stops them one at a time, each under its own grace, so its
-    // handover as a whole may take far longer than one grace. The swap waits for it.
-    let handover =
-        crate::runtime::entity_gate::task_stop_grace(nervix_models::DomainDrainTimeout::DEFAULT)
-            .checked_mul(100)
-            .assured("a hundred default stop graces fit a Duration");
+async fn scheduled_processor_handoff_waits_for_a_handover_however_long_it_takes() {
+    // A processor holding many branches stops them one at a time, each waited for until it has
+    // handed its state over, so its handover as a whole may take as long as its branches need. The
+    // swap waits for it; here it takes ten minutes.
+    let handover = Duration::from_secs(600);
     let (commands, mut command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(async move {
         let Some(ProcessorNodeCommand::Handoff { response }) = command_rx.recv().await else {
@@ -1124,7 +1125,7 @@ async fn scheduled_processor_handoff_waits_for_a_handover_longer_than_any_stop_g
             .send(Vec::new())
             .expect("handoff receiver must remain while the task responds");
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
     let started = nervix_primitives::time::Instant::now();
 
     let handoffs = scheduled
@@ -1157,7 +1158,7 @@ async fn scheduled_processor_handoff_aborts_a_task_that_drops_its_response() {
         drop(response);
         std::future::pending::<()>().await;
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()
@@ -1176,7 +1177,7 @@ async fn scheduled_processor_handoff_reports_an_unavailable_command_receiver() {
     let (commands, command_rx) = mpsc::channel(1);
     drop(command_rx);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()
@@ -1201,7 +1202,7 @@ async fn scheduled_processor_handoff_reports_a_failed_task_join() {
             .expect("handoff receiver must remain while the task responds");
         panic!("test processor task failure");
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()

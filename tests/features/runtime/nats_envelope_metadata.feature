@@ -14,7 +14,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_tls_scheme_addr}}' };
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'tls_refusal_{{test_id}}'
-        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
@@ -142,7 +142,7 @@ Feature: NATS message metadata and publication envelopes
         TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER request_out FROM requests
         TO nats_main SUBJECT 'request_{{test_id}}'
-        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         REPLY TO CASE WHEN input.seq = 1 THEN 'response_{{test_id}}' ELSE 'unused_{{test_id}}' END
         INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS SUBJECT INGESTOR response_in
@@ -207,7 +207,7 @@ Feature: NATS message metadata and publication envelopes
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'ordered_headers_out_{{test_id}}'
-        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL INVOKE write_header('first', 'one'), write_header('second', 'two'), write_header('first', 'three')
         FLUSH IMMEDIATE;
       START;

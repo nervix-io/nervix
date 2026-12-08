@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], KafkaTopicPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(KafkaTopicPublishingMode)
+    broker_mode!(KafkaTopicPublishingMode, KafkaTopicEmitter)
 }
 
 pub(super) fn topic_body<'src>(

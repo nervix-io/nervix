@@ -241,7 +241,7 @@ Feature: Deduplicator and window state in backup archives
       | 3            | 1             |
 
   @long_running
-  Scenario Outline: A stopped cut taken as soon as STOP returns holds the windows whose last writes outlast the stop grace
+  Scenario Outline: A stopped cut taken as soon as STOP returns holds the windows whose last writes are slow
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

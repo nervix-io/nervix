@@ -1328,7 +1328,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
     task.await.expect("snapshot task should stop cleanly");
 }
 
-/// A branch task that is gone, such as one aborted past its shutdown grace, can no longer publish.
+/// A branch task that is gone, such as one an enforced stop ended, can no longer publish.
 /// What it published before is then the newest state anyone can restore, so the snapshot task still
 /// persists it.
 #[nervix_primitives::test]

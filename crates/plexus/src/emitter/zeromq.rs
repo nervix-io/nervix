@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], ZeroMqPushPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(ZeroMqPushPublishingMode)
+    unconfirmed_mode!(ZeroMqPushPublishingMode, ZeroMqPushEmitter)
 }
 
 pub(super) fn push_body<'src>(

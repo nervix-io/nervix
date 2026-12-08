@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     http_receiver::{HttpReceiver, LengthPolicy, ReceiverResponse, ReceiverTransport},
-    sqs_answer_script::{SqsAnswerScript, SqsRefusal},
+    sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
 };
 
 /// How long a regression waits for a request the stand-in must receive. Generous, because each wait
@@ -32,6 +32,14 @@ fn refusal() -> SqsRefusal {
     SqsRefusal {
         code: "InvalidParameterValue".to_string(),
         message: "the message body holds a value the queue does not accept".to_string(),
+    }
+}
+
+fn access_denied() -> SqsRequestRefusal {
+    SqsRequestRefusal {
+        status: http::StatusCode::BAD_REQUEST,
+        error_type: "com.amazon.coral.service#AccessDeniedException".to_string(),
+        query_code: Some("AccessDenied".to_string()),
     }
 }
 
@@ -152,7 +160,15 @@ async fn a_request_the_script_was_not_armed_for_reaches_the_service_unchanged() 
 async fn a_denied_action_is_answered_as_an_access_refusal_and_never_reaches_the_service() {
     let service = service(r#"{"MessageId":"sent"}"#).await;
     let script = script(&service).await;
-    script.deny_access_to("ReceiveMessage".to_string());
+    script.refuse_requests_for("ReceiveMessage".to_string(), access_denied());
+    script.refuse_requests_for(
+        "GetQueueUrl".to_string(),
+        SqsRequestRefusal {
+            status: http::StatusCode::FORBIDDEN,
+            error_type: "InvalidClientTokenId".to_string(),
+            query_code: None,
+        },
+    );
 
     let denied = send(
         &script,
@@ -160,6 +176,7 @@ async fn a_denied_action_is_answered_as_an_access_refusal_and_never_reaches_the_
         &json!({ "QueueUrl": "http://localhost/000000000000/orders" }),
     )
     .await;
+    let bad_token = send(&script, "GetQueueUrl", &json!({ "QueueName": "orders" })).await;
     let passed = send(&script, "SendMessage", &message("an ordinary message")).await;
 
     assert_eq!(denied.status, 400);
@@ -168,6 +185,9 @@ async fn a_denied_action_is_answered_as_an_access_refusal_and_never_reaches_the_
         denied.body["__type"],
         json!("com.amazon.coral.service#AccessDeniedException")
     );
+    assert_eq!(bad_token.status, 403);
+    assert_eq!(bad_token.query_error, None);
+    assert_eq!(bad_token.body["__type"], json!("InvalidClientTokenId"));
     assert_eq!(passed.status, 200);
     assert_eq!(
         received(&service, 1).await,
@@ -279,7 +299,7 @@ async fn a_batch_every_entry_of_which_is_refused_never_reaches_the_service() {
 async fn passing_every_request_ends_every_refusal() {
     let service = service(r#"{"MessageId":"sent"}"#).await;
     let script = script(&service).await;
-    script.deny_access_to("SendMessage".to_string());
+    script.refuse_requests_for("SendMessage".to_string(), access_denied());
     script.refuse_messages_carrying(REFUSED_TEXT.to_string(), refusal());
 
     script.pass_every_request();

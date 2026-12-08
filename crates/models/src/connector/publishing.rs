@@ -40,6 +40,13 @@ macro_rules! emitter_modes {
             pub fn to_canonical_plexus(&self) -> String {
                 self.publishing().to_canonical_plexus()
             }
+
+            /// The retry policy every policy of this entity carries, to change in place.
+            pub fn retry_policy_mut(&mut self) -> &mut $crate::EmitterRetryPolicy {
+                match self {
+                    $(Self::$Variant { retry_policy, .. } => retry_policy,)+
+                }
+            }
         }
     };
 }

@@ -120,7 +120,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE NATS SUBJECT EMITTER nats_subject_stranded FROM events
         TO nats_down SUBJECT 'stranded_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
-          ENCODE USING event_codec
+          ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
@@ -215,7 +215,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_stranded FROM events
         TO clickhouse_down TABLE 'stranded_{{test_id}}'
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
@@ -231,7 +231,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM events
         TO syslog_down
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         SET facility = 1 AS U8, severity = 3 AS U8, message = input.id
         FLUSH IMMEDIATE

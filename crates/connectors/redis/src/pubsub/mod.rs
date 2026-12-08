@@ -56,12 +56,6 @@ impl nervix_connector::EmitterConnector for RedisPubSubEmitter {
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-mod counting_redis;
-#[cfg(test)]
-#[cfg_attr(
-    nervix_lint,
     nervix::layer(harness, reason = "tests remain outside product execution")
 )]
 mod event_tests;
@@ -86,10 +80,10 @@ pub use ingestor::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
-    RecordEmitter, optional_client_config_value,
+    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RecordEmitter, optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
@@ -98,7 +92,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
-    sync::{Arc, StdArc},
+    sync::{Arc, OwnedSemaphorePermit, StdArc},
     task::{AbortOnDropHandle, spawn},
     time::{Instant, timeout},
 };
@@ -306,6 +300,7 @@ struct RedisCommandPoolShared {
 #[derive(Clone, Debug)]
 struct CommandConnections {
     connections: bb8::Pool<RedisCommandManager>,
+    places: Arc<ClientPlaces>,
     connect_timeout: ConfiguredDeadline,
     refusals: CommandConnectionRefusals,
 }
@@ -343,6 +338,17 @@ impl CommandConnectionRefusals {
 }
 
 impl CommandConnections {
+    async fn borrow(
+        &self,
+    ) -> Result<CommandBorrow<'_>, bb8::RunError<Report<RedisCommandPoolError>>> {
+        let place = self.places.acquire().await;
+        let connection = self.connections.get().await?;
+        Ok(CommandBorrow {
+            connection,
+            _place: place,
+        })
+    }
+
     /// Open `minimum` connections into the pool before anything borrows from it.
     ///
     /// Nothing else holds the pool yet, so each one fits its maximum, and a connection that fails
@@ -390,7 +396,7 @@ impl KeptPool for CommandConnections {
     }
 
     async fn restore(&self, restoration: Restoration) -> Result<(), Report<PoolMinimumError>> {
-        let checkouts = (0..restoration.checkouts.get()).map(|_| self.connections.get());
+        let checkouts = (0..restoration.checkouts.get()).map(|_| self.borrow());
         // Every checkout is held until all of them finish, so the idle connections are taken once
         // and the pool opens one for each checkout left without one.
         let held = futures_util::future::join_all(checkouts).await;
@@ -411,6 +417,12 @@ impl KeptPool for CommandConnections {
 
 /// One command connection borrowed from that pool, returned when it is dropped.
 pub type RedisPooledConnection<'pool> = bb8::PooledConnection<'pool, RedisCommandManager>;
+
+/// A borrow retains its place until the driver connection has been returned.
+struct CommandBorrow<'pool> {
+    connection: RedisPooledConnection<'pool>,
+    _place: OwnedSemaphorePermit,
+}
 
 impl RedisCommandPool {
     /// Opens the pool of the client `config` declares through the services of its node, sized by
@@ -465,6 +477,7 @@ impl RedisCommandPool {
             .build_unchecked(manager);
         let commands = CommandConnections {
             connections,
+            places: Arc::new(ClientPlaces::new(bounds.maximum())),
             connect_timeout,
             refusals,
         };
@@ -625,11 +638,11 @@ impl RedisPubSubEmitter {
     }
 
     /// Borrow a command connection for one publish, publishing the wait until the pool hands one
-    /// over. The connection returns to the pool as soon as the publish completes, and a pool that
-    /// hands none over within the client's `connect_timeout_ms` fails the publish naming it.
-    async fn connection(&self) -> Result<RedisPooledConnection<'_>, Report<EmitterWriteError>> {
+    /// over. Waiting for a busy connection is outside `connect_timeout_ms`, which starts when the
+    /// borrower has a place and the driver can open or check the connection.
+    async fn connection(&self) -> Result<CommandBorrow<'_>, Report<EmitterWriteError>> {
         let commands = &self.pool.client().shared.commands;
-        let borrowed = self.pool.checkout(commands.connections.get()).await;
+        let borrowed = self.pool.checkout(commands.borrow()).await;
         // A checkout can use a healthy connection that opens or is returned while it waits. The
         // refusal ended it only when the pool has no established connection, and a connection
         // Redis refuses never becomes one.
@@ -725,6 +738,7 @@ impl RecordEmitter for RedisPubSubEmitter {
                 }
             };
             let published: redis::RedisResult<i64> = connection
+                .connection
                 .publish(self.channel.as_str(), record.payload.as_slice())
                 .await;
             match published {
@@ -768,16 +782,16 @@ mod tests {
     use nervix_execution::Executor;
     use nervix_models::{ClientConfigSchemaError, DeadlineKey, ExternalErrorCode};
     use nervix_primitives::net::TcpListener;
-    use nervix_test_environment::dns_authority::DnsAnswer;
+    use nervix_test_environment::{
+        counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
+        dns_authority::DnsAnswer,
+    };
     use redis::{ErrorKind as RedisErrorKind, ServerErrorKind};
 
     use super::*;
     use crate::{
         connection::{RedisAttemptError, RedisClientError},
-        pubsub::{
-            counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
-            test_fixture::Fixture,
-        },
+        pubsub::test_fixture::Fixture,
     };
 
     /// The deadline a client that leaves `connect_timeout_ms` out connects within.
@@ -1921,6 +1935,50 @@ mod tests {
                 .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
             Some(&nervix_connector::HostServiceError::PooledClientNotLeased)
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_publisher_waits_for_a_busy_connection_outside_the_connect_timeout() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start().await;
+        let pool = open_counted_pool(
+            &fixture,
+            &redis,
+            bounds(1, 1),
+            &[("connect_timeout_ms", "200")],
+        )
+        .await;
+        let waits = nervix_connector_fake::FakePooledClientWaits::default();
+        let lease = PooledClientLease::new(Arc::new(pool), waits, ());
+        let host = nervix_connector_fake::FakeEmitterHost::declaring(
+            RedisPubSubEmitter::KIND.capabilities().events,
+        );
+        let emitter = <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
+            emitter_config(),
+            host.leasing(lease),
+        )
+        .await
+        .assured("the host leased the pool it opened with one live connection");
+        let held = emitter
+            .connection()
+            .await
+            .assured("the only live connection is available");
+
+        let mut waiting = std::pin::pin!(emitter.connection());
+        let early =
+            nervix_primitives::time::timeout(Duration::from_millis(500), waiting.as_mut()).await;
+        match early {
+            Err(_) => {}
+            Ok(Err(error)) => panic!("waiting for a busy connection failed: {error:#}"),
+            Ok(Ok(_)) => panic!("the pool lent another connection while its only place was held"),
+        }
+
+        drop(held);
+        nervix_primitives::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .assured("the returned connection wakes the waiter")
+            .assured("the connection still passes its health check");
+        assert_eq!(redis.counts().accepted, 1);
     }
 
     #[nervix_primitives::test]

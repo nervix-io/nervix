@@ -90,7 +90,7 @@ Feature: Syslog name resolution
         DECODE USING syslog_codec TO delivered_events
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
@@ -150,7 +150,7 @@ Feature: Syslog name resolution
         DECODE USING syslog_codec TO delivered_events
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
@@ -219,7 +219,7 @@ Feature: Syslog name resolution
         DECODE USING syslog_codec TO delivered_events
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;

@@ -26,7 +26,7 @@ pub(super) fn sqs_fifo_group_clause<'src>()
 }
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], SqsQueuePublishingMode, extra::Err<ParseError<'src>>> + Clone {
-    request_mode!(SqsQueuePublishingMode)
+    request_mode!(SqsQueuePublishingMode, SqsQueueEmitter)
 }
 /// `SEND SINGLE | BATCH`: the request shape the emitter sends its messages in.
 fn send_clause<'src>()

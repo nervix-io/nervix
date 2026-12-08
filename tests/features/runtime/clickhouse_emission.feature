@@ -25,7 +25,7 @@ Feature: ClickHouse emission
         'timeout_ms' = '5000', 'tcp_keepalive_ms' = '30000', 'pool_idle_timeout_ms' = '100'
       };
       CREATE CLICKHOUSE TABLE EMITTER to_ch FROM events TO outgoing TABLE 'idle_ch_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { 'clickhouse_user_id' = input.user_id, 'clickhouse_action' = input.action,
           'clickhouse_now' = 'connection-policy' }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
@@ -102,7 +102,7 @@ Feature: ClickHouse emission
           'password' = 'nervix',
           'timeout_ms' = '5000'
         };
-        CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
+        CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -176,7 +176,7 @@ Feature: ClickHouse emission
       CREATE CLICKHOUSE TABLE EMITTER to_ch
       FROM notifications
       TO clickhouse_client TABLE 'batch_ch_{{test_id}}'
-      MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "clickhouse_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
+      MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB;
       START;
       """

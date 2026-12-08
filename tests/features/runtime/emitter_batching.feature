@@ -170,7 +170,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_rows FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
         FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER postgres_rows FROM outgoing
         TO postgres_main TABLE 'postgres_events'

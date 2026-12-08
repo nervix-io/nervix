@@ -230,7 +230,7 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, branch construction, flush policy, and the ingestor's own and its
+port on every Nervix pod. Routes, parametrization, flush policy, and the ingestor's own and its
 routes' error arms follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
@@ -380,20 +380,21 @@ closes on its own, as [TCP](#tcp) describes.
 ## Emitter
 
 The `SYSLOG COLLECTOR` emitter requires a codec and supports only `MODE NO ACK`, with an explicit
-retry policy:
+retry policy. Over a `tcp` or `tls` client the mode also says what happens to the frames of a write
+whose connection breaks, as [Frames lost in flight](#frames-lost-in-flight) describes:
 
 ```plexus
 CREATE SYSLOG COLLECTOR EMITTER syslog_forward
   FROM syslog_events
   TO syslog_target
-  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s
+  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND
   ENCODE USING syslog_codec
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
 
-Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT`, and
-`syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
+Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT` over
+`tcp`, and `syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
@@ -429,9 +430,34 @@ non-transparent TLS framing. The same ten-digit count limit applies.
 For every transport, success means the local socket accepted and flushed the complete frame. No
 remote delivery acknowledgment exists. Because every frame is flushed before its publish returns,
 the sender holds nothing between publishes, so stopping the emitter leaves it nothing of its own to
-send. Connection establishment and write failures are infrastructure errors: the current batch is
-retained, the connection is rebuilt, and delivery is retried on the declared backoff. Records
-accepted before a later failure in the same batch may be delivered more than once.
+send. A record is delivered once every frame of its write was written. Connection establishment
+and write failures are infrastructure errors: the connection is rebuilt, and the records the write
+never sent are retried on the declared backoff. Over UDP every datagram is its own transfer, so a
+failed datagram leaves every record of the write for retry, records whose datagrams were already
+sent included, and those may arrive more than once.
+
+### Frames lost in flight
+
+Over `tcp` or `tls`, the frames of one write travel one after another on one connection, and a
+server reads them as they arrive or buffers them; nothing it answers tells which. When the
+connection breaks during a write, the frames the write already put on it, and the frame it broke in
+once the socket accepted any byte of it, may or may not have reached the server. The collector
+reports those frames as lost in flight, and the emitter settles them by the statement's
+`ON LOST IN FLIGHT`, which a collector over `tcp` or `tls` must write and one over `udp` must not:
+
+- `RESEND` writes them again with the rest of the write, so a server that read them receives them
+  twice, and one that dropped a partial frame receives it whole.
+- `ASSUME DELIVERED` counts them as delivered and acknowledges them upstream, so a server that had
+  not read them never receives them.
+- `FAIL` gives each frame's record an `unavailable` error of the `publish` operation saying its
+  outcome is unknown, which the emitter's error arms handle.
+
+The frames after the one the connection broke in were never written, and they are sent again under
+every action. `GIVE UP AFTER` still limits how long they, and the frames `RESEND` keeps, are
+retried. A collector moved between a `udp` and a `tcp` or `tls` client writes its clause change in
+the same statement, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`; [Lost in
+flight](emitters.md#lost-in-flight) describes the clause, its checks and how `DESCRIBE EMITTER`
+counts every occurrence.
 
 With `timeout_ms`, writing and flushing one frame that does not finish within that bound is a write
 failure: a server that stops reading fills the connection's buffers, and the write that waits on

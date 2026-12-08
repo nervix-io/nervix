@@ -222,6 +222,7 @@ impl EmitterDeclaration for MongoDbCollectionEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: MongoDbCollectionPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "COLLECTION",
             name: LocatorName::External(MongoDbCollectionName::DECLARATION),

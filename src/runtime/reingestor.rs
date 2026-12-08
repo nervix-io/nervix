@@ -1,7 +1,7 @@
 //! Branch-boundary reingestor execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Reingestor input evaluation, branch construction and route-local buffering.
+//! - **Owns.** Reingestor input evaluation, parametrization and route-local buffering.
 //! - **Depends on.** Decision-layer reingestor plans, their bound programs, Arrow batches,
 //!   materialized state and bound clocks.
 //! - **Must not know.** Plexus parsing, placement selection or ingestor transport lifecycle.
@@ -16,6 +16,7 @@ use nervix_models::DiscardedWorkKind;
 
 use super::{
     filter_map::{FilterMapSettlement, execute_filter_map_plan, settle_filter_map_plan},
+    processor_output::PendingOutputKeys,
     *,
 };
 
@@ -668,17 +669,15 @@ impl Runtime {
             let keys = match &output.parametrization {
                 BoundRouteParametrization::Inherited(_) => {
                     return Err(PlannedGeneralFailure::new(
-                        Report::new(PlannedGeneralError::InheritedBranchConstruction),
+                        Report::new(PlannedGeneralError::InheritedReingestorParametrization),
                         batch.acks.clone(),
                     ));
                 }
-                BoundRouteParametrization::Unparametrized => {
-                    vec![None; output_batch.batch().num_rows()]
-                }
-                BoundRouteParametrization::Constructed(branch_program) => {
+                BoundRouteParametrization::Unparametrized => PendingOutputKeys::Unparametrized,
+                BoundRouteParametrization::Constructed(parametrization_program) => {
                     let input_batch = batch.batch.take(&success_input_rows).map_err(|error| {
                         PlannedGeneralFailure::new(
-                            error.change_context(PlannedGeneralError::SelectBranchInputs),
+                            error.change_context(PlannedGeneralError::SelectParametrizationInputs),
                             batch.acks.clone(),
                         )
                     })?;
@@ -689,13 +688,13 @@ impl Runtime {
                     let outcomes = remote_ack_timing
                         .keep_alive_while_pending(
                             batch,
-                            evaluate_output_branch_program(
+                            evaluate_parametrization_program(
                                 ProgramRun {
                                     executor: self.executor(),
                                     now: execution_now,
                                     ack_timing: remote_ack_timing,
                                 },
-                                branch_program,
+                                parametrization_program,
                                 &input_batch,
                                 &output_batch,
                                 &input_keys,
@@ -705,21 +704,39 @@ impl Runtime {
                         )
                         .await
                         .map_err(|error| PlannedGeneralFailure::new(error, batch.acks.clone()))?;
-                    // A row whose branch cannot be constructed fails the reingestor's whole
-                    // batch, which its error policy then reports.
-                    let mut keys = Vec::with_capacity(outcomes.len());
-                    for (input_row, outcome) in success_input_rows.iter().zip(outcomes) {
-                        match outcome {
-                            Ok(key) => keys.push(Some(key)),
-                            Err(error) => {
-                                let error = Report::new(error).change_context(
-                                    PlannedGeneralError::BranchRow { row: *input_row },
-                                );
-                                return Err(PlannedGeneralFailure::new(error, batch.acks.clone()));
-                            }
-                        }
+                    let construction_error_count = errors.len();
+                    for (output_row, (input_row, outcome)) in success_input_rows
+                        .iter()
+                        .copied()
+                        .zip(&outcomes)
+                        .enumerate()
+                    {
+                        let Err(error) = outcome else {
+                            continue;
+                        };
+                        let record = batch.runtime_row(input_row).map_err(|cause| {
+                            PlannedGeneralFailure::new(
+                                cause.change_context(PlannedGeneralError::MaterializeErrorInput {
+                                    operation: MessageErrorOperation::Parametrization,
+                                    row: input_row,
+                                }),
+                                batch.acks.clone(),
+                            )
+                        })?;
+                        errors.push(PendingProcessorOutputMessageError {
+                            row: input_row,
+                            key: batch.keys[input_row].clone(),
+                            record,
+                            error: error
+                                .reingestor_message_error(parametrization_program, execution_now),
+                            partial_output: finalized_partial_output(&output_batch, output_row),
+                            materialized_state: scope.state_snapshot.clone(),
+                        });
                     }
-                    keys
+                    if construction_error_count != 0 && errors.len() != construction_error_count {
+                        errors.sort_unstable_by_key(|error| error.row);
+                    }
+                    PendingOutputKeys::Parametrized(outcomes)
                 }
             };
             pending_output_batches_by_key(
@@ -727,7 +744,7 @@ impl Runtime {
                 &success_input_rows,
                 keys,
                 output_batch,
-                &metadata,
+                metadata,
             )
             .map_err(|error| {
                 PlannedGeneralFailure::new(
@@ -743,8 +760,8 @@ impl Runtime {
     /// Dispatches one admitted batch through every reingestor output route.
     ///
     /// `materialized_values` is the snapshot resolved when the batch was admitted; `FROM WHERE`,
-    /// the FILTER-MAP program and each route's branch program read it instead of re-reading the
-    /// state store, so the whole batch observes one consistent view of its dependencies.
+    /// the FILTER-MAP program and each route's parametrization program share it, so the whole
+    /// batch observes one consistent view of its dependencies.
     ///
     /// Every wait of the batch ends at `reingestor_drop`, which releases as done what the batch
     /// still holds: each message once while the batch is whole, and each route's share of a
@@ -1884,8 +1901,9 @@ impl Runtime {
             .subscribe()
     }
 
-    /// Asks every running task of `reingestor` in `domain` to destroy itself, and answers what
-    /// they released as done. A task that does not answer within the stop grace answers nothing.
+    /// Asks every running task of `reingestor` in `domain` to destroy itself, waits for each to
+    /// end as `wait` asks, and answers what they released as done. A task that ended before the
+    /// drop answers nothing.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1897,25 +1915,60 @@ impl Runtime {
         &self,
         domain: &DomainName,
         reingestor: &NodeRef,
-        tasks: usize,
+        tasks: Vec<ReingestorTask>,
+        wait: TaskStopWait,
     ) -> entity_drop::DiscardedWorkCounts {
         let mut released = entity_drop::DiscardedWorkCounts::default();
         let key = DomainNodeRef::new(domain.clone(), reingestor.clone());
-        let Some((_, signal)) = self.inner.reingestor_discards.remove(&key) else {
-            return released;
-        };
-        let Some(capacity) = std::num::NonZeroUsize::new(tasks) else {
-            return released;
-        };
-        let (answer, mut answers) = mpsc::channel(capacity.get());
-        signal.send_replace(Some(answer));
-        let deadline = Instant::now() + self.task_stop_grace();
-        for _ in 0..tasks {
-            nervix_primitives::task::consume_budget().await;
-            match nervix_primitives::time::timeout_at(deadline, answers.recv()).await {
-                Ok(Some(task_released)) => released.merge(task_released),
-                Ok(None) | Err(_) => break,
+        let signal = self.inner.reingestor_discards.remove(&key);
+        // Each task answers once, before it ends, so a channel with a place for every task never
+        // holds one back.
+        let mut answers = match (signal, std::num::NonZeroUsize::new(tasks.len())) {
+            (Some((_, signal)), Some(capacity)) => {
+                let (answer, answers) = mpsc::channel(capacity.get());
+                signal.send_replace(Some(answer));
+                Some(answers)
             }
+            (None, _) | (_, None) => None,
+        };
+        // A task that ended before the drop never answers it, so the drop waits for every task to
+        // end rather than for a count of answers, and then reads what the tasks answered.
+        for task in tasks {
+            nervix_primitives::task::consume_budget().await;
+            let mut task = task.into_task();
+            let ended = wait
+                .wait(&mut task, |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        reingestor = reingestor.identifier.as_str(),
+                        waited = %humantime::format_duration(waited),
+                        "dropped reingestor task is still ending; waiting for it"
+                    );
+                })
+                .await;
+            match ended {
+                TaskStopOutcome::Finished(_) => {}
+                TaskStopOutcome::Enforced => {
+                    task.abort();
+                    task.join_after_shutdown("dropped reingestor").await;
+                }
+                TaskStopOutcome::LimitPassed => {
+                    warn!(
+                        domain = domain.as_str(),
+                        reingestor = reingestor.identifier.as_str(),
+                        "dropped reingestor task was still ending when the limit of its stop \
+                         passed; ending it"
+                    );
+                    task.abort();
+                    task.join_after_shutdown("dropped reingestor").await;
+                }
+            }
+        }
+        let Some(answers) = answers.as_mut() else {
+            return released;
+        };
+        while let Ok(task_released) = answers.try_recv() {
+            released.merge(task_released);
         }
         released
     }

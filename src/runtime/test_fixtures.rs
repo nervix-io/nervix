@@ -53,6 +53,21 @@ use crate::{
     },
 };
 
+/// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
+/// a test of the unit's lifecycle commands alone.
+pub(super) fn scheduled_unit_without_reads(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
+    let (reads, _unread) =
+        mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
+}
+
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
@@ -1510,6 +1525,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         ),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
+        lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,

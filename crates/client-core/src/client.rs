@@ -2116,8 +2116,13 @@ impl Client {
                     );
                 }
                 sleep(delay.min(remaining)).await;
-                delay = delay
-                    .checked_mul(2)
+                let doubled = nervix_primitives::expect_lint!(
+                    nervix::hidden_tunable,
+                    "the connect retry delay keeps doubling until its repair task decides how it \
+                     grows https://app.clickup.com/t/86bd8j4cq",
+                    delay.checked_mul(2)
+                );
+                delay = doubled
                     .assured("a validated delay capped at one day doubles within Duration's range")
                     .min(self.inner.connector.capabilities().retry_max_backoff());
             }

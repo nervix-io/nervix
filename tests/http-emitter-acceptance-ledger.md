@@ -26,6 +26,7 @@ records its bounds and its cleanup.
 | `Given HTTP receiver "<name>" answers requests for "<target>" with "<response>"` | Answers every request for one exact path and query with its own response, ahead of the script, for requests of independent branches or relays whose order is not part of the contract. |
 | `When HTTP receiver "<name>" answers requests for "<target>" with "<response>"` | Replaces the answer for one target mid-scenario, so an endpoint that kept failing one request recovers while the scenario watches its retries. |
 | `When HTTP receiver "<name>" releases its held responses with "<response>"` | Answers every request held until released, and every one held later, with the named response. |
+| `Given HTTP receiver "<name>" holds scripted responses again` | Waits for a new release when the next requests take the `hold response until released` script. Use after the earlier held requests have answered. |
 | `Then HTTP receiver "<name>" eventually receives at least <n> requests` | Waits up to 60 seconds for the capture count. |
 | `Then HTTP receiver "<name>" request <i> is` | Compares one captured request: request line, the named headers exactly, and the exact body. |
 | `Then HTTP receiver "<name>" captured one request that is` | Finds the one captured request with the docstring's request line, wherever it arrived, and compares it the same way, for requests of independent branches or relays. |

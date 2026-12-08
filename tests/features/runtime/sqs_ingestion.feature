@@ -237,10 +237,10 @@ Feature: SQS ingestion
       | 1            |
       | 3            |
 
-  # The answer script answers the denied action as AWS refuses an access it denies, so the ingestor
-  # meets the refusal either where it looks its queue up or where it receives from it.
+  # The service refuses either the queue lookup or the receive. After it accepts requests again,
+  # the ingestor clears the diagnostic and consumes the message.
   @sqs_access_denied
-  Scenario Outline: An SQS ingestor the queue service denies access to shows the refusal as misconfigured and consumes once access returns
+  Scenario Outline: An SQS ingestor reports a queue or credential refusal as misconfigured and consumes after recovery
     Given SQS is running
     And SQS is reached through an answer script
     And a <cluster_size> node nervix cluster is started
@@ -249,7 +249,7 @@ Feature: SQS ingestion
       CREATE UNPACED DOMAIN {{domain}};
       """
     And SQS queue "denied_{{test_id}}" exists
-    When the SQS answer script denies access to every "<action>" request
+    When the SQS answer script refuses every "<action>" request with status <status>, JSON error "<error_type>" and query code "<query_code>"
     And these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
@@ -291,12 +291,22 @@ Feature: SQS ingestion
       misconfigured: -
       """
 
-    Examples:
-      | cluster_size | action         | refusal                                                                                                               |
-      | 1            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 3            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 1            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
-      | 3            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+    Examples: Queue policy refusal
+      | cluster_size | action         | status | error_type                                     | query_code   | refusal                                                                                                               |
+      | 1            | GetQueueUrl    | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 3            | GetQueueUrl    | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 1            | ReceiveMessage | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+      | 3            | ReceiveMessage | 400    | com.amazon.coral.service#AccessDeniedException | AccessDenied | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+
+    @sqs_setup_refusal
+    Examples: Encryption key and credentials
+      | cluster_size | action         | status | error_type                        | query_code                | refusal                                                                                                                       |
+      | 1            | ReceiveMessage | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS ReceiveMessage failed: the queue service answered KMS.AccessDeniedException                                               |
+      | 3            | ReceiveMessage | 400    | com.amazonaws.sqs#KmsAccessDenied | KMS.AccessDeniedException | SQS ReceiveMessage failed: the queue service answered KMS.AccessDeniedException                                               |
+      | 1            | ReceiveMessage | 403    | InvalidClientTokenId              |                           | SQS ReceiveMessage failed: the queue service answered InvalidClientTokenId                                                    |
+      | 1            | GetQueueUrl    | 403    | InvalidClientTokenId              |                           | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered InvalidClientTokenId |
+      | 3            | ReceiveMessage | 403    | InvalidClientTokenId              |                           | SQS ReceiveMessage failed: the queue service answered InvalidClientTokenId                                                    |
+      | 3            | GetQueueUrl    | 403    | InvalidClientTokenId              |                           | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered InvalidClientTokenId |
 
   # A receive the service answers with a missing queue makes the ingestor look its queue up again,
   # which names the queue it cannot find until the operator creates it again.

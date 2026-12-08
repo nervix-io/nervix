@@ -273,7 +273,7 @@ Feature: Fixed-format emitter batch envelopes
         'framing' = '<framing>'
       };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
-        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
@@ -355,7 +355,7 @@ Feature: Fixed-format emitter batch envelopes
           'tls_ca_file' = '{{ syslog_tls }}/ca.crt'
         };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
-        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB

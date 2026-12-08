@@ -34,7 +34,7 @@ fn mysql_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], MySqlTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(MySqlTablePublishingMode)
+    request_mode!(MySqlTablePublishingMode, MySqlTableEmitter)
 }
 pub(super) fn table_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<MySqlTableEmitter>, extra::Err<ParseError<'src>>>

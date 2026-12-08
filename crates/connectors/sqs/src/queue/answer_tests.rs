@@ -202,6 +202,35 @@ fn a_refusal_the_service_puts_down_to_its_own_side_is_transient_whatever_its_cod
 }
 
 #[test]
+fn encryption_key_and_credential_refusals_use_the_same_outcome_for_requests_and_entries() {
+    for declared in [SQS_EMITTER_OUTCOMES, INGESTOR_OUTCOMES] {
+        for code in [
+            "KMS.AccessDeniedException",
+            "KmsAccessDenied",
+            "InvalidClientTokenId",
+            "ExpiredToken",
+        ] {
+            assert_eq!(
+                outcome_of_both_shapes(declared, code, None),
+                ConnectorOutcome::Misconfiguration,
+                "{code}"
+            );
+        }
+        for code in [
+            "KMS.InvalidStateException",
+            "KmsInvalidState",
+            "RequestExpired",
+        ] {
+            assert_eq!(
+                outcome_of_both_shapes(declared, code, None),
+                ConnectorOutcome::Transient,
+                "{code}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_ingestor_table_names_a_denied_access_and_a_missing_queue_and_rejects_no_message() {
     let cases = [
         ("AccessDenied", ConnectorOutcome::Misconfiguration),
@@ -243,15 +272,18 @@ fn a_lookup_answer_says_whether_the_queue_is_missing_refused_or_undecided() {
             "{missing}"
         );
     }
-    let denied = request_answer("AccessDenied", None, None).verified("a code");
-    assert!(!denied.names_a_missing_queue());
-    assert_eq!(
-        denied.verification(entity(), SQS_EMITTER_OUTCOMES),
-        EntityVerificationError::Refused {
-            kind: "SQS queue",
-            name: "orders".to_string(),
-        }
-    );
+    for code in ["AccessDenied", "InvalidClientTokenId"] {
+        let denied = request_answer(code, None, None).verified("a code");
+        assert!(!denied.names_a_missing_queue());
+        assert_eq!(
+            denied.verification(entity(), SQS_EMITTER_OUTCOMES),
+            EntityVerificationError::Refused {
+                kind: "SQS queue",
+                name: "orders".to_string(),
+            },
+            "{code}"
+        );
+    }
     let throttled = request_answer("RequestThrottled", None, None).verified("a code");
     assert_eq!(
         throttled.verification(entity(), SQS_EMITTER_OUTCOMES),

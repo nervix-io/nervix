@@ -4,6 +4,62 @@ Feature: NATS declarations
   stream and a literal subject and can write a message ID. Declaration rules apply at CREATE
   without connecting to NATS.
 
+  Scenario Outline: A NATS SUBJECT emitter must choose what happens to a broken write
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS SUBJECT EMITTER unsaid FROM events TO nats_main SUBJECT 'events.out'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT emitters in MODE NO ACK send transfers that can break after part of one was written, so they must write ON LOST IN FLIGHT RESEND, ASSUME DELIVERED or FAIL
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS STREAM emitter refuses a lost-in-flight clause because its writes have broker acknowledgements
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS STREAM EMITTER refused FROM events
+        TO nats_main STREAM 'orders' SUBJECT 'orders.created'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
+          ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS STREAM emitters take no ON LOST IN FLIGHT
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @nats_stream_declaration
   Scenario Outline: NATS STREAM emitter preserves its destination, acknowledgement mode, and message ID
     Given a <cluster_size> node nervix cluster is started
@@ -73,7 +129,7 @@ Feature: NATS declarations
       """
       CREATE NATS SUBJECT EMITTER publishing FROM events
         TO nats_main SUBJECT 'Orders.Created.EU'
-        MODE <mode>
+        MODE <mode> ON LOST IN FLIGHT RESEND
         ENCODE USING event_codec INHERIT ALL
         <batch>
         FLUSH IMMEDIATE;
@@ -205,7 +261,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT EMITTER refused FROM events
         TO nats_main SUBJECT '<subject>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL
+        ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE;
       """
     Then the last command error contains

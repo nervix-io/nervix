@@ -176,6 +176,59 @@ Feature: Pulsar ingestion
       | 1            | 0             |
       | 3            | 1             |
 
+  @pulsar_offline_start @deloxide_stress
+  Scenario Outline: A Pulsar ingestor can be added to a running graph while its broker is unreachable
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG {'addr' = '{{pulsar_stallable_addr}}'};
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And the stallable endpoint "pulsar" is paused
+    And these Plexus commands are executed on the active session
+      """
+      CREATE PULSAR TOPIC INGESTOR waiting
+        FROM pulsar_ingress TOPIC 'while_unreachable_{{test_id}}'
+        SUBSCRIPTION 'while_unreachable_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    Then within "45s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: timeout connecting to the Pulsar server
+      """
+    When Pulsar message is published to topic "while_unreachable_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    And the stallable endpoint "pulsar" is resumed
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # The ingestor reads through a scenario-owned stallable endpoint in front of the shared broker,
   # so pausing that endpoint keeps an acknowledgement from reaching the broker while every other
   # scenario's traffic flows. The emitter's stall holds the batch's acknowledgement tree until the

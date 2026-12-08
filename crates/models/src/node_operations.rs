@@ -303,9 +303,13 @@ impl AnnouncedLinkHeartbeat {
     }
 
     pub fn silence_limit(self) -> Duration {
-        self.interval()
-            .checked_mul(5)
-            .assured("the supported cadence bound fits five peer heartbeat intervals")
+        let limit = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "a link's silence limit stays five announced heartbeat intervals until its repair task \
+             declares it https://app.clickup.com/t/86bd8j4cy",
+            self.interval().checked_mul(5)
+        );
+        limit.assured("the supported cadence bound fits five peer heartbeat intervals")
     }
 }
 

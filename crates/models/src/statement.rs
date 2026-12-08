@@ -2656,6 +2656,9 @@ pub struct EmitterRetryPolicy {
     pub pacing: RetryPolicy,
     /// The `GIVE UP AFTER` duration, absent when the emitter retries without a limit.
     pub give_up_after: Option<String>,
+    /// The `ON LOST IN FLIGHT` action for a transfer that broke after part of it was written, present
+    /// exactly where the emitter's entity takes it in this mode and over its client's transport.
+    pub lost_in_flight: Option<crate::LostInFlightAction>,
 }
 
 /// How many acknowledgements an acknowledging mode keeps outstanding at once: one for

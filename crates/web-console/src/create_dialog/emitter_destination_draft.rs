@@ -268,6 +268,25 @@ impl EmitterDestinationDraft {
         }
     }
 
+    /// Whether the entity offers `ON LOST IN FLIGHT` in the publishing mode the draft selected.
+    pub(super) fn lost_in_flight_offered(&self) -> bool {
+        let Some(kind) = self.kind else {
+            return false;
+        };
+        let Some(mode) = self.publication.kind else {
+            return false;
+        };
+        kind.capabilities().lost_in_flight.offered_in(mode)
+    }
+
+    /// Selects the publishing mode `mode`, dropping an `ON LOST IN FLIGHT` action it does not take.
+    pub(super) fn select_publishing(&mut self, mode: vocabulary::EmitterPublishingModeKind) {
+        self.publication.kind = Some(mode);
+        if !self.lost_in_flight_offered() {
+            self.publication.lost_in_flight = None;
+        }
+    }
+
     pub(super) fn publication_allowed(&self, mode: vocabulary::EmitterPublishingModeKind) -> bool {
         let Some(kind) = self.kind else {
             return false;

@@ -44,7 +44,7 @@ fn postgres_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], PostgresTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(PostgresTablePublishingMode)
+    request_mode!(PostgresTablePublishingMode, PostgresTableEmitter)
 }
 pub(super) fn table_body<'src>() -> impl Parser<
     'src,

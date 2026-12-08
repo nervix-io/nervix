@@ -205,15 +205,15 @@ A function that cannot compute its result for a message reports an error of one 
 The sections below name the kind and message of every failure. A failed message yields null for
 the failed operation, and the message then takes its context's error handling:
 
-- A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor
-  route's `PARAMETRIZED BY ... SET`, and in a generator route offers the message to the route's
-  error arms, and a failure in an emitter's `FROM ... WHERE`, route, or `VALUES` to the emitter's
-  arms. An ingestor's `FILTER WHERE` failure is offered once, to the ingestor's own arms, those it
-  writes before its first `TO`. `SET` runs before route
-  `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop. A failed
-  branch `SET` reports the `set` operation and the message `branch SET failed with`, the kind, the
-  reason and the operation's range, and the error route reads the route's finalized output as
-  `partial_output`.
+- A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`) and in a
+  generator route offers the message to the route's error arms, and a failure in an emitter's
+  `FROM ... WHERE`, route, or `VALUES` to the emitter's arms. An ingestor's `FILTER WHERE` failure
+  is offered once, to the ingestor's own arms, those it writes before its first `TO`. `SET` runs
+  before route `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop.
+- When an ingestor or reingestor cannot evaluate `PARAMETRIZED BY ... SET` for a row, the route's
+  error arms receive that row with `error.operation = 'parametrization'`. The message starts with
+  `parametrization failed with` and gives the failure kind, reason and operation range. The arm
+  reads the route's finalized output as `partial_output`. The other rows continue.
 - A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, in a deduplicator's `DEDUPLICATE
   ON` or a reorderer's `BY` key, in a correlator's `CORRELATE WHERE`, or in the argument of a window
   aggregate, comes before any route and is offered to the processor's own error arms, those it
@@ -223,11 +223,9 @@ the failed operation, and the message then takes its context's error handling:
   never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
-- Inferencer `INPUTS` mappings and a reingestor's `PARAMETRIZED BY ... SET` are offered to no
-  error arm. A reingestor whose branch construction fails for one
-  message fails every message of that batch: the failure is logged, and none of them is
-  acknowledged. Keep expressions that can fail out of them, or guard them with a conditional,
-  `TRY_CAST`, or `TRY_JSON_VALUE`.
+- Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
+  Keep expressions that can fail out of them, or guard them with a conditional, `TRY_CAST`, or
+  `TRY_JSON_VALUE`.
 
 In the `WHERE` and the `SEND TO ... SET` of an error arm, a function failure has the `error` scope
 below. Every failure an expression reports has the class `evaluation`; the kind appears in the

@@ -39,7 +39,7 @@ Feature: NATS client authentication and permissions
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER forward FROM notifications
         TO authenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS SUBJECT INGESTOR returning
         FROM authenticated SUBJECT 'auth_out_{{test_id}}' QUEUE GROUP 'output' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
@@ -96,7 +96,7 @@ Feature: NATS client authentication and permissions
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER refused_out FROM notifications
         TO unauthenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS STREAM EMITTER refused_stream_out FROM notifications
         TO unauthenticated STREAM 'auth_out_{{test_id}}' SUBJECT 'auth_stream_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -174,7 +174,7 @@ Feature: NATS client authentication and permissions
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER refused_out FROM posted
         TO restricted SUBJECT 'refused.out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "refused_in" on the leader node contains

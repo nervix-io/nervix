@@ -47,7 +47,7 @@ const DELIMITER_NAMES: [&str; 12] = [
 /// Every keyword Plexus reads, statement and expression keywords alike, spelled as a name spells it:
 /// in lower case. `nervix-plexus` checks this list against the one lexer's keyword set, so a keyword
 /// the language adds is generated as a name as soon as it exists.
-pub const KEYWORDS: [&str; 479] = [
+pub const KEYWORDS: [&str; 484] = [
     "headers",
     "secret",
     "create",
@@ -293,6 +293,7 @@ pub const KEYWORDS: [&str; 479] = [
     "channel",
     "pattern",
     "request",
+    "requests",
     "connection",
     "listener",
     "producer",
@@ -521,12 +522,16 @@ pub const KEYWORDS: [&str; 479] = [
     "licensing_request_timeout",
     "licensing_retry_backoff_max",
     "licensing_stream_idle_timeout",
-    "payload_unfold_limit",
     "remote_ack_alive_interval",
     "remote_ack_sweep_interval",
     "remote_relay_total_timeout",
     "give",
     "up",
+    "lost",
+    "flight",
+    "resend",
+    "assume",
+    "delivered",
 ];
 
 /// The words Plexus reserves wherever it reads a relay, so a relay is never named by one.

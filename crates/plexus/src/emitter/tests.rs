@@ -190,8 +190,8 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
 
     let parsed = parse_create_emitter(
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'to' = to, 'end' = input.end, 'from' = `from` } BATCH MAX \
-         MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'to' = to, 'end' = input.end, \
+         'from' = `from` } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;",
     )
     .expect("values named like keywords stay in their entries");
     let EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
@@ -717,7 +717,7 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 2 MODE ACK PARALLEL MAX 8 \
          ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "NATS STREAM EMITTER emit FROM p99 TO broker STREAM 'orders' SUBJECT 'events' MODE ACK \
          SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "REDIS PUBSUB EMITTER emit FROM p99 TO broker CHANNEL 'events' MODE NO ACK RETRY POLICY \
@@ -784,7 +784,8 @@ fn rejects_missing_incomplete_or_foreign_publishing_modes() {
              ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         ),
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } FLUSH IMMEDIATE;"
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = input.id } FLUSH \
+         IMMEDIATE;"
             .to_string(),
     ] {
         assert!(
@@ -993,7 +994,8 @@ fn sqs_quoted_fifo_queue_completes_its_group_and_policy() {
 #[test]
 fn direct_emitter_completion_only_offers_where_construction() {
     let input = "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK \
-                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ";
+                 RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = \
+                 input.id } ";
     let suggestions = suggest_create_emitter(input, input.len());
 
     assert!(suggestions.contains(&"WHERE".to_string()));
@@ -1246,7 +1248,7 @@ fn parses_create_emitter_clickhouse() {
         CREATE CLICKHOUSE TABLE EMITTER to_ch
             FROM notifications
             TO clickhouse_client TABLE 'sales.Orders'
-            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
                 "clickhouse_user_id" = input.user_id,
                 "clickhouse_now" = NOW(),
                 "clickhouse_action" = LOWER(input.action)
@@ -1307,7 +1309,7 @@ fn rejects_clickhouse_emitter_without_flush_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB;
         "#,
     );
 
@@ -1324,7 +1326,7 @@ fn clickhouse_values_keep_an_array_value_whole() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
         "#,
     );
@@ -1358,7 +1360,7 @@ fn rejects_clickhouse_values_with_an_unclosed_array() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
         "#,
     );
@@ -1649,7 +1651,7 @@ fn rejects_non_iceberg_emitter_with_commit_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB COMMIT EACH 1m MAX SIZE 512MiB;
         "#,
     );
@@ -2484,7 +2486,8 @@ fn parses_create_emitter_nats() {
             FROM p99
             ATTACHED
             TO nats_main SUBJECT 'notifications' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+            ON LOST IN FLIGHT RESEND ENCODE USING my_codec
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2760,7 +2763,7 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 1 MODE ACK SEQUENTIAL ACK \
          TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "ZEROMQ PUSH EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms MAX \
          30s",
         "SYSLOG COLLECTOR EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms \

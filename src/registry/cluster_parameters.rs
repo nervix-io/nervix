@@ -326,6 +326,7 @@ mod tests {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: ClientName::parse("api").assured("the fixture client name is valid"),
@@ -525,6 +526,7 @@ mod tests {
         for (value, minimum_bytes) in [("bb", 7), ("{{ token }}", 5)] {
             let client = Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: ClientName::parse("api").assured("the fixture client is valid"),
                 mount: None,
                 config: vec![
@@ -571,6 +573,7 @@ mod tests {
         }]);
         let client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("api").assured("the fixture client is valid"),
             mount: None,
             config: vec![

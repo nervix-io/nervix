@@ -1312,6 +1312,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                                         max_backoff: "30s".to_string(),
                                     },
                                     give_up_after: None,
+                                    lost_in_flight: None,
                                 },
                             },
                             client: named("zmq_client"),

@@ -105,8 +105,8 @@ Feature: Ingestor parametrization
       """
       "id":"kept-1" | "amount":10
       "id":"kept-3" | "amount":9
-      "failed_id":"failed-2" | "error_code":"evaluation" | "operation":"set" | "error_message":"branch SET failed with division_by_zero: integer division by zero at | "captured_amount":4
-      "failed_id":"failed-4" | "error_code":"evaluation" | "operation":"set" | "error_message":"branch SET failed with division_by_zero: integer division by zero at | "captured_amount":1
+      "failed_id":"failed-2" | "error_code":"evaluation" | "operation":"parametrization" | "error_message":"parametrization failed with division_by_zero: integer division by zero at | "captured_amount":4
+      "failed_id":"failed-4" | "error_code":"evaluation" | "operation":"parametrization" | "error_message":"parametrization failed with division_by_zero: integer division by zero at | "captured_amount":1
       """
     And the relay subscription does not receive a payload within "3s"
 

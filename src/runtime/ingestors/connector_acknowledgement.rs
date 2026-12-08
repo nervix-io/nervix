@@ -52,6 +52,13 @@ impl<'t> BatchRoots<'t> {
         root
     }
 
+    /// Resolves the root of a payload that ended without a message to wait for.
+    pub(super) fn consumed(&mut self) {
+        let (root, completion) = self.trackers.confirmed_root();
+        root.ack_success();
+        self.completions.push(completion);
+    }
+
     /// The acknowledgement of the batch, which waits on every root these hold.
     pub(super) fn acknowledgement(
         self,

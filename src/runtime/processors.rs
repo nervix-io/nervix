@@ -1209,8 +1209,8 @@ pub(super) struct PlannedMessageError {
 /// report, and nothing is formatted until the node's error policy reports the failure.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub(super) enum PlannedGeneralError {
-    #[error("reingestors cannot construct inherited branches")]
-    InheritedBranchConstruction,
+    #[error("reingestor route parametrization cannot compute an inherited branch key")]
+    InheritedReingestorParametrization,
     #[error(
         "{} received {found} {sidecar} rows for {expected} records",
         ProgramName::of(.operation)
@@ -1257,20 +1257,18 @@ pub(super) enum PlannedGeneralError {
     ProjectOutput { relay: RelayName },
     #[error("FILTER-MAP output schema does not match relay '{relay}'")]
     OutputSchemaMismatch { relay: RelayName },
-    #[error("failed to select the input rows of branch construction")]
-    SelectBranchInputs,
-    #[error("branch construction wrote '{field}', which is not a field name")]
+    #[error("failed to select the input rows of parametrization")]
+    SelectParametrizationInputs,
+    #[error("parametrization wrote '{field}', which is not a field name")]
     BranchFieldName { field: String },
-    #[error("branch construction wrote field '{field}' as a type no branch key holds")]
+    #[error("parametrization wrote field '{field}' as a type no branch key holds")]
     BranchFieldType { field: FieldName },
-    #[error("failed to read branch field '{field}'")]
+    #[error("failed to read branch field '{field}' from the parametrization output")]
     BranchFieldValue { field: FieldName },
-    #[error("branch field '{field}' is null")]
+    #[error("parametrization left branch field '{field}' null")]
     BranchFieldNull { field: FieldName },
-    #[error("branch construction wrote no branch key")]
+    #[error("parametrization wrote no branch key")]
     BranchKey,
-    #[error("branch construction failed for input row {row}")]
-    BranchRow { row: usize },
     #[error("failed to group output rows by their branch")]
     GroupByBranch,
     #[error("ordering group expression produced no ordering group column")]
@@ -1289,14 +1287,14 @@ impl PlannedGeneralError {
     /// The class of the batch-wide failure this names.
     ///
     /// A program that could not run over the batch (a UDF trap or watchdog, a `LOOKUP_HASH_MAP` key
-    /// expression, a column limit the whole batch exceeds) could not be computed; a branch key the
-    /// construction left empty or null, or a row whose branch construction failed, is data that
-    /// did not fit; every other step is Nervix's own planning, whose failure breaks its contract.
+    /// expression, a column limit the whole batch exceeds) could not be computed. A branch key
+    /// the parametrization left empty or null is data that did not fit. Every other step is
+    /// Nervix's own planning, whose failure breaks its contract.
     pub(super) fn class(&self) -> MessageErrorClass {
         match self {
-            Self::Execute { .. } | Self::BranchRow { .. } => MessageErrorClass::EVALUATION,
+            Self::Execute { .. } => MessageErrorClass::EVALUATION,
             Self::BranchFieldNull { .. } | Self::BranchKey => MessageErrorClass::VALIDATION,
-            Self::InheritedBranchConstruction
+            Self::InheritedReingestorParametrization
             | Self::SidecarRowCount { .. }
             | Self::SelectedRowCount { .. }
             | Self::SelectedRowOutOfBounds { .. }
@@ -1308,7 +1306,7 @@ impl PlannedGeneralError {
             | Self::OutputSchemaUnprepared { .. }
             | Self::ProjectOutput { .. }
             | Self::OutputSchemaMismatch { .. }
-            | Self::SelectBranchInputs
+            | Self::SelectParametrizationInputs
             | Self::BranchFieldName { .. }
             | Self::BranchFieldType { .. }
             | Self::BranchFieldValue { .. }
@@ -1354,7 +1352,6 @@ impl std::fmt::Display for ProgramName {
             MessageErrorOperation::FilterWhere => "FILTER WHERE",
             MessageErrorOperation::RouteWhere => "ROUTE WHERE",
             MessageErrorOperation::Set => "FILTER-MAP",
-            MessageErrorOperation::BranchSet => "branch construction",
             operation => operation.as_ref(),
         };
         formatter.write_str(name)

@@ -76,7 +76,6 @@ pub enum Identifier {
     LicensingRetryBackoffMax,
     LicensingStreamIdleTimeout,
     NodeUnavailabilityTimeout,
-    PayloadUnfoldLimit,
     RemoteAckAliveInterval,
     RemoteAckSweepInterval,
     RemoteRelayTotalTimeout,
@@ -366,6 +365,7 @@ pub enum Identifier {
     Channel,
     Pattern,
     Request,
+    Requests,
     Connection,
     Listener,
     Producer,
@@ -552,6 +552,11 @@ pub enum Identifier {
     Code,
     #[strum(serialize = "ROTO_0_13")]
     Roto0_13,
+    Lost,
+    Flight,
+    Resend,
+    Assume,
+    Delivered,
 }
 
 impl Identifier {

@@ -55,7 +55,11 @@ fn batches_of(count: i64, bound: usize) -> Vec<Vec<Vec<u8>>> {
     let mut batches = Vec::new();
     for payload in PollIntakeBatches::new(messages_of_users(count), bound, observed_at()) {
         assert_eq!(payload.observed_at(), observed_at());
-        batches.push(payload.payloads);
+        let mut payloads = Vec::new();
+        for bytes in &payload.payloads {
+            payloads.push(bytes.to_vec());
+        }
+        batches.push(payloads);
     }
     batches
 }

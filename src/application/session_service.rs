@@ -371,6 +371,8 @@ pub(in crate::application) fn create_registry_error_response(
             format!("{err:#}"),
             find_identifier_span(query, &ModelName::from(client)),
         ),
+        RegistryError::LowerRouteParametrization { .. }
+        | RegistryError::CompileRouteParametrization { .. } => failed_at(format!("{err:#}"), None),
         _ => failed_at(format!("{err}"), None),
     }
 }

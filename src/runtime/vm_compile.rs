@@ -200,8 +200,8 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     InvalidOutputConstruction { node: ModelName },
     #[error("FILTER-MAP compile failed for '{node}'")]
     CompileFilterMap { node: ModelName },
-    #[error("output branch compile failed for '{node}'")]
-    CompileOutputBranch { node: ModelName },
+    #[error("parametrization compile failed for '{node}'")]
+    CompileParametrization { node: ModelName },
     #[error("WASM output construction for '{node}' is invalid")]
     InvalidWasmOutputConstruction { node: ModelName },
     #[error("generator '{generator}' output '{relay}' compile failed")]
@@ -283,7 +283,7 @@ pub(crate) struct CompiledProgramWithMaterializedInterest {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::runtime) struct CompiledBranchProgram {
+pub(in crate::runtime) struct CompiledParametrizationProgram {
     pub(super) program: CompiledProgramWithMaterializedInterest,
 }
 
@@ -1314,20 +1314,20 @@ pub(super) fn bind_processor_output_filter_map_program(
     })
 }
 
-/// Binds a lowered branch construction, which writes the outgoing branch key of one route's
+/// Binds a lowered parametrization, which writes the outgoing branch key of one route's
 /// records, to this node's schemas, state, lookups and UDFs.
-pub(super) fn bind_output_branch_program(
+pub(super) fn bind_parametrization_program(
     node: &ModelName,
     parsed: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
     input: RuntimeVmSchema,
     output: RuntimeVmSchema,
     branch_schema: RuntimeVmSchema,
     context: RuntimeVmCompileContext<'_>,
-) -> RuntimeVmCompileResult<CompiledBranchProgram> {
-    let failure = || RuntimeVmCompileError::CompileOutputBranch { node: node.clone() };
+) -> RuntimeVmCompileResult<CompiledParametrizationProgram> {
+    let failure = || RuntimeVmCompileError::CompileParametrization { node: node.clone() };
     let error_sites = compiled_message_error_sites(
         parsed,
-        &vec![MessageErrorOperation::Set; parsed.inner.set.len()],
+        &vec![MessageErrorOperation::Parametrization; parsed.inner.set.len()],
         None,
     )
     .change_context_lazy(failure)?;
@@ -1379,7 +1379,7 @@ pub(super) fn bind_output_branch_program(
         }),
     )
     .change_context_lazy(failure)?;
-    Ok(CompiledBranchProgram {
+    Ok(CompiledParametrizationProgram {
         program: CompiledProgramWithMaterializedInterest {
             compiled: Arc::new(compiled),
             materialized_interest,

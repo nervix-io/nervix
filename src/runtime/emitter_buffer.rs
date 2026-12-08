@@ -1557,6 +1557,12 @@ impl EmitterBatchBuffer {
         self.host.start_give_up_clocks(clock);
     }
 
+    pub(super) fn exclude_client_wait(&mut self, waited: Duration) {
+        if !waited.is_zero() {
+            self.host.exclude_client_wait(waited);
+        }
+    }
+
     pub(super) fn next_give_up(&self) -> Option<PhysicalDeadline> {
         self.host.next_give_up()
     }

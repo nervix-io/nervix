@@ -41,6 +41,7 @@ impl Default for EndpointFixture {
                                     max_backoff: "30s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         schema: named("output_schema"),

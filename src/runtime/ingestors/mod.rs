@@ -792,6 +792,7 @@ mod tests {
             })),
             Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: client_name,
                 mount: None,
                 config: Vec::new(),
@@ -894,6 +895,7 @@ mod tests {
                 })),
                 Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: client_name.clone(),
                     mount: None,
                     config: Vec::new(),

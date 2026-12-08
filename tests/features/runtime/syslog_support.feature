@@ -313,7 +313,7 @@ Feature: Syslog support
       CREATE SYSLOG COLLECTOR EMITTER invalid_syslog_forward
         FROM syslog_events
         TO invalid_syslog_forwarder
-          MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """

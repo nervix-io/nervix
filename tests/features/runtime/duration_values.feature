@@ -390,18 +390,18 @@ Feature: Duration values
     When these Plexus commands fail with "VALUES key 'wait' is a DURATION, which <phrase> declares rejected"
       """
       CREATE <phrase> EMITTER outgoing FROM timed_events TO <client> TABLE 'Orders'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { 'id' = input.id, 'wait' = input.wait }
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
         FLUSH IMMEDIATE;
       """
 
     Examples:
-      | cluster_size | phrase           | client          |
-      | 1            | POSTGRES TABLE   | postgres_main   |
-      | 3            | POSTGRES TABLE   | postgres_main   |
-      | 1            | MYSQL TABLE      | mysql_main      |
-      | 1            | CLICKHOUSE TABLE | clickhouse_main |
+      | cluster_size | phrase           | client          | lost_in_flight           |
+      | 1            | POSTGRES TABLE   | postgres_main   |                          |
+      | 3            | POSTGRES TABLE   | postgres_main   |                          |
+      | 1            | MYSQL TABLE      | mysql_main      |                          |
+      | 1            | CLICKHOUSE TABLE | clickhouse_main | ON LOST IN FLIGHT RESEND |
 
   Scenario Outline: A DURATION literal names only units of a fixed length and converts to no other type
     Given a <cluster_size> node nervix cluster is started

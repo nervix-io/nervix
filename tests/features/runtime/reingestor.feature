@@ -157,7 +157,96 @@ Feature: Reingestor repartitioning
       | 1            |
       | 3            |
 
-  Scenario Outline: Reingestor evaluates branch construction through the VM and changes grouping
+  @reingestor_parametrization
+  Scenario Outline: A reingestor reports only the row whose parametrization fails
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_row (id STRING, tenant STRING, amount I64, divisor I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA bucket_key (bucket I64);
+      CREATE SCHEMA key_failure (
+        failed_id STRING, error_class STRING, operation STRING, reason STRING, amount I64 OPTIONAL
+      );
+      CREATE PARAMETRIZER orders_by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER orders_by_bucket SCHEMA bucket_key TTL 5m;
+      CREATE RELAY incoming_orders SCHEMA order_row PARAMETRIZED BY orders_by_tenant;
+      CREATE RELAY routed_orders SCHEMA order_row PARAMETRIZED BY orders_by_bucket;
+      CREATE RELAY failed_keys SCHEMA key_failure PARAMETRIZED BY orders_by_tenant;
+      CREATE JAQ JSON CODEC orders_codec TO SCHEMA order_row
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE VHOST routes_host routes-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT orders_endpoint ON routes_host PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR orders_ingestor
+        FROM orders_endpoint MODE ACK MAX 32 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING orders_codec
+        TO incoming_orders INHERIT ALL
+        PARAMETRIZED BY orders_by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE REINGESTOR route_orders FROM incoming_orders ATTACHED
+        TO routed_orders INHERIT id, tenant, divisor SET amount = input.amount * 2
+        PARAMETRIZED BY orders_by_bucket SET bucket = message.amount / message.divisor
+        FLUSH IMMEDIATE
+        ON EVALUATION ERROR SEND TO failed_keys
+          SET failed_id = input.id, error_class = error.class, operation = error.operation,
+              reason = error.message, amount = partial_output.amount;
+      CREATE SUBSCRIPTION routed_orders_subscription TO routed_orders;
+      CREATE SUBSCRIPTION failed_keys_subscription TO failed_keys;
+      START;
+      """
+    And endpoint request "mixed orders" is posted on node "node-1" host "routes-{{test_id}}.example.com" path "/orders"
+      """
+      [
+        {"id":"north-first","tenant":"north","amount":5,"divisor":5},
+        {"id":"south","tenant":"south","amount":8,"divisor":4},
+        {"id":"north-bad","tenant":"north","amount":9,"divisor":0},
+        {"id":"north-last","tenant":"north","amount":9,"divisor":3}
+      ]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"bucket":2} | "id":"north-first" | "amount":10
+      key={"bucket":4} | "id":"south" | "amount":16
+      key={"tenant":"north"} | "failed_id":"north-bad" | "error_class":"evaluation" | "operation":"parametrization" | "reason":"parametrization failed with division_by_zero | "amount":18
+      key={"bucket":6} | "id":"north-last" | "amount":18
+      """
+    And endpoint request "mixed orders" answers HTTP 200 with "completed" cause "none"
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="reingestor"
+      node="route_orders"
+      class="evaluation"
+      operation="parametrization"
+      """
+    And the relay subscription does not receive a payload within "1s"
+    When endpoint request "mixed errors" is posted on node "node-1" host "routes-{{test_id}}.example.com" path "/orders"
+      """
+      [
+        {"id":"north-key-error","tenant":"north","amount":9,"divisor":0},
+        {"id":"north-value-error","tenant":"north","amount":9223372036854775807,"divisor":1}
+      ]
+      """
+    Then within "30s" the relay subscription receives payloads in order
+      """
+      "failed_id":"north-key-error"
+      "failed_id":"north-value-error"
+      """
+    And the last relay subscription payload contains
+      """
+      "operation":"set"
+      """
+    And endpoint request "mixed errors" answers HTTP 200 with "completed" cause "none"
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Reingestor computes new branch keys through the VM and changes grouping
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

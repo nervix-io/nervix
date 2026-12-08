@@ -133,8 +133,8 @@ A read passes through the same stages for every kind.
 6. **Reply.** The session service encodes the whole reply under the session's actual limits before
    it queues a byte. A state page that does not fit is replaced by a typed `reply_too_large`
    refusal in the requested format.
-7. **Project.** The message is the text or JSON projection of the envelope; clients keep the
-   envelope itself.
+7. **Project.** The message is the text or JSON projection of the envelope, written within the
+   session's string bound; clients keep the envelope itself.
 
 The whole read, every unit and page included, runs under the serving node's
 `inspection-read-timeout`, counted from when the read began.
@@ -254,7 +254,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
 | `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it | Read again, or with a smaller `LIMIT` |
-| `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
+| `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 
 ## Bounds And Memory
 
@@ -263,9 +263,9 @@ Three node capabilities bound a read: `inspection-max-rows`, the rows of one rep
 whole read. [Node Settings](./node-settings.md#state-inspection-capabilities) owns their defaults and
 validation. Each serving node enforces its own bounds, and the coordinator also holds the reply to
 the session's limits: its collection bound for rows and sections, its string bound for the
-continuation and its transfer bound for the whole reply. A processor page also keeps every body
-within the owner's snapshot section bound, a WASM page within one Commands payload, and a guest
-render within the processor's guest limits and the host's guest buffer.
+continuation and for the message, and its transfer bound for the whole reply. A processor page also
+keeps every body within the owner's snapshot section bound, a WASM page within one Commands
+payload, and a guest render within the processor's guest limits and the host's guest buffer.
 
 A read takes the memory it needs from the bounded executor's classes, and a full class holds it
 back; a full class never refuses it. The owner captures and encodes a page within allowances of the
@@ -296,6 +296,13 @@ receive the first row. Only a size the whole class could never hold is refused, 
 `deadline`. Each step's charge comes from the charge rule of the owner that spends it. [Cluster
 Interconnect](./interconnect.md#processor-state-page-operation) and [Data-Plane
 Concurrency](./data-plane-concurrency.md#materialized-inspection-capture) own those steps.
+
+The message is a control-plane buffer bounded by the session's string bound, the bound the reply's
+encoding applies to it, and takes no memory class, since control-plane memory has no pool. The node
+writes the text or JSON projection through a writer that refuses to grow past that bound, so a
+projection that does not fit is never built whole: the read answers `reply_too_large` in the
+requested format at once, as the reply's encoding would, and a projection that fits is exactly the
+one written without a bound.
 
 ## Deadlines And Liveness
 

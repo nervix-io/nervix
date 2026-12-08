@@ -75,6 +75,12 @@ impl ShutdownDeadline {
     pub fn timeout(self) -> Duration {
         self.timeout
     }
+
+    /// The instant the deadline passes, or `None` when a timeout that long reaches past the
+    /// monotonic clock, so the deadline never comes.
+    pub fn passes_at(self) -> Option<Instant> {
+        self.started_at.checked_add(self.timeout)
+    }
 }
 
 /// The immutable request that starts one application shutdown lifecycle.

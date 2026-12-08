@@ -49,6 +49,7 @@
 mod backoff_hint;
 mod client_config;
 mod client_deadline;
+mod client_places;
 mod confirmation_window;
 mod connector_events;
 mod domain_offsets;
@@ -78,6 +79,9 @@ pub use client_config::{
     optional_client_config_value, read_tls_file, render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
+pub use client_places::{
+    ClientCapacityWait, ClientPlaces, ClientPlacesUsed, measure_client_capacity_wait,
+};
 pub use confirmation_window::{
     BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
     ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,

@@ -1389,8 +1389,8 @@ impl Endpoint {
     ///
     /// A stopping worker reports every batch it took and refuses the one it was handed and never
     /// took, and its task is joined before the execution is uninstalled. A batch still held here
-    /// was therefore taken by a worker that was aborted when its stop outlasted the grace period,
-    /// possibly while dispatching it, so whether any of it entered the graph is unknown.
+    /// was therefore taken by a worker whose task ended without finishing its stop, as a panic ends
+    /// it, possibly while dispatching it, so whether any of it entered the graph is unknown.
     fn abandon_interrupted_job(&mut self) {
         let Some(WorkerBatch {
             attachment,

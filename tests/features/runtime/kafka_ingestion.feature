@@ -369,7 +369,7 @@ Feature: Kafka ingestion
       | 3            | ACK PARALLEL   | ACK PARALLEL MAX 8 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
 
   @decode_rejection
-  Scenario Outline: A Kafka ingestor that ignores general errors consumes a payload its codec refuses without reporting it, and counts it
+  Scenario Outline: A Kafka ingestor whose own arm drops a codec error consumes a payload its codec refuses without reporting it, and counts it
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -605,9 +605,9 @@ Feature: Kafka ingestion
   # forty-five-second default can spend most of that wait on just one rebalance. Heartbeats every
   # second keep these live members present. LeaveGroup still has its independent five-second wait.
   # Held heartbeats also lapse that six-second session, after which a consumer closes without a
-  # LeaveGroup. DROP returns only once every instance has stopped, and instances that overrun their
-  # stop grace can take that long. The worker observation therefore runs while DROP is retiring the
-  # consumers, not after it returns.
+  # LeaveGroup. DROP returns only once every instance has stopped, which an instance that waits on its
+  # consumer's close can take that long to do. The worker observation therefore runs while DROP is
+  # retiring the consumers, not after it returns.
   @kafka_consumer_retirement
   Scenario Outline: A Kafka ingestor dropped on <cluster_size> nodes retires its consumers on the connector workers while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_{{test_id}}"

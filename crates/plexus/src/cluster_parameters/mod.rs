@@ -179,12 +179,6 @@ impl<'src> OfferedAssignments<'src> {
                 ClusterParameterChange::NodeUnavailabilityTimeout,
             ),
             assignment(
-                ClusterParameterKey::PayloadUnfoldLimit,
-                Identifier::PayloadUnfoldLimit,
-                u64_value("integer_literal"),
-                ClusterParameterChange::PayloadUnfoldLimit,
-            ),
-            assignment(
                 ClusterParameterKey::RemoteAckAliveInterval,
                 Identifier::RemoteAckAliveInterval,
                 duration_value(),
