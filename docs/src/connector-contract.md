@@ -5277,11 +5277,30 @@ looks its stream up again before it publishes more.
 
 ### Verification of provisioned entities
 
+Nervix never creates an external entity explicitly: it sends no create command, administrative
+call or declaration that creates a queue, topic, stream, subscription, exchange, table or other
+database object, collection, catalog, namespace or bucket. Some drivers and servers create an
+entity implicitly as part of their own semantics: a Kafka or Pulsar broker can create a topic a
+producer opens, and MongoDB creates a collection on the first insert into it. That creation is the
+driver's or server's decision under its own configuration, and no connector switches it off with a
+setting it forces. A lookup never creates an entity, and never refuses one the external system
+would create as part of its semantics. An entity the external system does not create is
+provisioned by test setup, deployment policy or operator action, and the lookups this section
+describes check it.
+
+[Kafka Rules 03](https://app.clickup.com/t/86bd91ebn) and [MongoDB Rules
+05](https://app.clickup.com/t/86bd91ebq) remove the enforcement the Kafka and MongoDB connectors
+still have: Kafka's forced and reserved `allow.auto.create.topics=false` and its refusal of a topic
+the broker would create, and MongoDB's refusal at open of a collection MongoDB would create on the
+first insert. Until each lands, this chapter's passages on that enforcement, its connector's row in
+the table below included, describe the code as it stands. [Pulsar Rules
+01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
+
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
 and before marking the instance ready. A connector that has a separate check uses a read-only
-lookup through its retained transport and existing deadline. The lookup never creates an external
-entity. Each readiness attempt records one connector outcome.
+lookup through its retained transport and existing deadline. Each readiness attempt records one
+connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
@@ -5418,9 +5437,10 @@ Each ingestor unit opens its connector before registration, so a failed unit sta
 intake for that unit; its sibling units retain their own lifecycles. An invalid emitter declaration
 or expression fails planning before its new
 execution plan is published. An emitter initialization failure is reported as an emitter initialization error;
-the emitter remains unavailable and retries opening on its configured backoff. Invalid settings
-and missing external topics, queues, tables, namespaces, or other required entities surface as
-start errors: Nervix does not create them as a side effect. During execution, read and publish
+the emitter remains unavailable and retries opening on its configured backoff. Invalid settings,
+and a missing topic, queue, table, namespace or other required entity that its external system
+does not create itself, surface as start errors, as [Verification of provisioned
+entities](#verification-of-provisioned-entities) describes. During execution, read and publish
 failures are classified separately from definitive record rejections. A connector builds each
 definitive record rejection with the helper that names its class: `RejectedEmitterMember::external`
 for a refusal of the outside system (`refused`), `over_destination_limit` for a record larger than
