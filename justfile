@@ -6148,12 +6148,12 @@ test-onnxruntime-docker:
             "docker", "run", "--rm", "--entrypoint", "rpm", image,
             "-qa", "--queryformat", "%{RSAHEADER:pgpsig}\\t%{NAME}=%{VERSION}-%{RELEASE}\\n",
         ], text=True).splitlines()
-        pinned = []
+        signed = []
         for row in rows:
             signature, _, package = row.partition("\t")
             if signature.endswith("d42d0685"):
-                pinned.append(package)
-        return sorted(pinned)
+                signed.append(package)
+        return sorted(signed)
     pinned = cuda_versions(cuda_base)
     if not pinned:
         raise SystemExit("The CUDA base must install its pinned packages from NVIDIA's repository")
