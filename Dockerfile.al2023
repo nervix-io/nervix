@@ -36,6 +36,14 @@ ARG SONIC_TARGET_CPUS=x86-64-v3
 # target packages: the release targets copy from /artifacts/release and the diagnostic target from
 # /artifacts/diagnostic, so a build of either kind cannot produce an image of the other.
 ARG NERVIX_DIAGNOSTIC_SELECTION=
+# Empty builds the image artifacts above. Otherwise the builder compiles what a local chaos recipe
+# lays over an available image, in this Amazon Linux build environment with its kache, and with
+# the workspace's own cargo profiles rather than the release image's fat LTO: debug or release
+# builds the server and CLI in that profile, a Deloxide selection builds its diagnostic server
+# with the CLI and the evidence report tool in the release profile, all into /artifacts/local,
+# which only the local-artifacts target exports; chaos-client compiles nothing here, and the
+# chaos-client target then packages a debug wheel.
+ARG NERVIX_LOCAL_BUILD=
 
 FROM --platform=$BUILDPLATFORM ${AL2023_IMAGE} AS builder
 
@@ -64,6 +72,7 @@ ARG SYSBENCH_SHA256
 ARG SONIC_PARALLELISM
 ARG SONIC_TARGET_CPUS
 ARG NERVIX_DIAGNOSTIC_SELECTION
+ARG NERVIX_LOCAL_BUILD
 ARG KACHE_S3_BUCKET
 ARG KACHE_S3_REGION
 ARG KACHE_S3_ENDPOINT
@@ -295,7 +304,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && export KACHE_CONFIG=/tmp/kache.toml \
     && python3 scripts/kache_remote.py configure "${KACHE_CONFIG}" \
     && export KACHE_DAEMON_IDLE_TIMEOUT=0 \
-    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}" \
+    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}" \
     && export KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
     && kache daemon start \
     && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
@@ -334,41 +343,69 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && echo "building on ${BUILDPLATFORM} for ${TARGETPLATFORM} (${RUST_TARGET})" \
     && echo "using LIBCLANG_PATH=${LIBCLANG_PATH}" \
     && echo "using cargo-sonic target CPUs: ${SONIC_TARGET_CPUS}" \
-    && python3 -m scripts.runner_diagnostics --label "docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}" --output /tmp/runner-diagnostics --storage-path /app/target \
+    && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
     && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
     && wasm_bindgen_bin="$(python3 scripts/wasm_bindgen.py install)" \
     && cd crates/web-console \
     && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" trunk build --release --offline \
     && cd /app \
-    && case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
+    && case "${NERVIX_LOCAL_BUILD}" in \
     "") \
-      cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server \
-      && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
-      && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-      && mkdir -p /artifacts/release \
-      && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" /artifacts/release/nervix-server \
-      && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" /artifacts/release/nervix-server.bundle \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/release/nervix-cli \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/release/nervix-plexus-format;; \
+      case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
+      "") \
+        cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && mkdir -p /artifacts/release \
+        && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" /artifacts/release/nervix-server \
+        && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" /artifacts/release/nervix-server.bundle \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/release/nervix-cli \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/release/nervix-plexus-format;; \
+      deloxide | deloxide-order | deloxide-stress) \
+        cargo auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+        && mkdir -p /artifacts/diagnostic \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/diagnostic/nervix-plexus-format \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/diagnostic/nervix-deadlock-report;; \
+      *) echo "unknown NERVIX_DIAGNOSTIC_SELECTION=${NERVIX_DIAGNOSTIC_SELECTION}" >&2; exit 1 ;; \
+      esac;; \
+    debug | release) \
+      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+      && profile_flag= \
+      && if [ "${NERVIX_LOCAL_BUILD}" = release ]; then profile_flag=--release; fi \
+      && CARGO_TARGET_DIR=/app/target/local cargo build ${profile_flag} --target "${RUST_TARGET}" \
+        --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli \
+      && mkdir -p /artifacts/local \
+      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-server" /artifacts/local/nervix-server \
+      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-cli" /artifacts/local/nervix-cli;; \
     deloxide | deloxide-order | deloxide-stress) \
-      cargo auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
-      && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
-      && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-      && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
-      && mkdir -p /artifacts/diagnostic \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/diagnostic/nervix-plexus-format \
-      && cp "/app/target/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/diagnostic/nervix-deadlock-report;; \
-    *) echo "unknown NERVIX_DIAGNOSTIC_SELECTION=${NERVIX_DIAGNOSTIC_SELECTION}" >&2; exit 1 ;; \
+      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+      && CARGO_TARGET_DIR=/app/target/local/deloxide cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-server --bin nervix-server --features "${NERVIX_LOCAL_BUILD}" \
+      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-cli --bin nervix-cli \
+      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+      && mkdir -p /artifacts/local \
+      && cp "/app/target/local/deloxide/${RUST_TARGET}/release/nervix-server" /artifacts/local/nervix-server \
+      && cp "/app/target/local/${RUST_TARGET}/release/nervix-cli" /artifacts/local/nervix-cli \
+      && cp "/app/target/local/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/local/nervix-deadlock-report;; \
+    chaos-client) ;; \
+    *) echo "unknown NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
     esac \
     && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
 
 FROM builder AS chaos-client-build
 
 # This image is external test tooling. Its wheel uses the same source and compiler boundary as
-# the product image; the released runtime targets never copy it or its Python interpreter.
+# the product image; the released runtime targets never copy it or its Python interpreter. CI
+# packages a release wheel; the local chaos-client build packages a debug one.
 ARG TARGETARCH
+ARG NERVIX_LOCAL_BUILD
 
 COPY LICENSE.md ./
 
@@ -377,12 +414,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
     --mount=type=cache,target=/root/.cache/kache,sharing=locked \
     test "${TARGETARCH}" = amd64 \
-    && export KACHE_CONFIG=/tmp/kache.toml KACHE_NAMESPACE=docker-amd64 KACHE_MANIFEST_KEY=docker-amd64 \
+    && case "${NERVIX_LOCAL_BUILD}" in \
+    "") wheel_profile=--release; export KACHE_MANIFEST_KEY=docker-amd64 ;; \
+    chaos-client) wheel_profile=; export CARGO_TARGET_DIR=/app/target/local KACHE_MANIFEST_KEY=docker-amd64-local-chaos-client ;; \
+    *) echo "no chaos client wheel for NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
+    esac \
+    && export KACHE_CONFIG=/tmp/kache.toml KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
     && kache daemon start \
     && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
     && cargo install --locked maturin --version 1.16.0 \
     && maturin build --manifest-path crates/client-python/Cargo.toml --interpreter python3 \
-        --target x86_64-unknown-linux-gnu --release --auditwheel skip --out /artifacts/chaos-client \
+        --target x86_64-unknown-linux-gnu ${wheel_profile} --auditwheel skip --out /artifacts/chaos-client \
     && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
 
 FROM ${AL2023_MINIMAL_IMAGE} AS chaos-client-runtime
@@ -408,17 +450,11 @@ RUN python3 /opt/install-binding.py --wheels /wheels --destination /opt/nervix-c
 
 LABEL io.nervix.chaos.client=python
 
-# Local preparation uses the canonical host-built wheel as a named BuildKit context. The run
-# itself sees only the resulting immutable image, with the same interpreter and provenance.
-FROM chaos-client-runtime AS chaos-client-local
+# What a local chaos recipe lays over an available image, as NERVIX_LOCAL_BUILD selected it. The
+# recipe exports these files to the host only to package them; the host never runs them.
+FROM scratch AS local-artifacts
 
-ARG NERVIX_SOURCE_REVISION
-
-COPY --from=chaos-wheels / /wheels
-RUN python3 /opt/install-binding.py --wheels /wheels --destination /opt/nervix-client \
-    --revision "${NERVIX_SOURCE_REVISION}" && rm -rf /wheels
-
-LABEL io.nervix.chaos.client=python
+COPY --from=builder /artifacts/local/ /
 
 FROM --platform=$BUILDPLATFORM ${AL2023_MINIMAL_IMAGE} AS onnxruntime-base
 

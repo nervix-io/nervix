@@ -190,6 +190,16 @@ binaries and Sonic bundle from the shared `builder` stage using `COPY --link`, s
 layers are shared across the images. Each target has its own runtime base and ONNX Runtime
 installation stage. The CPU stage reads the vendored archive for its target architecture.
 
+The local chaos recipes compile in the same `builder` stage, never on the host, whose C library an
+Amazon Linux 2023 image does not have: Ubuntu 24.04 and Debian 13 hosts produce binaries that need
+glibc 2.39, and Amazon Linux 2023 has 2.34. Its `NERVIX_LOCAL_BUILD` argument selects what they
+need, with the workspace's cargo profiles instead of the release image's fat LTO, in their own
+target directory and kache manifest. `just build-chaos-local-image` and
+`just build-chaos-diagnostic-image` export the binaries through the `local-artifacts` target, for
+the host's architecture, and lay them over an available image; `just build-chaos-client-image`
+builds the `chaos-client` target with a debug wheel. An empty `NERVIX_LOCAL_BUILD` builds the image
+artifacts.
+
 Both images and the ONNX Runtime installer start from Amazon Linux 2023's minimal image,
 `public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261204.0-minimal`, and the builder from the
 standard image of the same release, each with its multi-platform digest fixed in
@@ -1154,8 +1164,8 @@ delivery behavior its scenarios verify. The `chaos` label stays off by default, 
 
 CI runs each selected suite against the release image. The temporary policy disables diagnostic
 image builds and diagnostic Chaos execution, including reusable and manual calls. Locally,
-`just build-chaos-diagnostic-image` overlays a
-release-mode diagnostic server of this checkout on an available image:
+`just build-chaos-diagnostic-image` overlays a release-mode diagnostic server of this checkout,
+built in the Amazon Linux 2023 builder, on an available image:
 
 ```bash
 just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:al2023-latest deloxide-order

@@ -118,7 +118,8 @@ or a local image ID. Obtain one before the run:
 docker pull ghcr.io/nervix-io/nervix@sha256:<digest>
 # The release image of this checkout, tagged nervix:al2023
 just docker-build-al2023
-# A debug server and CLI of this checkout layered over an available image
+# A debug server and CLI of this checkout, built in the Amazon Linux 2023 builder, layered over an
+# available image
 just build-chaos-local-image nervix:backup-local nervix:chaos-current
 # The Deloxide diagnostic image of this checkout, or an overlay of one on an available image
 just docker-build-diagnostic deloxide-order 23 nervix:diagnostic
@@ -130,10 +131,13 @@ resolves the reference to its immutable local image ID. A reference that is not 
 bounded to 180 seconds. A reference that still cannot be resolved fails the run in preflight with a
 setup error.
 
-Both local overlays replace the base image's revision label with the checkout supplying their
-binaries. A tracked modification adds `-dirty` to that revision, so a suite requiring the clean
-commit refuses the image. A failed Git identity lookup stops the build before Docker runs. The
-overlay identity controls exercise both build recipes with inert tools; they run through
+Both local overlays compile their binaries in the Amazon Linux 2023 builder of `Dockerfile.al2023`,
+with its kache, for the host's architecture, and never on the host: a binary the host compiles needs
+the host's C library, newer than the image's glibc 2.34. They replace the base image's revision
+label with the checkout supplying their binaries. A tracked modification adds `-dirty` to that
+revision, so a suite requiring the clean commit refuses the image. A failed Git identity lookup
+stops the build before Docker runs. The overlay identity controls exercise both build recipes with
+inert tools, and refuse a recipe that compiles on the host; they run through
 `just test-chaos-local-image` and the full self-test.
 
 The Compose file has no build directive and no fallback tag. Every node and every disposable
@@ -197,12 +201,13 @@ just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:ch
 just chaos suite smoke --image nervix:al2023 --binding-image nervix:chaos-client
 ```
 
-Local preparation uses the wheel that `build-client-python` builds through kache. The CI
-`docker-build-chaos-client` target builds the wheel from the same checkout and compiler boundary as
-the product image. Both install it offline, with no dependency downloads, into the same Amazon Linux
-2023 interpreter. Neither preparation changes the released product targets. The wheel's SHA-256,
-filename and source revision are stored inside the resulting image. A dirty checkout declares
-`-dirty`, as the local product overlay does.
+Both preparations build the wheel in the Amazon Linux 2023 builder of the product image, from the
+same checkout and with its kache: `build-chaos-client-image` a debug wheel for local runs, and the
+CI `docker-build-chaos-client` target a release one. A wheel built on the host would need the host's
+C library, newer than the image's. Both install it offline, with no dependency downloads, into the
+same Amazon Linux 2023 interpreter. Neither preparation changes the released product targets. The
+wheel's SHA-256, filename and source revision are stored inside the resulting image. A dirty
+checkout declares `-dirty`, as the local product overlay does.
 
 A suite resolves this source-derived tool image once, checks its Python-client kind and source
 revision against the product image, and passes its immutable local ID to every selected
@@ -3672,7 +3677,8 @@ Every scenario and suite also runs against a Deloxide diagnostic image. That ima
 artifact built from the same revision as a release image and never published as one. Its server
 tracks thread-blocking locks with the detector of [Data-Plane
 Concurrency](./data-plane-concurrency.md#diagnostic-deadlock-detection). Build one, or overlay a
-locally built diagnostic server on an available image, and run it like any other image:
+diagnostic server of this checkout, built in the Amazon Linux 2023 builder, on an available image,
+and run it like any other image:
 
 ```bash
 just docker-build-diagnostic deloxide-order 23 nervix:diagnostic

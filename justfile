@@ -5739,22 +5739,24 @@ coverage-chaos-binding:
     PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding -m unittest scripts.chaos.tests.test_binding
     uvx --from coverage==7.11.0 coverage lcov --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" -o "{{ cargo_target_dir }}/chaos-binding-coverage/python.lcov"
 
-# Build the binding tool image from a canonical prepared wheel; a chaos run compiles nothing.
-build-chaos-client-image tag="nervix:chaos-client": build-client-python
-    just cargo_target_dir={{ quote(cargo_target_dir) }} package-chaos-client-image {{ quote(tag) }}
+# Build the binding tool image before an experiment, so a chaos run compiles nothing: a debug wheel
+# of this checkout, compiled in the Amazon Linux 2023 builder with its kache, installed offline
+# into the chaos-client runtime.
+build-chaos-client-image tag="nervix:chaos-client":
+    just docker-build-linux chaos-client 23 {{ quote(tag) }} linux/amd64 false "" "" "" chaos-client
 
-# Package the exact wheel build-client-python prepared, without compiling during an experiment.
-package-chaos-client-image tag="nervix:chaos-client":
+# Compile what a local chaos recipe lays over an available image, in the Amazon Linux 2023 builder
+# with its kache, for this host's architecture, and export the files to `output`.
+[private]
+docker-build-local-artifacts selection output:
     #!/usr/bin/env bash
     set -euo pipefail
-    revision="$(git rev-parse HEAD)"
-    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-        revision="${revision}-dirty"
-    fi
-    docker buildx build -f Dockerfile.al2023 --target chaos-client-local --load \
-        --build-context chaos-wheels={{ quote(cargo_target_dir + "/client-conformance/wheels") }} \
-        --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
-        --label "org.opencontainers.image.revision=${revision}" --tag {{ quote(tag) }} .
+    case "$(uname -m)" in
+        x86_64) platform=linux/amd64 ;;
+        aarch64 | arm64) platform=linux/arm64 ;;
+        *) echo "no Amazon Linux 2023 build for host architecture $(uname -m)" >&2; exit 1 ;;
+    esac
+    just docker-build-linux local-artifacts 23 "" "${platform}" false "" "" "" {{ quote(selection) }} {{ quote(output) }}
 
 # Retain shell coverage of the endpoint route and WebSocket verifier controls.
 coverage-chaos-endpoint-verifiers:
@@ -5866,21 +5868,21 @@ build-server:
     CARGO_TARGET_DIR={{ cargo_target_dir }}/server cargo build {{ release_flag }} --package nervix-server --bin nervix-server
 
 # Reuse an already available packaged image's runtime libraries for a local Chaos candidate.
-# The two binaries are built from this checkout in the ordinary target directory, then stripped
-# into a small, temporary Docker context so the source tree is never sent to the builder.
+# The two binaries of this checkout are built in the Amazon Linux 2023 builder, with its kache and
+# the build_mode profile, so they use the image's own C library, then stripped into a small,
+# temporary Docker context so the source tree is never sent to the overlay build.
 build-chaos-local-image tag="nervix:backup-local" base="nervix:chaos-current":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build {{ release_flag }} --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli
     revision="$(git rev-parse HEAD)"
     checkout_status="$(git status --porcelain --untracked-files=no)"
     if [[ -n "${checkout_status}" ]]; then
         revision="${revision}-dirty"
     fi
+    mkdir -p {{ quote(cargo_target_dir) }}
     stage="$(mktemp -d {{ quote(cargo_target_dir + "/backup-chaos-image.XXXXXX") }})"
     trap 'rm -rf "${stage}"' EXIT
-    install -m 755 {{ quote(cargo_target_dir + "/" + build_mode + "/nervix-server") }} "${stage}/nervix-server"
-    install -m 755 {{ quote(cargo_target_dir + "/" + build_mode + "/nervix-cli") }} "${stage}/nervix-cli"
+    just docker-build-local-artifacts {{ quote(build_mode) }} "${stage}"
     llvm-strip-23 "${stage}/nervix-server" "${stage}/nervix-cli"
     cat >"${stage}/Dockerfile" <<'EOF'
     ARG BASE
@@ -5894,29 +5896,25 @@ build-chaos-local-image tag="nervix:backup-local" base="nervix:chaos-current":
 
 # Overlay a diagnostic server of one Deloxide selection, built in release mode from this checkout,
 # with this checkout's CLI and the evidence report tool, on an already available packaged image, for
-# a local Chaos run of a diagnostic image. Its labels name the selection and this checkout's revision,
-# as `docker-build-diagnostic` does for the image CI runs.
-build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:al2023-latest" selection="deloxide-order": build-web-console
+# a local Chaos run of a diagnostic image. All three are built in the Amazon Linux 2023 builder with
+# its kache. Its labels name the selection and this checkout's revision, as `docker-build-diagnostic`
+# does for the image CI runs.
+build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:al2023-latest" selection="deloxide-order":
     #!/usr/bin/env bash
     set -euo pipefail
     case {{ quote(selection) }} in
         deloxide | deloxide-order | deloxide-stress) ;;
         *) echo "unknown diagnostic selection: {{ selection }}" >&2; exit 2 ;;
     esac
-    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/deloxide") }} cargo build --release \
-        --package nervix-server --bin nervix-server --features {{ quote(selection) }}
-    cargo build --release --package nervix-cli --bin nervix-cli
-    cargo build --release --package nervix-deadlock --features report-tool --bin nervix-deadlock-report
     revision="$(git rev-parse HEAD)"
     checkout_status="$(git status --porcelain --untracked-files=no)"
     if [[ -n "${checkout_status}" ]]; then
         revision="${revision}-dirty"
     fi
+    mkdir -p {{ quote(cargo_target_dir) }}
     stage="$(mktemp -d {{ quote(cargo_target_dir + "/diagnostic-chaos-image.XXXXXX") }})"
     trap 'rm -rf "${stage}"' EXIT
-    install -m 755 {{ quote(cargo_target_dir + "/deloxide/release/nervix-server") }} "${stage}/nervix-server"
-    install -m 755 {{ quote(cargo_target_dir + "/release/nervix-cli") }} "${stage}/nervix-cli"
-    install -m 755 {{ quote(cargo_target_dir + "/release/nervix-deadlock-report") }} "${stage}/nervix-deadlock-report"
+    just docker-build-local-artifacts {{ quote(selection) }} "${stage}"
     llvm-strip-23 "${stage}/nervix-server" "${stage}/nervix-cli" "${stage}/nervix-deadlock-report"
     cat >"${stage}/Dockerfile" <<'EOF'
     ARG BASE
@@ -6252,17 +6250,31 @@ docker-build-diagnostic selection="deloxide-order" llvm_version="23" tag="nervix
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} \
         {{ quote(selection) }}
 
+# Build one target of Dockerfile.al2023. A local build (NERVIX_LOCAL_BUILD) compiles what a local
+# chaos recipe packages: the local-artifacts target exports its files to `output`, and the
+# chaos-client target packages a debug wheel.
 [private]
-docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection:
+docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="":
     #!/usr/bin/env bash
     set -euo pipefail
-    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }} in
-        cpu: | cuda: | chaos-client: | diagnostic:deloxide | diagnostic:deloxide-order | diagnostic:deloxide-stress) ;;
+    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }} in
+        cpu:: | cuda:: | chaos-client:: | diagnostic:deloxide: | diagnostic:deloxide-order: | diagnostic:deloxide-stress:) ;;
+        chaos-client::chaos-client) ;;
+        local-artifacts::debug | local-artifacts::release) ;;
+        local-artifacts::deloxide | local-artifacts::deloxide-order | local-artifacts::deloxide-stress) ;;
         *)
-            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}'" >&2
+            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}' and local build '{{ local_build }}'" >&2
             exit 1
             ;;
     esac
+    exports_files=false
+    if [[ {{ quote(image_target) }} == "local-artifacts" ]]; then
+        exports_files=true
+    fi
+    if [[ "${exports_files}" == true && -z {{ quote(output) }} ]] || [[ "${exports_files}" == false && -n {{ quote(output) }} ]]; then
+        echo "the local-artifacts target, and only it, exports its files to a directory" >&2
+        exit 1
+    fi
     # Every image names the revision it was built from, so two images of one revision can be told
     # apart from two of different ones.
     revision="$(git rev-parse HEAD)"
@@ -6278,9 +6290,16 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         exit 1
     fi
     just docker-prepare-qemu "${normalized_platform}"
-    output_flag="--load"
+    output_flags=(--load -t {{ quote(tag) }})
     if [[ {{ quote(push) }} == "true" ]]; then
-        output_flag="--push"
+        output_flags=(--push -t {{ quote(tag) }})
+    fi
+    if [[ -n {{ quote(output) }} ]]; then
+        if [[ {{ quote(push) }} == "true" ]]; then
+            echo "exported local artifacts are never pushed" >&2
+            exit 1
+        fi
+        output_flags=(--output "type=local,dest="{{ quote(output) }})
     fi
     cache_flags=()
     if [[ -n {{ quote(cache_from) }} ]]; then
@@ -6305,11 +6324,11 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         --build-arg "KACHE_S3_ACCESS_KEY=${KACHE_S3_ACCESS_KEY:-}" \
         --build-arg "KACHE_S3_SECRET_KEY=${KACHE_S3_SECRET_KEY:-}" \
         --build-arg NERVIX_DIAGNOSTIC_SELECTION={{ quote(diagnostic_selection) }} \
+        --build-arg NERVIX_LOCAL_BUILD={{ quote(local_build) }} \
         --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
         --label "org.opencontainers.image.revision=${revision}" \
         "${cache_flags[@]}" \
-        -t {{ quote(tag) }} \
-        "${output_flag}" \
+        "${output_flags[@]}" \
         .
 
 docker-build-alpine alpine_version="3.23" llvm_version="21" tag="nervix:alpine" platform="linux/amd64" push="false" cache_from="" cache_to="":
