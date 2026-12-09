@@ -18,7 +18,10 @@ use nervix_connector::{IngestorPollAnswer, IngestorPollMessage, RetainedIngestHe
 use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
 
 use super::{
-    data_path_tests::{PACED_INTAKE, UnfoldingDomain, quiesce_control},
+    data_path_tests::{
+        PACED_INTAKE, UnfoldingDomain, eventually, held_quiesce_control, ingest_bytes,
+        quiesce_control,
+    },
     poll::PollIntakeBatches,
     *,
 };
@@ -419,5 +422,161 @@ async fn a_buffer_pause_retains_an_arriving_answer_whole_or_drops_one_that_canno
         .await
         .expect("the group holding the retained answer flushes");
     assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
+    fixture.finish().await;
+}
+
+/// The body of an arriving answer whose parts the test hands over one at a time: it waits for the
+/// next part until the test sends one, and ends once the test drops its sender.
+struct HandedBody {
+    parts: nervix_primitives::sync::mpsc::UnboundedReceiver<&'static [u8]>,
+}
+
+#[async_trait]
+impl nervix_connector::IngestorPollBody for HandedBody {
+    async fn next_bytes(&mut self) -> nervix_connector::IngestorResult<Option<bytes::Bytes>> {
+        let part = self.parts.recv().await;
+        Ok(part.map(bytes::Bytes::from_static))
+    }
+}
+
+/// One poll whose answer arrives in the parts the test sends on `parts`.
+fn handed_poll(
+    parts: nervix_primitives::sync::mpsc::UnboundedReceiver<&'static [u8]>,
+) -> IngestorPoll {
+    IngestorPoll {
+        answer: IngestorPollAnswer::Arriving(nervix_connector::ArrivingPollMessage {
+            headers: RetainedIngestHeaders::none(),
+            metadata: nervix_connector::ArrivingIngestMetadata::from_values(Vec::new()),
+            body: Box::new(HandedBody { parts }),
+        }),
+        undecodable: Vec::new(),
+        dropped_header_values: 0,
+        observed_at: observed_at(),
+    }
+}
+
+/// While an answer read as it arrives waits for the rest of a value, the bytes of that value count
+/// in the node's line for ingest as payload held before decoding, and once the answer is decoded
+/// and its rows delivered, the line gives everything back.
+#[nervix_primitives::test]
+async fn an_arriving_answer_counts_the_bytes_it_holds_unread() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.runtime.executor().held_memory().clone();
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture
+        .host(quiesce, shutdown, arriving_intake("1KiB"))
+        .await;
+    let (parts, handed) = nervix_primitives::sync::mpsc::unbounded_channel::<&'static [u8]>();
+    parts
+        .send(b"{\"user_id\"")
+        .assured("the answer's body keeps its receiver");
+
+    let polled = nervix_primitives::task::spawn(async move {
+        let intake = host
+            .intake_poll(handed_poll(handed), NonZeroUsize::MIN)
+            .await;
+        (host, intake)
+    });
+    eventually(
+        "the 10 bytes of the value that has not ended count while the answer waits",
+        || ingest_bytes(&memory) == 10,
+    )
+    .await;
+
+    parts
+        .send(b":1}\n{\"user_id\":2}")
+        .assured("the answer's body keeps its receiver");
+    drop(parts);
+    let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
+        .await
+        .expect("the answer ends once its sender does")
+        .expect("the polling task does not panic");
+    let intake = intake.expect("the answer is taken in");
+    assert!(intake.entered);
+    assert!(
+        matches!(intake.arriving, Some(ArrivingAnswerEnd::Read { bytes: 27 })),
+        "{intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the answer's values flushes");
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
+    eventually(
+        "the line gives back the answer's bytes and rows once they are delivered",
+        || ingest_bytes(&memory) == 0,
+    )
+    .await;
+    fixture.finish().await;
+}
+
+/// An answer read whole for a pause that retains payloads counts its bytes as they arrive, and
+/// once the pause buffer holds the answer they count there, once; replayed and delivered, they
+/// leave the line.
+#[nervix_primitives::test]
+async fn an_answer_read_whole_for_a_pause_counts_once_its_buffer_holds_it() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.runtime.executor().held_memory().clone();
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = held_quiesce_control(
+        &fixture,
+        IngestQuiesceMode::Buffer {
+            max_size: "64B".to_string(),
+            overflow: IngestQuiesceOverflow::DropNewest,
+        },
+    );
+    quiesce.engage(IngestorQuiesceCause::EntityHold);
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, arriving_intake("1KiB"))
+        .await;
+    let (parts, handed) = nervix_primitives::sync::mpsc::unbounded_channel::<&'static [u8]>();
+    parts
+        .send(b"{\"user_id\":1}\n")
+        .assured("the answer's body keeps its receiver");
+
+    let polled = nervix_primitives::task::spawn(async move {
+        let intake = host
+            .intake_poll(handed_poll(handed), NonZeroUsize::MIN)
+            .await;
+        (host, intake)
+    });
+    eventually(
+        "the answer's first 14 bytes count while it is read whole",
+        || ingest_bytes(&memory) == 14,
+    )
+    .await;
+
+    parts
+        .send(b"{\"user_id\":2}")
+        .assured("the answer's body keeps its receiver");
+    drop(parts);
+    let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
+        .await
+        .expect("the answer ends once its sender does")
+        .expect("the polling task does not panic");
+    let intake = intake.expect("the answer is taken in");
+    assert!(!intake.entered);
+    assert!(
+        matches!(intake.arriving, Some(ArrivingAnswerEnd::Read { bytes: 27 })),
+        "{intake:?}"
+    );
+    assert_eq!(
+        ingest_bytes(&memory),
+        27,
+        "the pause buffer holds the answer's 27 bytes, and they count once"
+    );
+
+    quiesce.release(IngestorQuiesceCause::EntityHold);
+    let replayed = host.replay_buffered().await;
+    assert!(matches!(replayed, Ok(true)), "{replayed:?}");
+    host.flush()
+        .await
+        .expect("the group holding the retained answer flushes");
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
+    eventually(
+        "the line gives back the retained answer once its rows are delivered",
+        || ingest_bytes(&memory) == 0,
+    )
+    .await;
     fixture.finish().await;
 }

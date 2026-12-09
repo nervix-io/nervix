@@ -24,6 +24,7 @@ benchmarks = ["dep:nervix-connector-fake"]
 # recorded and ends the process. A diagnostic artifact, never a release product.
 deloxide = [
   "nervix-tls/deloxide",
+  "nervix-storage-keys/deloxide",
   "dep:nervix-deadlock",
   "nervix-deadlock/deloxide",
   "nervix-primitives/deloxide",
@@ -47,6 +48,7 @@ deloxide-stress = [
 # Selects Loom's primitives for the whole graph, and runs the Loom models of the server's owners.
 loom = [
   "nervix-tls/loom",
+  "nervix-storage-keys/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",
@@ -59,6 +61,7 @@ loom = [
 # I/O modules remain Tokio's real implementations, outside every model.
 shuttle = [
   "nervix-tls/shuttle",
+  "nervix-storage-keys/shuttle",
   "nervix-connector-fake?/shuttle",
   "dep:shuttle",
   "nervix-client-core/shuttle",
@@ -105,9 +108,9 @@ anyhow = { workspace = true }
 apache-avro = { workspace = true }
 arch-into = { workspace = true }
 arrow-arith = { workspace = true }
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-data = { workspace = true }
+arrow-array = { workspace = true, features = ["pool"] }
+arrow-buffer = { workspace = true, features = ["pool"] }
+arrow-data = { workspace = true, features = ["pool"] }
 arrow-ipc = { workspace = true }
 arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
@@ -197,11 +200,13 @@ nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
+nervix-storage-keys = { workspace = true }
 nervix-tls = { workspace = true }
 nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
+notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -412,6 +417,7 @@ members = [
   "crates/recovery",
   "crates/relay-channel",
   "crates/simd-kernels",
+  "crates/storage-keys",
   "crates/test-environment",
   "crates/nervix-cli",
   "examples/paced-simulation/rust",
@@ -695,6 +701,7 @@ nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }
+nervix-storage-keys = { package = "nervix-storage-keys", path = "crates/storage-keys" }
 nervix-test-environment = { package = "nervix-test-environment", path = "crates/test-environment" }
 nervix-tls = { path = "crates/tls" }
 nervix-vm = { package = "nervix-vm", path = "crates/nervix-vm" }
@@ -704,6 +711,9 @@ nix = "0.30"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
+# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
+# document and its secret files.
+notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
@@ -749,8 +759,10 @@ pyo3-build-config = "0.30"
 # the broker's optional redelivery count; a complete rustls client configuration taken from the
 # caller, a connection failure returned as it happened, and no credential in a trace; a producer
 # that sends only under a registration its broker took, registers again when its caller asks and
-# ends with its broker's close, and a connection attempt that outlives the caller that started it.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-rustls-client-config", default-features = false, features = [
+# ends with its broker's close, and a connection attempt that outlives the caller that started it;
+# a registration lost on a connection the driver stopped using ends that connection instead of
+# waiting for the producer's close there.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -764,10 +776,13 @@ rcgen = { version = "0.13", default-features = false, features = [
 # that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
 # It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
 # reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
-# producer on its own polling thread, which lets the Kafka emitter's finish park no thread.
-# And it gives every failed OAUTHBEARER OIDC token request a message, which librdkafka needs to
-# report the failure and ask again; without one a client stayed without a token, silently.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov", default-features = false }
+# producer on its own polling thread, which lets the Kafka emitter's finish park no thread. It reads
+# a header's whole name, zero bytes included, through the fork's librdkafka read that returns the
+# name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
+# confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
+# OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
+# again; without one a client stayed without a token, silently.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
   "bb8",
@@ -923,6 +938,10 @@ rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9d
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
+# curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
+# Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
+# OIDC token requests can fail before sending. Pin the same release with poll().
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
 # The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
 # answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
@@ -937,6 +956,11 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
+# zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
+# one connection announcing a terabyte aborts the node. Pin the 0.4.1 fork whose
+# SocketOptions::max_message_size refuses a frame that would take its message past the limit
+# before reserving it, and drops only that peer, until a release offers a limit.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "924bb1da86bcc6ed623524835527baa132706f14" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

@@ -1,14 +1,14 @@
-//! HTTP paced ingestor and request emitter connectors.
+//! The HTTP request ingestor, outbound request emitter and their shared request rules.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** HTTP client configuration interpretation, polling and the redirects a poll follows,
-//!   response bodies, response-header semantics, the back-off hint a poll answer asking to slow
-//!   down states, and ingestor-boundary arrival observation for the ingestor; sending prepared
-//!   requests and answering for each of them for the emitter.
-//! - **Depends on.** The connector contract, HTTP client settings, the client transport both
-//!   entities share, the node DNS resolver's operation budget, vocabulary configuration and request
-//!   fields, and `reqwest`.
+//! - **Owns.** The paced ingestor's HTTP polling, response-body and response-header semantics,
+//!   redirect handling, back-off hints and ingestor-boundary arrival observation; the emitter's
+//!   physical request and per-request outcome; and the declared headers and client-transport rules
+//!   both entities use.
+//! - **Depends on.** The connector host handles and shared HTTP client settings, typed vocabulary
+//!   plans and request fields, the node DNS resolver's operation budget, Reqwest for ingestor
+//!   polling, and Hyper, Tokio and rustls for outbound emission.
 //! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
 //!   state, or placement computation.
 
@@ -34,13 +34,14 @@
 )]
 
 mod emitter;
+mod headers;
 mod transport;
 
 use std::{borrow::Cow, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig};
+pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig, HttpRequestHead};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
@@ -52,18 +53,20 @@ use nervix_connector::{
 };
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, HttpRequestHeader, HttpRequestHeaderValue, PayloadSizeLimit,
-    Timestamp,
+    ClientConfigEntry, ConnectorKind, HttpRequestHeader, PayloadSizeLimit, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use reqwest::{
     Client as HttpClient, Method, StatusCode,
-    header::{HeaderMap, HeaderName, HeaderValue, LOCATION},
+    header::{HeaderMap, LOCATION},
 };
 use thiserror::Error;
 use url::Url;
 
-use self::transport::{ClientTransport, RedirectAnswer, Redirects};
+use self::{
+    headers::declared_headers,
+    transport::{ClientTransport, RedirectAnswer, Redirects},
+};
 
 const HTTP: &str = "http";
 
@@ -123,9 +126,6 @@ pub enum HttpRequestIngestorError {
     InvalidEndpoint,
     #[error("invalid HTTP method")]
     InvalidMethod,
-    /// The header's value is never quoted: it can be a client secret.
-    #[error("invalid HTTP request header")]
-    InvalidHeader,
     #[error("failed to send HTTP ingestor request")]
     Request,
     #[error("HTTP ingestor returned status {status}")]
@@ -161,7 +161,7 @@ impl IngestorConnector for HttpRequestIngestor {
                 Report::new(source).change_context(HttpRequestIngestorError::InvalidMethod)
             })
             .change_context(IngestorError::Open { connector: HTTP })?;
-        let headers = Self::request_headers(&plan.headers, &plan.config, plan.header_limits)
+        let headers = declared_headers(&plan.headers, &plan.config, plan.header_limits)
             .change_context(IngestorError::Open { connector: HTTP })?;
         let transport = ClientTransport::declared(&plan.config)
             .change_context(IngestorError::Open { connector: HTTP })?;
@@ -319,55 +319,6 @@ impl HttpRequestIngestor {
                 Ok(ResponseReading::Arriving { head, idle })
             }
         }
-    }
-
-    /// The fields every poll sends. A client secret takes its value from the resolved `config`,
-    /// which holds it rendered, and is marked sensitive so that no rendering of a request prints it.
-    fn request_headers(
-        declared: &[HttpRequestHeader],
-        config: &[ClientConfigEntry],
-        limits: nervix_models::HttpHeaderLimits,
-    ) -> Result<HeaderMap, Report<HttpRequestIngestorError>> {
-        let mut headers = HeaderMap::new();
-        let mut checked = nervix_models::HttpApplicationHeaders::with_limits(limits);
-        for header in declared {
-            let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|source| {
-                Report::new(source).change_context(HttpRequestIngestorError::InvalidHeader)
-            })?;
-            let text = match &header.value {
-                HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
-                HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
-                    client_config_value(config, key, ConnectorKind::Http)
-                        .change_context(HttpRequestIngestorError::InvalidHeader)?,
-                ),
-            };
-            checked
-                .insert(
-                    nervix_models::HttpHeaderName::parse(&header.name)
-                        .change_context(HttpRequestIngestorError::InvalidHeader)?,
-                    nervix_models::HttpHeaderValue::parse(&text)
-                        .change_context(HttpRequestIngestorError::InvalidHeader)?,
-                )
-                .change_context(HttpRequestIngestorError::InvalidHeader)?;
-            let mut value = Self::header_value(&text)?;
-            value.set_sensitive(matches!(
-                header.value,
-                HttpRequestHeaderValue::ClientSecret(_)
-            ));
-            headers.insert(name, value);
-        }
-        checked
-            .validate_total()
-            .change_context(HttpRequestIngestorError::InvalidHeader)?;
-        Ok(headers)
-    }
-
-    /// The field `value` writes. It takes the bytes `HttpHeaderValue` admits at `CREATE`, UTF-8
-    /// included, so a value the registry accepted does not fail here.
-    fn header_value(value: &str) -> Result<HeaderValue, Report<HttpRequestIngestorError>> {
-        HeaderValue::from_bytes(value.as_bytes()).map_err(|source| {
-            Report::new(source).change_context(HttpRequestIngestorError::InvalidHeader)
-        })
     }
 
     fn endpoint_from_config(config: &[ClientConfigEntry]) -> ClientConfigResult<String> {
@@ -571,6 +522,7 @@ impl Drop for SilenceWait<'_> {
 )]
 mod tests {
     use nervix_connector::IngestMessageHeaders as _;
+    use nervix_models::HttpRequestHeaderValue;
     use reqwest::header::{HeaderName, HeaderValue};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
@@ -922,153 +874,6 @@ mod tests {
             served.await.expect("the origin answered its request"),
             vec!["GET /events HTTP/1.1".to_string()]
         );
-    }
-
-    /// A client secret reaches the wire as the value its resolved key holds, beside literals, and
-    /// nothing that renders the request can print it.
-    #[test]
-    fn a_client_secret_header_sends_its_resolved_value_and_renders_as_sensitive() {
-        let config = vec![ClientConfigEntry {
-            key: "secret.api_token".to_string(),
-            value: "Bearer fixture-token".to_string(),
-        }];
-        let headers = HttpRequestIngestor::request_headers(
-            &[
-                HttpRequestHeader {
-                    name: "accept".to_string(),
-                    value: HttpRequestHeaderValue::Literal("application/json".to_string()),
-                },
-                HttpRequestHeader {
-                    name: "authorization".to_string(),
-                    value: HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
-                },
-            ],
-            &config,
-            nervix_models::HttpHeaderLimits::default(),
-        )
-        .expect("both fields are valid");
-
-        assert_eq!(headers["accept"], "application/json");
-        assert!(!headers["accept"].is_sensitive());
-        assert_eq!(headers["authorization"], "Bearer fixture-token");
-        assert!(headers["authorization"].is_sensitive());
-        assert!(!format!("{headers:?}").contains("fixture-token"));
-    }
-
-    /// The host's captured caps apply to complete fields after resolving client-secret values.
-    #[test]
-    fn resolved_polling_headers_obey_the_captured_parameter_caps() {
-        use nervix_models::{
-            ClusterParameterChange, ClusterParameterUpdates, ClusterParameterValues,
-        };
-
-        let value = "unpublished-credential";
-        let config = vec![ClientConfigEntry {
-            key: "secret.payload".to_string(),
-            value: value.to_string(),
-        }];
-        let bytes = u64::try_from("x-key".len() + value.len()).expect("fixture fits");
-        let policy = |maximum| {
-            let changes = ClusterParameterUpdates::try_from(vec![
-                ClusterParameterChange::HttpHeaderBytes(maximum),
-                ClusterParameterChange::HttpHeaderFields(1),
-            ])
-            .expect("distinct settings");
-            ClusterParameterValues::default()
-                .changed(&changes)
-                .expect("positive limits")
-                .http_header_limits()
-        };
-        for source in [
-            HttpRequestHeaderValue::Literal(value.to_string()),
-            HttpRequestHeaderValue::ClientSecret("secret.payload".to_string()),
-        ] {
-            let declared = [HttpRequestHeader {
-                name: "x-key".to_string(),
-                value: source,
-            }];
-            HttpRequestIngestor::request_headers(&declared, &config, policy(bytes))
-                .expect("the complete field fits exactly");
-            let error = HttpRequestIngestor::request_headers(&declared, &config, policy(bytes - 1))
-                .expect_err("the resolved value exceeds the captured byte cap");
-            assert!(matches!(
-                error.current_context(),
-                HttpRequestIngestorError::InvalidHeader
-            ));
-            assert!(!format!("{error:?}").contains(value));
-        }
-    }
-
-    /// `CREATE` admits a UTF-8 header value, literal or secret, so open sends its bytes unchanged.
-    #[test]
-    fn a_utf8_header_value_the_registry_admits_opens() {
-        let config = vec![ClientConfigEntry {
-            key: "secret.city".to_string(),
-            value: "Zürich".to_string(),
-        }];
-        let headers = HttpRequestIngestor::request_headers(
-            &[
-                HttpRequestHeader {
-                    name: "x-literal-city".to_string(),
-                    value: HttpRequestHeaderValue::Literal("Zürich".to_string()),
-                },
-                HttpRequestHeader {
-                    name: "x-secret-city".to_string(),
-                    value: HttpRequestHeaderValue::ClientSecret("secret.city".to_string()),
-                },
-            ],
-            &config,
-            nervix_models::HttpHeaderLimits::default(),
-        )
-        .expect("the registry admits both values");
-
-        assert_eq!(headers["x-literal-city"].as_bytes(), "Zürich".as_bytes());
-        assert_eq!(headers["x-secret-city"].as_bytes(), "Zürich".as_bytes());
-    }
-
-    /// What a template-bearing secret renders to is known only at open, and a value that cannot be
-    /// a header is refused there without being quoted.
-    #[test]
-    fn a_client_secret_a_header_cannot_carry_is_refused_without_being_quoted() {
-        let config = vec![ClientConfigEntry {
-            key: "secret.api_token".to_string(),
-            value: "fixture\ntoken".to_string(),
-        }];
-        let declared = [HttpRequestHeader {
-            name: "authorization".to_string(),
-            value: HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
-        }];
-        let error = HttpRequestIngestor::request_headers(
-            &declared,
-            &config,
-            nervix_models::HttpHeaderLimits::default(),
-        )
-        .expect_err("a line break cannot be a header value");
-        assert!(matches!(
-            error.current_context(),
-            HttpRequestIngestorError::InvalidHeader
-        ));
-        assert!(!format!("{error:?}").contains("fixture"));
-    }
-
-    /// The registry refuses a reference its client does not hold, so a plan that names one is a
-    /// failure at open rather than a request without its credential.
-    #[test]
-    fn a_client_secret_the_resolved_config_lacks_is_refused() {
-        let declared = [HttpRequestHeader {
-            name: "authorization".to_string(),
-            value: HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
-        }];
-        let error = HttpRequestIngestor::request_headers(
-            &declared,
-            &[],
-            nervix_models::HttpHeaderLimits::default(),
-        )
-        .expect_err("the configuration holds no such key");
-        assert!(matches!(
-            error.current_context(),
-            HttpRequestIngestorError::InvalidHeader
-        ));
     }
 
     #[test]

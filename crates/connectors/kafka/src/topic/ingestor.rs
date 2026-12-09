@@ -585,6 +585,8 @@ impl IngestMessageHeaders for KafkaTopicIngestorMessage {
         let Some(headers) = self.message.headers() else {
             return;
         };
+        // The driver reads each name whole, zero bytes included, and skips a header whose name is
+        // not UTF-8: Kafka does not check names, and no STRING given to read_header names it.
         for header in headers.iter() {
             let value = match header.value {
                 Some(value) => String::from_utf8_lossy(value),
@@ -2063,6 +2065,62 @@ mod tests {
         assert_eq!(read_written_headers(&written), written);
     }
 
+    /// A header name is read whole, a zero byte included, so a name that begins like another
+    /// one stays apart from it.
+    #[test]
+    fn a_header_name_with_a_zero_byte_reads_whole_and_apart_from_its_prefix() {
+        let written = [
+            ("tenant\0id", "orders"),
+            ("tenant", "acme"),
+            ("tenant\0id", "invoices"),
+            ("\0lead", "zero first"),
+            ("", "empty"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_written_headers(&written), written);
+    }
+
+    /// A header whose name is not UTF-8 is skipped, and the record keeps every other header in
+    /// its place.
+    #[test]
+    fn a_header_name_that_is_not_utf8_is_skipped_and_the_others_kept() {
+        use rdkafka::message::{OwnedHeaders, RawHeader};
+
+        let written = [
+            (&b"route"[..], &b"primary"[..]),
+            (&b"\xffroute"[..], &b"hidden"[..]),
+            (&b"tenant\0id"[..], &b"orders"[..]),
+            (&b"route"[..], &b"secondary"[..]),
+        ];
+        let mut headers = OwnedHeaders::new_with_capacity(written.len());
+        for (key, value) in written {
+            headers = headers.insert_raw(RawHeader {
+                key,
+                value: Some(value),
+            });
+        }
+        let message = rdkafka::message::OwnedMessage::new(
+            Some(b"{}".to_vec()),
+            None,
+            "events".to_string(),
+            rdkafka::Timestamp::NotAvailable,
+            0,
+            0,
+            Some(headers),
+        );
+        let message = KafkaTopicIngestorMessage::from_message(message)
+            .assured("offset zero has a next offset");
+        let mut visited = Vec::new();
+        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
+        let expected = [
+            ("route", "primary"),
+            ("tenant\0id", "orders"),
+            ("route", "secondary"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(visited, expected);
+    }
+
     #[derive(Debug, bolero::TypeGenerator)]
     struct GeneratedHeaderWrite {
         name_index: u8,
@@ -2085,14 +2143,16 @@ mod tests {
             .with_max_len(1024)
             .with_type::<GeneratedHeaderWrites>()
             .for_each(|generated| {
-                // The driver exposes header names as zero-terminated UTF-8, and values by length.
-                let custom_name: String = generated
-                    .custom_name
-                    .iter()
-                    .copied()
-                    .filter(|character| *character != '\0')
-                    .collect();
-                let names = ["trace", "Trace", "", custom_name.as_str()];
+                // A name is read whole by its length, so a zero byte anywhere in it stays.
+                let custom_name: String = generated.custom_name.iter().copied().collect();
+                let names = [
+                    "trace",
+                    "Trace",
+                    "",
+                    "trace\0id",
+                    "\0trace",
+                    custom_name.as_str(),
+                ];
                 let written: Vec<_> = generated
                     .entries
                     .iter()

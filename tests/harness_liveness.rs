@@ -6737,6 +6737,44 @@ mod http_receiver_tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_body_answer_takes_precedence_over_the_script_for_the_requests_carrying_its_text() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script("respond 201"));
+        receiver.answer_requests_with_body_containing(
+            "\"id\":2".to_string(),
+            "respond 503"
+                .parse()
+                .assured("the answer is a valid receiver response"),
+        );
+        let client = reqwest::Client::new();
+        let mut statuses = Vec::new();
+        for body in [r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":2,"retry":true}"#] {
+            let response = client
+                .post(format!("{}/events", receiver.origin()))
+                .body(body)
+                .send()
+                .await
+                .assured("the receiver answers every request");
+            statuses.push(response.status().as_u16());
+        }
+        assert_eq!(
+            statuses,
+            [201, 503, 503],
+            "the script answers only the request whose body carries no answered text"
+        );
+        let captured = receiver
+            .wait_for_request(
+                "carrying the retry",
+                |request| request.body == br#"{"id":2,"retry":true}"#,
+                WITHIN,
+            )
+            .await
+            .assured("the retry was captured");
+        assert_eq!(captured.len(), 3);
+        assert!(!receiver.stop().await.was_forced());
+    }
+
+    #[nervix_primitives::test]
     async fn a_wait_for_a_request_line_ends_once_that_request_is_captured() {
         let receiver = start(ReceiverTransport::Plain).await;
         let client = reqwest::Client::new();
@@ -7193,6 +7231,43 @@ mod grpc_receiver_tests {
         let stop = receiver.stop().await;
         assert!(!stop.was_forced(), "{stop}");
         assert_eq!((stop.captured, stop.faults), (3, 0));
+    }
+
+    #[nervix_primitives::test]
+    async fn an_oversized_grpc_reply_exceeds_the_clients_receive_limit() {
+        let receiver = start().await;
+        receiver.script([GrpcAnswer::OversizedLogExportResponse]);
+        let mut connection = connect(&receiver).await;
+        let response = answer_head(&mut connection, message(0, b"export"))
+            .await
+            .assured("the receiver answers the scripted call");
+        let mut body = response.into_body();
+        let mut bytes = 0_usize;
+        while let Some(chunk) = nervix_primitives::time::timeout(WITHIN, body.data())
+            .await
+            .assured("the receiver makes progress while its client reads")
+        {
+            let chunk = chunk.assured("the scripted response body completes");
+            bytes = bytes
+                .checked_add(chunk.len())
+                .assured("the fixture's body fits in the test process");
+            body.flow_control()
+                .release_capacity(chunk.len())
+                .assured("the client releases exactly the bytes it read");
+        }
+        let trailers = body
+            .trailers()
+            .await
+            .assured("the scripted response ends with trailers")
+            .assured("the scripted response includes gRPC status trailers");
+        assert_eq!(
+            trailers.get("grpc-status"),
+            Some(&http::HeaderValue::from_static("0"))
+        );
+        assert!(bytes > 4 * 1024 * 1024 + 5, "{bytes} response bytes");
+        let stop = receiver.stop().await;
+        assert!(!stop.was_forced(), "{stop}");
+        assert_eq!((stop.captured, stop.faults), (1, 0));
     }
 
     #[nervix_primitives::test]

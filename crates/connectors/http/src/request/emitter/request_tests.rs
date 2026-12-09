@@ -1,13 +1,14 @@
-//! The requests the emitter hands hyper, against every prepared field and route.
+//! The requests the emitter hands hyper, against every request head, body and route.
 //!
 //! Layer: test harness.
-//! - **Owns.** A bounded domain of valid prepared requests, built only from valid methods, origins,
-//!   targets, application headers, bodies and routes, and the complete oracle of the request each
-//!   one becomes: its method, its target in origin or absolute form, the transport's fields, the
-//!   proxy's credentials, every application field in order, the declared empty length and the exact
-//!   body; and of the tunnel request that opens a proxy's way to its target.
-//! - **Depends on.** The emitter's conversion into hyper's request type and the vocabulary's
-//!   request fields.
+//! - **Owns.** A bounded domain of valid request heads and bodies, built only from valid methods,
+//!   origins, targets, declared application headers, bodies and routes, and the complete oracle of
+//!   the request each one becomes: its method, its target in origin or absolute form, the
+//!   transport's fields, the proxy's credentials, every declared application field once, the
+//!   declared empty length and the exact body; and of the tunnel request that opens a proxy's way
+//!   to its target.
+//! - **Depends on.** The emitter's opened head, its conversion into hyper's request type and the
+//!   vocabulary's request fields.
 //! - **Must not know.** Connections, DNS, TLS, responses or the host.
 
 #![cfg_attr(
@@ -19,14 +20,13 @@ use bytes::Bytes;
 use http::Request;
 use http_body_util::{BodyExt as _, Full};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{EmitterHttpRequest, EmitterRecordId};
 use nervix_models::{
-    HttpApplicationHeaders, HttpBodyMode, HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin,
-    Timestamp,
+    HttpBodyMode, HttpHeaderLimits, HttpMethod, HttpOrigin, HttpRequestHeader,
+    HttpRequestHeaderValue,
 };
 use url::Position;
 
-use super::{HttpRequestEmitter, HttpVersion, RequestForm};
+use super::{HttpRequestEmitter, HttpRequestHead, HttpVersion, RequestForm, SentHead};
 
 /// Spellings whose framing the property must cover deliberately: the methods that define request
 /// content, those that define none, their ASCII case variants, and extension methods.
@@ -69,8 +69,8 @@ enum RequestRoute {
     Forwarded { authenticated: bool },
 }
 
-/// One generated prepared request, with the route it travels. The route's fields come last, so a
-/// corpus input written before routes existed still spells the same request.
+/// One generated request head and body, with the route the request travels. The route's fields
+/// come last, so a corpus input written before routes existed still spells the same request.
 #[derive(Debug, bolero::TypeGenerator)]
 struct RequestCase {
     /// An index into [`METHODS`], or past it for an extension method of [`RequestCase::extension`].
@@ -81,7 +81,7 @@ struct RequestCase {
     #[generator(bolero::generator::produce_with::<Vec<Vec<u8>>>().len(0_usize..=4))]
     segments: Vec<Vec<u8>>,
     query: Option<Vec<u8>>,
-    /// Whether the application writes its own `Accept`.
+    /// Whether the statement declares its own `Accept`.
     accept: bool,
     #[generator(bolero::generator::produce_with::<Vec<(Vec<u8>, Vec<u8>)>>().len(0_usize..=6))]
     headers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -181,9 +181,10 @@ impl RequestCase {
         target
     }
 
-    /// The prepared request this case describes. A body is dropped for `GET` and `HEAD`, which
-    /// require `WITHOUT BODY`, so every case is a request the host can prepare.
-    fn request(&self) -> EmitterHttpRequest {
+    /// The head and the body this case describes. A body is dropped for `GET` and `HEAD`, which
+    /// require `WITHOUT BODY`, and a header name declared twice keeps its first declaration, as the
+    /// registry refuses a repeated one, so every case is a request a statement can declare.
+    fn head_and_body(&self) -> (HttpRequestHead, Option<Vec<u8>>) {
         let spelling = self.method_spelling();
         let requires_no_body =
             spelling.eq_ignore_ascii_case("GET") || spelling.eq_ignore_ascii_case("HEAD");
@@ -204,46 +205,41 @@ impl RequestCase {
         let target = origin
             .target(&self.target_text())
             .assured("the generator builds only origin-relative targets with plain segments");
-        let mut headers = HttpApplicationHeaders::default();
+        let mut headers = Vec::new();
         if self.accept {
-            headers
-                .insert(
-                    HttpHeaderName::parse("Accept").assured("Accept is an application header"),
-                    HttpHeaderValue::parse("application/json")
-                        .assured("a media type is a valid header value"),
-                )
-                .assured("one short header fits the application envelope");
+            headers.push(HttpRequestHeader {
+                name: "Accept".to_string(),
+                value: HttpRequestHeaderValue::Literal("application/json".to_string()),
+            });
         }
         for (name, value) in &self.headers {
             let name = format!("x-{}", spelled(name, NAME_BYTES, 12));
-            let value = header_value(value);
-            headers
-                .insert(
-                    HttpHeaderName::parse(&name).assured("an x- token is an application header"),
-                    HttpHeaderValue::parse(&value)
-                        .assured("generated UTF-8 is a valid header value"),
-                )
-                .assured("at most seven short headers fit the application envelope");
+            if headers.iter().any(|declared| declared.name == name) {
+                continue;
+            }
+            headers.push(HttpRequestHeader {
+                name,
+                value: HttpRequestHeaderValue::Literal(header_value(value)),
+            });
         }
-        EmitterHttpRequest {
-            id: EmitterRecordId::new(0),
+        let head = HttpRequestHead {
             method,
             target,
             headers,
-            body,
-            occurred_at: Timestamp::from_unix_nanos(0),
-        }
+        };
+        (head, body)
     }
 }
 
-/// Every field the request carries in `version` along `form`, in the order the transport adds
-/// them.
+/// Every field a request with `head` carries in `version` along `form`, in the order the transport
+/// adds them, with the head's application fields in the order the opened head holds them.
 fn expected_fields(
-    request: &EmitterHttpRequest,
+    head: &SentHead,
+    carries_body: bool,
     version: HttpVersion,
     form: RequestForm<'_>,
 ) -> Vec<(String, Vec<u8>)> {
-    let url = request.target.url();
+    let url = head.target.url();
     let mut fields = Vec::new();
     if version == HttpVersion::Http1 {
         let authority = url[Position::BeforeHost..Position::AfterPort].to_string();
@@ -259,24 +255,38 @@ fn expected_fields(
             authorization.as_bytes().to_vec(),
         ));
     }
-    let mut writes_accept = false;
-    for (name, _) in request.headers.iter() {
-        if name.as_str().eq_ignore_ascii_case("accept") {
-            writes_accept = true;
-        }
-    }
-    if !writes_accept {
+    if !head.headers.contains_key(http::header::ACCEPT) {
         fields.push(("accept".to_string(), b"*/*".to_vec()));
     }
-    for (name, value) in request.headers.iter() {
-        fields.push((
-            name.as_str().to_string(),
-            value.as_str().as_bytes().to_vec(),
-        ));
+    for (name, value) in &head.headers {
+        fields.push((name.as_str().to_string(), value.as_bytes().to_vec()));
     }
-    if request.body.is_none() && request.method.defines_content() {
+    if !carries_body && head.method.defines_content() {
         fields.push(("content-length".to_string(), b"0".to_vec()));
     }
+    fields
+}
+
+/// Every field `declared` writes, by its name in lowercase and exact value bytes, in name order.
+fn declared_fields(declared: &HttpRequestHead) -> Vec<(String, Vec<u8>)> {
+    let mut fields = Vec::new();
+    for header in &declared.headers {
+        let HttpRequestHeaderValue::Literal(value) = &header.value else {
+            panic!("the generator declares only literal values");
+        };
+        fields.push((header.name.to_ascii_lowercase(), value.as_bytes().to_vec()));
+    }
+    fields.sort();
+    fields
+}
+
+/// Every application field the opened `head` holds, by name and exact value bytes, in name order.
+fn opened_fields(head: &SentHead) -> Vec<(String, Vec<u8>)> {
+    let mut fields = Vec::new();
+    for (name, value) in &head.headers {
+        fields.push((name.as_str().to_string(), value.as_bytes().to_vec()));
+    }
+    fields.sort();
     fields
 }
 
@@ -304,10 +314,10 @@ fn carried_body(request: Request<Full<Bytes>>) -> Vec<u8> {
     }
 }
 
-/// The tunnel request a proxy receives for `request`: `CONNECT` to its host and port, which it
-/// also names as its `Host`, with the proxy's credentials.
-fn assert_tunnel_request(request: &EmitterHttpRequest, authorization: &str) {
-    let url = request.target.url();
+/// The tunnel request a proxy receives for a request with `head`: `CONNECT` to its host and port,
+/// which it also names as its `Host`, with the proxy's credentials.
+fn assert_tunnel_request(head: &SentHead, authorization: &str) {
+    let url = head.target.url();
     let tunnel = HttpRequestEmitter::tunnel_request(url, Some(authorization))
         .assured("every generated target has a host and a known port");
     let host = url.host_str().assured("every generated target has a host");
@@ -330,32 +340,34 @@ fn assert_tunnel_request(request: &EmitterHttpRequest, authorization: &str) {
 }
 
 #[test]
-fn bolero_requests_carry_every_prepared_field_on_every_route() {
+fn bolero_requests_carry_every_declared_field_on_every_route() {
     bolero::check!()
         .with_iterations(256)
         .with_max_len(512)
         .with_type::<RequestCase>()
         .for_each(|case| {
-            let request = case.request();
+            let (declared, body) = case.head_and_body();
+            let head = SentHead::open(declared.clone(), &[], HttpHeaderLimits::default())
+                .assured("every generated head opens");
+            assert_eq!(opened_fields(&head), declared_fields(&declared));
             let authorization = case.authorization();
             let (version, form) = case.sent_as(&authorization);
-            let url = request.target.url();
-            let sent = HttpRequestEmitter::http_request(&request, url, version, form)
-                .assured("every prepared request converts");
+            let url = head.target.url();
+            let sent = HttpRequestEmitter::http_request(&head, body.as_deref(), url, version, form)
+                .assured("every generated request converts");
 
             let expected_target = if version == HttpVersion::Http2 || form != RequestForm::Direct {
                 &url[..Position::AfterQuery]
             } else {
-                request.target.as_str()
+                head.target.as_str()
             };
-            assert_eq!(sent.method().as_str(), request.method.as_str());
+            assert_eq!(sent.method().as_str(), head.method.as_str());
             assert_eq!(sent.uri().to_string(), expected_target);
             assert_eq!(
                 carried_fields(&sent),
-                expected_fields(&request, version, form)
+                expected_fields(&head, body.is_some(), version, form)
             );
-            let expected_body = request.body.clone().unwrap_or_default();
-            assert_eq!(carried_body(sent), expected_body);
-            assert_tunnel_request(&request, &authorization);
+            assert_eq!(carried_body(sent), body.unwrap_or_default());
+            assert_tunnel_request(&head, &authorization);
         });
 }

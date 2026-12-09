@@ -505,8 +505,10 @@ the other waits for. So no operation waits for state-read or restore metadata ro
 bulk memory or an open bulk stream:
 
 - An operation that knows what it keeps of the earlier classes takes it first. A transferred
-  snapshot's install reads its state-read share from the container in place and takes it before it
-  charges the container, and a checkpoint fetch admits its payload before it opens the stream.
+  snapshot's install opens the copy the transfer left in its store, taking its state-read share
+  before it charges any section it reads. A checkpoint fetch that decodes its copy at once admits the
+  whole payload before it opens the stream, and a receive into the store admits the one chunk it
+  holds before it opens its stream.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
   it takes first. A state inspection keeps the census of a moving partition in state-read memory,
   and admits it together with one share of that class for the steps that may need it

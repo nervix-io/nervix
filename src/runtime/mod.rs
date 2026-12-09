@@ -270,7 +270,7 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
-mod http_request_fields;
+mod held_batches;
 mod inferencer;
 mod inferencer_admission;
 pub(crate) use inferencer::probe_onnx_runtime;
@@ -282,6 +282,8 @@ mod inferencer_observation;
 mod inferencer_state;
 mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
+#[cfg(test)]
+mod held_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -482,7 +484,7 @@ use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
-    RowToPack,
+    RowToPack, SourceRecords,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
@@ -498,7 +500,7 @@ use emitter_publishing::{
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
-    RowPreparationViolation, RowRequestAnswers, RowRequestBody, RowRequestDivisionViolation,
+    RowPreparationViolation, RowRequestAnswers, RowRequestDivisionViolation, RowRequestStore,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -548,10 +550,6 @@ use force_flush::{
     IngestorAckRootTrackers,
 };
 use generator::{GeneratorTask, GeneratorTaskSpec};
-use http_request_fields::{
-    AcceptedHttpRequests, AdmittedHttpRequests, CompiledHttpRequestFields, HttpRequestEvaluation,
-    HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
-};
 use inferencer_state::ReplicatedInferencerState;
 use ingest_decoding::{
     BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
@@ -716,7 +714,7 @@ pub(crate) use snapshot_staging::{
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle,
+    RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
@@ -724,7 +722,7 @@ pub(in crate::runtime) use state_store::{
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
     StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue,
+    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -759,12 +757,11 @@ pub(in crate::runtime) use vm_compile::{
     compile_emitter_filter_map_program, compile_key_projection_program,
 };
 use vm_compile::{
-    CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
-    OutputNamespaceInput, RouteProgram, RuntimeFilterScope, RuntimeVmCompileError,
-    RuntimeVmCompileResult, RuntimeVmSchema, RuntimeVmSchemaPair, bind_ingestor_filter_map_program,
-    bind_ingestor_measure_program, bind_parametrization_program,
-    bind_processor_output_filter_map_program, bind_scoped_filter_program,
-    collect_expression_field_paths, compile_emitter_filter_map_part,
+    CompiledMessageErrorSites, GeneratorSetProgramSchemas, OutputNamespaceInput, RouteProgram,
+    RuntimeFilterScope, RuntimeVmCompileError, RuntimeVmCompileResult, RuntimeVmSchema,
+    RuntimeVmSchemaPair, bind_ingestor_filter_map_program, bind_ingestor_measure_program,
+    bind_parametrization_program, bind_processor_output_filter_map_program,
+    bind_scoped_filter_program, collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,

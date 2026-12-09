@@ -1533,6 +1533,14 @@ that node reports a runtime revision prepared, wait until the hold is reached, a
 asserting command completion. These are per-scenario injected conditions; their waits have harness
 bounds and do not shorten the product's completion deadline.
 
+A scenario can also keep one node's health rounds from hearing of a peer through gossip, as at the
+start of a run whose gossip has not introduced that peer yet; the rounds still probe the peer as a
+member. It can hold a node's next health round before the round begins, armed while the node is
+stopped so the first round of its next run is the one held, wait for the hold, release it, wait for
+the live set the node publishes afterwards, and read whether that set lists a peer. Holding the
+first round orders what the restarted node does before it publishes against that publication, as
+the relay consumer restart scenario does with a batch it takes for admission.
+
 An injected hold is the opposite case: a product deadline races it. The scenario holds a controlled
 operation at a gate for a workload duration, and the node keeps its own deadline running while the
 operation waits. The scenario's margin is the part of the deadline the hold leaves.
@@ -3618,9 +3626,12 @@ unresolved, until a scenario step releases it with a response of its own choice;
 own timeout or the receiver's stop ends it sooner, so a scenario can observe state that must hold
 while a request is unresolved without betting on how long a scripted delay lasts. A request for a
 target the scenario answered by target takes that answer instead of the next scripted response,
-which gives each request of independent branches or source relays its own outcome whatever order
-they arrive in. Answering the same target again replaces its answer, so an endpoint that kept
-failing one request can recover while the scenario watches the retries.
+and a request whose body contains a text the scenario answered by body text takes that answer
+next, so requests that share one target, as every request of an HTTP emitter does, can still be
+told apart by the record their body carries. Either gives each request of independent branches or
+source relays its own outcome whatever order they arrive in. Answering the same target or text
+again replaces its answer, so an endpoint that kept failing one request can recover while the
+scenario watches the retries.
 
 The receiver also records two facts about how its clients treat their answers, each read once the
 requests it concerns have arrived. It keeps the most requests that were ever awaiting a response at

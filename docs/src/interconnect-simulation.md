@@ -716,9 +716,10 @@ runs against its workers.
 
 Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
-shared operation waits for a stream until its caller's own deadline. A burst of eleven requests finds
-the one bulk worker busy with its first, the other ten wait for that worker, each holding only its
-own charge, and control work is admitted in the same pass. Unread 2 MiB resource streams stop at one
+shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
+requests encodes one at a time, because each leases the peer's one shared bulk stream before it
+encodes: the other ten wait for that stream holding no copy, and control work is admitted in the
+same pass. Unread 2 MiB resource streams stop at one
 bulk receive window each, which the stalled peer backs with one `bulk_window` reservation per
 stream. They keep their admission and the chunk their window refused for as long as the stalled
 peer lives, thirty simulated seconds included, and once it reads them they complete and return every

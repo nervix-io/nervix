@@ -1548,6 +1548,10 @@ mod tests {
             pending: Vec::new(),
             flush_timer: BranchBufferTimer::default(),
             compiled_program: Some(offloaded_route_program(&schema, route)),
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Buffers,
+            )
+            .buffer(),
         };
         let (acks, completed) = AckSet::root();
         let batch = accepted_large_value_batch(acks);

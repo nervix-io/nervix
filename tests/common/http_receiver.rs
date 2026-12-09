@@ -896,12 +896,12 @@ pub(crate) enum ReceiverWaitError {
         latest_fault: LatestFault,
     },
     #[error(
-        "the receiver captured no request with the request line '{request_line}' within \
-         {waited:?}; it captured {captured} request(s) and {faults} fault(s), the latest: \
-         {latest_fault}"
+        "the receiver captured no request {request} within {waited:?}; it captured {captured} \
+         request(s) and {faults} fault(s), the latest: {latest_fault}"
     )]
     RequestLine {
-        request_line: String,
+        /// The request the wait looked for, as its request line or its line and body describe it.
+        request: String,
         captured: usize,
         waited: Duration,
         faults: usize,
@@ -1116,6 +1116,16 @@ struct ReceiverScript {
     /// The answer every request for one exact target takes, ahead of the script, which it leaves
     /// untouched.
     by_target: BTreeMap<String, ReceiverResponse>,
+    /// The answer every request whose body contains a text takes, after the answer of its target
+    /// and ahead of the script, which it leaves untouched. The first text the body contains, in
+    /// the order the scenario gave them, decides.
+    by_body: Vec<(String, ReceiverResponse)>,
+}
+
+/// Whether `body` holds the bytes of `text` anywhere.
+fn contains_text(body: &[u8], text: &str) -> bool {
+    let text = text.as_bytes();
+    text.is_empty() || body.windows(text.len()).any(|window| window == text)
 }
 
 #[derive(Default)]
@@ -1138,6 +1148,7 @@ impl ReceiverState {
                 pending: VecDeque::new(),
                 standing: ReceiverResponse::Respond(ScriptedResponse::status(200)),
                 by_target: BTreeMap::new(),
+                by_body: Vec::new(),
             }),
             captured: Mutex::new(Vec::new()),
             faults: Mutex::new(RecordedFaults::default()),
@@ -1159,19 +1170,22 @@ impl ReceiverState {
         });
     }
 
-    fn has_request_line(&self, request_line: &str) -> bool {
-        self.captured
-            .lock()
-            .iter()
-            .any(|request| request.request_line() == request_line)
+    fn has_request(&self, matches: &impl Fn(&CapturedRequest) -> bool) -> bool {
+        self.captured.lock().iter().any(matches)
     }
 
-    /// The response a request for `target` takes: the answer the scenario gave that target, or
-    /// else the next scripted response, or else the standing one.
-    fn next_response(&self, target: &str) -> ReceiverResponse {
+    /// The response a request for `target` carrying `body` takes: the answer the scenario gave
+    /// that target, or else the answer it gave a text the body contains, or else the next scripted
+    /// response, or else the standing one.
+    fn next_response(&self, target: &str, body: &[u8]) -> ReceiverResponse {
         let mut script = self.script.lock();
         if let Some(response) = script.by_target.get(target) {
             return response.clone();
+        }
+        for (text, response) in &script.by_body {
+            if contains_text(body, text) {
+                return response.clone();
+            }
         }
         match script.pending.pop_front() {
             Some(response) => response,
@@ -1378,6 +1392,21 @@ impl HttpReceiver {
         self.state.script.lock().by_target.insert(target, response);
     }
 
+    /// Answers every request whose body contains `text` with `response`, ahead of the script, which
+    /// such a request leaves untouched. Given again for the same text, the answer replaces the
+    /// earlier one.
+    pub(crate) fn answer_requests_with_body_containing(
+        &self,
+        text: String,
+        response: ReceiverResponse,
+    ) {
+        let mut script = self.state.script.lock();
+        match script.by_body.iter_mut().find(|(given, _)| *given == text) {
+            Some((_, answer)) => *answer = response,
+            None => script.by_body.push((text, response)),
+        }
+    }
+
     /// Answers held requests with `response`. Clear it after they have answered to hold the next
     /// scripted group as well.
     pub(crate) fn set_held_response(&self, response: Option<ReceiverResponse>) {
@@ -1424,17 +1453,33 @@ impl HttpReceiver {
         request_line: &str,
         within: Duration,
     ) -> Result<Vec<CapturedRequest>, ReceiverWaitError> {
+        self.wait_for_request(
+            &format!("with the request line '{request_line}'"),
+            |request| request.request_line() == request_line,
+            within,
+        )
+        .await
+    }
+
+    /// Waits until the receiver has captured a request `matches` accepts, which `described` names
+    /// in a failure.
+    pub(crate) async fn wait_for_request(
+        &self,
+        described: &str,
+        matches: impl Fn(&CapturedRequest) -> bool,
+        within: Duration,
+    ) -> Result<Vec<CapturedRequest>, ReceiverWaitError> {
         let mut captured_count = self.state.captured_count.subscribe();
         let state = self.state.clone();
         let waited = nervix_primitives::time::timeout(
             within,
-            captured_count.wait_for(|_| state.has_request_line(request_line)),
+            captured_count.wait_for(|_| state.has_request(&matches)),
         )
         .await;
         match waited {
             Ok(Ok(_)) => Ok(self.captured()),
             Ok(Err(_)) | Err(_) => Err(ReceiverWaitError::RequestLine {
-                request_line: request_line.to_string(),
+                request: described.to_string(),
                 captured: *self.state.captured_count.borrow(),
                 waited: within,
                 faults: self.state.fault_total(),
@@ -1746,6 +1791,7 @@ impl Http2Exchange {
                 value: value.as_bytes().to_vec(),
             });
         }
+        let sent_body = body.clone();
         let captured = CapturedRequest {
             method: parts.method.as_str().to_string(),
             target: target.clone(),
@@ -1765,7 +1811,8 @@ impl Http2Exchange {
         }
         // The request awaits its response from its capture until hyper is handed its final head.
         let mut awaiting = AwaitingResponse::begin(&self.state);
-        let ReceiverResponse::Respond(scripted) = self.state.next_response(&target) else {
+        let ReceiverResponse::Respond(scripted) = self.state.next_response(&target, &sent_body)
+        else {
             return Err(self.fault(ReceiverFault::UnsendableOverHttp2 {
                 connection: self.connection,
             }));
@@ -1897,6 +1944,7 @@ impl Connection {
             }
             let closes = request.closes;
             let target = request.captured.target.clone();
+            let body = request.captured.body.clone();
             match self.state.capture(request.captured) {
                 Capture::Kept => {}
                 Capture::AtLimit => {
@@ -1909,7 +1957,7 @@ impl Connection {
             // The request awaits its response from its capture until the receiver begins writing a
             // final head, or until its connection ends without one.
             let mut awaiting = AwaitingResponse::begin(&self.state);
-            let mut response = self.state.next_response(&target);
+            let mut response = self.state.next_response(&target, &body);
             if let ReceiverResponse::HoldUntilReleased = response {
                 response = match self.hold_until_released(&mut stream, &mut awaiting).await {
                     Ok(released) => released,

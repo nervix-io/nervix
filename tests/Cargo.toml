@@ -25,6 +25,7 @@ deloxide = [
   "nervix-deadlock/deloxide",
   "nervix-primitives/deloxide",
   "nervix-server/deloxide",
+  "nervix-storage-keys/deloxide",
 ]
 # The same diagnostic mode with compile-time historical lock-order instrumentation.
 deloxide-order = [
@@ -60,6 +61,7 @@ aws-sdk-sqs = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-licensing-protocol = { workspace = true }
 nervix-licensing-test-service = { workspace = true }
+nervix-storage-keys = { workspace = true }
 # The SDK crates disable their TLS defaults below; select AWS-LC on their shared client.
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 base64 = { workspace = true }
@@ -70,6 +72,7 @@ ciborium = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 cucumber = { workspace = true, features = ["libtest"] }
 error-stack = { workspace = true }
+faster-hex = { workspace = true }
 fjall = { workspace = true }
 flatbuffers = { workspace = true }
 flate2 = { workspace = true }

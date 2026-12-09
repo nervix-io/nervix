@@ -14,9 +14,12 @@ async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
     let mut attached = services.add_local_runtime_consumer(AckMode::Attached);
     let mut detached = services.add_local_runtime_consumer(AckMode::Detached);
     let mut batch = quiesce_test_batch();
-    let hold =
-        RelayHeldMessages::admit_local(services.fanout.held_messages(), batch.message_count())
-            .expect("the relay is active");
+    let hold = RelayHeldMessages::admit_local(
+        services.fanout.held_messages(),
+        batch.message_count(),
+        batch.held_bytes(),
+    )
+    .expect("the relay is active");
     let expected = hold
         .first()
         .span(batch.message_count())
