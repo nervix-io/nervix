@@ -914,8 +914,7 @@ Feature: Kafka ingestion
             route = read_header('route'),
             routes = count(read_headers('route'))
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION named_header_events_subscription TO named_header_events;
       START;
       """
