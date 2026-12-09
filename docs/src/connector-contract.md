@@ -839,11 +839,13 @@ it. `bb8` holds the connections within `POOL SIZE MAX`, and the host owns the no
 the pool and the lease each emitter borrows through, as the
 [pooled-client service](#the-pooled-client-service) describes. `bb8` tests every connection it hands
 to a checkout with the manager's `PING`, its `test_on_check_out` default, inside the checkout's
-`connect_timeout_ms`, and closes one that fails it. The manager sets up each connection with the
-driver's defaults, so every command on a command connection, that `PING` and each
-`PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
-publish as transient, and its retry can deliver a message Redis already published a second time. A
-pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
+`connect_timeout_ms`, and closes one that fails it. The manager sets each connection's response
+timeout to the client's `timeout_ms`, read through `ConfiguredDeadline::timeout_or` with the
+vocabulary's `DEFAULT_REDIS_COMMAND_TIMEOUT` of 500 ms where the client leaves it out, so every
+command on a command connection, that `PING` and each `PUBLISH`, waits that long for its answer. A
+late `PUBLISH` answer fails the publish as transient with the deadline leading its report, the
+driver's timeout beneath it, and its retry can deliver a message Redis already published a second
+time. A pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` from the vocabulary's client schema, whose
 defaults are 10 and 30 minutes: it closes a connection idle that long, the ones it keeps for
 `POOL SIZE MIN` included, and a connection that old when a publish returns it or while it is idle,

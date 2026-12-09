@@ -31896,27 +31896,32 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
     );
 }
 
-/// The user is the scenario's own, so no other scenario's access changes. Every command it sends
-/// runs, but the server answers each publish with a `NOPERM` error.
-#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
-async fn given_redis_with_delayed_publishes(
-    world: &mut ScenarioWorld,
-    name: String,
-    delay: String,
-) {
+/// A loopback Redis that answers setup and every `PING` at once and holds the answer to each
+/// `PUBLISH` until the scenario releases it: the first publisher keeps the client's connection, and
+/// every other publisher of the client waits for it, for exactly as long as the scenario needs.
+#[given(expr = "a Redis endpoint at placeholder {string} holds every publish until released")]
+async fn given_redis_holding_publishes(world: &mut ScenarioWorld, name: String) {
     assert!(world.counting_redis.is_none(), "the endpoint starts once");
-    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
-    let server = CountingRedis::start_with_publish_delay(delay).await;
+    let server = CountingRedis::start_holding_publishes().await;
     world.placeholders.insert(name, server.url());
     world.counting_redis = Some(server);
 }
 
-#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
-async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+#[when("the Redis endpoint releases its held publishes")]
+async fn when_redis_releases_held_publishes(world: &mut ScenarioWorld) {
+    world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the Redis endpoint that holds publishes")
+        .release_publishes();
+}
+
+#[then(expr = "the Redis endpoint eventually answers {int} publishes over one connection")]
+async fn then_redis_answers_publishes_over_one_connection(world: &mut ScenarioWorld, count: usize) {
     let server = world
         .counting_redis
         .as_ref()
-        .verified("the scenario started the delayed Redis endpoint");
+        .verified("the scenario started the Redis endpoint that holds publishes");
     let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
     assert_eq!(observed, count, "Redis answers every publish exactly once");
     assert_eq!(
