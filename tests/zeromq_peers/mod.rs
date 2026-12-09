@@ -16,7 +16,10 @@
     nervix::layer(harness, reason = "owns the scripted ZeroMQ peer scenario steps")
 )]
 
-use nervix_primitives::net::{TcpListener, TcpStream};
+use nervix_primitives::{
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
@@ -183,10 +186,12 @@ async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, a
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
-            let closed_sender = closed_sender.clone();
-            nervix_primitives::task::spawn(async move {
-                answer_with_an_announced_ready(stream, announced).await;
-                closed_sender.send_modify(|closed| *closed = closed.saturating_add(1));
+            // The emitter dials one connection at a time, so each is answered to its end in turn.
+            answer_with_an_announced_ready(stream, announced).await;
+            closed_sender.send_modify(|closed| {
+                *closed = closed
+                    .checked_add(1)
+                    .expect("a scenario closes far fewer connections than usize::MAX");
             });
         }
     });

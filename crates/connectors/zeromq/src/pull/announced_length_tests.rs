@@ -48,7 +48,8 @@ impl Announced {
             Self::NearTheLimit(offset) => MAX_MESSAGE_SIZE
                 .checked_sub(FRAME_OVERHEAD)
                 .assured("the limit holds one frame's handle")
-                .saturating_add_signed(i64::from(*offset)),
+                .checked_add_signed(i64::from(*offset))
+                .assured("an offset of at most 128 bytes stays above zero around the limit"),
             Self::Any(length) => *length,
         }
     }
