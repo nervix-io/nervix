@@ -1,9 +1,11 @@
 //! Outside the layer order: the steps that drive a node's ZeroMQ sockets with a scripted peer.
 //!
-//! - **Owns.** Raw TCP peers that write the exact ZMTP bytes a hostile peer sends: a pusher that
-//!   announces a message larger than the ingestor's client admits, and a listener on the emission
-//!   endpoint whose handshake announces a `READY` larger than the emitter's client admits. Watching
-//!   whether the node closes those connections.
+//! - **Owns.** Raw TCP peers that write the exact ZMTP bytes a hostile peer sends: a pusher that,
+//!   once its handshake is done, announces a message larger than the ingestor's client admits,
+//!   sends a second `READY`, an empty command or thousands of empty frames in one write, and a
+//!   listener on the emission endpoint whose handshake answers with a `READY` larger than the
+//!   emitter's client admits or with an empty command. Watching whether the node closes those
+//!   connections.
 //! - **Depends on.** The scenario's ZeroMQ ingest and emission addresses, loopback TCP and Tokio's
 //!   I/O traits.
 //! - **Must not know.** The ZeroMQ driver's decoder, or how an ingestor or emitter runs.
@@ -27,6 +29,14 @@ use super::*;
 /// The bytes of a ZMTP 3.0 greeting, which RFC 23 fixes.
 const GREETING_BYTES: usize = 64;
 
+/// The flags of a short command frame (RFC 23: bit 2 marks a command, and a clear bit 1 says its
+/// length takes one byte).
+const SHORT_COMMAND_FLAGS: u8 = 0b0000_0100;
+
+/// An empty message frame that another frame of its message follows (RFC 23): flags with only the
+/// MORE bit, then a one-byte length of zero.
+const EMPTY_FRAME_WITH_MORE: [u8; 2] = [0b0000_0001, 0];
+
 /// How long a scripted pusher waits after its connection is refused, while the node that runs the
 /// ingestor has not bound its PULL socket yet.
 const CONNECT_RETRY: Duration = Duration::from_millis(50);
@@ -35,8 +45,8 @@ const CONNECT_RETRY: Duration = Duration::from_millis(50);
 const CONNECT_BOUND: Duration = Duration::from_secs(30);
 
 /// A scripted peer listening on the scenario's ZeroMQ emission endpoint. It answers every
-/// connection with its greeting and a `READY` that announces more than the emitter admits, and
-/// counts the connections the emitter closed.
+/// connection with its greeting and a hostile frame where its `READY` belongs, and counts the
+/// connections the emitter closed.
 pub(crate) struct ScriptedZeroMqListener {
     closed: nervix_primitives::sync::watch::Receiver<usize>,
     _accepting: AbortOnDropHandle<()>,
@@ -61,9 +71,14 @@ fn ready(socket_type: &str) -> Vec<u8> {
     let length = u32::try_from(socket_type.len()).expect("a socket type is a short name");
     body.extend_from_slice(&length.to_be_bytes());
     body.extend_from_slice(socket_type.as_bytes());
-    let mut frame = vec![0b0000_0100];
-    frame.push(u8::try_from(body.len()).expect("a READY with one short property is short"));
-    frame.extend_from_slice(&body);
+    command(&body)
+}
+
+/// A short command frame whose whole body is `body`, whatever it says.
+fn command(body: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(body.len()).expect("a scripted command is a short frame");
+    let mut frame = vec![SHORT_COMMAND_FLAGS, length];
+    frame.extend_from_slice(body);
     frame
 }
 
@@ -111,22 +126,49 @@ async fn connect_to_ingest_endpoint(address: SocketAddr) -> TcpStream {
     }
 }
 
+/// Connects a scripted pusher to the node's ingest endpoint, which writes its greeting and `READY`
+/// and then `after` in one go, and keeps it for the step that watches its connection.
+async fn scripted_pusher_sends_after_its_handshake(world: &mut ScenarioWorld, after: &[u8]) {
+    let address = zeromq_tcp_address(&world.zeromq_ingest_addr());
+    let mut stream = connect_to_ingest_endpoint(address).await;
+    let mut bytes = greeting().to_vec();
+    bytes.extend(ready("PUSH"));
+    bytes.extend_from_slice(after);
+    stream
+        .write_all(&bytes)
+        .await
+        .expect("the ingest endpoint takes a greeting, a READY and what follows them");
+    world.scripted_zeromq_pusher = Some(stream);
+}
+
 #[when(
     expr = "a scripted ZeroMQ PUSH peer connects to the ingest endpoint and announces a message \
             of {word} bytes"
 )]
 async fn scripted_pusher_announces_a_message(world: &mut ScenarioWorld, announced: String) {
     let announced = announced_bytes(&announced);
-    let address = zeromq_tcp_address(&world.zeromq_ingest_addr());
-    let mut stream = connect_to_ingest_endpoint(address).await;
-    let mut bytes = greeting().to_vec();
-    bytes.extend(ready("PUSH"));
-    bytes.extend(long_header(false, announced));
-    stream
-        .write_all(&bytes)
-        .await
-        .expect("the ingest endpoint takes a greeting, a READY and a frame header");
-    world.scripted_zeromq_pusher = Some(stream);
+    scripted_pusher_sends_after_its_handshake(world, &long_header(false, announced)).await;
+}
+
+#[when("a scripted ZeroMQ PUSH peer connects to the ingest endpoint and sends a second READY")]
+async fn scripted_pusher_sends_a_second_ready(world: &mut ScenarioWorld) {
+    scripted_pusher_sends_after_its_handshake(world, &ready("PUSH")).await;
+}
+
+#[when("a scripted ZeroMQ PUSH peer connects to the ingest endpoint and sends an empty command")]
+async fn scripted_pusher_sends_an_empty_command(world: &mut ScenarioWorld) {
+    scripted_pusher_sends_after_its_handshake(world, &command(&[])).await;
+}
+
+#[when(
+    expr = "a scripted ZeroMQ PUSH peer connects to the ingest endpoint and sends {word} empty \
+            frames in one write"
+)]
+async fn scripted_pusher_sends_empty_frames(world: &mut ScenarioWorld, count: String) {
+    let count: usize = count
+        .parse()
+        .unwrap_or_else(|error| panic!("'{count}' is not a number of frames: {error}"));
+    scripted_pusher_sends_after_its_handshake(world, &EMPTY_FRAME_WITH_MORE.repeat(count)).await;
 }
 
 #[then(expr = "the ingest endpoint closes the scripted ZeroMQ peer's connection within {string}")]
@@ -138,17 +180,16 @@ async fn ingest_endpoint_closes_the_scripted_pusher(world: &mut ScenarioWorld, b
         .expect("a scripted ZeroMQ peer connected to the ingest endpoint");
     assert!(
         timeout(bound, read_until_closed(stream)).await.is_ok(),
-        "the ingest endpoint kept the connection of a peer that announced more than its client \
-         admits for {bound:?}"
+        "the ingest endpoint kept the connection of a peer whose frames it refused for {bound:?}"
     );
     world.scripted_zeromq_pusher = None;
 }
 
-/// Answers one connection with a greeting and a `READY` announcing `announced` bytes, then reads
+/// Answers one connection with a greeting and then `answer` where its `READY` belongs, then reads
 /// it until the other side closes it.
-async fn answer_with_an_announced_ready(mut stream: TcpStream, announced: u64) {
+async fn answer_the_handshake_with(mut stream: TcpStream, answer: &[u8]) {
     let mut bytes = greeting().to_vec();
-    bytes.extend(long_header(true, announced));
+    bytes.extend_from_slice(answer);
     if stream.write_all(&bytes).await.is_ok() {
         read_until_closed(&mut stream).await;
     }
@@ -158,8 +199,22 @@ async fn answer_with_an_announced_ready(mut stream: TcpStream, announced: u64) {
     expr = "a scripted ZeroMQ peer on the emission endpoint answers each connection with a READY \
             command announcing {word} bytes"
 )]
-async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, announced: String) {
+async fn scripted_listener_announces_a_ready(world: &mut ScenarioWorld, announced: String) {
     let announced = announced_bytes(&announced);
+    scripted_listener_on_the_emission_endpoint(world, long_header(true, announced)).await;
+}
+
+#[given(
+    "a scripted ZeroMQ peer on the emission endpoint answers each connection with an empty command"
+)]
+async fn scripted_listener_answers_with_an_empty_command(world: &mut ScenarioWorld) {
+    scripted_listener_on_the_emission_endpoint(world, command(&[])).await;
+}
+
+/// Listens on the scenario's emission endpoint with a scripted peer that answers each connection
+/// with its greeting and then `answer` where its `READY` belongs, and counts the connections the
+/// emitter closed.
+async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, answer: Vec<u8>) {
     let mut listener = None;
     for _ in 0..ZEROMQ_OBSERVER_BIND_ATTEMPTS {
         nervix_primitives::task::consume_budget().await;
@@ -187,7 +242,7 @@ async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, a
                 return;
             };
             // The emitter dials one connection at a time, so each is answered to its end in turn.
-            answer_with_an_announced_ready(stream, announced).await;
+            answer_the_handshake_with(stream, &answer).await;
             closed_sender.send_modify(|closed| {
                 *closed = closed
                     .checked_add(1)
@@ -217,8 +272,7 @@ async fn emitter_closes_a_connection_the_scripted_listener_answered(
     let closed = timeout(bound, listener.closed.wait_for(|closed| *closed > 0)).await;
     assert!(
         matches!(closed, Ok(Ok(_))),
-        "the emitter kept every connection whose READY announced more than its client admits for \
-         {bound:?}"
+        "the emitter kept every connection whose handshake it refused for {bound:?}"
     );
 }
 

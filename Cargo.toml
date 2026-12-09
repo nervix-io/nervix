@@ -950,10 +950,14 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
-# one connection announcing a terabyte aborts the node. Pin the 0.4.1 fork whose
-# SocketOptions::max_message_size refuses a frame that would take its message past the limit
-# before reserving it, and drops only that peer, until a release offers a limit.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "924bb1da86bcc6ed623524835527baa132706f14" }
+# one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
+# frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
+# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
+# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
+# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
+# only that peer, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

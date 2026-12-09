@@ -3255,8 +3255,9 @@ admit from a peer. The key has no default, and `CREATE CLIENT` refuses a client 
 value that is not a positive whole number, or a value above 9223372036854775807, the most one
 allocation can hold. A message counts the bytes of all of its frames, the discarded ones included,
 plus 32 bytes for each frame, the handle the driver keeps for it, so a peer cannot grow a message
-without bound by sending empty frames. Each frame of the opening handshake, a peer's `READY`
-command included, counts the same way on its own. A ZMTP frame begins with its length, and the
+without bound by sending empty frames. The socket decodes a message's frames one after another, so
+a message of thousands of frames, all of them in one read, is read like any other. Each frame of
+the opening handshake, a peer's `READY` command included, counts the same way on its own. A ZMTP frame begins with its length, and the
 socket checks that length before it reserves any room for the frame: a peer that announces a frame
 taking its message past `max_message_size` loses its connection, and nothing of that message
 reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
@@ -3291,8 +3292,12 @@ connection it made: when the peer closes it or goes away, the driver reports not
 connect again, so the ingestor stays ready and receives nothing more until it is started again by
 an alteration, a move to another node or a restart of its node. Where a peer can restart, bind the
 ingestor's socket and let the pushing peers connect to it. The driver also understands no ZMTP
-command after the handshake, so it closes the connection of a peer that sends a heartbeat at the
-first one; leave heartbeats off on the peers. A message still in a connection when it ends is lost.
+command after the handshake, so it closes the connection of a peer that sends one, a heartbeat or a
+second `READY`, at the first one; leave heartbeats off on the peers. It closes the connection of a
+peer whose command it cannot parse the same way, such as an empty command or one whose property
+claims more bytes than its frame holds, during the handshake too. The socket keeps reading its
+other peers, and the ingestor reports no error. A message still in a connection when it ends is
+lost.
 
 `SUSPEND` keeps the socket open but unread, so transport buffers fill and the peer's own
 high-water-mark policy determines whether sends queue, block, or drop. Buffered transport data is

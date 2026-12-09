@@ -4557,6 +4557,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/zeromq/src/pull/__fuzz__/pull__peer_frame_tests__bolero_a_peer_is_read_until_its_first_command_or_a_message_past_max_message_size/corpus"
+domain_version = 1
+features = []
+id = "zeromq-peer-frames"
+invariant = "Once a peer's handshake is done, the production PULL ingestor reads, in order, the first frame of every message the peer sends before its first command while the message's frames' bytes and 32 bytes for each frame fit the client's max_message_size, however many empty frames one read holds; at the peer's first command (a second READY, a command it cannot parse or one it does not know) or first message past the limit, the socket closes that peer's connection, nothing panics, and the ingestor reads nothing more of it."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-zeromq"
+random_iterations = 256
+source = "crates/connectors/zeromq/src/pull/peer_frame_tests.rs"
+test = "pull::peer_frame_tests::bolero_a_peer_is_read_until_its_first_command_or_a_message_past_max_message_size"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__http__properties__bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []
