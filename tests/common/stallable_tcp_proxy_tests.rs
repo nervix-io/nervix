@@ -29,7 +29,7 @@ use pulsar::message::{
     Codec as PulsarCodec, Message as PulsarFrame,
     proto::{
         BaseCommand, CommandCloseProducer, CommandLookupTopic, CommandLookupTopicResponse,
-        CommandProducerSuccess, base_command::Type as CommandType,
+        CommandPing, CommandProducerSuccess, base_command::Type as CommandType,
         command_lookup_topic_response::LookupType as TopicLookupType,
     },
 };
@@ -248,6 +248,166 @@ async fn a_reset_while_paused_ends_every_held_connection_before_it_returns() {
     write(&mut after, b"after").await;
     dependency.next_read().await;
     read_echo(&mut after, b"after").await;
+}
+
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulsar_stall_waits_for_the_ready_reply_to_reach_the_client() {
+    let PulsarConnection {
+        proxy,
+        mut broker,
+        mut client,
+        _port,
+    } = PulsarConnection::open().await;
+    let stall = proxy.stall_pulsar_after_producer_ready(OUTCOME_BOUND);
+    tokio::pin!(stall);
+    assert!(
+        futures_util::poll!(&mut stall).is_pending(),
+        "the stall must not hold producer creation before its reply"
+    );
+    let reply = PulsarFrame {
+        command: BaseCommand {
+            r#type: i32::from(CommandType::ProducerSuccess),
+            producer_success: Some(CommandProducerSuccess {
+                request_id: 7,
+                producer_name: "fixture-producer".to_string(),
+                producer_ready: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        payload: None,
+    };
+    broker
+        .send(reply.clone())
+        .await
+        .assured("the broker answers creation");
+    let held = stall
+        .as_mut()
+        .await
+        .assured("the established producer's connection may be stalled");
+    assert_eq!(held, 1, "the stall holds the producer's connection");
+    let observed = timeout(OUTCOME_BOUND, client.next())
+        .await
+        .assured("the creation reply precedes the stall")
+        .assured("the proxy remains connected")
+        .assured("the reply remains a complete frame");
+    assert_eq!(observed.command, reply.command);
+}
+
+/// A Pulsar stall holds only the connection a producer was created on. The client's other
+/// connection, such as the one it looks topics up on, and every later one are forwarded as before,
+/// and nothing the client writes on the held one reaches the broker before a reset ends it.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulsar_stall_holds_only_the_connection_its_producer_was_created_on() {
+    let port = BrokerPort(crate::port_pool::next_port().assured("the broker reserves its port"));
+    let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, port.0))
+        .await
+        .assured("the stand-in broker binds");
+    let address = broker
+        .local_addr()
+        .assured("the bound broker has an address");
+    let proxy = StallableTcpProxy::start_pulsar(address.ip().to_string(), address.port())
+        .await
+        .assured("the Pulsar proxy starts");
+    let lookups = TcpStream::connect(proxy.local_addr())
+        .await
+        .assured("the lookup connection reaches the proxy");
+    let (lookups_upstream, _) = broker
+        .accept()
+        .await
+        .assured("the proxy connects the lookups upstream");
+    let producing = TcpStream::connect(proxy.local_addr())
+        .await
+        .assured("the producer's connection reaches the proxy");
+    let (producing_upstream, _) = broker
+        .accept()
+        .await
+        .assured("the proxy connects the producer upstream");
+    let mut lookups = Framed::new(lookups, PulsarCodec);
+    let mut lookups_upstream = Framed::new(lookups_upstream, PulsarCodec);
+    let mut producing = Framed::new(producing, PulsarCodec);
+    let mut producing_upstream = Framed::new(producing_upstream, PulsarCodec);
+    producing_upstream
+        .send(PulsarFrame {
+            command: BaseCommand {
+                r#type: i32::from(CommandType::ProducerSuccess),
+                producer_success: Some(CommandProducerSuccess {
+                    request_id: 7,
+                    producer_name: "fixture-producer".to_string(),
+                    producer_ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payload: None,
+        })
+        .await
+        .assured("the broker answers creation");
+    timeout(OUTCOME_BOUND, producing.next())
+        .await
+        .assured("the creation reply reaches the client")
+        .assured("the proxy remains connected")
+        .assured("the reply remains a complete frame");
+
+    let held = proxy
+        .stall_pulsar_after_producer_ready(OUTCOME_BOUND)
+        .await
+        .assured("the producer's connection may be stalled");
+    assert_eq!(held, 1, "the stall holds the producer's connection alone");
+
+    let ping = || PulsarFrame {
+        command: BaseCommand {
+            r#type: i32::from(CommandType::Ping),
+            ping: Some(CommandPing {}),
+            ..Default::default()
+        },
+        payload: None,
+    };
+    lookups
+        .send(ping())
+        .await
+        .assured("the client writes a ping");
+    let forwarded = timeout(OUTCOME_BOUND, lookups_upstream.next())
+        .await
+        .assured("the lookup connection forwards within the bound")
+        .assured("the lookup connection stays open")
+        .assured("the ping remains a complete frame");
+    assert!(forwarded.command.ping.is_some());
+
+    // A connection the client opens after the stall began is forwarded as well.
+    let later = TcpStream::connect(proxy.local_addr())
+        .await
+        .assured("a later connection reaches the proxy");
+    proxy
+        .accepted_beyond_stall(OUTCOME_BOUND)
+        .await
+        .assured("the proxy accepts a connection after the stall");
+    let (later_upstream, _) = broker
+        .accept()
+        .await
+        .assured("the proxy connects the later connection upstream");
+    let mut later = Framed::new(later, PulsarCodec);
+    let mut later_upstream = Framed::new(later_upstream, PulsarCodec);
+    later.send(ping()).await.assured("the client writes a ping");
+    let carried = timeout(OUTCOME_BOUND, later_upstream.next())
+        .await
+        .assured("the later connection forwards within the bound")
+        .assured("the later connection stays open")
+        .assured("the ping remains a complete frame");
+    assert!(carried.command.ping.is_some());
+
+    producing
+        .send(ping())
+        .await
+        .assured("the client's write fits its socket buffer");
+    proxy.reset_connections();
+    let after_reset = timeout(OUTCOME_BOUND, producing_upstream.next())
+        .await
+        .assured("the reset reaches the broker's side within the bound");
+    assert!(
+        after_reset.is_none_or(|frame| frame.is_err()),
+        "nothing the client wrote on the stalled connection reached the broker"
+    );
 }
 
 #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]

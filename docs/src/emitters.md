@@ -1231,8 +1231,11 @@ framing, so such a message is written and refused afterwards. In `MODE ACK` the 
 every member the same way, as `destination_limit` with the broker's reason and its server error
 `NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
 Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
-tells it from the broker's other `NotAllowedError` refusals, such as a delivery delay beyond what
-its namespace allows, which stay `refused`, by the reason Pulsar's broker gives it. In `MODE NO ACK`
+tells it from the broker's other `NotAllowedError` refusals by the reason Pulsar's broker gives it.
+A delivery delay beyond what the namespace or topic allows rejects its record as `refused`. A
+`NotAllowedError` with a reason the emitter's outcomes do not name, such as a shadow topic's refusal
+of every message sent to it, says nothing about the record: the emitter keeps it, shows the refusal
+as its transient error and sends it again on its `RETRY POLICY`. In `MODE NO ACK`
 the message was already delivered when the producer accepted it, so the refusal is reported at
 finish through the emitter's typed failure, after that earlier completion.
 
@@ -2040,6 +2043,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`NotAllowedError with text containing Exceed maximum message size`: record rejection<br>`NotAllowedError with text containing Exceeds max allowed delivery delay`: record rejection<br>`maxMessageSize exceeded`: record rejection |
 | Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its connection: driver default, 100 messages; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
 | Driver limits | Messages above the broker's announced maximum are rejected. |
@@ -2050,8 +2054,12 @@ See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md
 
 The emitter uses the same [Pulsar topic names](ingestors.md#pulsar-topic-names) as the ingestor:
 short names use the client's namespace and fully qualified persistent or non-persistent names are
-sent as written. Provision the output topic before starting the emitter. `SUBSCRIPTION` and
-`TYPE` configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
+sent as written. Nervix creates no topic: a broker whose namespace creates topics creates the output
+topic when the emitter's producer first registers on it, which is Pulsar's default. On a broker
+whose namespace creates none, the emitter shows `misconfigured: topic
+'persistent://public/orders/events' does not exist`, keeps its records, and registers again at its
+`RETRY POLICY`'s maximum delay until an operator creates the topic. `SUBSCRIPTION` and `TYPE`
+configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
 clause follows its input list, as every emitter's does; see [emitter instances](#emitter-instances).
 
 `ACK` waits for each broker receipt, for up to `ACK TIMEOUT` after that record's hand-over. The
@@ -2140,9 +2148,14 @@ as and what each TLS key relaxes, and `CREATE PULSAR CLIENT` refuses the five TL
 `pulsar://...` address and a `namespace` that is not exactly a tenant and a namespace.
 
 The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry
-on the emitter's `RETRY POLICY`. An emitter whose client cannot connect shows why as its transient
-error, as in `the PULSAR broker refused the connection with AuthenticationError: ...`, and opens
-again on that policy.
+on the emitter's `RETRY POLICY`. A credential the broker refuses, and a role it does not authorize
+for the topic, are the emitter's setup: it shows them as `misconfigured:` with the broker's answer,
+as in `the PULSAR broker refused the connection with AuthenticationError: ...` or `access to topic
+'persistent://public/default/orders' was refused: the PULSAR broker answered AuthorizationError:
+...`, and opens again at that policy's maximum delay until an operator repairs them. An emitter
+whose client cannot connect for another reason shows why as its transient error and opens again on
+that policy. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-emit) list every broker
+answer the emitter takes as its setup's or as a record's rejection.
 
 An emitter instance opens one producer and keeps it. After a broker restart, a lost connection, or a
 broker that closed the producer to unload or move its topic, the emitter registers the same producer
@@ -2152,6 +2165,13 @@ topic at its `maxProducers`, the emitter keeps its records in either mode, shows
 transient error and tries again on its `RETRY POLICY`. A record on its way when the connection or the
 producer ended has an unknown outcome: `ACK` sends it again, and `NO ACK` acknowledged it when the
 producer took it.
+
+A connection can also stall without ending, so that a record's receipt misses its `ACK TIMEOUT`,
+or its operation timeout under `NO ACK`. The driver then stops using that connection and ends it
+when the producer next registers, instead of asking it to close the producer and waiting there for
+an answer that does not come. The broker lets go of a producer once it sees its connection end.
+Until then it refuses the producer on a new connection, which the emitter shows as its transient
+error and tries again on its `RETRY POLICY`.
 
 ### RabbitMQ
 

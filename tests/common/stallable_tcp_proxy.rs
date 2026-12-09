@@ -6,7 +6,8 @@
 //! - **Owns.** One loopback listener on a port drawn from the harness pool, each connection it
 //!   accepted with its client's address, when it accepted it and when it stopped serving it, the
 //!   connections it forwards to its dependency or holds unanswered, the gate that pauses both
-//!   directions of every forwarded one, resetting them, cutting the connection that carries a
+//!   directions of every forwarded one, the stall that pauses chosen connections for good while it
+//!   forwards every other one, resetting them, cutting the connection that carries a
 //!   client's byte past an armed count, and rewriting the broker address a Pulsar topic lookup
 //!   answers with, and when a ready producer-creation reply or a broker's close of a producer
 //!   reached its client.
@@ -58,6 +59,8 @@ pub(crate) struct StallableTcpProxy {
     paused: watch::Sender<bool>,
     /// Signalled to reset every connection the proxy forwards at that moment.
     resets: watch::Sender<()>,
+    /// The connections a stall holds.
+    stall: watch::Sender<Stall>,
     /// How many more bytes clients may write before the proxy cuts the connection that carries
     /// the next one, counted across every connection it forwards.
     cut: watch::Sender<CutState>,
@@ -104,6 +107,44 @@ impl CutState {
                     forwarded: remaining,
                 }
             }
+        }
+    }
+}
+
+/// The stall on chosen connections: each stays paused for good, whatever the proxy's own gate says,
+/// while every other connection, and every one the proxy accepts later, is forwarded as before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Stall {
+    /// The connections the stall holds, by the order the proxy accepted them, counting from zero.
+    held: std::collections::BTreeSet<usize>,
+    /// How many connections the proxy had accepted when the stall began.
+    accepted_before: usize,
+}
+
+/// What holds one forwarded connection: the proxy's own pause gate and a stall that names it. A
+/// connection's copies read both where they wait, so either holds the next read or write as soon as
+/// a scenario sets it.
+#[derive(Clone)]
+struct StallGate {
+    paused: watch::Receiver<bool>,
+    stall: watch::Receiver<Stall>,
+    /// The connection's place in the order the proxy accepted them, counting from zero.
+    ordinal: usize,
+}
+
+impl StallGate {
+    /// Whether the connection is held now. Both controls count as read.
+    fn held(&mut self) -> bool {
+        let paused = *self.paused.borrow_and_update();
+        let stalled = self.stall.borrow_and_update().held.contains(&self.ordinal);
+        paused || stalled
+    }
+
+    /// Waits until either control changes.
+    async fn changed(&mut self) -> io::Result<()> {
+        nervix_primitives::select! {
+            changed = self.paused.changed() => changed.map_err(io::Error::other),
+            changed = self.stall.changed() => changed.map_err(io::Error::other),
         }
     }
 }
@@ -259,6 +300,7 @@ impl StallableTcpProxy {
         let (accepted, _) = watch::channel(Vec::new());
         let (paused, paused_rx) = watch::channel(false);
         let (resets, resets_rx) = watch::channel(());
+        let (stall, stall_rx) = watch::channel(Stall::default());
         let (cut, _) = watch::channel(CutState::Unarmed);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
@@ -274,7 +316,6 @@ impl StallableTcpProxy {
                 let Ok((downstream, peer)) = incoming else {
                     return;
                 };
-                let paused = paused_rx.clone();
                 // Only a reset requested after this connection was accepted resets it.
                 let mut resets = resets_rx.clone();
                 resets.mark_unchanged();
@@ -290,6 +331,11 @@ impl StallableTcpProxy {
                         pulsar_producer_closed_at: None,
                     });
                 });
+                let gate = StallGate {
+                    paused: paused_rx.clone(),
+                    stall: stall_rx.clone(),
+                    ordinal,
+                };
                 let ended = ConnectionEnd {
                     accepted: task_accepted.clone(),
                     ordinal,
@@ -320,7 +366,7 @@ impl StallableTcpProxy {
                                 &mut downstream,
                                 &mut upstream,
                                 ForwardingGates {
-                                    paused,
+                                    gate,
                                     resets,
                                     cut,
                                     cancellation: connection_cancellation,
@@ -372,6 +418,7 @@ impl StallableTcpProxy {
             accepted,
             paused,
             resets,
+            stall,
             cut,
             cancellation,
             task,
@@ -542,6 +589,80 @@ impl StallableTcpProxy {
         self.resets.send_replace(());
     }
 
+    /// Stall `held`, the connections chosen by the order the proxy accepted them, for good: neither
+    /// direction of a stalled connection moves, so neither peer learns that the other closed it.
+    /// Every other connection, and every one the proxy accepts later, is forwarded as before.
+    fn stall_connections(
+        &self,
+        held: std::collections::BTreeSet<usize>,
+        accepted_before: usize,
+    ) -> usize {
+        let count = held.len();
+        self.stall.send_modify(|stall| {
+            stall.held = held;
+            stall.accepted_before = accepted_before;
+        });
+        count
+    }
+
+    /// Stall the connection a Pulsar producer was created on, once its creation reply reached its
+    /// client and while that connection is still open, as a broker that stopped answering on it.
+    /// Every other connection, such as the one the client looks topics up on, and every one the
+    /// proxy accepts later is forwarded as before. Returns how many connections the stall holds.
+    pub(crate) async fn stall_pulsar_after_producer_ready(
+        &self,
+        within: Duration,
+    ) -> io::Result<usize> {
+        let mut accepted = self.accepted.subscribe();
+        nervix_primitives::time::timeout(
+            within,
+            accepted.wait_for(|connections| {
+                connections.iter().any(|connection| {
+                    connection.ended_at.is_none() && connection.pulsar_producer_ready_at.is_some()
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "no live Pulsar producer creation reply reached its client within {within:?}"
+                ),
+            )
+        })?
+        .map_err(io::Error::other)?;
+        let (held, accepted_before) = {
+            let accepted = self.accepted.borrow();
+            let held = accepted
+                .iter()
+                .enumerate()
+                .filter(|(_, connection)| {
+                    connection.ended_at.is_none() && connection.pulsar_producer_ready_at.is_some()
+                })
+                .map(|(ordinal, _)| ordinal)
+                .collect();
+            (held, accepted.len())
+        };
+        Ok(self.stall_connections(held, accepted_before))
+    }
+
+    /// Wait until the proxy accepts a connection after the stall began.
+    pub(crate) async fn accepted_beyond_stall(&self, within: Duration) -> io::Result<()> {
+        let accepted_before = self.stall.borrow().accepted_before;
+        nervix_primitives::time::timeout(within, self.accepted_at_least(accepted_before + 1))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "no connection beyond the {accepted_before} accepted before the stall \
+                         arrived within {within:?}"
+                    ),
+                )
+            })
+    }
+
     /// Forward `bytes` more bytes clients write, counted across every connection, then cut the
     /// connection that carries the next one: the proxy forwards none of that connection's later
     /// bytes and resets it, as a connection that breaks partway through a transfer. The cut
@@ -593,7 +714,7 @@ async fn connect_dependency(
 /// The controls one forwarded connection follows: the pause gate, resets, the armed cut and the
 /// proxy's end.
 struct ForwardingGates {
-    paused: watch::Receiver<bool>,
+    gate: StallGate,
     resets: watch::Receiver<()>,
     cut: watch::Sender<CutState>,
     cancellation: CancellationToken,
@@ -608,7 +729,7 @@ async fn forward_through_stall_gate(
     context: ForwardingContext<'_>,
 ) -> ForwardingEnd {
     let ForwardingGates {
-        paused,
+        gate,
         mut resets,
         cut,
         cancellation,
@@ -617,13 +738,13 @@ async fn forward_through_stall_gate(
     let cut_reached = cancellation.child_token();
     let (downstream_read, downstream_write) = downstream.split();
     let (upstream_read, upstream_write) = upstream.split();
-    let upstream_paused = paused.clone();
+    let upstream_gate = gate.clone();
     let upstream_cancellation = cancellation.clone();
     let upstream_copy = async {
         let copied = copy_through_stall_gate(
             downstream_read,
             upstream_write,
-            upstream_paused,
+            upstream_gate,
             upstream_cancellation,
             Some(&cut),
         )
@@ -636,13 +757,13 @@ async fn forward_through_stall_gate(
     let downstream_copy = async {
         match context.protocol {
             ForwardingProtocol::Tcp => {
-                copy_through_stall_gate(upstream_read, downstream_write, paused, cancellation, None)
+                copy_through_stall_gate(upstream_read, downstream_write, gate, cancellation, None)
                     .await
             }
             ForwardingProtocol::Pulsar => forward_pulsar_responses(
                 upstream_read,
                 downstream_write,
-                paused,
+                gate,
                 cancellation,
                 context.local_addr,
                 context.connection,
@@ -716,7 +837,7 @@ impl Drop for StallableTcpProxy {
 async fn copy_through_stall_gate<Reader, Writer>(
     mut reader: Reader,
     mut writer: Writer,
-    mut paused: watch::Receiver<bool>,
+    mut gate: StallGate,
     cancellation: CancellationToken,
     cut: Option<&watch::Sender<CutState>>,
 ) -> io::Result<CopyEnd>
@@ -727,12 +848,12 @@ where
     let mut buffer = vec![0_u8; 16 * 1024];
     loop {
         nervix_primitives::task::consume_budget().await;
-        wait_for_proxy_resume(&mut paused, &cancellation).await?;
+        wait_for_proxy_resume(&mut gate, &cancellation).await?;
         let read = nervix_primitives::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(CopyEnd::Ended),
-            changed = paused.changed() => {
-                changed.map_err(io::Error::other)?;
+            changed = gate.changed() => {
+                changed?;
                 continue;
             }
             read = reader.read(&mut buffer) => read?,
@@ -741,7 +862,7 @@ where
             writer.shutdown().await?;
             return Ok(CopyEnd::Ended);
         }
-        wait_for_proxy_resume(&mut paused, &cancellation).await?;
+        wait_for_proxy_resume(&mut gate, &cancellation).await?;
         let mut admission = CutAdmission::Forward;
         if let Some(cut) = cut {
             cut.send_if_modified(|state| {
@@ -767,7 +888,7 @@ where
 async fn forward_pulsar_responses<Reader, Writer>(
     reader: Reader,
     writer: Writer,
-    mut paused: watch::Receiver<bool>,
+    mut gate: StallGate,
     cancellation: CancellationToken,
     local_addr: SocketAddr,
     connection: &ConnectionEnd,
@@ -780,12 +901,12 @@ where
     let mut writer = FramedWrite::new(writer, PulsarCodec);
     loop {
         nervix_primitives::task::consume_budget().await;
-        wait_for_proxy_resume(&mut paused, &cancellation).await?;
+        wait_for_proxy_resume(&mut gate, &cancellation).await?;
         let message = nervix_primitives::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(()),
-            changed = paused.changed() => {
-                changed.map_err(io::Error::other)?;
+            changed = gate.changed() => {
+                changed?;
                 continue;
             }
             message = reader.next() => message,
@@ -803,7 +924,7 @@ where
             .as_ref()
             .is_some_and(|reply| reply.producer_ready.unwrap_or(true));
         let producer_closed = message.command.close_producer.is_some();
-        wait_for_proxy_resume(&mut paused, &cancellation).await?;
+        wait_for_proxy_resume(&mut gate, &cancellation).await?;
         writer.send(message).await.map_err(io::Error::other)?;
         if producer_ready {
             connection.record_pulsar_producer_ready();
@@ -815,14 +936,14 @@ where
 }
 
 async fn wait_for_proxy_resume(
-    paused: &mut watch::Receiver<bool>,
+    gate: &mut StallGate,
     cancellation: &CancellationToken,
 ) -> io::Result<()> {
-    while *paused.borrow_and_update() {
+    while gate.held() {
         nervix_primitives::task::consume_budget().await;
         nervix_primitives::select! {
             _ = cancellation.cancelled() => return Err(io::Error::other("TCP proxy stopped")),
-            changed = paused.changed() => changed.map_err(io::Error::other)?,
+            changed = gate.changed() => changed?,
         }
     }
     Ok(())

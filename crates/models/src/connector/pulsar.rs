@@ -5,7 +5,7 @@
 //! - **Owns.** The Pulsar client Model, the topic ingestor and emitter Models with their delivery
 //!   modes, the topic and subscription names an ingestor reads with the rules Pulsar holds them to,
 //!   the namespace that qualifies a local topic name, who owns an ingestor's subscription and the
-//!   type it reads as, and what each entity declares.
+//!   type it reads as, and what each entity declares, its broker's answers among them.
 //!   Client declarations also own public configuration keys, types, defaults and confidentiality.
 //! - **Depends on.** The shared ingestor and emitter declarations and the names a body references.
 //! - **Must not know.** The Pulsar driver, or how a topic is consumed or
@@ -21,6 +21,14 @@ use std::num::NonZeroU64;
 use error_stack::Report;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+
+mod outcomes;
+
+pub use outcomes::{
+    PULSAR_AUTHENTICATION_ERROR, PULSAR_AUTHORIZATION_ERROR, PULSAR_DELIVERY_DELAY_REFUSAL,
+    PULSAR_MAX_MESSAGE_SIZE_EXCEEDED, PULSAR_NOT_ALLOWED_ERROR, PULSAR_SUBSCRIPTION_NOT_FOUND,
+    PULSAR_TOPIC_EMITTER_CODES, PULSAR_TOPIC_NOT_FOUND, PULSAR_TOPIC_SIZE_REFUSAL,
+};
 
 use super::{
     bounds::{
@@ -626,6 +634,9 @@ impl IngestorDeclaration for PulsarTopicIngestor {
         ],
         bounds: PULSAR_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] =
+        outcomes::TOPIC_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for PulsarTopicIngestor {
@@ -713,12 +724,7 @@ impl EmitterDeclaration for PulsarTopicEmitter {
             EnvelopeClauseKind::DeliverAfter,
         ],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "Pulsar protocol ServerError",
-            form: "the name of the ServerError value the broker answered with",
-            example: "NotAllowedError",
-            outcomes: &[],
-        }),
+        external_code: Some(PULSAR_TOPIC_EMITTER_CODES),
         bounds: PULSAR_EMITTER_BOUNDS,
     };
 }

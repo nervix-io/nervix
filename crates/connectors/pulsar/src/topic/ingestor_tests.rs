@@ -47,10 +47,11 @@ use pulsar::{
 use tokio_util::codec::Framed;
 
 use super::{
-    DURABLE_SUBSCRIPTION_EXISTS, PulsarAckReceipts, PulsarIngestorSubscription, PulsarRefusal,
-    PulsarServerError, PulsarSubscriptionRemoval, PulsarTopicIngestor, PulsarTopicIngestorError,
-    PulsarTopicIngestorPlan, PulsarTopicIngestorPosition, PulsarTopicIngestorSettings,
-    PulsarUnresolvedRequest,
+    DURABLE_SUBSCRIPTION_EXISTS, PulsarAckReceipts, PulsarClientError, PulsarIngestorConnection,
+    PulsarIngestorSubscription, PulsarRefusal, PulsarServerError, PulsarSubscriptionRemoval,
+    PulsarTopicIngestor, PulsarTopicIngestorError, PulsarTopicIngestorPlan,
+    PulsarTopicIngestorPosition, PulsarTopicIngestorSettings, PulsarUnresolvedRequest,
+    resume_failure,
 };
 
 const TOPIC: &str = "persistent://public/default/orders";
@@ -1458,6 +1459,15 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
             reason: Some(HELD.to_string()),
         }
     );
+    assert!(
+        matches!(
+            refused.current_context(),
+            IngestorError::Resume {
+                connector: "pulsar"
+            }
+        ),
+        "a subscription another consumer holds is held only for now, got {refused:?}"
+    );
     assert!(ingestor.needs_resume(), "the refused join is tried again");
 
     let resumed = ingestor
@@ -1500,6 +1510,15 @@ async fn an_unauthorized_join_is_reported_on_resume_and_can_be_retried() {
     };
     assert_eq!(refusal.error, Some(PulsarServerError::AuthorizationError));
     assert_eq!(refusal.reason.as_deref(), Some(DENIED));
+    assert!(
+        matches!(
+            failure.current_context(),
+            IngestorError::Misconfigured {
+                connector: "pulsar"
+            }
+        ),
+        "a role the broker refuses is the ingestor's setup, got {failure:?}"
+    );
     assert!(matches!(
         ingestor
             .resume(&host)
@@ -1507,6 +1526,260 @@ async fn an_unauthorized_join_is_reported_on_resume_and_can_be_retried() {
             .expect("the broker accepts the next join"),
         IngestorResume::Ready
     ));
+}
+
+/// A broker whose namespace creates no topics or subscriptions answers an owned subscription's join
+/// with `TopicNotFound` or `SubscriptionNotFound`. The ingestor names what is missing, as its setup,
+/// and joins once an operator provides it.
+#[nervix_primitives::test]
+async fn a_join_the_broker_answers_with_a_missing_entity_names_it_as_the_setups() {
+    for (answer, missing) in [
+        (
+            PulsarServerError::TopicNotFound,
+            format!("PULSAR topic '{TOPIC}' does not exist"),
+        ),
+        (
+            PulsarServerError::SubscriptionNotFound,
+            format!("PULSAR subscription 'orders-ingestor' of topic '{TOPIC}' does not exist"),
+        ),
+    ] {
+        let broker = LoopbackBroker::start_with(
+            0,
+            AckAnswer::Confirm,
+            SubscriptionAnswers::refusing(answer, "does not exist", 1),
+        )
+        .await;
+        let plan = plan(
+            &broker,
+            PulsarAckReceipts::Awaited,
+            PulsarSubscriptionOwnership::Ingestor {
+                start_at: nervix_models::IngestStartPosition::Earliest,
+            },
+        );
+        let host = host();
+        let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
+            .await
+            .expect("whether the topic exists is the broker's answer to the join");
+
+        let failure = ingestor
+            .resume(&host)
+            .await
+            .expect_err("the broker does not have what the join names");
+
+        assert_eq!(pulsar_failure(&failure).to_string(), missing);
+        assert!(
+            matches!(
+                failure.current_context(),
+                IngestorError::Misconfigured {
+                    connector: "pulsar"
+                }
+            ),
+            "{answer:?} is the ingestor's setup, got {failure:?}"
+        );
+        assert_eq!(
+            failure
+                .downcast_ref::<PulsarRefusal>()
+                .and_then(|refusal| refusal.error),
+            Some(answer),
+            "the broker's answer stays with the failure"
+        );
+        assert!(matches!(
+            ingestor
+                .resume(&host)
+                .await
+                .expect("the broker has it once an operator provided it"),
+            IngestorResume::Ready
+        ));
+    }
+}
+
+/// A probe the broker refuses for the ingestor's setup says what a refused join would: a topic it
+/// does not have is named, and a role it refuses keeps the broker's answer, both the ingestor's
+/// setup.
+#[nervix_primitives::test]
+async fn a_probe_refused_for_the_setup_is_the_ingestors_misconfiguration() {
+    for (answer, reason, described) in [
+        (
+            PulsarServerError::TopicNotFound,
+            "Topic does not exist",
+            format!("PULSAR topic '{TOPIC}' does not exist"),
+        ),
+        (
+            PulsarServerError::AuthorizationError,
+            "Client is not authorized to Consume",
+            format!(
+                "the PULSAR broker refused a consumer of subscription 'orders-ingestor' of topic \
+                 '{TOPIC}' with AuthorizationError: Client is not authorized to Consume"
+            ),
+        ),
+    ] {
+        let answers = SubscriptionAnswers {
+            non_durable: CommandAnswer::Refuse(answer, reason),
+            unsubscribe: CommandAnswer::Accept,
+            durable_refusal: None,
+        };
+        let broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
+        let plan = plan(
+            &broker,
+            PulsarAckReceipts::Awaited,
+            PulsarSubscriptionOwnership::Provisioned,
+        );
+        let host = host();
+        let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
+            .await
+            .expect("opening a provisioned subscription asks the broker nothing");
+
+        let failure = ingestor
+            .resume(&host)
+            .await
+            .expect_err("the broker refused the probe for the ingestor's setup");
+
+        assert_eq!(pulsar_failure(&failure).to_string(), described);
+        assert!(
+            matches!(
+                failure.current_context(),
+                IngestorError::Misconfigured {
+                    connector: "pulsar"
+                }
+            ),
+            "{answer:?} is the ingestor's setup, got {failure:?}"
+        );
+        assert!(ingestor.needs_resume(), "the ingestor joined nothing");
+    }
+}
+
+/// What a failed lookup of the topic's partitions says: a topic the broker does not have is named
+/// as the ingestor's setup, a refused role is its setup too, another refusal is transient, and a
+/// failure no broker answered keeps the client's error beneath it.
+#[test]
+fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
+    let lookup = |answer: PulsarServerError, reason: &str| {
+        PulsarIngestorConnection::lookup_failure(
+            PulsarError::ServiceDiscovery(PulsarServiceDiscoveryError::Query(
+                Some(answer),
+                Some(reason.to_owned()),
+            )),
+            TOPIC,
+        )
+    };
+
+    let missing = lookup(PulsarServerError::TopicNotFound, "Topic does not exist");
+    assert_eq!(
+        missing.current_context().to_string(),
+        format!("PULSAR topic '{TOPIC}' does not exist")
+    );
+    assert_eq!(
+        missing
+            .downcast_ref::<PulsarRefusal>()
+            .and_then(|refusal| refusal.error),
+        Some(PulsarServerError::TopicNotFound),
+        "the broker's answer stays with the failure"
+    );
+    assert!(matches!(
+        resume_failure(missing).current_context(),
+        IngestorError::Misconfigured {
+            connector: "pulsar"
+        }
+    ));
+
+    let refused = lookup(
+        PulsarServerError::AuthorizationError,
+        "Client is not authorized to Lookup",
+    );
+    assert_eq!(
+        refused.current_context().to_string(),
+        format!(
+            "the PULSAR broker refused the lookup of topic '{TOPIC}' with AuthorizationError: \
+             Client is not authorized to Lookup"
+        )
+    );
+    assert!(matches!(
+        resume_failure(refused).current_context(),
+        IngestorError::Misconfigured {
+            connector: "pulsar"
+        }
+    ));
+
+    let unready = lookup(
+        PulsarServerError::ServiceNotReady,
+        "Namespace bundle is being unloaded",
+    );
+    assert!(matches!(
+        unready.current_context(),
+        PulsarTopicIngestorError::LookupRefused { .. }
+    ));
+    assert!(matches!(
+        resume_failure(unready).current_context(),
+        IngestorError::Resume {
+            connector: "pulsar"
+        }
+    ));
+
+    let unanswered = PulsarIngestorConnection::lookup_failure(
+        PulsarError::Connection(PulsarConnectionError::Disconnected),
+        TOPIC,
+    );
+    assert!(matches!(
+        unanswered.current_context(),
+        PulsarTopicIngestorError::Subscribe { topic } if topic == TOPIC
+    ));
+    assert!(
+        unanswered.contains::<PulsarError>(),
+        "the client's error stays beneath the failure"
+    );
+    assert!(matches!(
+        resume_failure(unanswered).current_context(),
+        IngestorError::Resume {
+            connector: "pulsar"
+        }
+    ));
+}
+
+/// A resume whose client did not connect follows what the broker answered the connection with: a
+/// refused credential and a client its entries cannot describe are the ingestor's setup, while
+/// another refusal, a server error this client does not know and a connection that never opened
+/// are transient.
+#[test]
+fn a_resume_whose_client_did_not_connect_follows_the_declared_outcomes() {
+    let refused = |error| PulsarClientError::Refused {
+        refusal: PulsarRefusal {
+            error,
+            reason: Some("refused".to_owned()),
+        },
+    };
+    for (failure, misconfigured) in [
+        (refused(Some(PulsarServerError::AuthenticationError)), true),
+        (PulsarClientError::Configuration, true),
+        (refused(Some(PulsarServerError::ServiceNotReady)), false),
+        (refused(None), false),
+        (PulsarClientError::NotOpened, false),
+    ] {
+        let described = format!("{failure:?}");
+        let resumed = resume_failure(
+            error_stack::Report::new(failure).change_context(PulsarTopicIngestorError::Connect),
+        );
+        if misconfigured {
+            assert!(
+                matches!(
+                    resumed.current_context(),
+                    IngestorError::Misconfigured {
+                        connector: "pulsar"
+                    }
+                ),
+                "{described} is the ingestor's setup"
+            );
+        } else {
+            assert!(
+                matches!(
+                    resumed.current_context(),
+                    IngestorError::Resume {
+                        connector: "pulsar"
+                    }
+                ),
+                "{described} is transient"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1667,12 +1940,15 @@ async fn a_missing_provisioned_subscription_is_reported_and_never_created() {
     };
     assert_eq!(subscription.as_str(), "orders-ingestor");
     assert_eq!(topic, TOPIC);
-    assert!(matches!(
-        error.current_context(),
-        IngestorError::Resume {
-            connector: "pulsar"
-        }
-    ));
+    assert!(
+        matches!(
+            error.current_context(),
+            IngestorError::Misconfigured {
+                connector: "pulsar"
+            }
+        ),
+        "a provisioned subscription that does not exist is the ingestor's setup, got {error:?}"
+    );
     assert_eq!(
         pulsar_failure(&error).to_string(),
         "PULSAR subscription 'orders-ingestor' of topic 'persistent://public/default/orders' does \

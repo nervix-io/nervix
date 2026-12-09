@@ -87,6 +87,7 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("http_readiness.rs"),
     include_bytes!("kafka_broker.rs"),
     include_bytes!("kafka_token_server.rs"),
+    include_bytes!("pulsar_auth.rs"),
     include_bytes!("redis.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
@@ -206,6 +207,9 @@ pub const PULSAR_AUTH_TLS_ADDR: &str = "pulsar_auth_tls_addr";
 pub const PULSAR_AUTH_TOKEN: &str = "pulsar_auth_token";
 /// A well-formed token signed by a key the broker at [`PULSAR_AUTH_ADDR`] does not hold.
 pub const PULSAR_AUTH_FORGED_TOKEN: &str = "pulsar_auth_forged_token";
+/// A token the broker at [`PULSAR_AUTH_ADDR`] accepts for a role it grants nothing, so it refuses
+/// that role every topic.
+pub const PULSAR_AUTH_UNAUTHORIZED_TOKEN: &str = "pulsar_auth_unauthorized_token";
 pub const RABBITMQ_ADDR: &str = "rabbitmq_addr";
 pub const RABBITMQ_MANAGEMENT_ADDR: &str = "rabbitmq_management_addr";
 pub const RABBITMQ_TLS_ADDR: &str = "rabbitmq_tls_addr";

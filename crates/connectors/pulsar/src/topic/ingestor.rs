@@ -6,7 +6,8 @@
 //!   it connects, resolves assigned partition topics and joins the declared subscription as the
 //!   instance's consumer. It also owns the provisioned-subscription check, the removal of an owned
 //!   subscription, checked message metadata and ordered properties, broker-confirmed
-//!   acknowledgements, redelivery requests and their typed outcomes.
+//!   acknowledgements, redelivery requests and their typed outcomes, and which failures of its
+//!   connection, lookups and joins the outcomes it declares make its setup's.
 //! - **Depends on.** The connector contract and ingestor host handle, the shared Pulsar client
 //!   builder and topic qualification, typed client entries, the recovery vocabulary,
 //!   `error-stack`, Tokio and `pulsar`.
@@ -48,9 +49,9 @@ use nervix_connector::{
     IngestorResume, client_config_value,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalPartition, ExternalPartitionRead, PulsarSubscription,
-    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName,
-    Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
+    ExternalPartition, ExternalPartitionRead, PulsarSubscription, PulsarSubscriptionName,
+    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName, Timestamp,
 };
 use nervix_primitives::time::{Instant, sleep_until, timeout_at};
 use nervix_recovery::Reported as _;
@@ -66,7 +67,9 @@ use pulsar::{
 use thiserror::Error;
 use url::Url;
 
-use super::connection::{PreparedPulsarClient, PulsarClientConnection, PulsarRefusal};
+use super::connection::{
+    PreparedPulsarClient, PulsarClientConnection, PulsarClientError, PulsarRefusal,
+};
 
 const PULSAR: &str = "pulsar";
 
@@ -192,6 +195,20 @@ pub enum PulsarTopicIngestorError {
         subscription: PulsarSubscriptionName,
         topic: String,
     },
+    /// The topic does not exist, and the broker creates none in its namespace. The ingestor
+    /// reports it until an operator creates it or the namespace's policy lets the broker do so.
+    #[error("{connector} topic '{topic}' does not exist", connector = ConnectorKind::Pulsar)]
+    MissingTopic { topic: String },
+    /// The broker refused the lookup of the topic's partitions, such as for a role that may not
+    /// consume from it.
+    #[error(
+        "the {connector} broker refused the lookup of topic '{topic}' with {refusal}",
+        connector = ConnectorKind::Pulsar
+    )]
+    LookupRefused {
+        topic: String,
+        refusal: PulsarRefusal,
+    },
     /// Whether a provisioned subscription exists could not be learned; the client's error is the
     /// cause beneath.
     #[error(
@@ -229,6 +246,21 @@ pub enum PulsarTopicIngestorError {
 }
 
 impl PulsarTopicIngestorError {
+    /// The outcome the ingestor's declared outcomes give this failure, where it is one they
+    /// classify: a topic or subscription the broker does not have, and the broker's refusal of a
+    /// lookup or a join.
+    fn outcome(&self, declared: &[ExternalOutcomeDeclaration]) -> Option<ConnectorOutcome> {
+        match self {
+            Self::MissingSubscription { .. } | Self::MissingTopic { .. } => {
+                Some(ConnectorOutcome::Misconfiguration)
+            }
+            Self::SubscriptionRefused { refusal, .. } | Self::LookupRefused { refusal, .. } => {
+                Some(refusal.outcome(declared))
+            }
+            _ => None,
+        }
+    }
+
     /// What a failed acknowledgement means: the refusal the broker answered with, an answer the
     /// client could not get, or a failure this ingestor does not classify, which keeps the client's
     /// error beneath it.
@@ -412,19 +444,42 @@ impl PulsarIngestorSubscription {
             .map_err(|error| self.join_failure(error))
     }
 
-    /// What a failed join means: the refusal the broker answered with, or a failure this ingestor
-    /// does not classify, which keeps the client's error beneath it.
+    /// What a failed join means: a topic or a subscription the broker does not have, any other
+    /// refusal the broker answered with, or a failure this ingestor does not classify, which keeps
+    /// the client's error beneath it.
     fn join_failure(&self, error: PulsarError) -> Report<PulsarTopicIngestorError> {
         if let Some(refusal) = PulsarRefusal::of_request(&error) {
-            return Report::new(PulsarTopicIngestorError::SubscriptionRefused {
-                subscription: self.subscription.name.clone(),
-                topic: self.topic.clone(),
-                refusal,
-            });
+            return self.refused(refusal);
         }
         Report::new(error).change_context(PulsarTopicIngestorError::Subscribe {
             topic: self.topic.clone(),
         })
+    }
+
+    /// What the broker's refusal of a join to this subscription, or of the lookup before it, says:
+    /// a topic or a subscription that does not exist names it, and any other refusal stays the
+    /// refusal of this subscription.
+    fn refused(&self, refusal: PulsarRefusal) -> Report<PulsarTopicIngestorError> {
+        let missing = match refusal.error {
+            Some(PulsarServerError::TopicNotFound) => PulsarTopicIngestorError::MissingTopic {
+                topic: self.topic.clone(),
+            },
+            Some(PulsarServerError::SubscriptionNotFound) => {
+                PulsarTopicIngestorError::MissingSubscription {
+                    subscription: self.subscription.name.clone(),
+                    topic: self.topic.clone(),
+                }
+            }
+            _ => {
+                return Report::new(PulsarTopicIngestorError::SubscriptionRefused {
+                    subscription: self.subscription.name.clone(),
+                    topic: self.topic.clone(),
+                    refusal,
+                });
+            }
+        };
+        // The answer stays with the failure without becoming the cause an operator reads first.
+        Report::new(missing).attach(refusal)
     }
 
     /// The creation position shared by data consumers and the durable removal consumer.
@@ -492,6 +547,15 @@ impl PulsarIngestorSubscription {
             Err(error) => {
                 if Self::refused_for_a_durable_subscription(&error) {
                     return Ok(());
+                }
+                // A probe the broker refuses for the ingestor's setup, such as for a topic it does
+                // not have or a role that may not consume from it, says what a refused join would.
+                // Any other refusal leaves the subscription unverified.
+                if let Some(refusal) = PulsarRefusal::of_request(&error)
+                    && refusal.outcome(PulsarTopicIngestor::KIND.external_outcomes())
+                        == ConnectorOutcome::Misconfiguration
+                {
+                    return Err(self.refused(refusal));
                 }
                 return Err(Report::new(error).change_context(
                     PulsarTopicIngestorError::VerifySubscription {
@@ -968,6 +1032,27 @@ enum PulsarIngestorConnection {
 }
 
 impl PulsarIngestorConnection {
+    /// What a failed lookup of `topic`'s partitions means: a topic the broker does not have, the
+    /// broker's refusal of the lookup, or a failure this ingestor does not classify, which keeps
+    /// the client's error beneath it.
+    fn lookup_failure(error: PulsarError, topic: &str) -> Report<PulsarTopicIngestorError> {
+        let Some(refusal) = PulsarRefusal::of_request(&error) else {
+            return Report::new(error).change_context(PulsarTopicIngestorError::Subscribe {
+                topic: topic.to_owned(),
+            });
+        };
+        if refusal.error == Some(PulsarServerError::TopicNotFound) {
+            return Report::new(PulsarTopicIngestorError::MissingTopic {
+                topic: topic.to_owned(),
+            })
+            .attach(refusal);
+        }
+        Report::new(PulsarTopicIngestorError::LookupRefused {
+            topic: topic.to_owned(),
+            refusal,
+        })
+    }
+
     async fn connect(
         prepared: &PreparedPulsarClient,
         topic: &str,
@@ -982,9 +1067,7 @@ impl PulsarIngestorConnection {
             let topics = client
                 .lookup_partitioned_topic(topic.to_owned())
                 .await
-                .change_context_lazy(|| PulsarTopicIngestorError::Subscribe {
-                    topic: topic.to_owned(),
-                })?;
+                .map_err(|error| Self::lookup_failure(error, topic))?;
             let mut assigned = Vec::new();
             for (index, (topic, _)) in topics.into_iter().enumerate() {
                 let index =
@@ -1051,6 +1134,28 @@ impl PulsarTopicIngestor {
     }
 }
 
+/// A failed resume, which the outcomes the ingestor declares classify: its setup's where the broker
+/// refused the client's credential or a lookup or join for its topic, or does not have its topic
+/// or subscription, and transient otherwise.
+fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorError> {
+    let declared = PulsarTopicIngestor::KIND.external_outcomes();
+    let misconfigured = failure.frames().any(|frame| {
+        let outcome = match frame.downcast_ref::<PulsarTopicIngestorError>() {
+            Some(error) => error.outcome(declared),
+            None => frame
+                .downcast_ref::<PulsarClientError>()
+                .map(|error| error.outcome(declared)),
+        };
+        outcome == Some(ConnectorOutcome::Misconfiguration)
+    });
+    let context = if misconfigured {
+        IngestorError::Misconfigured { connector: PULSAR }
+    } else {
+        IngestorError::Resume { connector: PULSAR }
+    };
+    failure.change_context(context)
+}
+
 #[async_trait]
 impl IngestorConnector for PulsarTopicIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -1098,7 +1203,7 @@ impl IngestorConnector for PulsarTopicIngestor {
                 self.instance_index,
             )
             .await
-            .change_context(IngestorError::Resume { connector: PULSAR })?;
+            .map_err(resume_failure)?;
         }
         if let PulsarIngestorConnection::Connected {
             client,
@@ -1110,7 +1215,7 @@ impl IngestorConnector for PulsarTopicIngestor {
                 .subscription
                 .consumer(client, assigned_topics.as_deref(), self.instance_index)
                 .await
-                .change_context(IngestorError::Resume { connector: PULSAR })?;
+                .map_err(resume_failure)?;
             self.consumer = Some(subscribed);
         }
         Ok(IngestorResume::Ready)

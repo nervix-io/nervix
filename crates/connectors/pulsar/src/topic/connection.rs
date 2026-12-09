@@ -5,9 +5,10 @@
 //! - **Owns.** Preparing a driver client locally from its address, authentication, the supplied
 //!   outward TLS policy and certificate trust settings. It builds and connects the prepared
 //!   client on request, configures one attempt per connection or operation, and carries typed
-//!   connection failures and broker refusals back to the caller.
+//!   connection failures and broker refusals back to the caller, with the outcome an entity's
+//!   declaration gives a refusal.
 //! - **Depends on.** The connector contract's TLS configuration, typed client configuration
-//!   entries, `error-stack` and `pulsar`.
+//!   entries, the outcomes the Pulsar vocabulary declares, `error-stack` and `pulsar`.
 //! - **Must not know.** Ingestors, emitters, topics, subscriptions, why a caller connects, or the
 //!   host's retry cadence.
 
@@ -30,13 +31,16 @@ use nervix_connector::{
     RustlsClientConfigProvider, ServerCertificateTrust, client_config_value, client_tls_paths,
     optional_bool_client_config_value, optional_client_config_value,
 };
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
+    ExternalResponseCode,
+};
 use pulsar::{
     Authentication, ConnectionRetryOptions, Error as PulsarError, OperationRetryOptions, Pulsar,
     PulsarBuilder, TokioExecutor,
     error::{
         ConnectionError as PulsarConnectionError, ConsumerError as PulsarConsumerError,
-        ServiceDiscoveryError as PulsarServiceDiscoveryError,
+        ProducerError as PulsarProducerError, ServiceDiscoveryError as PulsarServiceDiscoveryError,
     },
     message::proto::ServerError as PulsarServerError,
 };
@@ -77,13 +81,17 @@ impl fmt::Display for PulsarRefusal {
 }
 
 impl PulsarRefusal {
-    /// What the broker refused a request with, when `error` says it answered one with a refusal: the
-    /// subscribe or the unsubscribe, or the topic lookup before the subscribe. Any other failure of
-    /// the request is not the broker's refusal.
+    /// What the broker refused a request with, when `error` says it answered one with a refusal: a
+    /// consumer's subscribe or unsubscribe, a producer's registration or one of its messages, or
+    /// the topic lookup before either. Any other failure of the request is not the broker's
+    /// refusal.
     pub(super) fn of_request(error: &PulsarError) -> Option<Self> {
         let (code, reason) = match error {
             PulsarError::Connection(PulsarConnectionError::PulsarError(code, reason))
             | PulsarError::Consumer(PulsarConsumerError::Connection(
+                PulsarConnectionError::PulsarError(code, reason),
+            ))
+            | PulsarError::Producer(PulsarProducerError::Connection(
                 PulsarConnectionError::PulsarError(code, reason),
             ))
             | PulsarError::ServiceDiscovery(PulsarServiceDiscoveryError::Query(code, reason)) => {
@@ -95,6 +103,28 @@ impl PulsarRefusal {
             error: *code,
             reason: reason.clone(),
         })
+    }
+
+    /// The refusal as the outcomes a Pulsar entity declares name it: the name of its server error,
+    /// with the reason the broker gave beside it where it gave one. A server error this client does
+    /// not know has no name to match.
+    pub(super) fn answer(&self) -> Option<ExternalResponseCode<'_>> {
+        let code = self.error?.as_str_name();
+        Some(match self.reason.as_deref() {
+            Some(text) => ExternalResponseCode::CodeWithText { code, text },
+            None => ExternalResponseCode::Code(code),
+        })
+    }
+
+    /// The outcome `declared` gives this refusal. One it does not name is transient.
+    pub(super) fn outcome(&self, declared: &[ExternalOutcomeDeclaration]) -> ConnectorOutcome {
+        let Some(answer) = self.answer() else {
+            return ConnectorOutcome::Transient;
+        };
+        match ExternalOutcomeDeclaration::outcome_of(declared, answer) {
+            Some(outcome) => outcome,
+            None => ConnectorOutcome::Transient,
+        }
     }
 
     /// Whether the broker refused for what holds right now rather than for what the statement
@@ -127,6 +157,17 @@ pub enum PulsarClientError {
 }
 
 impl PulsarClientError {
+    /// The outcome `declared` gives this failure: the broker's refusal of the connection is
+    /// classified as declared, and a client its entries cannot describe is misconfigured. A
+    /// connection that never opened is transient.
+    pub(super) fn outcome(&self, declared: &[ExternalOutcomeDeclaration]) -> ConnectorOutcome {
+        match self {
+            Self::Configuration => ConnectorOutcome::Misconfiguration,
+            Self::Refused { refusal } => refusal.outcome(declared),
+            Self::NotOpened => ConnectorOutcome::Transient,
+        }
+    }
+
     /// What failing to connect with `error` means: the refusal the broker answered with, or a
     /// connection that never opened.
     fn connecting(error: PulsarError) -> Report<Self> {
