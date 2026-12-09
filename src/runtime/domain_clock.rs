@@ -121,12 +121,19 @@ enum DomainClockSource {
         period: DomainClockPeriod,
         skew: DomainClockSkew,
     },
+    /// The clock of a check: it reads exactly the instant the check holds it at, and moves only
+    /// when the check holds it at another, whatever the time on the host. It paces nothing, so an
+    /// observer and ingestion see it as unpaced.
+    #[cfg(test)]
+    Held(Timestamp),
 }
 
 impl DomainClockSource {
     fn now(&self, domain: &DomainName, wall_now: Timestamp) -> DomainClockAccessResult<Timestamp> {
         match self {
             Self::Unpaced => Ok(wall_now),
+            #[cfg(test)]
+            Self::Held(instant) => Ok(*instant),
             Self::Paced { mapping, .. } => mapping.logical_time_at(wall_now).change_context(
                 DomainClockAccessError::Arithmetic {
                     domain: domain.clone(),
@@ -144,6 +151,11 @@ impl DomainClockSource {
     ) -> DomainClockAccessResult<Duration> {
         match self {
             Self::Unpaced => Ok(target.duration_since(current).unwrap_or(Duration::ZERO)),
+            // A held clock reaches `target` only when its check holds it there, and that replaces
+            // the installation, which wakes every waiter. Until then a waiter reads it again after
+            // the logical delta, as it reads an unpaced clock.
+            #[cfg(test)]
+            Self::Held(_) => Ok(target.duration_since(current).unwrap_or(Duration::ZERO)),
             Self::Paced { mapping, .. } => mapping
                 .wall_duration_until(current, target)
                 .change_context(DomainClockAccessError::Arithmetic {
@@ -208,6 +220,14 @@ impl DomainClockInstallation {
             Self::Installed {
                 generation,
                 source: DomainClockSource::Unpaced,
+            } => Some(DomainClockObservation {
+                generation: *generation,
+                state: DomainClockObservedState::Unpaced,
+            }),
+            #[cfg(test)]
+            Self::Installed {
+                generation,
+                source: DomainClockSource::Held(_),
             } => Some(DomainClockObservation {
                 generation: *generation,
                 state: DomainClockObservedState::Unpaced,
@@ -432,6 +452,25 @@ impl DomainClockLifecycle {
                 period: "1s".parse().assured("one second is a valid fixture period"),
                 skew: DomainClockSkew::ZERO,
             },
+        });
+    }
+
+    /// Holds the installed generation's clock at `instant`: from now on it reads exactly the instant
+    /// a check last held it at. Holding it at another instant replaces the installation, which
+    /// wakes every task waiting on the clock. The generation keeps its read watermark, so a check
+    /// holds it no earlier than it was last read.
+    #[cfg(test)]
+    pub(in crate::runtime) fn hold(&self, instant: Timestamp) {
+        let generation = self
+            .inner
+            .published
+            .load()
+            .installation
+            .installed_generation()
+            .assured("a check holds the clock of a domain its node has installed");
+        self.replace(DomainClockInstallation::Installed {
+            generation,
+            source: DomainClockSource::Held(instant),
         });
     }
 
@@ -683,6 +722,8 @@ impl DomainClock {
         let snapshot = self.observe(source, &published.watermark)?;
         let window = match source {
             DomainClockSource::Unpaced => None,
+            #[cfg(test)]
+            DomainClockSource::Held(_) => None,
             DomainClockSource::Paced {
                 mapping,
                 period,
