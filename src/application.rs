@@ -927,9 +927,7 @@ impl Application {
             .control_plane
             .restore_staging_sweep_interval();
         let mut background_tasks = Vec::new();
-        if let Some(reload) = storage_keys.reload {
-            background_tasks.push(reload);
-        }
+        background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
         let mut failure_detection = None;
